@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -37,6 +38,11 @@ internal class TcpClientConnection : IDisposable
         if (ProxyProtocolForwarded.TryTake(tcpClientSocket, out var forwarded))
         {
             ForwardedRemoteEndPoint = forwarded;
+        }
+
+        if (ProxyProtocolForwarded.TryTakeHeader(tcpClientSocket, out var header) && header is not null)
+        {
+            ClientProxyProtocolHeader = header;
         }
 
         ProxyServer = proxyServer;
@@ -94,6 +100,12 @@ internal class TcpClientConnection : IDisposable
                                      ?? tcpClientSocket?.LocalEndPoint
                                      ?? throw new InvalidOperationException("Client connection has no local endpoint.");
 
+    /// <summary>
+    ///     The underlying client socket, or <see langword="null" /> for a socket-less (QUIC) connection.
+    ///     Exposed so a transparent-redirect resolver can read the connection's NAT state.
+    /// </summary>
+    internal Socket? ClientSocket => tcpClientSocket;
+
     public EndPoint RemoteEndPoint => ForwardedRemoteEndPoint
                                       ?? RemoteEndPointOverride
                                       ?? tcpClientSocket?.RemoteEndPoint
@@ -107,6 +119,24 @@ internal class TcpClientConnection : IDisposable
     ///     True when this client spoke prior-knowledge cleartext HTTP/2 (h2c) rather than TLS ALPN <c>h2</c>.
     /// </summary>
     internal bool Http2CleartextClient { get; set; }
+
+    /// <summary>
+    ///     The original (pre-NAT) destination a listener's <see cref="Network.Quic.IOriginalDestinationResolver" />
+    ///     recovered for this connection, or <see langword="null" /> when the listener has no resolver or
+    ///     the resolver declined.
+    ///     <para>
+    ///         This is the connect target for a NAT-redirected transparent listener: it outranks the
+    ///         endpoint's static <c>ForwardHost</c> because it names the actual origin the client aimed
+    ///         at, which is the whole point of interception.
+    ///     </para>
+    /// </summary>
+    internal (string HostName, int Port)? OriginalDestination { get; set; }
+
+    /// <summary>
+    ///     The PROXY protocol preamble this connection arrived with, when it carried TLVs. Null when the
+    ///     listener does not accept a preamble, when none was sent, or when it carried addresses only.
+    /// </summary>
+    internal ProxyProtocolHeader? ClientProxyProtocolHeader { get; private set; }
 
     /// <summary>
     ///     Per-connection downstream Negotiate/NTLM/Kerberos acceptor state, keyed implicitly by this

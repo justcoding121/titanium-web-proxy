@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -15,6 +16,8 @@ using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.Pac;
+using Titanium.Web.Proxy.Upstream;
 
 namespace Titanium.Web.Proxy;
 
@@ -83,16 +86,14 @@ public partial class ProxyServer : IDisposable
         }
 
         var assignedSystemUpStreamResolver = false;
-        if (RunTime.IsWindows && ForwardToUpstreamGateway && GetCustomUpStreamProxyFunc == null &&
-            SystemProxySettingsManager != null)
+        if (ForwardToUpstreamGateway && GetCustomUpStreamProxyFunc == null)
         {
-            systemProxyResolver = new WinHttpWebProxyFinder();
-            if (UpstreamProxyConfigurationScript != null)
-                //Use the provided proxy configuration script
-                systemProxyResolver.UsePacFile(UpstreamProxyConfigurationScript);
-            else
-                // Use WinHttp to handle PAC/WAPD scripts.
-                systemProxyResolver.LoadFromIe();
+            // A caller-supplied PAC script wins over platform discovery: it is an explicit instruction,
+            // and evaluating it in the sandboxed PAC engine keeps the behavior identical on every OS.
+            systemProxyResolver = SystemUpstreamProxyResolver ??
+                                  (UpstreamProxyConfigurationScript is { } script
+                                      ? new ScriptUpstreamProxyResolver(script, GetOwnListeningPorts)
+                                      : SystemUpstreamProxyResolverFactory.Create(GetOwnListeningPorts));
 
             GetCustomUpStreamProxyFunc = GetSystemUpStreamProxy;
             assignedSystemUpStreamResolver = true;
@@ -228,6 +229,10 @@ public partial class ProxyServer : IDisposable
                     }
                 }
             }
+
+            // The local PAC endpoint advertises this proxy's first TCP listener, so it can only be bound
+            // once those listeners own real ports.
+            StartPacServerIfEnabled();
         }
         catch (Exception startEx)
         {
@@ -248,22 +253,53 @@ public partial class ProxyServer : IDisposable
 
             if (assignedSystemUpStreamResolver)
             {
-                if (OperatingSystem.IsWindows())
-                    try
-                    {
-                        systemProxyResolver?.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        OnException(null, ex);
-                    }
+                try
+                {
+                    systemProxyResolver?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    OnException(null, ex);
+                }
 
                 systemProxyResolver = null;
                 GetCustomUpStreamProxyFunc = null;
             }
 
+            SafeRollback(() => pacServer?.Dispose());
+            pacServer = null;
+
             ProxyRunning = false;
 
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     Binds the opt-in local PAC/WPAD endpoint, advertising this proxy's first TCP listener unless
+    ///     <see cref="PacServerOptions.AdvertisingHost" />/<see cref="PacServerOptions.AdvertisingPort" />
+    ///     overrides it.
+    /// </summary>
+    private void StartPacServerIfEnabled()
+    {
+        if (!EnablePacServer) return;
+
+        var options = PacServerOptions;
+        var defaultHost = FormatSystemProxyHostname(ProxyEndPoints
+            .FirstOrDefault(x => !IsUdpOnlyQuicEndPoint(x))?.IpAddress ?? IPAddress.Loopback);
+        var defaultPort = GetOwnListeningPorts().FirstOrDefault();
+
+        pacServer = new LocalPacServer(options, logger);
+        try
+        {
+            pacServer.Start(options.AdvertisingHost is null && defaultHost.Length > 0 ? defaultHost : null,
+                options.AdvertisingPort ?? (defaultPort > 0 ? defaultPort : null));
+        }
+        catch (Exception ex)
+        {
+            pacServer.Dispose();
+            pacServer = null;
+            ProxyDiagnostics.ReportCaught(logger, "Local PAC server failed to start", ex);
             throw;
         }
     }
@@ -464,16 +500,19 @@ public partial class ProxyServer : IDisposable
         // systemProxyResolver to back it. Undo both together: leaving the callback in place while
         // disposing its resolver below would make a subsequent Start() see GetCustomUpStreamProxyFunc
         // != null and skip creating a fresh resolver, so the callback would call into a disposed
-        // WinHttpWebProxyFinder on the first request after restart. Only clear the callback if it is
-        // still the delegate we assigned - a caller who has since replaced it with their own must not
-        // have that overwritten here.
+        // resolver on the first request after restart. Only clear the callback if it is still the
+        // delegate we assigned - a caller who has since replaced it with their own must not have that
+        // overwritten here.
         if (Equals(GetCustomUpStreamProxyFunc, (Func<SessionEventArgsBase, Task<IExternalProxy?>>)GetSystemUpStreamProxy))
             GetCustomUpStreamProxyFunc = null;
 
-        // Release the WinHTTP session handle acquired during Start() (Windows-only type).
-        if (OperatingSystem.IsWindows())
-            systemProxyResolver?.Dispose();
+        if (OwnsSystemUpstreamProxyResolver) systemProxyResolver?.Dispose();
         systemProxyResolver = null;
+
+        // The local PAC endpoint advertises a listener that is no longer accepting, so serving it after
+        // Stop() would hand clients a script pointing at a closed port.
+        pacServer?.Dispose();
+        pacServer = null;
     }
     private bool disposed;
 
@@ -494,6 +533,12 @@ public partial class ProxyServer : IDisposable
             // No finalizer: Stop()/certificate/buffer disposal must only run on the explicit
             // Dispose path. Callers that omit Dispose leave OS sockets to safe-handle cleanup.
             StopIfRunning();
+
+            // An instance disposed without ever being started still owns nothing, but an instance whose
+            // Start() failed mid-way may hold the PAC listener; releasing it unconditionally is safe.
+            pacServer?.Dispose();
+            pacServer = null;
+
             DisposeConnectionResources();
             DisposeOwnedLoggerFactory();
         }

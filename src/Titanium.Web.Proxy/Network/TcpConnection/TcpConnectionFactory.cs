@@ -23,6 +23,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Upstream;
 using Titanium.Web.Proxy.Network.Auth;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.ProxySocket;
@@ -281,6 +282,26 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     True when this failed attempt used the failover plan's current candidate and another candidate
+    ///     remains. Guards against advancing the plan for an attempt that was already a retry of a later
+    ///     candidate, which would otherwise skip entries.
+    /// </summary>
+    /// <param name="failover">The plan recorded by system upstream discovery.</param>
+    /// <param name="attempted">The upstream this attempt used, or <see langword="null" /> for DIRECT.</param>
+    /// <returns><see langword="true" /> when the caller should retry with the next candidate.</returns>
+    internal static bool HasRemainingFailoverCandidate(UpstreamFailoverState failover, IExternalProxy? attempted)
+    {
+        ArgumentNullException.ThrowIfNull(failover);
+        if (!failover.HasNext) return false;
+
+        var current = failover.Current;
+        if (current.IsDirect) return attempted is null;
+        return attempted is not null &&
+               current.Port == attempted.Port &&
+               string.Equals(current.HostName, attempted.HostName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     ///     Checks that a pooled connection's negotiated ALPN protocol is acceptable for a request
     ///     that asked for the given protocols. Prevents e.g. reusing an HTTP/1.1-negotiated connection
     ///     (that was created while requesting HTTP/2) for a request that requires HTTP/2.
@@ -364,6 +385,11 @@ internal partial class TcpConnectionFactory : IDisposable
     {
         if (session.UpstreamConnectHost is { Length: > 0 } routedHost)
             return (routedHost, session.UpstreamConnectPort);
+
+        // A NAT-redirected listener's original destination names the real origin, so it outranks a static
+        // forward target (which exists only as the fallback for a listener that has no resolver).
+        if (session.ClientConnection.OriginalDestination is { } original)
+            return (original.HostName, original.Port);
 
         if (session.ProxyEndPoint is TransparentBaseProxyEndPoint transparentEndPoint
             && !string.IsNullOrEmpty(transparentEndPoint.ForwardHost))
@@ -968,8 +994,24 @@ internal partial class TcpConnectionFactory : IDisposable
         if (externalProxy != null &&
             Server.ProxyEndPoints.Any(x => x.Port == externalProxy.Port && x.Listener != null) &&
             NetworkHelper.IsLocalIpAddress(externalProxy.HostName))
-            throw new InvalidOperationException(
-                $"A client is making HTTP request via external proxy to one of the listening ports of this proxy {remoteHostName}:{remotePort}");
+        {
+            // A system/PAC-resolved upstream can legitimately name this very listener (the Inspector is
+            // the system proxy, so discovery reads back its own entry). That is a configuration loop,
+            // not a client mistake: fall back to DIRECT - the failover plan's terminal candidate -
+            // instead of throwing on every request.
+            if (sessionArgs?.Extras?.UpstreamFailover is not null)
+            {
+                ProxyDiagnostics.ReportTrace(proxyServer.Logger,
+                    $"Skipping self-referential upstream proxy {externalProxy.HostName}:{externalProxy.Port} " +
+                    "resolved from system proxy discovery; falling back to a direct connection.");
+                externalProxy = null;
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"A client is making HTTP request via external proxy to one of the listening ports of this proxy {remoteHostName}:{remotePort}");
+            }
+        }
 
         // Prefer an explicit outbound override; otherwise SupportedSslProtocols (default Tls12|Tls13).
         // Do not mirror the inbound client handshake — see GetServerConnection.
@@ -1374,6 +1416,37 @@ internal partial class TcpConnectionFactory : IDisposable
 
             if (tcpServerSocket == null)
             {
+                // Ordered failover for a system/PAC-resolved upstream list: a candidate that cannot be
+                // reached advances to the next one, ending with DIRECT. Without this the first unreachable
+                // corporate proxy would fail the request even though the PAC answer named a working one.
+                if (sessionArgs is not null &&
+                    sessionArgs.Extras?.UpstreamFailover is { } failover &&
+                    HasRemainingFailoverCandidate(failover, externalProxy))
+                {
+                    var nextCandidate = failover.Next();
+                    if (nextCandidate is not null)
+                    {
+                        var nextProxy = nextCandidate.IsDirect ? null : nextCandidate.ToExternalProxy();
+                        sessionArgs.CustomUpStreamProxyUsed = nextProxy;
+
+                        var retryProxy = nextProxy is null
+                            ? null
+                            : GetEffectiveUpstreamProxy(nextProxy, remoteHostName, remotePort);
+                        var retryCacheKey = GetConnectionCacheKey(remoteHostName, remotePort, isHttps,
+                            applicationProtocols, upStreamEndPoint, retryProxy, connectHost, connectPort,
+                            upStreamEndPointIPv4, upStreamEndPointIPv6);
+
+                        ProxyDiagnostics.ReportTrace(proxyServer.Logger,
+                            $"Upstream candidate {externalProxy?.ToString() ?? "DIRECT"} did not connect to " +
+                            $"{remoteHostName}:{remotePort}; trying {nextCandidate}.");
+
+                        return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps,
+                            sslProtocol, applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint,
+                            retryProxy, retryCacheKey, prefetch, cancellationToken, connectHost, connectPort,
+                            upStreamEndPointIPv4, upStreamEndPointIPv6).ConfigureAwait(false);
+                    }
+                }
+
                 if (sessionArgs != null && proxyServer.CustomUpStreamProxyFailureFunc != null)
                 {
                     var newUpstreamProxy = await proxyServer.CustomUpStreamProxyFailureFunc(sessionArgs);

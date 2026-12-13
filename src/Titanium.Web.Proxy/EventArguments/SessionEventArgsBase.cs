@@ -11,6 +11,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using Titanium.Web.Proxy.StreamExtended.Network;
@@ -259,6 +260,35 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     ///     IP address of <see cref="ServerRemoteEndPoint" />.
     /// </summary>
     public IPAddress? ServerIpAddress => ServerRemoteEndPoint?.Address;
+
+    /// <summary>
+    ///     The PROXY protocol preamble this connection arrived with, including its TLVs (<c>ALPN</c>,
+    ///     <c>AUTHORITY</c>, <c>SSL</c>, <c>NETNS</c>), or <see langword="null" /> when the listener did
+    ///     not accept one, the client sent none, or it carried addresses only.
+    ///     <para>
+    ///         A frontend that terminates TLS and forwards over a cleartext hop reports the negotiated
+    ///         protocol and the authority it observed here; reading them means a downstream hop does not
+    ///         have to re-derive either from the encrypted bytes it never sees.
+    ///     </para>
+    /// </summary>
+    public ProxyProtocolHeader? ClientProxyProtocolHeader => ClientConnection.ClientProxyProtocolHeader;
+
+    /// <summary>
+    ///     The <c>PP2_TYPE_AUTHORITY</c> value from the inbound PROXY protocol preamble, or
+    ///     <see langword="null" />.
+    /// </summary>
+    public string? ClientProxyProtocolAuthority => ClientProxyProtocolHeader?.Authority;
+
+    /// <summary>
+    ///     The <c>PP2_TYPE_ALPN</c> value from the inbound PROXY protocol preamble, or
+    ///     <see langword="null" />.
+    /// </summary>
+    public string? ClientProxyProtocolAlpn => ClientProxyProtocolHeader?.Alpn;
+
+    /// <summary>
+    ///     True when the inbound PROXY protocol preamble reports that the client hop used TLS.
+    /// </summary>
+    public bool ClientProxyProtocolUsedTls => ClientProxyProtocolHeader?.ClientUsedTls == true;
 
     /// <summary>
     ///     The web client used to communicate with server for this session.

@@ -26,7 +26,9 @@ using Titanium.Web.Proxy.Network.WinAuth;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.Pac;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
+using Titanium.Web.Proxy.Upstream;
 
 namespace Titanium.Web.Proxy;
 
@@ -106,9 +108,12 @@ public partial class ProxyServer : IDisposable
     private int http3ServerConnectionCount;
 
     /// <summary>
-    ///     Upstream proxy manager.
+    ///     Resolver for the operating system's upstream proxy configuration. Created by
+    ///     <see cref="Start" /> when <see cref="ForwardToUpstreamGateway" /> is on and no
+    ///     <see cref="GetCustomUpStreamProxyFunc" /> is set, unless the caller supplied one through
+    ///     <see cref="SystemUpstreamProxyResolver" />.
     /// </summary>
-    private WinHttpWebProxyFinder? systemProxyResolver;
+    private ISystemUpstreamProxyResolver? systemProxyResolver;
 
     /// <summary>
     ///     Backing field for <see cref="Logging" />.
@@ -321,8 +326,51 @@ public partial class ProxyServer : IDisposable
     /// <summary>
     ///     Gets or sets a value indicating whether requests will be chained to upstream gateway.
     ///     Defaults to false.
+    ///     <para>
+    ///         When <see langword="true" />, <see cref="Start" /> creates a platform resolver (WinINet +
+    ///         WinHTTP on Windows, <c>scutil</c> on macOS, GNOME/KDE/environment on Linux) and uses it as
+    ///         the upstream-proxy callback unless one is already set. Assign
+    ///         <see cref="SystemUpstreamProxyResolver" /> first to supply your own.
+    ///     </para>
     /// </summary>
     public bool ForwardToUpstreamGateway { get; set; }
+
+    /// <summary>
+    ///     An explicit upstream-proxy resolver, overriding the platform default. Assign before
+    ///     <see cref="Start" />; the instance is owned by this proxy and disposed on stop unless
+    ///     <see cref="OwnsSystemUpstreamProxyResolver" /> is cleared.
+    /// </summary>
+    public ISystemUpstreamProxyResolver? SystemUpstreamProxyResolver { get; set; }
+
+    /// <summary>
+    ///     Whether this proxy disposes <see cref="SystemUpstreamProxyResolver" /> when it stops. Default
+    ///     <see langword="true" />; clear it when the resolver outlives this proxy instance.
+    /// </summary>
+    public bool OwnsSystemUpstreamProxyResolver { get; set; } = true;
+
+    /// <summary>
+    ///     When <see langword="true" />, <see cref="Start" /> also serves the generated proxy
+    ///     auto-configuration script at <c>/proxy.pac</c> and <c>/wpad.dat</c> from
+    ///     <see cref="PacServerOptions" />. Default <see langword="false" />.
+    /// </summary>
+    public bool EnablePacServer { get; set; }
+
+    /// <summary>
+    ///     Settings for the local PAC endpoint. Used only when <see cref="EnablePacServer" /> is on.
+    ///     Assign a configured instance before <see cref="Start" />; <see cref="PacServerOptions.PacUrl" />
+    ///     is filled in once the endpoint is bound.
+    /// </summary>
+    public PacServerOptions PacServerOptions
+    {
+        get => pacServerOptions ??= new PacServerOptions();
+        set => pacServerOptions = value;
+    }
+
+    /// <summary>The running local PAC server, or <see langword="null" /> when not enabled.</summary>
+    public Pac.LocalPacServer? PacServer => pacServer;
+
+    private PacServerOptions? pacServerOptions;
+    private Pac.LocalPacServer? pacServer;
 
     /// <summary>
     ///     If set, the upstream proxy will be detected by a script that will be loaded from the provided Uri
@@ -2265,17 +2313,55 @@ public partial class ProxyServer : IDisposable
     }
 
     /// <summary>
-    ///     Gets the system up stream proxy.
+    ///     The TCP ports this proxy listens on, used to skip a resolved upstream that would loop back
+    ///     into this process.
+    /// </summary>
+    /// <returns>The listening ports; empty before the listeners are bound.</returns>
+    public IReadOnlyList<int> GetOwnListeningPorts()
+    {
+        var ports = new List<int>();
+        foreach (var endPoint in ProxyEndPoints)
+        {
+            if (endPoint.Port <= 0) continue;
+            if (!ports.Contains(endPoint.Port)) ports.Add(endPoint.Port);
+        }
+
+        return ports;
+    }
+
+    /// <summary>
+    ///     Resolves the upstream proxy for one session from the configured system resolver, and records
+    ///     the ordered failover plan so a connect failure can advance to the next candidate.
     /// </summary>
     /// <param name="sessionEventArgs">The session.</param>
-    /// <returns>The external proxy as task result.</returns>
-    private Task<IExternalProxy?> GetSystemUpStreamProxy(SessionEventArgsBase sessionEventArgs)
+    /// <returns>The external proxy for the first candidate, or <see langword="null" /> for <c>DIRECT</c>.</returns>
+    private async Task<IExternalProxy?> GetSystemUpStreamProxy(SessionEventArgsBase sessionEventArgs)
     {
-        if (!RunTime.IsWindows)
-            throw new PlatformNotSupportedException("System upstream proxy discovery is only supported on Windows.");
+        var resolver = systemProxyResolver;
+        if (resolver is null) return null;
 
-        var proxy = systemProxyResolver!.GetProxy(sessionEventArgs.HttpClient.Request.RequestUri);
-        return Task.FromResult(proxy);
+        var destination = sessionEventArgs.HttpClient.Request.RequestUri;
+        IReadOnlyList<SystemProxyCandidate> candidates;
+        try
+        {
+            candidates = await resolver
+                .ResolveAsync(destination, sessionEventArgs.CancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        if (candidates.Count == 0) return null;
+
+        // The plan is kept on the session so the connect path can advance past a candidate that fails
+        // to connect, ending with DIRECT, instead of letting the first unreachable proxy fail the request.
+        var state = new UpstreamFailoverState(candidates);
+        sessionEventArgs.Extras ??= new RoutingFeatureState();
+        sessionEventArgs.Extras.UpstreamFailover = state;
+
+        return state.Current.ToExternalProxy();
     }
 
     /// <summary>

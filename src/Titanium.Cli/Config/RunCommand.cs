@@ -481,6 +481,22 @@ internal static class RunCommand
                 return 1;
             }
 
+            // Opt-in OS registration runs after Start() so the listener's port is final. The backend keeps
+            // its own snapshot, so the original configuration returns on Stop()/process exit even if this
+            // process is killed with a signal it handles.
+            var systemProxyResult = ServerConfigApplier.TryRegisterSystemProxy(proxy,
+                loaded.Config.Server?.SystemProxy);
+            if (systemProxyResult is { } registration)
+            {
+                if (!registration.Succeeded)
+                {
+                    AsyncConsole.WriteError($"System proxy registration failed: {registration.Message}");
+                    return 1;
+                }
+
+                AsyncConsole.WriteLine(registration.Message);
+            }
+
             WarnInspectionRootExpiry(proxy);
 
             overloadHost.Apply(loaded.Config.Server?.Overload);

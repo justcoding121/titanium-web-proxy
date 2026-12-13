@@ -79,8 +79,15 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     ///     <see cref="TransparentBaseProxyEndPoint.ForwardHost" /> /
     ///     <see cref="TransparentBaseProxyEndPoint.ForwardPort" />; if neither is set the connection is
     ///     rejected.
+    ///     <para>
+    ///         The same property exists on <see cref="TransparentBaseProxyEndPoint" /> for the TCP
+    ///         listener; the two are independent because a QUIC listener resolves its destination from the
+    ///         UDP datagram's control message while a TCP listener reads the socket's NAT state. The TCP
+    ///         declaration is hidden here deliberately so a <see cref="TransparentQuicProxyEndPoint" />
+    ///         keeps its own documented surface.
+    ///     </para>
     /// </summary>
-    public IOriginalDestinationResolver? OriginalDestinationResolver { get; set; }
+    public new IOriginalDestinationResolver? OriginalDestinationResolver { get; set; }
 
     /// <summary>
     ///     Maximum number of concurrent inbound client-initiated bidirectional streams per QUIC connection

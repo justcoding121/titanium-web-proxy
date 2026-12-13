@@ -192,6 +192,22 @@ public sealed class ServerConfig
     /// <summary>When true, localhost uses the proxy (platform loopback rule). Used with system-proxy helpers.</summary>
     public bool? ProxyLoopback { get; set; }
 
+    /// <summary>
+    ///     Opt-in local proxy auto-configuration endpoint serving <c>/proxy.pac</c> and <c>/wpad.dat</c>.
+    ///     Null or <c>enabled: false</c> = off (zero cost, nothing bound).
+    /// </summary>
+    public PacServerConfig? PacServer { get; set; }
+
+    /// <summary>
+    ///     Opt-in registration of this proxy as the operating system's proxy for the duration of the run.
+    ///     Null or <c>enabled: false</c> leaves the OS configuration untouched (the default).
+    ///     <para>
+    ///         On macOS and Linux this may prompt for elevation, so it is never enabled by default; on
+    ///         Windows it writes the current user's Internet Options and needs no elevation.
+    ///     </para>
+    /// </summary>
+    public SystemProxyRegistrationConfig? SystemProxy { get; set; }
+
     /// <summary>Opt-in JSON access log (path + optional sample rate). Null = off (zero cost).</summary>
     public AccessLogConfig? AccessLog { get; set; }
 
@@ -504,6 +520,14 @@ public sealed class UpstreamConfig
     /// <summary>PAC script URI for upstream detection.</summary>
     public string? UpstreamProxyConfigurationScript { get; set; }
 
+    /// <summary>
+    ///     Where system-proxy discovery reads its configuration from. Null keeps the platform default
+    ///     (WinINet/WinHTTP, <c>scutil</c>, or GNOME/KDE/environment). <c>environment</c> reads only
+    ///     <c>HTTP_PROXY</c>/<c>HTTPS_PROXY</c>/<c>ALL_PROXY</c>/<c>NO_PROXY</c>, which suits a container
+    ///     with no desktop configuration. <c>none</c> disables discovery.
+    /// </summary>
+    public string? SystemDiscovery { get; set; }
+
     public ExternalProxyConfig? HttpProxy { get; set; }
 
     public ExternalProxyConfig? HttpsProxy { get; set; }
@@ -516,10 +540,61 @@ public sealed class UpstreamConfig
     public string? UpStreamEndPointIPv6 { get; set; }
 }
 
+/// <summary>
+///     Opt-in local proxy auto-configuration endpoint under <c>server.pacServer</c>.
+///     <para>
+///         Serving a script lets a deployment point clients at this proxy without writing a system
+///         proxy setting. The endpoint binds loopback unless <see cref="ListenAddress" /> says otherwise.
+///     </para>
+/// </summary>
+public sealed class PacServerConfig
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>Address the endpoint listens on. Default <c>127.0.0.1</c>.</summary>
+    public string? ListenAddress { get; set; }
+
+    /// <summary>Port the endpoint listens on; 0 picks an ephemeral port.</summary>
+    public int? Port { get; set; }
+
+    /// <summary>Host clients are told to use for the proxy. Null keeps the listener address.</summary>
+    public string? AdvertisingHost { get; set; }
+
+    /// <summary>Port clients are told to use for the proxy. Null keeps the first TCP listener's port.</summary>
+    public int? AdvertisingPort { get; set; }
+
+    /// <summary>Extra bypass entries the generated script answers with <c>DIRECT</c>.</summary>
+    public IList<string>? BypassHosts { get; set; }
+
+    /// <summary>Whether to serve <c>/proxy.pac</c>. Default true.</summary>
+    public bool? ServePacPath { get; set; }
+
+    /// <summary>Whether to serve <c>/wpad.dat</c>. Default true.</summary>
+    public bool? ServeWpadPath { get; set; }
+}
+
+/// <summary>
+///     Opt-in operating-system proxy registration under <c>server.systemProxy</c>.
+///     <para>
+///         When enabled, the CLI registers the first explicit listener as the OS HTTP/HTTPS proxy on start
+///         and restores the original configuration on exit. This is the same operation the desktop
+///         application performs from its UI, made available to a headless deployment.
+///     </para>
+/// </summary>
+public sealed class SystemProxyRegistrationConfig
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>Which protocols to register. Default <c>httpAndHttps</c>; also <c>http</c> or <c>https</c>.</summary>
+    public string? Protocols { get; set; }
+
+    /// <summary>Bypass hosts written to the OS proxy override. Null keeps the platform default list.</summary>
+    public IList<string>? BypassHosts { get; set; }
+}
+
 /// <summary>Serializable fixed upstream proxy.</summary>
 public sealed class ExternalProxyConfig
-{
-    public string? HostName { get; set; }
+{    public string? HostName { get; set; }
 
     public int Port { get; set; }
 

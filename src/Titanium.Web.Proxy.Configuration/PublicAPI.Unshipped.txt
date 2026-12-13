@@ -868,3 +868,35 @@ Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.set -> void
 Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.AdvertisingHost.get -> string?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.AdvertisingHost.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.AdvertisingPort.get -> int?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.AdvertisingPort.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.BypassHosts.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.BypassHosts.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.Enabled.get -> bool
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.Enabled.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ListenAddress.get -> string?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ListenAddress.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.PacServerConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.Port.get -> int?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.Port.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ServePacPath.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ServePacPath.set -> void
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ServeWpadPath.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PacServerConfig.ServeWpadPath.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.PacServer.get -> Titanium.Web.Proxy.Configuration.Models.PacServerConfig?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.PacServer.set -> void
+Titanium.Web.Proxy.Configuration.Models.UpstreamConfig.SystemDiscovery.get -> string?
+Titanium.Web.Proxy.Configuration.Models.UpstreamConfig.SystemDiscovery.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.SystemProxy.get -> Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.SystemProxy.set -> void
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.BypassHosts.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.BypassHosts.set -> void
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Enabled.get -> bool
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Enabled.set -> void
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Protocols.get -> string?
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Protocols.set -> void
+Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.SystemProxyRegistrationConfig() -> void

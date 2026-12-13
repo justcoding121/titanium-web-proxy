@@ -48,6 +48,8 @@ internal class HttpSystemProxyValue
 internal class SystemProxyManager : ISystemProxyBackend
 {
     private const string RegKeyInternetSettings = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    private const string RegKeyConnections = RegKeyInternetSettings + "\\Connections";
+    private const string RegDefaultConnectionSettings = "DefaultConnectionSettings";
     private const string RegAutoConfigUrl = "AutoConfigURL";
     private const string RegProxyEnable = "ProxyEnable";
     private const string RegProxyServer = "ProxyServer";
@@ -57,6 +59,13 @@ internal class SystemProxyManager : ISystemProxyBackend
     internal const int InternetOptionRefresh = 37;
 
     private ProxyInfo? originalValues;
+
+    /// <summary>
+    ///     The <c>DefaultConnectionSettings</c> flags blob as it was before this backend first changed
+    ///     it, so the "Automatically detect settings" (WPAD) bit can be put back exactly as it was.
+    /// </summary>
+    private byte[]? originalConnectionSettings;
+    private bool connectionSettingsCaptured;
 
     private readonly EventHandler processExitHandler;
     private readonly UnhandledExceptionEventHandler unhandledExceptionHandler;
@@ -168,6 +177,12 @@ internal class SystemProxyManager : ISystemProxyBackend
             reg.SetValue(RegProxyServer, proxyServerValue);
             if (proxyOverride != null) reg.SetValue(RegProxyOverride, proxyOverride);
 
+            // A leftover "Automatically detect settings" bit makes WinINet run WPAD discovery before it
+            // consults this entry, which adds a discovery round trip per connection and can route around
+            // this proxy entirely. Snapshot the flags once and clear only the WPAD bit; the manual bit
+            // must stay set or WinINet ignores ProxyServer.
+            CaptureAndClearAutoDetect();
+
             Refresh();
 
             // Re-read so a silent registry failure cannot look like success to Inspector.
@@ -211,6 +226,10 @@ internal class SystemProxyManager : ISystemProxyBackend
                 {
                     reg.SetValue(RegProxyEnable, 0);
                     reg.SetValue(RegProxyServer, string.Empty);
+
+                    // Nothing is proxied any more, so the WPAD bit this proxy cleared should go back to
+                    // the value the user had: leaving it off would silently disable auto-discovery.
+                    RestoreConnectionSettingsFlags();
                 }
             }
 
@@ -231,6 +250,7 @@ internal class SystemProxyManager : ISystemProxyBackend
 
             reg.SetValue(RegProxyEnable, 0);
             reg.SetValue(RegProxyServer, string.Empty);
+            RestoreConnectionSettingsFlags();
 
             Refresh();
         }
@@ -244,6 +264,10 @@ internal class SystemProxyManager : ISystemProxyBackend
 
             SaveOriginalProxyConfiguration(reg);
             reg.SetValue(RegAutoConfigUrl, url);
+
+            // A PAC script is the authoritative route here, so the WPAD bit must not stay set as well:
+            // WinINet would then prefer discovery over the configured script for some destinations.
+            CaptureAndClearAutoDetect();
             Refresh();
         }
     }
@@ -327,9 +351,14 @@ internal class SystemProxyManager : ISystemProxyBackend
             else
                 reg.DeleteValue(RegProxyOverride, false);
 
+            // The connection-settings blob is a separate key, and it holds the WPAD bit this proxy
+            // cleared. Restore it after the per-user values so a refresh below picks both up together.
+            var flagsRestored = RestoreConnectionSettingsFlags();
+
             // This should not be needed, but sometimes the values are not stored into the registry
             // at system shutdown without flushing.
             reg.Flush();
+            if (flagsRestored) reg.Flush();
 
             originalValues = null;
 
@@ -358,6 +387,69 @@ internal class SystemProxyManager : ISystemProxyBackend
             return GetProxyInfoFromRegistry(reg);
         }
     }
+
+    /// <summary>
+    ///     Snapshots the <c>DefaultConnectionSettings</c> flags once, then clears the WPAD bit. The
+    ///     snapshot is kept so <see cref="RestoreOriginalSettings" /> can put the bit back exactly as the
+    ///     user had it, even if this proxy enabled and disabled the system proxy several times.
+    /// </summary>
+    private void CaptureAndClearAutoDetect()
+    {
+        using var connections = Registry.CurrentUser?.OpenSubKey(RegKeyConnections, true);
+        if (connections == null) return;
+
+        if (connections.GetValue(RegDefaultConnectionSettings) is not byte[] current) return;
+        if (!Upstream.DefaultConnectionSettings.IsWellFormed(current)) return;
+
+        if (!connectionSettingsCaptured)
+        {
+            originalConnectionSettings = (byte[])current.Clone();
+            connectionSettingsCaptured = true;
+        }
+
+        if (!Upstream.DefaultConnectionSettings.IsAutoDetectEnabled(current)) return;
+
+        connections.SetValue(RegDefaultConnectionSettings,
+            Upstream.DefaultConnectionSettings.WithoutAutoDetect(current), RegistryValueKind.Binary);
+    }
+
+    /// <summary>
+    ///     Restores the WPAD bit captured by <see cref="CaptureAndClearAutoDetect" />, leaving every other
+    ///     flag and byte of the live value untouched.
+    /// </summary>
+    /// <returns><see langword="true" /> when a snapshot existed and was written back.</returns>
+    private bool RestoreConnectionSettingsFlags()
+    {
+        if (!connectionSettingsCaptured || originalConnectionSettings is null) return false;
+
+        using var connections = Registry.CurrentUser?.OpenSubKey(RegKeyConnections, true);
+        if (connections == null) return false;
+
+        if (connections.GetValue(RegDefaultConnectionSettings) is not byte[] current) return false;
+
+        var restored = Upstream.DefaultConnectionSettings.RestoreFlags(current, originalConnectionSettings);
+        connections.SetValue(RegDefaultConnectionSettings, restored, RegistryValueKind.Binary);
+        connectionSettingsCaptured = false;
+        originalConnectionSettings = null;
+        return true;
+    }
+
+    /// <summary>
+    ///     The current <c>DefaultConnectionSettings</c> value, for diagnostics and for the pure
+    ///     flag helpers. Null when the key or value is missing.
+    /// </summary>
+    internal static byte[]? GetConnectionSettings()
+    {
+        using var connections = Registry.CurrentUser?.OpenSubKey(RegKeyConnections, false);
+        return connections?.GetValue(RegDefaultConnectionSettings) as byte[];
+    }
+
+    /// <summary>
+    ///     True when the live configuration is WPAD-only: "Automatically detect settings" is on and no
+    ///     manual proxy or PAC script is configured.
+    /// </summary>
+    internal static bool IsAutoDetectOnly() =>
+        Upstream.DefaultConnectionSettings.IsAutoDetectOnly(GetConnectionSettings());
 
     private static ProxyInfo GetProxyInfoFromRegistry(RegistryKey reg)
     {

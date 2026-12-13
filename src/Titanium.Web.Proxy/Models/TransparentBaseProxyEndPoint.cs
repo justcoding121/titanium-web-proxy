@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Security;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Network.Quic;
 
 namespace Titanium.Web.Proxy.Models;
 
@@ -45,6 +47,29 @@ public abstract class TransparentBaseProxyEndPoint : ProxyEndPoint
 
     /// <summary>Max concurrent inbound TLS handshakes for <see cref="TerminateTls"/> listeners.</summary>
     public int MaxConcurrentTlsHandshakes { get; set; } = 256;
+
+    private IOriginalDestinationResolver? originalDestinationResolver;
+
+    /// <summary>
+    ///     Resolves the original (pre-NAT) destination of an inbound connection that a firewall rule or
+    ///     TPROXY-style redirect delivered to this listener.
+    ///     <para>
+    ///         When set, the resolved host and port become this connection's forward target, exactly as
+    ///         <see cref="ForwardHost" />/<see cref="ForwardPort" /> would. A null result falls back to
+    ///         <see cref="ForwardHost" />, then to the TLS server name. This is what lets one listener
+    ///         accept traffic for many origins without a fixed forward target - the case a transparent
+    ///         interception deployment needs.
+    ///     </para>
+    ///     <para>
+    ///         Used by the TCP listener; <see cref="TransparentQuicProxyEndPoint" /> exposes the same
+    ///         contract for HTTP/3.
+    ///     </para>
+    /// </summary>
+    public IOriginalDestinationResolver? OriginalDestinationResolver
+    {
+        get => originalDestinationResolver;
+        set => originalDestinationResolver = value;
+    }
 
     private SemaphoreSlim? tlsHandshakeGate;
 

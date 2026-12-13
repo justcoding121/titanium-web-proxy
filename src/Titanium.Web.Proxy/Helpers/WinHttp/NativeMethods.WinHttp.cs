@@ -12,6 +12,16 @@ internal static class NativeMethods
         internal static extern bool WinHttpGetIEProxyConfigForCurrentUser( // NOSONAR SYSLIB1054 -- Legacy marshalling is required by this existing interop signature.
             ref WinhttpCurrentUserIeProxyConfig proxyConfig);
 
+        /// <summary>
+        ///     Reads the machine-wide WinHTTP proxy configuration, the value <c>netsh winhttp set proxy</c>
+        ///     writes. This is the only proxy configuration a service account sees, because it has no
+        ///     per-user Internet Options entry.
+        /// </summary>
+        [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WinHttpGetDefaultProxyConfiguration( // NOSONAR SYSLIB1054 -- Legacy marshalling is required by this existing interop signature.
+            ref WinhttpProxyInfo proxyInfo);
+
         [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern WinHttpHandle WinHttpOpen(string? userAgent, AccessType accessType, string? proxyName, // NOSONAR SYSLIB1054 -- Legacy marshalling is required by this existing interop signature.
             string? proxyBypass, int dwFlags);

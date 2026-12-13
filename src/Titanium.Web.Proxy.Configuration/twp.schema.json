@@ -1932,6 +1932,39 @@
             }
           }
         },
+        "pacServer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "advertisingHost": {
+              "type": "string"
+            },
+            "advertisingPort": {
+              "type": "integer"
+            },
+            "bypassHosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "listenAddress": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer"
+            },
+            "servePacPath": {
+              "type": "boolean"
+            },
+            "serveWpadPath": {
+              "type": "boolean"
+            }
+          }
+        },
         "policyModes": {
           "type": "object",
           "additionalProperties": false,
@@ -2164,6 +2197,24 @@
             }
           }
         },
+        "systemProxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bypassHosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "protocols": {
+              "type": "string"
+            }
+          }
+        },
         "systemProxyBypassHosts": {
           "type": "array",
           "items": {
@@ -2383,6 +2434,9 @@
                   "type": "string"
                 }
               }
+            },
+            "systemDiscovery": {
+              "type": "string"
             },
             "upStreamEndPoint": {
               "type": "string"
