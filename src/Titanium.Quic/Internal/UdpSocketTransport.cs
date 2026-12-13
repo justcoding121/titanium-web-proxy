@@ -169,10 +169,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         _syncReceive = false;
         _windowsSend = false;
         // A synchronous SendTo finishes on this thread. SendToAsync posts an IOCP completion for every datagram, including
-        // one the kernel has already copied. Both Windows families take it. The cut send below stays IPv4: UDP_SEND_MSG_SIZE
-        // on an IPv6 socket stalled the origin leg. The receive flag is the same socket: recvfrom copies a datagram the kernel
-        // already queued, and an empty queue still waits on the overlapped receive. The Linux batch probe stays off on Windows,
-        // so this follows the Windows fast-path switch, cached here so the receive loop does not read it again.
+        // one the kernel has already copied. Both Windows families take it. The receive flag is the same socket: recvfrom copies a
+        // datagram the kernel already queued, and an empty queue still waits on the overlapped receive. The Linux batch probe stays
+        // off on Windows, so this follows the Windows fast-path switch, cached here so the receive loop does not read it again.
         if (OperatingSystem.IsWindows()
             && (_family == AddressFamily.InterNetwork || _family == AddressFamily.InterNetworkV6))
         {
@@ -181,7 +180,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _syncReceive = UdpOffloadBatch.WindowsFastPathEnabled;
         }
 
-        if (_family == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled(_family))
+        // The cut send is per family: each one runs its own probe on its own loopback, so an IPv6 socket only takes it when the IPv6
+        // round trip came back as the datagrams it was cut into. A family whose probe refused it, or a stack without the option, keeps
+        // one send per datagram.
+        if ((_family == AddressFamily.InterNetwork || _family == AddressFamily.InterNetworkV6)
+            && UdpOffloadBatch.WindowsSendEnabled(_family))
         {
             _windowsSend = true;
         }
@@ -741,7 +744,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         // A test probe stands in for sendto, including on Windows, so the Darwin batch is covered everywhere.
         // Production Windows and Linux keep their own batch syscalls.
-        if ((OperatingSystem.IsMacOS() || MacUdp.SendProbe != null) && datagrams.Length > 1)
+        if (MacUdp.SendPathActive && datagrams.Length > 1)
         {
             return SendBatchMac(datagrams, destination, cancellationToken);
         }
@@ -1179,7 +1182,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             }
 
             // A test probe stands in for recvfrom so this drain runs on every operating system.
-            if ((OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null) && TryReceiveMac(buffer.Span, out UdpReceived macReady))
+            if (MacUdp.ReceivePathActive && TryReceiveMac(buffer.Span, out UdpReceived macReady))
             {
                 return new ValueTask<UdpReceived>(macReady);
             }
@@ -1329,7 +1332,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public int ReceiveQueued(int limit)
     {
-        if (MacUdp.ReceiveProbe != null)
+        if (MacUdp.ReceivePathActive)
         {
             return ReceiveQueuedPlain(limit);
         }
@@ -1380,12 +1383,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// </summary>
     private int ReceiveQueuedPlain(int limit)
     {
-        if (limit <= 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS() && MacUdp.ReceiveProbe == null))
+        // A Darwin host and a probe-driven host read through the Darwin calls. Anything else needs Winsock for the non-blocking drain.
+        if (limit <= 0 || (!OperatingSystem.IsWindows() && !MacUdp.ReceivePathActive))
         {
             return 0;
         }
 
-        if (OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null)
+        if (MacUdp.ReceivePathActive)
         {
             return DrainPlain(limit, SocketFlags.None);
         }
@@ -1957,6 +1961,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // Sixteen bytes per source so an IPv6 source fits; an IPv4 source fills the first four and the rest stay zero.
         private readonly byte[] _addresses = new byte[Capacity * 16];
 
+        // The raw sockaddr the batch read wrote, a full Darwin sockaddr_in6 per slot so an IPv6 source fits whole.
+        private readonly byte[] _rawAddresses = new byte[Capacity * MacUdp.AddressLengthV6];
+
+        private readonly int[] _rawAddressLengths = new int[Capacity];
+
         private readonly int[] _ports = new int[Capacity];
 
         private readonly int[] _addressLengths = new int[Capacity];
@@ -2022,7 +2031,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             // A blocking socket still asks whether anything is queued. A non-blocking one, which is every Windows send socket and
             // this drain after it has cleared the flag, stops on WouldBlock. Available is FIONREAD and takes the UDP queue lock.
             bool probeFirst = socket.Blocking;
-            if ((OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null) && flags == SocketFlags.None)
+            if (MacUdp.ReceivePathActive && flags == SocketFlags.None)
             {
                 FillMac(socket, limit, out reads, out stops);
                 return _count;
@@ -2191,13 +2200,67 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             }
         }
 
-        // The same drain as the Windows recvfrom loop, through Darwin recvfrom(MSG_DONTWAIT). An empty queue is a bool.
+        // The same drain as the Windows recvfrom loop, through Darwin recvfrom(MSG_DONTWAIT). An empty queue is a bool. A run of datagrams
+        // the socket already holds comes back in one recvmsg_x; when the batch call is not there, the loop below takes over without a gap.
         private void FillMac(Socket socket, int limit, out int reads, out int stops)
         {
             reads = 0;
             stops = 0;
             Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
             Span<byte> address = stackalloc byte[16];
+            if (MacUdp.BatchReceiveAvailable)
+            {
+                int batched = MacUdp.TryReceiveBatch(
+                    socket,
+                    _storage.AsSpan(0, limit * SliceBytes),
+                    SliceBytes,
+                    limit,
+                    _lengths.AsSpan(0, limit),
+                    _rawAddresses.AsSpan(0, limit * MacUdp.AddressLengthV6),
+                    _rawAddressLengths.AsSpan(0, limit));
+                if (batched > 0)
+                {
+                    for (int i = 0; i < batched; i++)
+                    {
+                        int sourceLength = _rawAddressLengths[i];
+                        if (!MacUdp.TryUnpackAddress(
+                                _rawAddresses.AsSpan(i * MacUdp.AddressLengthV6, sourceLength),
+                                sourceLength,
+                                address,
+                                out int unpacked,
+                                out int port)
+                            || unpacked == 0)
+                        {
+                            // A source this host does not understand ends the drain, as it does on the single-datagram read.
+                            _count = i;
+                            stops++;
+                            return;
+                        }
+
+                        _ports[i] = port;
+                        address.Slice(0, unpacked).CopyTo(_addresses.AsSpan(i * 16, unpacked));
+                        _addressLengths[i] = unpacked;
+                    }
+
+                    _count = batched;
+                    reads = batched;
+                    if (batched < limit)
+                    {
+                        // The batch call takes everything the queue held up to the limit, so a short result means the queue ran dry.
+                        stops++;
+                    }
+
+                    return;
+                }
+
+                if (batched == 0)
+                {
+                    // The batch read found an empty queue, which is the same stop the loop below reports.
+                    stops++;
+                    return;
+                }
+            }
+
             while (_count < limit)
             {
                 if (!MacUdp.TryReceiveOne(socket, _storage.AsSpan(_count * SliceBytes, SliceBytes), raw, out int addressLength, out int read))
