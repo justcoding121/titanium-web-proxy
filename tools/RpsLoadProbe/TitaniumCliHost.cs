@@ -288,6 +288,13 @@ internal sealed class TitaniumCliHost : IDisposable
     public static bool NeedsJwt(CliArmKind kind) =>
         kind is CliArmKind.PlusJwt or CliArmKind.PlusJwtRateLimit;
 
+    /// <summary>
+    ///     Arm kinds that re-encrypt to an HTTPS origin instead of terminating TLS onto a cleartext
+    ///     one. Only HTTP/2 needs it: the shipped CLI offers <c>h2</c> to a client after it has seen an
+    ///     <c>h2</c> ALPN answer from the origin, which an HTTP/1-only origin never gives.
+    /// </summary>
+    public static bool ForwardHttpsOrigin(CliArmKind kind) => kind is CliArmKind.ForwardHostHttp2;
+
     public static async Task<TitaniumCliHost> StartAsync(int originHttpPort, CliArmKind kind,
         CancellationToken cancellationToken = default, int? tunnelAllowedPort = null,
         int? originHttpsPort = null)
@@ -351,6 +358,18 @@ internal sealed class TitaniumCliHost : IDisposable
 
         // The slow arms front their own origin so the shared origin stays fast for every other arm.
         var upstreamPort = originHttpPort;
+        // A re-encrypting arm connects to the HTTPS origin; the cleartext port may not even exist
+        // for its origin recipe (HttpsOnly starts no HTTP listener at all).
+        if (ForwardHttpsOrigin(kind))
+        {
+            if (originHttpsPort is not > 0)
+            {
+                throw new ArgumentException(
+                    $"{kind} re-encrypts to an HTTPS origin and needs its port (originHttpsPort).");
+            }
+
+            upstreamPort = originHttpsPort.Value;
+        }
         if (UsesSlowOrigin(kind))
         {
             var slow = await OriginServer.StartAsync(new OriginListenOptions
@@ -430,9 +449,11 @@ internal sealed class TitaniumCliHost : IDisposable
             }
 
             var accessLogPath = kind == CliArmKind.AccessLogJson ? AccessLogPath(workDir) : null;
+            // A re-encrypting arm points at the HTTPS origin port; every other arm keeps the cleartext one.
+            var forwardPortForConfig = ForwardHttpsOrigin(kind) ? originHttpsPort!.Value : originHttpPort;
             await File.WriteAllTextAsync(configPath,
-                BuildYaml(kind, port, originHttpPort, controlPlanePort, jwtAuthority, jwksUrl, staticRoot, logFile,
-                    dashboardPort, managerTokenFile, tunnelAllowedPort, accessLogPath),
+                BuildYaml(kind, port, forwardPortForConfig, controlPlanePort, jwtAuthority, jwksUrl, staticRoot, logFile,
+                    dashboardPort, managerTokenFile, tunnelAllowedPort, accessLogPath, ForwardHttpsOrigin(kind)),
                 Encoding.UTF8, cancellationToken);
         }
 
@@ -903,7 +924,7 @@ internal sealed class TitaniumCliHost : IDisposable
     internal static string BuildYaml(CliArmKind kind, int listenPort, int originPort, int controlPlanePort,
         string? jwtAuthority = null, string? jwksUrl = null, string? staticRoot = null, string? logFile = null,
         int dashboardPort = 0, string? managerTokenFile = null, int? tunnelAllowedPort = null,
-        string? accessLogPath = null)
+        string? accessLogPath = null, bool forwardHttps = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine("schemaVersion: \"7.0\"");
@@ -1055,7 +1076,15 @@ internal sealed class TitaniumCliHost : IDisposable
             case CliArmKind.ScriptOneInFifty:
                 throw new InvalidOperationException($"{kind} must use BuildJson / BuildSiteFile, not BuildYaml.");
             case CliArmKind.ForwardHostHttp2:
-                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp2: true);
+                // Re-encrypt to the HTTPS origin: only then does the origin answer an h2 ALPN probe,
+                // so only then can the listener offer h2 to the client.
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp2: true,
+                    forwardHttps: true);
+                // The origin leg is the probe's own loopback CA, which the OS store does not trust.
+                // This is the same trust the library hosts express through their certificate callback;
+                // it is not a performance switch.
+                sb.AppendLine("server:");
+                sb.AppendLine("  ignoreServerCertificateErrors: true");
                 break;
             case CliArmKind.ForwardHostHttp3:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp3: true);
@@ -1126,7 +1155,7 @@ internal sealed class TitaniumCliHost : IDisposable
     /// </summary>
     private static void AppendForwardHostListener(StringBuilder sb, int listenPort, int? originPort, bool decryptSsl,
         bool enableHttp2 = false, bool enableHttp3 = false, string? listenerType = null,
-        IReadOnlyList<string>? extraListenerLines = null)
+        IReadOnlyList<string>? extraListenerLines = null, bool forwardHttps = false)
     {
         sb.AppendLine("listeners:");
         sb.AppendLine("  - host: \"127.0.0.1\"");
@@ -1138,6 +1167,10 @@ internal sealed class TitaniumCliHost : IDisposable
         {
             sb.AppendLine("    forwardHost: \"127.0.0.1\"");
             sb.AppendLine($"    forwardPort: {forwardPort}");
+            // Re-encrypt to an HTTPS origin, so the origin leg keeps its own TLS and its own ALPN.
+            // The default (absent) is the classic TLS-terminate -> cleartext origin shape.
+            if (forwardHttps)
+                sb.AppendLine("    forwardHttps: true");
         }
 
         sb.AppendLine($"    enableHttp2: {(enableHttp2 ? "true" : "false")}");

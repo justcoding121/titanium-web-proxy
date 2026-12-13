@@ -86,27 +86,25 @@ Do **not** run full `compare-product` on every develop PR. Thresholds change onl
 | Opaque tunnels | as needed | `compare-tunnels` (HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP; library + shipped CLI) | ~15–30 min |
 | Scale / chaos (Tier 3) | nightly, pre-release | `compare-scale` (2,048-connection mass, abort storm, `Expect: 100-continue`) at c=64, **one** repeat | ~30–60 min |
 
-### Shipped-CLI H2/H3 reverse arms are product-blocked
+### Shipped-CLI H2/H3 reverse arms
 
-`twp-cli-reverse-http2` and `twp-cli-reverse-http3-cleartext` are **not** in any table or dispatch
-list. `titanium run` with a `forwardHost` listener advertises `h2` (or `h3`) in ALPN and then serves
-HTTP/1 bytes on the same connection, so a conforming client aborts and the arm measures 0 RPS.
+`twp-cli-reverse-http2` and `twp-cli-reverse-http3-cleartext` run as ordinary rows. They were
+previously blocked because `titanium run` with a `forwardHost` listener advertised `h2`/`h3` in ALPN
+and then served HTTP/1 bytes on the same connection, so a conforming client aborted with
+`PROTOCOL_ERROR` and the arm measured 0 RPS.
 
-Reproduced on linuxmini with `curl` against a CLI listener pointed at a real h2 TLS origin:
+The cause was the origin scheme, not the ALPN offer. A TLS-terminating `forwardHost` listener always
+spoke **cleartext** to its origin, so an HTTPS origin was sent HTTP/1: the client ALPN and the origin
+leg then disagreed, and the listener either answered an advertised `h2` with HTTP/1 bytes or (against
+an H1-only origin) refused to offer `h2` at all, which a `RequestVersionExact = 2.0` client reports as
+`tlsv1 alert no application protocol`.
 
-```text
-Listener 127.0.0.1:18989 TLS-terminate ForwardHost=127.0.0.1:39231      # real h2 origin
-* using HTTP/2
-* Remote peer returned unexpected data while we expected SETTINGS frame.
-* nghttp2 shuts down connection with error 1: PROTOCOL_ERROR
-```
+`listeners[].forwardHttps: true` selects the re-encrypting shape (`ForwardCleartext = false`), so the
+origin leg keeps its own TLS and its own ALPN and `h2` stays negotiable end to end. The default is
+unchanged, so no existing file means anything different. Verified on linuxmini at c=8, one rep:
+`twp-cli-reverse-http2` 49,361 RPS and `twp-cli-reverse-http3-cleartext` 30,853 RPS, both at
+`0.0000` errors.
 
-An H1-only origin is worse: the CLI then advertises `http/1.1` only, and a client's
-`RequestVersionExact = 2.0` handshake dies with `SSL routines::tlsv1 alert no application protocol`.
-The mode, its origin recipe, and its CLI config generation are complete and unit covered, so the
-arm is one product fix away. Set `TWP_RPS_ALLOW_CLI_HTTP23=1` to schedule it and re-measure once
-the listener answers the protocol it advertises. The H1 TLS CLI row
-(`twp-cli-reverse-http1-tls-*`) is unaffected and does run.
 
 ### One job per wiki row
 

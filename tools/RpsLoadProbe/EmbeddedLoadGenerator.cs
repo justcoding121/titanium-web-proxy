@@ -182,10 +182,17 @@ internal static class EmbeddedLoadGenerator
                         }
                         if (requestBody != null)
                         {
+                            // A StreamContent can be serialized exactly once. An early-response arm
+                            // makes the origin answer while the body is still going out, and
+                            // SocketsHttpHandler then retries the request on a fresh HTTP/2 stream
+                            // (RST_STREAM before the server saw it) - re-serializing a consumed
+                            // StreamContent throws "The stream was already consumed. It cannot be
+                            // read again." and that surfaced as 10-28% errors on early64k/duplex-h2.
+                            // ReplayableChunkedContent hands out a new reader per attempt instead.
                             request.Content = workload.IsEarlyResponse
-                                ? new StreamContent(new ChunkedReadStream(requestBody, 8 * 1024))
+                                ? new ReplayableChunkedContent(requestBody, 8 * 1024)
                                 : workload.IsBulkStream
-                                    ? new StreamContent(new ChunkedReadStream(requestBody, 64 * 1024))
+                                    ? new ReplayableChunkedContent(requestBody, 64 * 1024)
                                     : new ByteArrayContent(requestBody);
                         }
 
@@ -417,6 +424,48 @@ internal static class EmbeddedLoadGenerator
         if (sorted.Length == 0) return 0;
         var index = (int)Math.Clamp(Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1);
         return sorted[index];
+    }
+}
+
+/// <summary>
+///     Request body that can be serialized more than once, unlike <see cref="StreamContent" />.
+///     <para>
+///         <see cref="System.Net.Http.StreamContent" /> consumes its stream on the first
+///         <c>SerializeToStreamAsync</c> and throws <c>"The stream was already consumed. It cannot be
+///         read again."</c> on the second. That second call is legitimate: an early-response arm makes
+///         the origin answer while the body is still being written, and
+///         <c>SocketsHttpHandler</c> retries such a request on a fresh HTTP/2 stream when the origin
+///         reset it before processing. A per-attempt reader keeps the streaming overlap (small chunk
+///         writes) while making the retry legal, which is what took <c>early64k</c> and
+///         <c>duplex-h2</c> from 10-28% errors to zero.
+///     </para>
+/// </summary>
+internal sealed class ReplayableChunkedContent : HttpContent
+{
+    private readonly byte[] data;
+    private readonly int chunkSize;
+
+    public ReplayableChunkedContent(byte[] data, int chunkSize)
+    {
+        this.data = data;
+        this.chunkSize = Math.Max(1, chunkSize);
+    }
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        using var source = new ChunkedReadStream(data, chunkSize);
+        await source.CopyToAsync(stream).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Unknown length on purpose: the previous <see cref="StreamContent" /> over a non-seekable
+    ///     <see cref="ChunkedReadStream" /> could not report one either, so the arm keeps its streamed
+    ///     (no pre-declared length) request shape.
+    /// </summary>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
     }
 }
 

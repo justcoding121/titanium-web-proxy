@@ -1778,9 +1778,11 @@ internal static class RunCommand
 
         if (endPoint is TransparentProxyEndPoint { ForwardHost: not null } transparent)
         {
-            var mode = listener.DecryptSsl ? "TLS-terminate" : "transparent";
+            var mode = !listener.DecryptSsl
+                ? "transparent"
+                : transparent.ForwardCleartext ? "TLS-terminate" : "TLS-reencrypt";
             AsyncConsole.WriteLine(
-                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? 80}");
+                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? (transparent.ForwardCleartext ? 80 : 443)}");
         }
         else
         {
@@ -1999,9 +2001,25 @@ internal static class RunCommand
         }
     }
 
+    /// <summary>
+    ///     Whether a <c>forwardHost</c> listener sends the origin leg in cleartext.
+    ///     <para>
+    ///         The long-standing shape of a TLS-terminating listener is TLS-terminate → cleartext origin,
+    ///         so that stays the default and no existing file changes meaning. <c>forwardHttps: true</c>
+    ///         selects the re-encrypting shape instead (<c>ForwardCleartext = false</c>): the origin leg
+    ///         then keeps its own TLS and its own ALPN, which is what an HTTPS origin — and therefore a
+    ///         negotiable <c>h2</c> — requires. Without it a TLS listener pointed at an HTTPS origin
+    ///         speaks HTTP/1 to it, and because the client ALPN and the origin leg can then disagree the
+    ///         listener either answers an advertised <c>h2</c> with HTTP/1 bytes or refuses to offer
+    ///         <c>h2</c> at all. A plain listener is cleartext on both legs either way.
+    ///     </para>
+    /// </summary>
+    internal static bool ResolveForwardCleartext(ListenerConfig listener) =>
+        !(listener.ForwardHttps == true && listener.DecryptSsl);
+
     private static TransparentProxyEndPoint CreateTransparentEndPoint(IPAddress ip, ListenerConfig listener, ProxyServer? proxy = null)
     {
-        // TLS terminate → cleartext origin when ForwardHost is set (ForwardCleartext).
+        var forwardCleartext = ResolveForwardCleartext(listener);
         var ep = new TransparentProxyEndPoint(ip, listener.Port, listener.DecryptSsl)
         {
             EnableHttp3 = ResolveListenerHttp3(listener, listener.DecryptSsl, proxy),
@@ -2011,8 +2029,8 @@ internal static class RunCommand
         if (!string.IsNullOrEmpty(listener.ForwardHost))
         {
             ep.ForwardHost = listener.ForwardHost;
-            ep.ForwardPort = listener.ForwardPort ?? 80;
-            ep.ForwardCleartext = true;
+            ep.ForwardPort = listener.ForwardPort ?? (forwardCleartext ? 80 : 443);
+            ep.ForwardCleartext = forwardCleartext;
         }
 
         if (!string.IsNullOrWhiteSpace(listener.GenericCertificateName))

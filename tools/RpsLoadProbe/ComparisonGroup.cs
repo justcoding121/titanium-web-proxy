@@ -330,10 +330,12 @@ internal static class ComparisonGroup
 
         // Shipped-CLI reverse arms land on the same wire id as their library twin, so a wiki row
         // can hold "library, CLI, and peer" and the two product surfaces are compared same-VM.
-        // Only the H1 TLS arm is wired: the shipped CLI's `forwardHost` listener answers the h2 ALPN
-        // it advertises with HTTP/1 bytes, so TwpCliReverseHttp2 measures nothing yet (see
-        // PERF-GATES). The mode and its origin recipe stay so the arm is one product fix away.
+        // The h2 arm re-encrypts to an HTTPS origin (`forwardHttps: true`), which is the same wire
+        // as the library `reverse-http2`; the h3 arm is a dual-listen H3 terminate onto a cleartext
+        // H1 origin, the same wire as `reverse-http3-cleartext`.
         Wire("h1tls-h1c", ProbeMode.TwpCliReverseHttp1Tls);
+        Wire("h2tls-h2tls", ProbeMode.TwpCliReverseHttp2);
+        Wire("h3-h1c", ProbeMode.TwpCliReverseHttp3Cleartext);
 
         return map;
     }

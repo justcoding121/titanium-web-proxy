@@ -1259,39 +1259,11 @@ internal static class RampOrchestrator
     internal const int BulkBodyBytes = 4 * 1024 * 1024;
 
     /// <summary>
-    /// Set to <c>1</c> to schedule the shipped-CLI H2/H3 reverse arms.
-    /// <para>
-    /// They are off by default because <c>titanium run</c> with a <c>forwardHost</c> listener
-    /// advertises <c>h2</c> (or <c>h3</c>) through ALPN and then serves HTTP/1 bytes on the same
-    /// connection, so a conforming client aborts with <c>PROTOCOL_ERROR</c> and the arm measures
-    /// zero. Verified with <c>curl --http2</c> against a CLI listener pointed at a real h2 TLS
-    /// origin: ALPN negotiates <c>h2</c>, then "Remote peer returned unexpected data while we
-    /// expected SETTINGS frame". The mode, its origin recipe, and its CLI config generation are
-    /// complete; only the listener is missing, so this flag exists to re-measure after that fix.
-    /// </para>
+    /// Shipped-CLI H2/H3 reverse arms. Both are ordinary rows now: a <c>forwardHost</c> listener only
+    /// offers <c>h2</c>/<c>h3</c> when the origin leg can answer that protocol, which is what
+    /// <c>forwardHttps</c> (HTTPS origin, its own ALPN) provides.
     /// </summary>
-    internal const string AllowCliHttp23EnvironmentVariable = "TWP_RPS_ALLOW_CLI_HTTP23";
-
-    /// <summary>
-    /// Shipped-CLI H2/H3 arms, or an empty list with a <c>[</c>-prefixed notice the arm-list parsers
-    /// skip. The notice is synchronous because <c>--print-arms</c> exits immediately and the async
-    /// <see cref="ProbeLog"/> channel would drop it.
-    /// </summary>
-    private static IReadOnlyList<ArmSpec> CliHttp23Arms(string name, ProbeMode mode)
-    {
-        if (string.Equals(Environment.GetEnvironmentVariable(AllowCliHttp23EnvironmentVariable), "1",
-                StringComparison.Ordinal))
-        {
-            return [new(name, mode, null)];
-        }
-
-        Console.Out.WriteLine(
-            $"[skip] {name}: titanium run's forwardHost listener answers the ALPN it advertises with " +
-            $"HTTP/1 bytes, so a real client aborts with PROTOCOL_ERROR. Set " +
-            $"{AllowCliHttp23EnvironmentVariable}=1 to re-measure after the listener fix.");
-        Console.Out.Flush();
-        return [];
-    }
+    private static IReadOnlyList<ArmSpec> CliHttp23Arms(string name, ProbeMode mode) => [new(name, mode, null)];
 
     private static IReadOnlyList<ArmSpec> HeavierReverseArms(bool nginxAvailable, bool nginxHttp3Available,
         bool haproxyAvailable, bool haproxyHttp3Available, bool envoyAvailable, bool envoyHttp3Available,

@@ -94,6 +94,8 @@ pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-saturation
 
 **CSV resource columns** (every measure step): `proxy_rss_peak_bytes`, `proxy_cpu_avg_pct`, `sample_cpu_count` (wiki label: **Memory (RSS)**). Names stay `proxy_*` even on origin-direct arms (those sample the **origin** child PID). Otherwise sample the **proxy** child PID plus its **full descendant tree** (so nginx workers under the serve-proxy → master chain are included). Empty when the PID cannot be sampled. Poll ~200ms during the measure window.
 
+**CSV telemetry columns.** Two more are appended at the end, after `client_connections`: `os` (`linux` / `windows` / `macos`, so a pasted row can never be attributed to the wrong host) and `proxy_cpu_us` (proxy CPU microseconds per successful request, `proxy_cpu_avg_pct × sample_cpu_count / 100 / rps` — the same figure `rps-cpu-per-request.py` derives). They are last because every consumer selects columns by name, so older CSVs and older scripts keep working unchanged; `proxy_cpu_us` is blank rather than `0` when the PID could not be sampled or nothing succeeded.
+
 **What the two numbers mean — read before publishing a CPU or memory column:**
 
 - **`proxy_rss_peak_bytes` is PSS on Linux** (from `/proc/<pid>/smaps_rollup`), falling back to `VmRSS` only where `smaps_rollup` is unavailable. This matters: summing `VmRSS` across a process tree counts every shared page once per process, and measured on nginx's own 12-worker tree that over-reported **39,848 kB against a true 8,388 kB — 4.75×** — which silently penalises multi-process peers. macOS and Windows still sum Working Set, which has no PSS equivalent; treat those rows as upper bounds.

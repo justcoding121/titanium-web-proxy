@@ -253,7 +253,6 @@ internal static class ServeProxyHost
             case ProbeMode.TwpCliPlusJwtRateLimitHttp1:
             case ProbeMode.TwpCliAccessLogJson:
             {
-                if (originHttpPort <= 0) throw new ArgumentException("origin-http-port required");
                 var kind = mode switch
                 {
                     ProbeMode.TwpCliReverseHttp1Tls => workload.IsExpectContinue
@@ -312,7 +311,15 @@ internal static class ServeProxyHost
                     ProbeMode.TwpCliHotRestartHttp1 => TitaniumCliHost.CliArmKind.SingleRoute,
                     _ => TitaniumCliHost.CliArmKind.ForwardHost
                 };
-                var cli = await TitaniumCliHost.StartAsync(originHttpPort, kind, cancellationToken);
+                // A re-encrypting arm forwards to the HTTPS origin and its recipe starts no cleartext
+                // listener at all; every other CLI reverse arm needs the cleartext origin port.
+                if (TitaniumCliHost.ForwardHttpsOrigin(kind))
+                {
+                    if (originHttpsPort <= 0) throw new ArgumentException("origin-https-port required");
+                }
+                else if (originHttpPort <= 0) throw new ArgumentException("origin-http-port required");
+                var cli = await TitaniumCliHost.StartAsync(originHttpPort, kind, cancellationToken,
+                    originHttpsPort: originHttpsPort);
                 proxy = cli;
                 listenUrl = cli.ListenUrl;
                 targetForClient = cli.ListenUrl;
