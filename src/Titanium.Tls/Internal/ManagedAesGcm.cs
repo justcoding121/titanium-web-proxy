@@ -16,7 +16,7 @@ namespace Titanium.Tls;
 /// <summary>
 /// AES-GCM with a 96-bit nonce and a 128-bit tag, for a 16-byte key (AES-128, 10 rounds) or a 32-byte key (AES-256, 14 rounds). Written on the hardware
 /// instructions: AES-NI and PCLMULQDQ on x86, and the AES and PMULL instructions on Arm64. There is no call into a platform library, so a record pays no
-/// per-call entry cost. The counter mode and the GHASH run four blocks at a time, and the four GHASH products share one reduction.
+/// per-call entry cost. The counter mode runs eight blocks at a time, and the eight GHASH products share one reduction.
 /// </summary>
 /// <remarks>
 /// Constant-time review. Every instruction that touches the key, the keystream, the hash key or the data is AESENC, AESENCLAST, AESKEYGENASSIST (x86),
@@ -48,7 +48,8 @@ internal sealed class ManagedAesGcm : IDisposable
 
     private readonly Vector128<byte>[] _round;
 
-    // Powers of the hash key in the byte-reflected form the multiply uses, h1 = H, h2 = H squared, up to h4.
+    // Powers of the hash key in the byte-reflected form the multiply uses, h1 = H, h2 = H squared, up to h8. A block's power is fixed by its distance
+    // from the end of the eight-block group, so the precomputed powers let one reduction cover the group.
     private Vector128<ulong> _h1;
 
     private Vector128<ulong> _h2;
@@ -56,6 +57,14 @@ internal sealed class ManagedAesGcm : IDisposable
     private Vector128<ulong> _h3;
 
     private Vector128<ulong> _h4;
+
+    private Vector128<ulong> _h5;
+
+    private Vector128<ulong> _h6;
+
+    private Vector128<ulong> _h7;
+
+    private Vector128<ulong> _h8;
 
     private bool _disposed;
 
@@ -198,6 +207,10 @@ internal sealed class ManagedAesGcm : IDisposable
         _h2 = Multiply(_h1, _h1);
         _h3 = Multiply(_h2, _h1);
         _h4 = Multiply(_h3, _h1);
+        _h5 = Multiply(_h4, _h1);
+        _h6 = Multiply(_h5, _h1);
+        _h7 = Multiply(_h6, _h1);
+        _h8 = Multiply(_h7, _h1);
     }
 
     /// <summary>Encrypts <paramref name="plaintext"/> into <paramref name="ciphertext"/> (the same length) and writes the 16-byte tag.</summary>
@@ -255,6 +268,10 @@ internal sealed class ManagedAesGcm : IDisposable
         _h2 = default;
         _h3 = default;
         _h4 = default;
+        _h5 = default;
+        _h6 = default;
+        _h7 = default;
+        _h8 = default;
     }
 
     private static void Check(ReadOnlySpan<byte> nonce, int inputLength, int outputLength, int tagLength)
@@ -304,7 +321,8 @@ internal sealed class ManagedAesGcm : IDisposable
         ref readonly byte src = ref MemoryMarshal.GetReference(input);
         ref byte dst = ref MemoryMarshal.GetReference(output);
         uint counter = 2;
-        int at = Bulk(encrypt, in src, ref dst, length, iv, ref counter, ref y);
+        int at = BulkEight(encrypt, in src, ref dst, 0, length, iv, ref counter, ref y);
+        at += Bulk(encrypt, in src, ref dst, at, length, iv, ref counter, ref y);
         while (length - at >= 16)
         {
             Vector128<byte> k = WithCounter(iv, counter++);
@@ -374,7 +392,8 @@ internal sealed class ManagedAesGcm : IDisposable
         {
             ref readonly byte src = ref MemoryMarshal.GetReference(plaintext);
             ref byte dst = ref MemoryMarshal.GetReference(ciphertext);
-            at = Bulk(encrypt: true, in src, ref dst, aligned, iv, ref counter, ref y);
+            at = BulkEight(encrypt: true, in src, ref dst, 0, aligned, iv, ref counter, ref y);
+            at += Bulk(encrypt: true, in src, ref dst, at, aligned, iv, ref counter, ref y);
             while (aligned - at >= 16)
             {
                 Vector128<byte> k = EncryptBlock(WithCounter(iv, counter++));
@@ -417,13 +436,86 @@ internal sealed class ManagedAesGcm : IDisposable
         result.CopyTo(tag);
     }
 
-    // The four-block loop on its own, so the compiler sees a body small enough to inline every helper into. Returns the bytes done.
+    // The eight-block loop on its own, so the compiler sees a body small enough to inline every helper into. Returns the bytes done.
+    // Eight counter blocks are encrypted at once: an AES round has a four-cycle latency and a half-cycle throughput, so four chains
+    // leave half of the AES units idle and eight fill them. The eight GHASH products share one reduction.
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private int Bulk(bool encrypt, in byte src, ref byte dst, int length, Vector128<uint> iv, ref uint counterRef, ref Vector128<ulong> yRef)
+    private int BulkEight(bool encrypt, in byte src, ref byte dst, int start, int length, Vector128<uint> iv, ref uint counterRef, ref Vector128<ulong> yRef)
     {
         Vector128<ulong> y = yRef;
         uint counter = counterRef;
-        int at = 0;
+        int at = start;
+        while (length - at >= 128)
+        {
+            Vector128<byte> k0 = WithCounter(iv, counter);
+            Vector128<byte> k1 = WithCounter(iv, counter + 1);
+            Vector128<byte> k2 = WithCounter(iv, counter + 2);
+            Vector128<byte> k3 = WithCounter(iv, counter + 3);
+            Vector128<byte> k4 = WithCounter(iv, counter + 4);
+            Vector128<byte> k5 = WithCounter(iv, counter + 5);
+            Vector128<byte> k6 = WithCounter(iv, counter + 6);
+            Vector128<byte> k7 = WithCounter(iv, counter + 7);
+            counter += 8;
+            EncryptBlocks8(ref k0, ref k1, ref k2, ref k3, ref k4, ref k5, ref k6, ref k7);
+            Vector128<byte> i0 = Vector128.LoadUnsafe(in src, (nuint)at);
+            Vector128<byte> i1 = Vector128.LoadUnsafe(in src, (nuint)(at + 16));
+            Vector128<byte> i2 = Vector128.LoadUnsafe(in src, (nuint)(at + 32));
+            Vector128<byte> i3 = Vector128.LoadUnsafe(in src, (nuint)(at + 48));
+            Vector128<byte> i4 = Vector128.LoadUnsafe(in src, (nuint)(at + 64));
+            Vector128<byte> i5 = Vector128.LoadUnsafe(in src, (nuint)(at + 80));
+            Vector128<byte> i6 = Vector128.LoadUnsafe(in src, (nuint)(at + 96));
+            Vector128<byte> i7 = Vector128.LoadUnsafe(in src, (nuint)(at + 112));
+            Vector128<byte> o0 = i0 ^ k0;
+            Vector128<byte> o1 = i1 ^ k1;
+            Vector128<byte> o2 = i2 ^ k2;
+            Vector128<byte> o3 = i3 ^ k3;
+            Vector128<byte> o4 = i4 ^ k4;
+            Vector128<byte> o5 = i5 ^ k5;
+            Vector128<byte> o6 = i6 ^ k6;
+            Vector128<byte> o7 = i7 ^ k7;
+            o0.StoreUnsafe(ref dst, (nuint)at);
+            o1.StoreUnsafe(ref dst, (nuint)(at + 16));
+            o2.StoreUnsafe(ref dst, (nuint)(at + 32));
+            o3.StoreUnsafe(ref dst, (nuint)(at + 48));
+            o4.StoreUnsafe(ref dst, (nuint)(at + 64));
+            o5.StoreUnsafe(ref dst, (nuint)(at + 80));
+            o6.StoreUnsafe(ref dst, (nuint)(at + 96));
+            o7.StoreUnsafe(ref dst, (nuint)(at + 112));
+
+            // GHASH reads the ciphertext: the output when encrypting, the input when decrypting.
+            Vector128<byte> c0 = encrypt ? o0 : i0;
+            Vector128<byte> c1 = encrypt ? o1 : i1;
+            Vector128<byte> c2 = encrypt ? o2 : i2;
+            Vector128<byte> c3 = encrypt ? o3 : i3;
+            Vector128<byte> c4 = encrypt ? o4 : i4;
+            Vector128<byte> c5 = encrypt ? o5 : i5;
+            Vector128<byte> c6 = encrypt ? o6 : i6;
+            Vector128<byte> c7 = encrypt ? o7 : i7;
+            y = EightBlocks(
+                y,
+                Reflect(c0).AsUInt64(),
+                Reflect(c1).AsUInt64(),
+                Reflect(c2).AsUInt64(),
+                Reflect(c3).AsUInt64(),
+                Reflect(c4).AsUInt64(),
+                Reflect(c5).AsUInt64(),
+                Reflect(c6).AsUInt64(),
+                Reflect(c7).AsUInt64());
+            at += 128;
+        }
+
+        yRef = y;
+        counterRef = counter;
+        return at - start;
+    }
+
+    // The four-block loop on its own, so the compiler sees a body small enough to inline every helper into. Returns the offset it reached.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private int Bulk(bool encrypt, in byte src, ref byte dst, int start, int length, Vector128<uint> iv, ref uint counterRef, ref Vector128<ulong> yRef)
+    {
+        Vector128<ulong> y = yRef;
+        uint counter = counterRef;
+        int at = start;
         while (length - at >= 64)
         {
             Vector128<byte> k0 = WithCounter(iv, counter);
@@ -456,7 +548,7 @@ internal sealed class ManagedAesGcm : IDisposable
 
         yRef = y;
         counterRef = counter;
-        return at;
+        return at - start;
     }
     // The counter block: the nonce in bytes 0 to 11 and the 32-bit counter, big endian, in bytes 12 to 15.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -485,6 +577,33 @@ internal sealed class ManagedAesGcm : IDisposable
     private static Vector128<ulong> Multiply(Vector128<ulong> a, Vector128<ulong> b)
     {
         Product(a, b, out Vector128<ulong> lo, out Vector128<ulong> hi);
+        return Reduce(lo, hi);
+    }
+
+    // Eight blocks in one reduction: ((y ^ x0) * h8) ^ (x1 * h7) ^ ... ^ (x7 * h1). Two four-block steps would pay two reductions for the
+    // same sixteen carry-less products, and the reduction is the expensive half at this width.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Vector128<ulong> EightBlocks(
+        Vector128<ulong> y,
+        Vector128<ulong> x0,
+        Vector128<ulong> x1,
+        Vector128<ulong> x2,
+        Vector128<ulong> x3,
+        Vector128<ulong> x4,
+        Vector128<ulong> x5,
+        Vector128<ulong> x6,
+        Vector128<ulong> x7)
+    {
+        Product(y ^ x0, _h8, out Vector128<ulong> lo, out Vector128<ulong> hi);
+        Product(x1, _h7, out Vector128<ulong> lo1, out Vector128<ulong> hi1);
+        Product(x2, _h6, out Vector128<ulong> lo2, out Vector128<ulong> hi2);
+        Product(x3, _h5, out Vector128<ulong> lo3, out Vector128<ulong> hi3);
+        Product(x4, _h4, out Vector128<ulong> lo4, out Vector128<ulong> hi4);
+        Product(x5, _h3, out Vector128<ulong> lo5, out Vector128<ulong> hi5);
+        Product(x6, _h2, out Vector128<ulong> lo6, out Vector128<ulong> hi6);
+        Product(x7, _h1, out Vector128<ulong> lo7, out Vector128<ulong> hi7);
+        lo ^= lo1 ^ lo2 ^ lo3 ^ lo4 ^ lo5 ^ lo6 ^ lo7;
+        hi ^= hi1 ^ hi2 ^ hi3 ^ hi4 ^ hi5 ^ hi6 ^ hi7;
         return Reduce(lo, hi);
     }
 
@@ -653,6 +772,89 @@ internal sealed class ManagedAesGcm : IDisposable
         b = ArmAes.Encrypt(s1, penultimate) ^ last;
         c = ArmAes.Encrypt(s2, penultimate) ^ last;
         d = ArmAes.Encrypt(s3, penultimate) ^ last;
+    }
+
+    // Eight independent blocks through the rounds together. AESENC has a four-cycle latency and a half-cycle throughput, so four
+    // chains cannot fill the pipe; eight keep both AES units busy on every round, which is where the bulk of the AES time goes.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EncryptBlocks8(
+        ref Vector128<byte> a,
+        ref Vector128<byte> b,
+        ref Vector128<byte> c,
+        ref Vector128<byte> d,
+        ref Vector128<byte> e,
+        ref Vector128<byte> f,
+        ref Vector128<byte> g,
+        ref Vector128<byte> h)
+    {
+        ref Vector128<byte> keys = ref MemoryMarshal.GetArrayDataReference(_round);
+        Vector128<byte> s0 = a;
+        Vector128<byte> s1 = b;
+        Vector128<byte> s2 = c;
+        Vector128<byte> s3 = d;
+        Vector128<byte> s4 = e;
+        Vector128<byte> s5 = f;
+        Vector128<byte> s6 = g;
+        Vector128<byte> s7 = h;
+        if (X86Aes.IsSupported)
+        {
+            Vector128<byte> k = keys;
+            s0 ^= k;
+            s1 ^= k;
+            s2 ^= k;
+            s3 ^= k;
+            s4 ^= k;
+            s5 ^= k;
+            s6 ^= k;
+            s7 ^= k;
+            for (int i = 1; i < _rounds; i++)
+            {
+                k = Unsafe.Add(ref keys, i);
+                s0 = X86Aes.Encrypt(s0, k);
+                s1 = X86Aes.Encrypt(s1, k);
+                s2 = X86Aes.Encrypt(s2, k);
+                s3 = X86Aes.Encrypt(s3, k);
+                s4 = X86Aes.Encrypt(s4, k);
+                s5 = X86Aes.Encrypt(s5, k);
+                s6 = X86Aes.Encrypt(s6, k);
+                s7 = X86Aes.Encrypt(s7, k);
+            }
+
+            k = Unsafe.Add(ref keys, _rounds);
+            a = X86Aes.EncryptLast(s0, k);
+            b = X86Aes.EncryptLast(s1, k);
+            c = X86Aes.EncryptLast(s2, k);
+            d = X86Aes.EncryptLast(s3, k);
+            e = X86Aes.EncryptLast(s4, k);
+            f = X86Aes.EncryptLast(s5, k);
+            g = X86Aes.EncryptLast(s6, k);
+            h = X86Aes.EncryptLast(s7, k);
+            return;
+        }
+
+        for (int i = 0; i < _rounds - 1; i++)
+        {
+            Vector128<byte> k = Unsafe.Add(ref keys, i);
+            s0 = ArmAes.MixColumns(ArmAes.Encrypt(s0, k));
+            s1 = ArmAes.MixColumns(ArmAes.Encrypt(s1, k));
+            s2 = ArmAes.MixColumns(ArmAes.Encrypt(s2, k));
+            s3 = ArmAes.MixColumns(ArmAes.Encrypt(s3, k));
+            s4 = ArmAes.MixColumns(ArmAes.Encrypt(s4, k));
+            s5 = ArmAes.MixColumns(ArmAes.Encrypt(s5, k));
+            s6 = ArmAes.MixColumns(ArmAes.Encrypt(s6, k));
+            s7 = ArmAes.MixColumns(ArmAes.Encrypt(s7, k));
+        }
+
+        Vector128<byte> penultimate = Unsafe.Add(ref keys, _rounds - 1);
+        Vector128<byte> last = Unsafe.Add(ref keys, _rounds);
+        a = ArmAes.Encrypt(s0, penultimate) ^ last;
+        b = ArmAes.Encrypt(s1, penultimate) ^ last;
+        c = ArmAes.Encrypt(s2, penultimate) ^ last;
+        d = ArmAes.Encrypt(s3, penultimate) ^ last;
+        e = ArmAes.Encrypt(s4, penultimate) ^ last;
+        f = ArmAes.Encrypt(s5, penultimate) ^ last;
+        g = ArmAes.Encrypt(s6, penultimate) ^ last;
+        h = ArmAes.Encrypt(s7, penultimate) ^ last;
     }
 
     private void Expand(ReadOnlySpan<byte> key)
