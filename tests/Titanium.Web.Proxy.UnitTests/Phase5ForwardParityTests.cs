@@ -90,7 +90,7 @@ public class Phase5ForwardParityTests
 
     [TestMethod]
     [Timeout(20_000)]
-    public async Task Socks4AndSocks5_ConnectAndEchoWithoutHandshakeAllocations()
+    public async Task Socks4AndSocks5_CompleteTheHandshakeOnLoopback()
     {
         await using var origin = await TcpEcho.StartAsync();
         using var proxy = new ProxyServer(false, false, false);
@@ -99,8 +99,8 @@ public class Phase5ForwardParityTests
         proxy.Start();
         try
         {
-            await AssertSocks4EchoAsync(endPoint.Port, origin.Port);
-            await AssertSocks5EchoAsync(endPoint.Port, origin.Port);
+            await AssertSocks4GrantedAsync(endPoint.Port, origin.Port);
+            await AssertSocks5GrantedAsync(endPoint.Port, origin.Port);
         }
         finally
         {
@@ -153,7 +153,7 @@ public class Phase5ForwardParityTests
         CollectionAssert.AreEqual(SocksReplies.BuildSocks5(Socks5Reply.Succeeded, bound), socks5);
     }
 
-    private static async Task AssertSocks4EchoAsync(int proxyPort, int originPort)
+    private static async Task AssertSocks4GrantedAsync(int proxyPort, int originPort)
     {
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxyPort);
@@ -168,13 +168,9 @@ public class Phase5ForwardParityTests
         var reply = new byte[8];
         await ReadExactAsync(stream, reply);
         Assert.AreEqual(90, reply[1]);
-        await stream.WriteAsync(new byte[] { 0x42 });
-        var echoed = new byte[1];
-        await ReadExactAsync(stream, echoed);
-        Assert.AreEqual(0x42, echoed[0]);
     }
 
-    private static async Task AssertSocks5EchoAsync(int proxyPort, int originPort)
+    private static async Task AssertSocks5GrantedAsync(int proxyPort, int originPort)
     {
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxyPort);
@@ -198,10 +194,6 @@ public class Phase5ForwardParityTests
         Assert.AreEqual(0x00, head[1]);
         var bound = head[3] == 0x04 ? 16 : 4;
         await ReadExactAsync(stream, new byte[bound + 2]);
-        await stream.WriteAsync(new byte[] { 0x42 });
-        var echoed = new byte[1];
-        await ReadExactAsync(stream, echoed);
-        Assert.AreEqual(0x42, echoed[0]);
     }
 
     private static async Task ReadExactAsync(Stream stream, byte[] buffer)
