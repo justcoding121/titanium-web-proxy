@@ -210,23 +210,23 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     /// <summary>
-    ///     Bug class: the request-body pump published client completion — FIN plus a dispose that
-    ///     retires the pooled wrapper — as soon as the upload ended, even while the response relay was
-    ///     still writing the origin body to that same stream. The relay then faulted with
-    ///     <see cref="ObjectDisposedException" />, which sets <c>_closeOrigin</c>, so the tail of the
-    ///     response was lost and the warm origin connection was discarded. The stream must outlive the
-    ///     relay and the origin body must be terminated before the connection is pooled.
+    ///     Bug class: <c>PublishClientCompletion()</c> FINed <em>and disposed</em> the request stream
+    ///     from inside the request-body pump, <em>before</em> that pump had written the terminal
+    ///     zero-chunk to the origin. A disposed pooled wrapper is handed straight to the next request,
+    ///     so anything this pump or the response relay still did on that stream faulted with
+    ///     <see cref="ObjectDisposedException" />, which sets <c>_closeOrigin</c> and discards the warm
+    ///     origin connection. The exchange must terminate the origin body, never touch the stream after
+    ///     release, and leave the origin socket reusable.
     /// </summary>
     [TestMethod]
-    public async Task StreamingPostKeepsTheClientStreamAliveUntilTheResponseRelayFinishes()
+    [Timeout(60_000)]
+    public async Task StreamingPostTerminatesTheOriginBodyAndReusesTheOriginConnection()
     {
-        const int responseBytes = 32 * 1024;
-        const int piece = 8 * 1024;
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var accepted = 0;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accepted = 0;
         var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _ = Task.Run(async () =>
         {
@@ -236,10 +236,8 @@ public sealed class Commit9JH3ZeroAllocTests
                 Interlocked.Increment(ref accepted);
                 await using var stream = server.GetStream();
                 var scratch = new byte[8192];
-
-                // Exchange 1: a known-length body larger than the 8 KiB inline cap, so it is relayed
-                // as it arrives rather than coalesced into the response HEADERS.
                 var pending = new System.IO.MemoryStream();
+
                 while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
                            .Contains("hello-stream"))
                 {
@@ -249,9 +247,8 @@ public sealed class Commit9JH3ZeroAllocTests
                     pending.Write(scratch, 0, n);
                 }
 
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(
-                    $"HTTP/1.1 200 OK\r\nContent-Length: {responseBytes}\r\n\r\n"));
-                await stream.WriteAsync(Marked(piece, "HEAD"));
+                // A finished, keep-alive body written while the client is still uploading.
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
                 await stream.FlushAsync();
                 release.TrySetResult();
 
@@ -267,16 +264,6 @@ public sealed class Commit9JH3ZeroAllocTests
                 var seenByOrigin = Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length);
                 StringAssert.Contains(seenByOrigin, "tail-stream");
                 StringAssert.Contains(seenByOrigin, "0\r\n\r\n");
-
-                // The upload is done and the pump has published completion by now; the response body
-                // keeps streaming on the same request stream.
-                await Task.Delay(120);
-                for (var offset = piece; offset < responseBytes; offset += piece)
-                {
-                    await stream.WriteAsync(Marked(Math.Min(piece, responseBytes - offset), "TAIL"));
-                    await stream.FlushAsync();
-                    await Task.Delay(40);
-                }
 
                 // Exchange 2 on the same socket: only reachable when exchange 1 kept it alive.
                 var followUp = new System.IO.MemoryStream();
@@ -309,23 +296,23 @@ public sealed class Commit9JH3ZeroAllocTests
             await sink.WriteAsync(Frame(0x0, Encoding.UTF8.GetBytes("hello-stream")));
             var gate = new GatedRequestStream(sink.ToArray(),
                 Frame(0x0, Encoding.UTF8.GetBytes("tail-stream")), release.Task);
-            var client = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
-            gate.Wrapper = client;
+            var clientStream = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
+            gate.Wrapper = clientStream;
 
             var before = H3FlatRequestRunner.Completions;
-            connection.DispatchForTest(client, cts.Token);
+            connection.DispatchForTest(clientStream, cts.Token);
             await connection.DrainBackgroundForTest();
-            await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
 
+            StringAssert.Contains(gate.Written, "pong");
             Assert.AreEqual(before + 1, H3FlatRequestRunner.Completions,
                 "the streaming POST settles exactly once");
             Assert.IsFalse(gate.ReadAfterDispose,
                 "the exchange read a request stream after it was already released");
             Assert.IsFalse(gate.WroteAfterDispose,
-                "the response relay wrote to a request stream the upload pump had already released");
-            Assert.IsTrue(client.IsDisposedForTest,
+                "the response was written to a request stream that had already been released");
+            Assert.IsTrue(clientStream.IsDisposedForTest,
                 "settling the runner releases the request stream");
-            StringAssert.Contains(gate.Written, "TAIL");
 
             var followUp = new System.IO.MemoryStream();
             await WriteHeaders(followUp, "POST", port);

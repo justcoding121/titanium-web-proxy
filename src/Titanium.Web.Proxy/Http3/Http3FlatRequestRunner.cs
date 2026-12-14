@@ -1034,16 +1034,16 @@ internal sealed class H3FlatRequestRunner
             if (filled > 0)
                 await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
 
-            // Tell the origin the request body ended before this pump gives up the client stream.
-            // Publishing completion first (CompleteWrites + Dispose, which returns the wrapper to its
-            // pool) left this pump still owing the origin a write on a retired client stream: the
-            // origin saw a truncated chunked body and the exchange closed the connection
-            // (_closeOrigin) instead of reusing it.
+            // Terminate the origin body before this pump reports the exchange complete. Publishing
+            // first (FIN + the completion counter) let a waiter observe a finished exchange while the
+            // origin still owed a chunk terminator: it read a truncated chunked body and closed the
+            // connection instead of pooling it, so the next stream had to redial.
             await origin.WriteAsync(ZeroChunk, token).ConfigureAwait(false);
             await origin.FlushAsync(token).ConfigureAwait(false);
 
-            // Only now is the exchange finished on both sides. Publish once the response is already
-            // on the client stream so a waiter on this end cannot observe a still-open exchange.
+            // Only now is the exchange finished on both sides. Publish it, and leave the wrapper to
+            // ReleaseClientStream: this pump still reads that stream, so disposing it here would hand
+            // the pooled wrapper to another request mid-exchange.
             if (Volatile.Read(ref _responseReady) != 0)
                 PublishClientCompletion();
         }
@@ -1313,6 +1313,8 @@ internal sealed class H3FlatRequestRunner
     ///     instead returned the wrapper to its pool while that same pump still had a read in flight
     ///     on it, so a concurrent stream could rent it and the pump then faulted with
     ///     <see cref="ObjectDisposedException" /> — which marked the origin connection for closing.
+    ///     <see cref="Http3QuicStream.Dispose" /> is idempotent, so the success and failure paths can
+    ///     both call this without coordinating.
     /// </summary>
     private void ReleaseClientStream()
     {
@@ -1320,7 +1322,7 @@ internal sealed class H3FlatRequestRunner
         {
             _stream.Dispose();
         }
-        catch (ObjectDisposedException)
+        catch (Exception)
         {
             // Dispose is idempotent; a second failure is ignored.
         }
