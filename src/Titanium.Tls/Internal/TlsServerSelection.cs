@@ -55,74 +55,111 @@ internal interface ITicketProtector
 }
 
 /// <summary>In-memory AES-256-GCM tickets. Two keys are live: the current one and the one it replaced.</summary>
+/// <remarks>
+/// Each live key carries the cipher built over it, because a ticket is protected and unprotected on the handshake path: a
+/// fresh <see cref="AesGcm"/> there imports the key into the platform library once per ticket, which costs more than the
+/// resumption it enables. The cipher is built when the key is created and rebuilt only when that key rotates, and it
+/// prefers <see cref="ManagedAesGcm"/> exactly as the record path does, falling back to a cached <see cref="AesGcm"/>.
+/// <para>
+/// The cipher call and the rotation share one lock. <see cref="AesGcm"/> does not support concurrent callers, and a
+/// rotation retires a cipher that another thread could still be inside, so the lock is what keeps a retired key from
+/// being disposed under a live call. The critical section is a single short ticket, orders of magnitude below the key
+/// import it replaces.
+/// </para>
+/// </remarks>
 internal sealed class MemoryTicketProtector : ITicketProtector, IDisposable
 {
-    private readonly byte[][] _keys = [new byte[32], new byte[32]];
+    private const int KeyCount = 2;
+    private const int KeyLength = 32;
+    private const int NonceLength = 12;
+    private const int TagLength = 16;
+
+    /// <summary>Key id byte followed by the nonce, the ciphertext and the tag.</summary>
+    private const int HeaderLength = 1 + NonceLength;
+    private const int TicketOverhead = HeaderLength + TagLength;
+    private const long RotationSeconds = 24 * 60 * 60;
+
+    private readonly KeySlot[] _slots = [new KeySlot(), new KeySlot()];
+    private readonly System.Threading.Lock _gate = new();
+
+    // _born and _disposed are guarded by the gate: every read and every write happens inside it. _current is written under
+    // the gate and read outside it only by the internal test hooks below, after a test has quiesced its workers.
     private int _current;
     private long _born;
     private bool _disposed;
-
-    internal MemoryTicketProtector()
-    {
-        RandomNumberGenerator.Fill(_keys[0]);
-        RandomNumberGenerator.Fill(_keys[1]);
-        _born = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    }
 
     internal long UnixTimeSeconds { get; set; }
 
     internal void ForceRotate()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        _current = 1 - _current;
-        RandomNumberGenerator.Fill(_keys[_current]);
-        _born = Now();
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            RotateLocked();
+        }
     }
 
     public byte[] Protect(ReadOnlySpan<byte> plaintext)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (Now() - _born >= 24 * 60 * 60)
+        var ticket = new byte[TicketOverhead + plaintext.Length];
+        lock (_gate)
         {
-            ForceRotate();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            long now = Now();
+            if (_born == 0)
+            {
+                // The rotation window starts at the first ticket rather than at construction, so an injected clock is
+                // the one the window is measured on; the object is not born 24 hours old because it outlived a wall clock.
+                _born = now;
+            }
+            else if (now - _born >= RotationSeconds)
+            {
+                RotateLocked();
+            }
+
+            ticket[0] = (byte)_current;
+            RandomNumberGenerator.Fill(ticket.AsSpan(1, NonceLength));
+            _slots[_current].Encrypt(ticket.AsSpan(1, NonceLength), plaintext,
+                ticket.AsSpan(HeaderLength, plaintext.Length), ticket.AsSpan(ticket.Length - TagLength));
         }
 
-        var ticket = new byte[1 + 12 + plaintext.Length + 16];
-        ticket[0] = (byte)_current;
-        RandomNumberGenerator.Fill(ticket.AsSpan(1, 12));
-        using var aes = new AesGcm(_keys[_current], 16);
-        aes.Encrypt(ticket.AsSpan(1, 12), plaintext, ticket.AsSpan(13, plaintext.Length), ticket.AsSpan(ticket.Length - 16));
         return ticket;
     }
 
     public bool TryUnprotect(ReadOnlySpan<byte> ticket, Span<byte> destination, out int written)
     {
         written = 0;
-        if (_disposed || ticket.Length < 1 + 12 + 16)
+        if (ticket.Length < TicketOverhead)
         {
             return false;
         }
 
         int id = ticket[0];
-        if (id > 1)
+        if (id >= KeyCount)
         {
             return false;
         }
 
-        int plaintext = ticket.Length - 1 - 12 - 16;
+        int plaintext = ticket.Length - TicketOverhead;
         if (destination.Length < plaintext)
         {
             return false;
         }
 
-        try
+        // The disposed check reads the flag under the same gate Dispose takes, so a dispose that lands between the
+        // validation above and here is seen rather than turning into a call on a retired cipher.
+        lock (_gate)
         {
-            using var aes = new AesGcm(_keys[id], 16);
-            aes.Decrypt(ticket.Slice(1, 12), ticket.Slice(13, plaintext), ticket.Slice(ticket.Length - 16), destination[..plaintext]);
-        }
-        catch (CryptographicException)
-        {
-            return false;
+            if (_disposed)
+            {
+                return false;
+            }
+
+            if (!_slots[id].TryDecrypt(ticket.Slice(1, NonceLength), ticket.Slice(HeaderLength, plaintext),
+                    ticket.Slice(ticket.Length - TagLength), destination[..plaintext]))
+            {
+                return false;
+            }
         }
 
         written = plaintext;
@@ -131,18 +168,133 @@ internal sealed class MemoryTicketProtector : ITicketProtector, IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        CryptographicOperations.ZeroMemory(_keys[0]);
-        CryptographicOperations.ZeroMemory(_keys[1]);
+            _disposed = true;
+            _slots[0].Dispose();
+            _slots[1].Dispose();
+        }
+    }
+
+    /// <summary>Number of ciphers built so far: one per key, rebuilt only when that key rotates.</summary>
+    internal int CipherBuilds => _slots[0].Builds + _slots[1].Builds;
+
+    /// <summary>Number of live ciphers disposed: one per rotation, plus the two on <see cref="Dispose"/>.</summary>
+    internal int CipherDisposals => _slots[0].Disposals + _slots[1].Disposals;
+
+    /// <summary>True when the current key is protected by the managed cipher rather than the platform one.</summary>
+    internal bool CurrentCipherIsManaged => _slots[Current].IsManaged;
+
+    /// <summary>True when the key the current one replaced is protected by the managed cipher.</summary>
+    internal bool PreviousCipherIsManaged => _slots[1 - Current].IsManaged;
+
+    private int Current => _current;
+
+    /// <summary>Flips to the other key, retires the one it replaces, and rebuilds that slot's cipher. Caller holds the gate.</summary>
+    private void RotateLocked()
+    {
+        int next = 1 - _current;
+        _slots[next].Rotate();
+        _current = next;
+        _born = Now();
     }
 
     private long Now()
     {
         return UnixTimeSeconds > 0 ? UnixTimeSeconds : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    }
+
+    /// <summary>One live key and the cipher built over it, replaced only when the key rotates.</summary>
+    /// <remarks>
+    /// Every member is called with <see cref="MemoryTicketProtector"/>'s gate held, so the slot holds no lock of its own and
+    /// needs no disposed guard: a retired slot is replaced, never reached.
+    /// </remarks>
+    private sealed class KeySlot : IDisposable
+    {
+        private readonly byte[] _key = new byte[KeyLength];
+        private ManagedAesGcm? _managed;
+        private AesGcm? _platform;
+
+        internal KeySlot()
+        {
+            RandomNumberGenerator.Fill(_key);
+            Build();
+        }
+
+        /// <summary>How many ciphers were built over this slot's key.</summary>
+        internal int Builds { get; private set; }
+
+        /// <summary>How many ciphers this slot disposed, on rotation or on <see cref="Dispose"/>.</summary>
+        internal int Disposals { get; private set; }
+
+        internal bool IsManaged => _managed is not null;
+
+        /// <summary>Replaces the key with fresh randomness and builds the cipher over it.</summary>
+        internal void Rotate()
+        {
+            DisposeCipher();
+            CryptographicOperations.ZeroMemory(_key);
+            RandomNumberGenerator.Fill(_key);
+            Build();
+        }
+
+        internal void Encrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, Span<byte> ciphertext, Span<byte> tag)
+        {
+            if (_managed is not null)
+            {
+                _managed.Encrypt(nonce, plaintext, ciphertext, tag, default);
+                return;
+            }
+
+            _platform!.Encrypt(nonce, plaintext, ciphertext, tag);
+        }
+
+        internal bool TryDecrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext)
+        {
+            if (_managed is not null)
+            {
+                return _managed.Decrypt(nonce, ciphertext, tag, plaintext, default);
+            }
+
+            try
+            {
+                _platform!.Decrypt(nonce, ciphertext, tag, plaintext);
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        public void Dispose()
+        {
+            DisposeCipher();
+            CryptographicOperations.ZeroMemory(_key);
+        }
+
+        private void DisposeCipher()
+        {
+            Disposals++;
+            _managed?.Dispose();
+            _managed = null;
+            _platform?.Dispose();
+            _platform = null;
+        }
+
+        private void Build()
+        {
+            // The record path prefers the managed cipher and falls back to the platform one, so tickets do the same:
+            // the managed cipher takes no per-call entry cost, and the platform one is built once per key, not per ticket.
+            _managed = ManagedAesGcm.TryCreate(_key);
+            _platform = _managed is null ? new AesGcm(_key, TagLength) : null;
+            Builds++;
+        }
     }
 }

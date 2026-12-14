@@ -956,6 +956,8 @@ internal sealed class TitaniumCliHost : IDisposable
                 break;
             case CliArmKind.ForwardHostTls:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
+                sb.AppendLine("server:");
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.ForwardHostTlsStrict100:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
@@ -963,6 +965,7 @@ internal sealed class TitaniumCliHost : IDisposable
                 // exists to measure the strict handshake, not the drain-then-answer path.
                 sb.AppendLine("server:");
                 sb.AppendLine("  enable100ContinueBehaviour: true");
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.StaticFiles:
                 // Transparent + ForwardHost (unused when static handles /) so the listen path
@@ -1221,6 +1224,23 @@ internal sealed class TitaniumCliHost : IDisposable
             if (jwksUrl != null)
                 sb.AppendLine($"    security.jwksUrl: \"{jwksUrl}\"");
         }
+    }
+
+    /// <summary>
+    /// The <c>certificateManager</c> subsection that pins the peer leaf key type, appended inside an
+    /// already-emitted <c>server:</c> block.
+    /// <para>
+    /// YARP, the native peers and the library (<see cref="TwpProxyHost"/>) all terminate with the shared
+    /// <see cref="LoopbackCertificateAuthority.ServerCertificate"/> leaf, which is RSA-2048: the proxy's
+    /// <c>CertificateManager</c> default. The CLI would otherwise mint an ECDSA P-256 leaf from
+    /// <c>ApplyFastColdStartLeafSettings</c>, which turns the daemon's row into a different key-type bake-off
+    /// than every arm it is divided by. Pinning RSA-2048 here gives both TWP rows the peers' key type.
+    /// </para>
+    /// </summary>
+    private static void AppendPeerLeafKeyAlgorithm(StringBuilder sb)
+    {
+        sb.AppendLine("  certificateManager:");
+        sb.AppendLine("    leafCertificateKeyAlgorithm: Rsa2048");
     }
 
     /// <summary>PEM trust anchor for the mTLS listener, seeded beside the probe's shared certificates.</summary>
