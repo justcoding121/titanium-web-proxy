@@ -1,6 +1,7 @@
 using System.Buffers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic;
+using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Quic.Tests;
 
@@ -23,5 +24,17 @@ public sealed class QuicFlightCapacityTests
         {
             ArrayPool<byte>.Shared.Return(rented);
         }
+    }
+
+    [TestMethod]
+    public void ReceiveSlots_StayAtOrBelowTheSmallObjectLimit()
+    {
+        Assert.AreEqual(65536, LinuxUdp.ReceiveBatch.SliceBytes);
+        Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes < 85000);
+        Assert.AreEqual(65527UL, new QuicTransportParameters().MaxUdpPayloadSize);
+        Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes >= 65527);
+        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 512 * 1024);
+        Assert.IsTrue(QuicConnectionCore.FlightCapacity < 85000);
     }
 }

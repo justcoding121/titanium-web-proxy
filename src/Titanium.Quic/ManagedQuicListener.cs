@@ -837,11 +837,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     /// <summary>
-    /// A stream delivery below the burst cap keeps the acknowledgement on the response packet.
-    /// A PING, or eight ack-eliciting packets with no reply, still flushes a standalone acknowledgement.
+    /// Ack-eliciting packets that may still ride on the response. Matches the default two-packet acknowledgement threshold.
     /// </summary>
-    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck, bool flowCreditPending = false)
-        => streamsWaiting && awaitingAck < 8 && !flowCreditPending;
+    internal const int StandaloneAckDeferLimit = 2;
+
+    /// <summary>
+    /// A stream delivery below the acknowledgement threshold keeps the acknowledgement on the response packet.
+    /// The threshold, an upload that has filled a small send buffer, pending <c>MAX_DATA</c>, or an acknowledgement
+    /// that opened send room all flush in this turn instead of waiting out <c>max_ack_delay</c>.
+    /// </summary>
+    internal static bool DeferStandaloneAckFlush(
+        bool streamsWaiting,
+        int awaitingAck,
+        bool flowCreditPending = false,
+        bool uploadFlowActive = false,
+        bool sendRoomOpened = false)
+        => streamsWaiting
+            && awaitingAck < StandaloneAckDeferLimit
+            && !flowCreditPending
+            && !uploadFlowActive
+            && !sendRoomOpened;
 
     private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
     {
@@ -870,13 +885,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         held = false;
         queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
         NoteBulkProgress(queue, taken);
-        // A packet that opened a stream leaves the acknowledgement queued. The response STREAM frame is
-        // packed into the same datagram. A standalone acknowledgement is forced when eight ack-eliciting
-        // packets have arrived with no reply, or when this batch did not deliver a stream (a PING). The
-        // max_ack_delay timer still fires when neither a reply nor that burst arrives.
+        // A packet that opened a stream leaves the acknowledgement queued so the response can carry it.
+        // Two ack-eliciting packets, an upload past the prompt budget, pending MAX_DATA, or an acknowledgement
+        // that opened the send window flush now. Otherwise the max_ack_delay timer still fires.
         bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
         bool flowCreditPending = queue.Session.TakeFlowCreditPending();
-        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending))
+        bool uploadFlowActive = queue.Session.TakeUploadFlowActive();
+        bool sendRoomOpened = queue.Session.TakeSendRoomOpened();
+        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
             return;

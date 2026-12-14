@@ -751,6 +751,24 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    /// <summary>True once after an upload passed the prompt budget, so the listener does not defer that acknowledgement.</summary>
+    internal bool TakeUploadFlowActive()
+    {
+        lock (_gate)
+        {
+            return !_disposed && _core.TakeUploadFlowActive();
+        }
+    }
+
+    /// <summary>True once after an acknowledgement opened another send flight, so the listener sends it in this turn.</summary>
+    internal bool TakeSendRoomOpened()
+    {
+        lock (_gate)
+        {
+            return !_disposed && _core.TakeSendRoomOpened();
+        }
+    }
+
     internal void ReleaseAcknowledgement()
     {
         lock (_gate)

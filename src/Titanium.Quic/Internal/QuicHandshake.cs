@@ -198,6 +198,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // Set when MAX_DATA / MAX_STREAM_DATA was just queued. The listener flush must not wait out max_ack_delay.
     private bool _flowCreditPending;
 
+    // Stream payload received since the last sealed 1-RTT acknowledgement. A peer whose upload passes this
+    // is past a safe fraction of a small UDP send buffer, so the listener must not hold the acknowledgement.
+    internal const int UploadPromptBytes = 4096;
+
+    private int _uploadSinceAck;
+
+    private bool _uploadFlowActive;
+
+    // Set when a 1-RTT acknowledgement freed bytes in flight, or peer flow control made stream bytes ready.
+    // The listener sends the next flight in this turn instead of waiting for the acknowledgement timer.
+    private bool _sendRoomOpened;
+
     // In-order ack-eliciting 1-RTT packets since the last gap. A new connection starts at the restore count, so it starts at the full threshold.
     private int _applicationInOrderRun = AckRunToRestore;
 
@@ -678,6 +690,30 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _flowCreditPending = false;
+        return true;
+    }
+
+    /// <summary>True once, after an upload passed <see cref="UploadPromptBytes"/>, so the listener does not defer that acknowledgement.</summary>
+    internal bool TakeUploadFlowActive()
+    {
+        if (!_uploadFlowActive)
+        {
+            return false;
+        }
+
+        _uploadFlowActive = false;
+        return true;
+    }
+
+    /// <summary>True once, after an acknowledgement or a flow-control update opened room for another send flight.</summary>
+    internal bool TakeSendRoomOpened()
+    {
+        if (!_sendRoomOpened)
+        {
+            return false;
+        }
+
+        _sendRoomOpened = false;
         return true;
     }
 
@@ -1322,6 +1358,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return ApplyStopSendingFrame(in frame);
             case QuicFrameKind.MaxData:
                 _flow.RaiseSend(frame.Limit, null, null);
+                NoteFlowControlRoom();
                 StageReady();
                 return true;
             case QuicFrameKind.MaxStreamData:
@@ -1352,11 +1389,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
+        long flightBefore = _loss.BytesInFlight;
         TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
         if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
         {
             MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
             return false;
+        }
+
+        if (kind == QuicPacketKind.OneRtt && _loss.BytesInFlight < flightBefore)
+        {
+            _sendRoomOpened = true;
         }
 
         if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
@@ -1393,8 +1436,32 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
+        NoteUpload(frame.Data.Length);
         ReceivedStreamByte ??= _flow.FirstDelivered;
         return true;
+    }
+
+    private void NoteUpload(int length)
+    {
+        if (length <= 0)
+        {
+            return;
+        }
+
+        int room = int.MaxValue - _uploadSinceAck;
+        _uploadSinceAck = length >= room ? int.MaxValue : _uploadSinceAck + length;
+        if (_uploadSinceAck >= UploadPromptBytes)
+        {
+            _uploadFlowActive = true;
+        }
+    }
+
+    private void NoteFlowControlRoom()
+    {
+        if (_flow.HasReady())
+        {
+            _sendRoomOpened = true;
+        }
     }
 
     private bool ApplyResetFrame(in QuicFrame frame)
@@ -1436,6 +1503,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
+        NoteFlowControlRoom();
         StageReady();
         return true;
     }
@@ -3734,6 +3802,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _applicationUnacked = 0;
             _applicationAckDeadline = null;
             _applicationAckQueued = false;
+            _uploadSinceAck = 0;
         }
     }
 

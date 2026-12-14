@@ -173,9 +173,19 @@ public sealed class QuicLossEdgeTests
         }
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
-        Assert.AreEqual(64 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.IsTrue(capped.Allows(64 * 1024));
-        Assert.IsFalse(capped.Allows((64 * 1024) + 1));
+        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.IsTrue(capped.Allows(96000), "a congestion window under the cap governs bytes in flight");
+        Assert.IsFalse(capped.Allows(96001));
+        foreach (int burst in new[] { 96000, 192000 })
+        {
+            capped.OnPacketSent(QuicPacketKind.OneRtt, sent, burst, Now, Payload);
+            Assert.IsTrue(capped.OnAck(QuicPacketKind.OneRtt, sent, TimeSpan.Zero, Range(sent), 1, Now));
+            sent++;
+        }
+
+        Assert.IsTrue(wideWindow.CongestionWindow > QuicFlow.ApplicationFlightCap);
+        Assert.IsTrue(capped.Allows(QuicFlow.ApplicationFlightCap));
+        Assert.IsFalse(capped.Allows(QuicFlow.ApplicationFlightCap + 1), "the cap clamps a congestion window above 256 KiB");
         Assert.IsTrue(capped.Allows(QuicFlow.ReassemblyCap, QuicPacketKind.Initial));
         Assert.IsFalse(capped.Allows(QuicFlow.ReassemblyCap + 1, QuicPacketKind.Initial));
     }

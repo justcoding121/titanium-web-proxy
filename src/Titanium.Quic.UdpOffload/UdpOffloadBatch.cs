@@ -235,7 +235,7 @@ internal static class UdpOffloadBatch
 
     /// <summary>
     /// Takes the storage for <see cref="TryReceive(Socket, LinuxUdp.ReceiveBatch, int)"/> from a process-wide pool. The caller owns it until
-    /// <see cref="ReturnReceiveBatch"/>. The storage is large (2 MiB, pinned), so it is built once and shared instead of once per socket.
+    /// <see cref="ReturnReceiveBatch"/>. Each slot is its own 64 KiB buffer, so the batch is not one large-object allocation.
     /// </summary>
     internal static LinuxUdp.ReceiveBatch RentReceiveBatch()
     {

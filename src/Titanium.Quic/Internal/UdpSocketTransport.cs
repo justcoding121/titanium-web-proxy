@@ -1950,7 +1950,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     {
         private const int Capacity = LinuxUdp.ReceiveBatch.Capacity;
 
-        private const int SliceBytes = LinuxUdp.ReceiveBatch.SliceBytes;
+        // One datagram per slot. This path does not coalesce, and the path-MTU ceiling is under 1500 bytes, so 2048
+        // keeps a 32-wide batch in one 64 KiB buffer instead of a 2 MiB slab.
+        private const int SliceBytes = 2048;
 
         private static readonly PlainReceiveBatch?[] Pool = new PlainReceiveBatch?[8];
 
