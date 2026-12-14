@@ -377,6 +377,12 @@ public sealed class TicketProtectorCacheTests
             Assert.IsTrue(tickets.TryUnprotect(ticket, opened, out _));
             CollectionAssert.AreEqual(new byte[] { 4, 5, 6 }, opened);
 
+            // The managed cipher reports a bad tag as a refusal, not an exception, so the caller still sees a fallback.
+            byte[] flipped = (byte[])ticket.Clone();
+            flipped[^1] ^= 0xFF;
+            Assert.IsFalse(tickets.TryUnprotect(flipped, new byte[3], out int refused), "a wrong tag must be refused");
+            Assert.AreEqual(0, refused, "a refused managed decrypt writes nothing");
+
             tickets.ForceRotate();
             Assert.IsTrue(tickets.CurrentCipherIsManaged, "a rotation must rebuild with the managed cipher too");
             byte[] after = tickets.Protect([7]);
