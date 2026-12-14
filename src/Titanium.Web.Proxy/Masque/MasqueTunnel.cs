@@ -326,8 +326,13 @@ internal static class MasqueTunnel
                     read = await udp.ReceiveAsync(buffer.AsMemory(0, CapsuleReader.DefaultMaxDatagramBytes),
                         cancellationToken).ConfigureAwait(false);
                 }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.MessageSize)
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset
+                    or SocketError.ConnectionRefused
+                    or SocketError.HostUnreachable
+                    or SocketError.NetworkUnreachable
+                    or SocketError.MessageSize)
                 {
+                    // ICMP port-unreachable arrives as a receive error. The tunnel stays open.
                     endPoint.CountDrop();
                     continue;
                 }
