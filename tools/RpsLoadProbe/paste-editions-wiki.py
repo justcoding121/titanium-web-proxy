@@ -107,7 +107,7 @@ def main() -> None:
         "--exotic-run",
         type=int,
         default=0,
-        help="Exotic-tier compare-editions run id. Its rows are one repeat at c=64 and are marked \u2020.",
+        help="Exotic-tier compare-editions run id. Its rows are one repeat at c=64 and are marked \u25c7.",
     )
     parser.add_argument(
         "--platform-spotcheck",
@@ -131,7 +131,10 @@ def main() -> None:
     existing_rows = {}
     for line in block[table_at:].splitlines():
         if line.startswith("| `"):
-            existing_rows[line.split("|")[1].strip()] = line
+            arm = line.split("|")[1]
+            for mark in ("\u25c7", "\u2020", "\u2021"):
+                arm = arm.replace(mark, "")
+            existing_rows[arm.strip()] = line
 
     platform = ph.PLATFORM_RATIOS is not None
     lines = [
@@ -155,7 +158,7 @@ def main() -> None:
             updated += 1
             if exotic:
                 exotic_rows += 1
-                label = f"{label} \u2020"
+                label = f"{label} \u25c7"
         else:
             lin_cell, lin_ratio = linux_cells(existing)
         extra = ""
@@ -170,7 +173,7 @@ def main() -> None:
     if updated == len(ROWS) and exotic_rows:
         coverage = (
             f"{len(ROWS) - exotic_rows} rows are tier `core` (median of 3); "
-            f"{exotic_rows} rows marked \u2020 are tier `exotic` (one repeat at c=64)."
+            f"{exotic_rows} rows marked \u25c7 are tier `exotic` (one repeat at c=64)."
         )
     elif updated == len(ROWS):
         coverage = "Every edition row in the table was re-measured in that run."

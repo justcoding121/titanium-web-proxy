@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Mark long-tail (`exotic` tier) rows in wiki/Performance.md with a dagger.
+"""Mark long-tail (`exotic` tier) rows in wiki/Performance.md with a diamond mark.
 
 The RPS suite splits each mode into a headline ``core`` tier (concurrency 16 and 64,
 median of 3 repeats) and an ``exotic`` long tail (one repeat at c=64 only). Both are
 published, because they are the measured numbers, but a reader has to be able to see
 which rows carry the lighter evidence.
 
-This script compares the arms present in the given run artifacts and appends ``†`` to
+This script compares the arms present in the given run artifacts and appends ``◇`` to
 the first cell of every wiki table row whose TWP arm only exists in an exotic run.
 
 Example (after `download-rps-suite.ps1` laid the artifacts out under results/gha-dl):
@@ -20,7 +20,7 @@ Example (after `download-rps-suite.ps1` laid the artifacts out under results/gha
     --exotic-run 49086154286 --exotic-run 49086164270 --exotic-run 49086174976 \\
     --exotic-run 49086184405
 
-It is idempotent: a row that already ends its first cell with ``†`` is left alone.
+It is idempotent: a row that already ends its first cell with ``◇`` is left alone.
 """
 from __future__ import annotations
 
@@ -30,16 +30,18 @@ import re
 from pathlib import Path
 from typing import Dict, List, Sequence, Set, Tuple
 
-DAGGER = "\u2020"
+EXOTIC_MARK = "\u25c7"
+# Older pastes used U+2020 / U+2021. Strip those so a re-run does not add a second mark.
+_MARK_CHARS = "\u25c7\u2020\u2021"
 GHADL = Path("tools/RpsLoadProbe/results/gha-dl")
 WIKI = Path("wiki/Performance.md")
 PROBE = Path("tools/RpsLoadProbe")
 OSES = ("windows-latest", "ubuntu-26.04", "macos-15")
 
 OS_HEADINGS = {
-    "windows-latest": "## Windows — Titanium vs nginx vs HAProxy vs Envoy vs YARP",
-    "ubuntu-26.04": "## Linux — Titanium vs nginx vs HAProxy vs Envoy vs YARP",
-    "macos-15": "## macOS — Titanium vs nginx vs HAProxy vs Envoy vs YARP",
+    "windows-latest": "## Windows — reverse-proxy peer comparison",
+    "ubuntu-26.04": "## Linux — reverse-proxy peer comparison",
+    "macos-15": "## macOS — reverse-proxy peer comparison",
 }
 
 
@@ -99,16 +101,16 @@ def mark_rows(
         if not line.startswith("|") or len(cells) < key_len:
             out.append(line)
             continue
-        key = tuple(c.strip().rstrip(DAGGER).strip() for c in cells[:key_len])
+        key = tuple(c.strip().rstrip(_MARK_CHARS).strip() for c in cells[:key_len])
         arm = arm_for_row.get(key)
-        if not arm or arm not in exotic_arms or DAGGER in cells[0]:
+        if not arm or arm not in exotic_arms or any(mark in cells[0] for mark in _MARK_CHARS):
             out.append(line)
             continue
         body = line.rstrip("\r\n")
         eol = line[len(body):] or "\n"
         cut = body.find("|", 1)
         first = body[1:cut].rstrip()
-        out.append(body[:1] + f"{first} {DAGGER} " + body[cut:] + eol)
+        out.append(body[:1] + f"{first} {EXOTIC_MARK} " + body[cut:] + eol)
         marked.append(f"{key[0]!r} -> {arm}")
     return "".join(out)
 
@@ -126,18 +128,18 @@ def section(text: str, heading: str) -> Tuple[int, int]:
 
 
 def add_tier_clause(text: str) -> str:
-    """Say, inside every table intro that covers dagger rows, that those rows are the exotic tier.
+    """Say, inside every table intro that covers marked rows, that those rows are the exotic tier.
 
     The paste scripts write one "Median of **3** repeats" intro per table. When a table mixes
     core rows with exotic ones, that sentence alone would overstate the evidence, so the
     clause is appended once to that intro (idempotent: skipped when already present).
     """
     clause = (
-        " Rows marked \u2020 are tier `exotic`: **one** repeat at c=64 only, not the median of "
+        " Rows marked \u25c7 are tier `exotic`: **one** repeat at c=64 only, not the median of "
         "3 core repeats."
     )
     lines = text.splitlines(keepends=True)
-    # Index of the intro that governs each line, then patch the intros that own a dagger row.
+    # Index of the intro that governs each line, then patch the intros that own a marked row.
     intro = None
     needs_clause: Set[int] = set()
     for i, line in enumerate(lines):
@@ -147,7 +149,7 @@ def add_tier_clause(text: str) -> str:
             intro = None
         elif "Median of **3**" in line:
             intro = i
-        elif line.startswith("|") and DAGGER in line and intro is not None:
+        elif line.startswith("|") and any(mark in line for mark in _MARK_CHARS) and intro is not None:
             needs_clause.add(intro)
 
     for i in sorted(needs_clause):
@@ -238,7 +240,7 @@ def main() -> None:
     args.wiki.write_text(text, encoding="utf-8", newline="\n")
     print(f"marked {len(marked)} exotic-tier row(s)")
     for line in marked:
-        print(f"  {DAGGER} {line}")
+        print(f"  {EXOTIC_MARK} {line}")
 
 
 if __name__ == "__main__":

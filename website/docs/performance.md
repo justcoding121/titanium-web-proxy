@@ -8,7 +8,7 @@ The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default 
 
 ## Practical reverse RPS (tiny requests)
 
-Common reverse wires with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS. Every bar is a measured sustain at c=64: headline `core` rows are a median of three repeats, and the long-tail `exotic` rows are one repeat (those rows are marked **†** in the wiki tables). Absolute RPS moves with runner heat between suite runs, so prefer the peer-to-peer ratios. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
+Common reverse wires with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS. Every bar is a measured sustain at c=64: headline `core` rows are a median of three repeats, and the long-tail `exotic` rows are one repeat (those rows are marked **◇** in the wiki tables). Absolute RPS moves with runner heat between suite runs, so prefer the peer-to-peer ratios. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
 
 ### Windows
 
@@ -59,4 +59,4 @@ with your RPS load probe after enabling if relay throughput matters for your wor
 
 ---
 
-*How we measure:* GitHub Actions runners — Windows / Linux at ~4 vCPU / 16 GiB, macOS (Apple silicon) at `macos-15` (3-core / 7 GB). Products are compared within an OS, not across OSes. Titanium versus peer proxies on the same client, origin, warmup, duration, and concurrency (sustain at 64). One published point: **38,559** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out. Absolute RPS varies slightly with runner noise. Named tables: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
+*How we measure:* GitHub Actions runners — Windows / Linux at ~4 vCPU / 16 GiB, macOS (Apple silicon) at `macos-15` (3-core / 7 GB). Products are compared within an OS, not across OSes. Titanium versus peer proxies on the same client, origin, warmup, duration, and concurrency (sustain at 64). Absolute RPS varies slightly with runner noise. Named tables: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).

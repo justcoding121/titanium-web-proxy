@@ -257,6 +257,9 @@ HEADING_TO_OS = {
     "Windows — Titanium vs nginx vs HAProxy vs Envoy vs YARP": "windows",
     "Linux — Titanium vs nginx vs HAProxy vs Envoy vs YARP": "linux",
     "macOS — Titanium vs nginx vs HAProxy vs Envoy vs YARP": "macos",
+    "Windows — reverse-proxy peer comparison": "windows",
+    "Linux — reverse-proxy peer comparison": "linux",
+    "macOS — reverse-proxy peer comparison": "macos",
 }
 
 CELL_RE = re.compile(r"\*{0,2}(\d[\d,]*)")
