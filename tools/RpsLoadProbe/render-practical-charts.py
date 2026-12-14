@@ -263,6 +263,14 @@ HEADING_TO_OS = {
 }
 
 CELL_RE = re.compile(r"\*{0,2}(\d[\d,]*)")
+# Exotic rows carry ◇. Older pastes used U+2020 / U+2021. Strip them before matching a wire.
+_TIER_MARKS = "\u25c7\u2020\u2021"
+
+
+def strip_tier_marks(text: str) -> str:
+    for ch in _TIER_MARKS:
+        text = text.replace(ch, "")
+    return " ".join(text.split())
 
 
 def is_md_sep(line: str) -> bool:
@@ -376,7 +384,7 @@ def parse_wiki_practical(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cols) < 4:
                 continue
-            client, origin = cols[0], cols[1]
+            client, origin = strip_tier_marks(cols[0]), strip_tier_marks(cols[1])
             vals = (
                 _product_row_from_header(table_header, cols)
                 if table_header
@@ -528,7 +536,7 @@ def parse_wiki_heavier(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cols) < 5:
                 continue
-            key = (cols[0], cols[1], cols[2])
+            key = (strip_tier_marks(cols[0]), strip_tier_marks(cols[1]), strip_tier_marks(cols[2]))
             idx = WIKI_HEAVIER_CELLS.get(key)
             if idx is None:
                 continue
@@ -580,7 +588,7 @@ def parse_wiki_heavier(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cols) < 4:
                 continue
-            key = (None, cols[0], cols[1])
+            key = (None, strip_tier_marks(cols[0]), strip_tier_marks(cols[1]))
             idx = WIKI_HEAVIER_CELLS.get(key)
             if idx is None:
                 continue
@@ -950,16 +958,22 @@ def arm_sustain_union(csv_paths: Sequence[Path], arm: Optional[str]) -> Optional
 
 
 def grpc_arm_union(csv_paths: Sequence[Path], prefix: str, fallback: Optional[str]) -> Optional[str]:
-    """Resolve a *-grpc-* arm; prefer <prefix>-grpc-http2 when present."""
+    """Resolve a *-grpc-* arm; prefer <prefix>-grpc-http2 when present.
+
+    Shard CSVs are separate files. The preferred unary arm has to win across the
+    whole set; the first shard alphabetically is often a bidi or server stream.
+    """
     preferred = fallback or f"{prefix}-grpc-http2"
+    fallback_arm: Optional[str] = None
     for path in csv_paths:
         arms = {r.get("arm") for r in csv.DictReader(path.open(newline="")) if r.get("arm")}
         if preferred in arms:
             return preferred
-        matches = sorted(a for a in arms if a.startswith(f"{prefix}-") and "-grpc-" in a)
-        if matches:
-            return matches[0]
-    return fallback
+        if fallback_arm is None:
+            matches = sorted(a for a in arms if a.startswith(f"{prefix}-") and "-grpc-" in a)
+            if matches:
+                fallback_arm = matches[0]
+    return fallback_arm or fallback
 
 
 def collect_series(csv_paths: Sequence[Path]) -> Dict[str, List[Optional[float]]]:
