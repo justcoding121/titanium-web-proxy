@@ -164,6 +164,42 @@ public sealed class LinuxEpollStreamTests
         server.Dispose();
         Assert.IsInstanceOfType<LinuxEpollStream>(stream);
         Assert.IsInstanceOfType<ISyscallTransport>(stream);
+        Assert.IsInstanceOfType<IPendingByteSource>(stream);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task Epoll_HasPendingBytesTracksBytesQueuedOnTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        await using var stream = new LinuxEpollStream(client, ownsSocket: true);
+        await using var peer = new NetworkStream(server, ownsSocket: true);
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+        await peer.WriteAsync(new byte[] { 1, 2, 3, 4 });
+        Assert.IsTrue(((IPendingByteSource)stream).HasPendingBytes());
+        var buffer = new byte[4];
+        int read = await stream.ReadAsync(buffer);
+        Assert.AreEqual(4, read);
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+        await stream.DisposeAsync();
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task IoUring_HasPendingBytesTracksBytesQueuedOnTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        await using var stream = new LinuxIoUringStream(client, ownsSocket: true);
+        await using var peer = new NetworkStream(server, ownsSocket: true);
+        var probe = (IPendingByteSource)stream;
+        Assert.IsFalse(probe.HasPendingBytes());
+        await peer.WriteAsync(new byte[] { 9, 8, 7 });
+        Assert.IsTrue(probe.HasPendingBytes());
+        await stream.DisposeAsync();
+        Assert.IsFalse(probe.HasPendingBytes());
     }
 
     [TestMethod]

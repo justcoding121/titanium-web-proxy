@@ -12,7 +12,7 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// Edge-triggered Linux TCP stream. Registration happens on the first read or write, after the
 /// accept path's zero-byte receive has completed. A failed arm keeps a <see cref="NetworkStream"/> for the socket's life.
 /// </summary>
-internal sealed class LinuxEpollStream : Stream, ISyscallTransport
+internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByteSource
 {
     private readonly Socket _socket;
     private readonly bool _ownsSocket;
@@ -26,6 +26,22 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport
         ArgumentNullException.ThrowIfNull(socket);
         _socket = socket;
         _ownsSocket = ownsSocket;
+    }
+
+    public bool HasPendingBytes()
+    {
+        try
+        {
+            return _socket.Available > 0;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
     }
 
     public override bool CanRead => Volatile.Read(ref _mode) != 3;

@@ -63,6 +63,65 @@ public sealed class TlsFastPathTests
     }
 
     [TestMethod]
+    public async Task BulkReadReturnsEveryRecordAlreadyInTheSocketBuffer()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var clientInner = new MemoryDuplex();
+        using var serverInner = new MemoryDuplex();
+        clientInner.Peer = serverInner;
+        serverInner.Peer = clientInner;
+        await using var client = new TlsStream(clientInner);
+        await using var server = new TlsStream(serverInner);
+        Task serverAuth = server.AuthenticateAsServerAsync(ServerOptions(certificate));
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await serverAuth;
+
+        byte[] first = Random(2000);
+        byte[] second = Random(2000);
+        await client.WriteAsync(first);
+        await client.WriteAsync(second);
+        var got = new byte[TlsRecordProtector.MaxPlaintext + 64];
+        int read = await server.ReadAsync(got);
+        Assert.AreEqual(first.Length + second.Length, read);
+        Assert.IsTrue(got.AsSpan(0, first.Length).SequenceEqual(first));
+        Assert.IsTrue(got.AsSpan(first.Length, second.Length).SequenceEqual(second));
+    }
+
+    [TestMethod]
+    public async Task BulkReadPullsQueuedRecordsThatDoNotFitInOneSocketRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream client, TlsStream server) = await Pair(certificate, serverChunk: 0);
+        await using var _ = client;
+        await using var __ = server;
+        byte[][] parts = [Random(12000), Random(12000), Random(12000), Random(12000)];
+        foreach (byte[] part in parts)
+        {
+            await client.WriteAsync(part);
+        }
+
+        var got = new byte[parts.Length * 12000];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        int read = await server.ReadAsync(got, timeout.Token);
+        Assert.IsTrue(read > parts[0].Length, "one read should decrypt more than a single record, got " + read);
+        int total = read;
+        while (total < got.Length)
+        {
+            int n = await server.ReadAsync(got.AsMemory(total), timeout.Token);
+            Assert.AreNotEqual(0, n);
+            total += n;
+        }
+
+        Assert.AreEqual(got.Length, total);
+        int offset = 0;
+        foreach (byte[] part in parts)
+        {
+            Assert.IsTrue(got.AsSpan(offset, part.Length).SequenceEqual(part));
+            offset += part.Length;
+        }
+    }
+
+    [TestMethod]
     public async Task TwoRecordsInOneSocketReadBothArrive()
     {
         using X509Certificate2 certificate = Certificate();
@@ -643,6 +702,111 @@ public sealed class TlsFastPathTests
             }
 
             base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>In-memory duplex. A read returns every byte already queued, and waits when the queue is empty.</summary>
+    private sealed class MemoryDuplex : Stream
+    {
+        private readonly object _gate = new();
+        private byte[] _pending = new byte[64 * 1024];
+        private int _count;
+        private TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal MemoryDuplex? Peer { get; set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            lock (_gate)
+            {
+                while (_count == 0)
+                {
+                    Monitor.Wait(_gate);
+                }
+
+                return Take(buffer);
+            }
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            while (true)
+            {
+                Task ready;
+                lock (_gate)
+                {
+                    if (_count > 0)
+                    {
+                        return Take(buffer.Span);
+                    }
+
+                    ready = _ready.Task;
+                }
+
+                await ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer) => Peer!.Append(buffer);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Peer!.Append(buffer.Span);
+            return default;
+        }
+
+        private void Append(ReadOnlySpan<byte> buffer)
+        {
+            lock (_gate)
+            {
+                if (_count + buffer.Length > _pending.Length)
+                {
+                    var grown = new byte[Math.Max(_pending.Length * 2, _count + buffer.Length)];
+                    _pending.AsSpan(0, _count).CopyTo(grown);
+                    _pending = grown;
+                }
+
+                buffer.CopyTo(_pending.AsSpan(_count));
+                _count += buffer.Length;
+                _ready.TrySetResult(true);
+                _ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        private int Take(Span<byte> buffer)
+        {
+            int n = Math.Min(buffer.Length, _count);
+            _pending.AsSpan(0, n).CopyTo(buffer);
+            _pending.AsSpan(n, _count - n).CopyTo(_pending);
+            _count -= n;
+            return n;
         }
     }
 }

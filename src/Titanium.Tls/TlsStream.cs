@@ -1553,6 +1553,54 @@ public sealed class TlsStream : Stream
         }
     }
 
+    private bool ShouldPullAnotherRecord(int callerLength)
+    {
+        if (HasBufferedPlaintext())
+        {
+            return true;
+        }
+
+        // An ioctl on every small read costs a tiny keep-alive GET. Only a body-sized
+        // caller buffer is worth another socket read of bytes the kernel already has.
+        return callerLength > TlsRecordProtector.MaxPlaintext && HasPendingTransportBytes();
+    }
+
+    private bool HasPendingTransportBytes()
+    {
+        try
+        {
+            if (_inner is NetworkStream network)
+            {
+                return network.Socket.Available > 0;
+            }
+
+            if (_inner is IPendingByteSource pending)
+            {
+                return pending.HasPendingBytes();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private bool HasBufferedPlaintext()
+    {
+        if (_engine is { PlaintextAvailable: > 0 })
+        {
+            return true;
+        }
+
+        return !NeedsMoreSocketBytes();
+    }
+
     private bool NeedsMoreSocketBytes()
     {
         int available = _inboundCount - _inboundUsed;
@@ -2103,6 +2151,8 @@ public sealed class TlsStream : Stream
         private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _readAwaiter;
         private Step _step;
         private int _produced;
+        private int _filled;
+        private int _callerLength;
         private int _consumed;
         private int _readResult;
         private bool _entered;
@@ -2123,6 +2173,8 @@ public sealed class TlsStream : Stream
             _entered = false;
             _waitRead = false;
             _produced = 0;
+            _filled = 0;
+            _callerLength = buffer.Length;
             _consumed = 0;
             _step = Step.Gate;
             short version = _core.Version;
@@ -2338,13 +2390,30 @@ public sealed class TlsStream : Stream
                     case Step.AfterFlush:
                         if (_produced > 0)
                         {
-                            Finish(_produced);
+                            _filled += _produced;
+                            if (_produced < _buffer.Length && stream.ShouldPullAnotherRecord(_callerLength))
+                            {
+                                _buffer = _buffer[_produced..];
+                                _produced = 0;
+                                _step = stream.HasBufferedPlaintext() ? Step.Consume : Step.Loop;
+                                continue;
+                            }
+
+                            Finish(_filled);
                             return;
                         }
 
                         if (stream._engine!.PlaintextAvailable > 0)
                         {
-                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
+                            Finish(_filled + stream._engine.ReadPlaintext(_buffer.Span));
+                            return;
+                        }
+
+                        // A control record can sit between application records. Return bytes already
+                        // decrypted instead of blocking for another socket read.
+                        if (_filled > 0 && !stream.HasBufferedPlaintext())
+                        {
+                            Finish(_filled);
                             return;
                         }
 
@@ -2383,13 +2452,13 @@ public sealed class TlsStream : Stream
                         _step = Step.Loop;
                         continue;
                     default:
-                        if (_buffer.Length == 0 || stream._engine!.PlaintextAvailable == 0)
+                        if (_buffer.Length > 0 && stream._engine!.PlaintextAvailable > 0)
                         {
-                            Finish(0);
+                            Finish(_filled + stream._engine.ReadPlaintext(_buffer.Span));
                         }
                         else
                         {
-                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
+                            Finish(_filled);
                         }
 
                         return;
