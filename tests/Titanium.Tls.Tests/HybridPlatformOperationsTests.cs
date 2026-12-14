@@ -1,5 +1,5 @@
 using System;
-using System.IO;
+using System.Collections.Generic;
 using System.Security.Cryptography;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Tls.Tests.Support;
@@ -179,7 +179,7 @@ public sealed class HybridPlatformOperationsTests
     ///     The platform path imports a native key handle per operation. Every one has to be released:
     ///     a leaked handle holds a file descriptor and native memory for the life of the process,
     ///     which is exactly the creep that made managed key generation the default. Repeated round
-    ///     trips must therefore leave the descriptor count flat. The count is process-wide, so this
+    ///     trips must therefore leave the descriptor set unchanged. The set is process-wide, so this
     ///     test does not run beside another test that opens a descriptor of its own.
     /// </summary>
     [TestMethod]
@@ -187,7 +187,7 @@ public sealed class HybridPlatformOperationsTests
     [DoNotParallelize]
     public void RepeatedPlatformOperationsReleaseEveryNativeHandle()
     {
-        if (!MLKem.IsSupported || !Directory.Exists("/proc/self/fd"))
+        if (!MLKem.IsSupported || !DescriptorLedger.IsSupported)
         {
             Assert.Inconclusive("Descriptor accounting needs Linux and a platform ML-KEM.");
             return;
@@ -208,26 +208,80 @@ public sealed class HybridPlatformOperationsTests
             Assert.IsTrue(client.TryComputeSharedSecret(serverShare, serverSecret, out _));
         }
 
-        // /proc/self/fd is process-wide, so two one-time runtime costs can land inside the measured
-        // window and read as a leak: the console self-pipe pair, created lazily on the first console
-        // interaction, and the provider's own setup. Warm the console, and take the baseline after the
-        // provider setup, so neither is counted as a descriptor these round trips hold.
+        // /proc/self/fd is process-wide, so one-time runtime costs can land inside the measured window.
+        // The console self-pipe pair is created lazily on the first console interaction, and the
+        // provider has its own setup, so warm the console and take the baseline after both.
         WarmConsole();
         for (int i = 0; i < 25; i++)
         {
             RoundTrip();
         }
 
-        int descriptorsBefore = Directory.GetFiles("/proc/self/fd").Length;
+        string[] descriptorsBefore = DescriptorLedger.Capture();
         const int iterations = 400;
         for (int i = 0; i < iterations; i++)
         {
             RoundTrip();
         }
 
-        int descriptorsAfter = Directory.GetFiles("/proc/self/fd").Length;
-        Assert.AreEqual(descriptorsBefore, descriptorsAfter,
-            $"{iterations} platform round trips must not hold a single extra descriptor");
+        // A raw count would fail on an assembly the runtime maps here for the first time: that adds
+        // two descriptors that stay for the life of the process and belong to the runtime, not to
+        // these round trips. The ledger ignores only those and reports every other addition with the
+        // target it resolves to, so a real leak names itself.
+        IReadOnlyList<string> added = DescriptorLedger.Added(descriptorsBefore, DescriptorLedger.Capture());
+        Assert.AreEqual(0, added.Count,
+            $"{iterations} platform round trips must not hold a single extra descriptor; added: {Describe(added)}");
+    }
+
+    /// <summary>Renders added descriptors for an assertion message, naming the descriptor kind.</summary>
+    private static string Describe(IReadOnlyList<string> added)
+    {
+        if (added.Count == 0)
+        {
+            return "none";
+        }
+
+        var text = new System.Text.StringBuilder();
+        for (int i = 0; i < added.Count; i++)
+        {
+            if (i > 0)
+            {
+                text.Append("; ");
+            }
+
+            string entry = added[i];
+            int at = entry.IndexOf("=>", StringComparison.Ordinal);
+            string target = at < 0 ? entry : entry.Substring(at + 2);
+            text.Append(entry).Append(" (").Append(DescribeKind(target)).Append(')');
+        }
+
+        return text.ToString();
+    }
+
+    /// <summary>Classifies a descriptor target so an assertion failure states what leaked.</summary>
+    private static string DescribeKind(string target)
+    {
+        if (target.StartsWith("pipe:[", StringComparison.Ordinal))
+        {
+            return "pipe";
+        }
+
+        if (target.StartsWith("socket:[", StringComparison.Ordinal))
+        {
+            return "socket";
+        }
+
+        if (target.StartsWith("anon_inode:", StringComparison.Ordinal))
+        {
+            return "anon inode";
+        }
+
+        if (target.StartsWith("memfd:", StringComparison.Ordinal))
+        {
+            return "memfd";
+        }
+
+        return "file";
     }
 
     /// <summary>Creates the runtime console self-pipe pair before a descriptor count is taken as a baseline.</summary>
