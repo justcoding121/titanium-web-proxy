@@ -77,8 +77,12 @@ if ($Suite -eq 'tunnels') {
     Write-Host "Tunnel library ÷ CLI gates (>= $PeerGate; both arms must be present)" -ForegroundColor Cyan
     $tunnelPairs = @(
         @{ Label = 'HTTP/1.1 CONNECT'; Library = 'twp-connect-tunnel'; Cli = 'twp-cli-connect-tunnel' },
+        @{ Label = 'SOCKS4'; Library = 'twp-socks4-tunnel'; Cli = 'twp-cli-socks4-tunnel' },
         @{ Label = 'SOCKS5'; Library = 'twp-socks5-tunnel'; Cli = 'twp-cli-socks5-tunnel' },
-        @{ Label = 'MASQUE CONNECT-UDP'; Library = 'twp-masque-connect-udp'; Cli = 'twp-cli-masque-connect-udp' }
+        @{ Label = 'MASQUE CONNECT-UDP'; Library = 'twp-masque-connect-udp'; Cli = 'twp-cli-masque-connect-udp' },
+        @{ Label = 'Explicit HTTP forward'; Library = 'twp-forward-http1'; Cli = 'twp-cli-forward-http1' },
+        @{ Label = 'Explicit HTTPS forward'; Library = 'twp-forward-https'; Cli = 'twp-cli-forward-https' },
+        @{ Label = 'Upstream chain'; Library = 'twp-upstream-chain-http1'; Cli = 'twp-cli-upstream-chain-http1' }
     )
     foreach ($p in $tunnelPairs) {
         $library = Get-ArmSustain $p.Library

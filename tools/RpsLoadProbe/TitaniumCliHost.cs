@@ -218,6 +218,9 @@ internal sealed class TitaniumCliHost : IDisposable
         /// <summary>MASQUE <c>CONNECT-UDP</c> listener (RFC 9298 capsules).</summary>
         MasqueConnectUdp,
 
+        /// <summary>Cleartext reverse that dials the origin through a loopback explicit HTTP hop.</summary>
+        UpstreamChainHttp1,
+
         /// <summary>
         /// TLS-terminating reverse with <c>server.enable100ContinueBehaviour</c> on, so the interim
         /// <c>100 Continue</c> is forwarded instead of the body being drained first.
@@ -297,7 +300,7 @@ internal sealed class TitaniumCliHost : IDisposable
 
     public static async Task<TitaniumCliHost> StartAsync(int originHttpPort, CliArmKind kind,
         CancellationToken cancellationToken = default, int? tunnelAllowedPort = null,
-        int? originHttpsPort = null)
+        int? originHttpsPort = null, int? upstreamHttpProxyPort = null)
     {
         var cliDir = LocateCliDirectory();
         var cliDll = Path.Combine(cliDir, "titanium.dll");
@@ -453,7 +456,8 @@ internal sealed class TitaniumCliHost : IDisposable
             var forwardPortForConfig = ForwardHttpsOrigin(kind) ? originHttpsPort!.Value : originHttpPort;
             await File.WriteAllTextAsync(configPath,
                 BuildYaml(kind, port, forwardPortForConfig, controlPlanePort, jwtAuthority, jwksUrl, staticRoot, logFile,
-                    dashboardPort, managerTokenFile, tunnelAllowedPort, accessLogPath, ForwardHttpsOrigin(kind)),
+                    dashboardPort, managerTokenFile, tunnelAllowedPort, accessLogPath, ForwardHttpsOrigin(kind),
+                    upstreamHttpProxyPort),
                 Encoding.UTF8, cancellationToken);
         }
 
@@ -924,7 +928,7 @@ internal sealed class TitaniumCliHost : IDisposable
     internal static string BuildYaml(CliArmKind kind, int listenPort, int originPort, int controlPlanePort,
         string? jwtAuthority = null, string? jwksUrl = null, string? staticRoot = null, string? logFile = null,
         int dashboardPort = 0, string? managerTokenFile = null, int? tunnelAllowedPort = null,
-        string? accessLogPath = null, bool forwardHttps = false)
+        string? accessLogPath = null, bool forwardHttps = false, int? upstreamHttpProxyPort = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("schemaVersion: \"7.0\"");
@@ -1117,6 +1121,18 @@ internal sealed class TitaniumCliHost : IDisposable
                 break;
             case CliArmKind.Socks5Tunnel:
                 AppendForwardHostListener(sb, listenPort, originPort: null, decryptSsl: false, listenerType: "socks");
+                break;
+            case CliArmKind.UpstreamChainHttp1:
+                if (upstreamHttpProxyPort is not > 0)
+                    throw new ArgumentException("Upstream chain needs the loopback hop port.");
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: false);
+                sb.AppendLine("server:");
+                sb.AppendLine("  upstream:");
+                sb.AppendLine("    httpProxy:");
+                sb.AppendLine("      hostName: \"127.0.0.1\"");
+                sb.AppendLine($"      port: {upstreamHttpProxyPort.Value}");
+                sb.AppendLine("      proxyType: Http");
+                sb.AppendLine("      bypassLocalhost: false");
                 break;
             case CliArmKind.MasqueConnectUdp:
                 AppendForwardHostListener(sb, listenPort, originPort: null, decryptSsl: true, listenerType: "masque",

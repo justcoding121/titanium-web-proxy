@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -32,8 +33,15 @@ internal static class SocksIo
     /// <summary>Reads a single octet, or returns <see langword="null" /> on EOF.</summary>
     internal static async Task<byte?> ReadByteAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var one = new byte[1];
-        return await ReadExactAsync(stream, one, 0, 1, cancellationToken).ConfigureAwait(false) ? one[0] : (byte?)null;
+        var one = ArrayPool<byte>.Shared.Rent(1);
+        try
+        {
+            return await ReadExactAsync(stream, one, 0, 1, cancellationToken).ConfigureAwait(false) ? one[0] : (byte?)null;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(one);
+        }
     }
 
     /// <summary>
@@ -44,24 +52,31 @@ internal static class SocksIo
     internal static async Task<(bool Ok, string Value)> ReadNullTerminatedAsync(Stream stream, int cap,
         CancellationToken cancellationToken)
     {
-        var buffer = new byte[cap];
-        var length = 0;
-        var overflowed = false;
-        while (true)
+        var buffer = ArrayPool<byte>.Shared.Rent(cap);
+        try
         {
-            var next = await ReadByteAsync(stream, cancellationToken).ConfigureAwait(false);
-            if (next is null) return (false, string.Empty);
-            if (next == 0) break;
-
-            if (length >= cap)
+            var length = 0;
+            var overflowed = false;
+            while (true)
             {
-                overflowed = true;
-                continue;
+                var next = await ReadByteAsync(stream, cancellationToken).ConfigureAwait(false);
+                if (next is null) return (false, string.Empty);
+                if (next == 0) break;
+
+                if (length >= cap)
+                {
+                    overflowed = true;
+                    continue;
+                }
+
+                buffer[length++] = next.Value;
             }
 
-            buffer[length++] = next.Value;
+            return overflowed ? (false, string.Empty) : (true, Encoding.ASCII.GetString(buffer, 0, length));
         }
-
-        return overflowed ? (false, string.Empty) : (true, Encoding.ASCII.GetString(buffer, 0, length));
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 }

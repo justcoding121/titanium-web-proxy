@@ -266,6 +266,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             or ProbeMode.EnvoyReverseHttp2ToHttpsHttp1 or ProbeMode.EnvoyReverseHttp3ToHttpsHttp1 =>
             OriginRecipe.HttpsHttp1Only,
         ProbeMode.ExplicitHttp1Multi or ProbeMode.ExplicitHttp2Multi => OriginRecipe.HttpsMulti,
+        ProbeMode.ForwardHttps or ProbeMode.TwpCliForwardHttps => OriginRecipe.HttpsHttp1Only,
         ProbeMode.ReverseHttp2 or ProbeMode.ReverseH2c or ProbeMode.YarpReverseH2c
             or ProbeMode.ReverseHttp11ToHttp2 or ProbeMode.YarpReverseHttp11ToHttp2
             or ProbeMode.ReverseHttp1PlainToHttp2 or ProbeMode.YarpReverseHttp1PlainToHttp2

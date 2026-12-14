@@ -66,36 +66,61 @@ internal static class SocksReplies
     /// </summary>
     internal static byte[] BuildSocks5(byte reply, IPEndPoint? bound)
     {
+        var frame = new byte[Socks5Length(bound)];
+        FillSocks5(frame, reply, bound);
+        return frame;
+    }
+
+    /// <summary>Writes an RFC 1928 reply into <paramref name="destination"/>. The span must be <see cref="Socks5Length"/>.</summary>
+    internal static void FillSocks5(Span<byte> destination, byte reply, IPEndPoint? bound)
+    {
         var address = bound?.Address ?? IPAddress.Any;
         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
         var bytes = address.GetAddressBytes();
-        var frame = new byte[4 + bytes.Length + 2];
-        frame[0] = 5;
-        frame[1] = reply;
-        frame[2] = 0;
-        frame[3] = bytes.Length == 16 ? (byte)4 : (byte)1;
-        bytes.CopyTo(frame, 4);
+        destination[0] = 5;
+        destination[1] = reply;
+        destination[2] = 0;
+        destination[3] = bytes.Length == 16 ? (byte)4 : (byte)1;
+        bytes.CopyTo(destination[4..]);
         var port = bound?.Port ?? 0;
-        frame[^2] = (byte)(port >> 8);
-        frame[^1] = (byte)port;
-        return frame;
+        destination[^2] = (byte)(port >> 8);
+        destination[^1] = (byte)port;
+    }
+
+    internal static int Socks5Length(IPEndPoint? bound)
+    {
+        var address = bound?.Address ?? IPAddress.Any;
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return 4 + address.GetAddressBytes().Length + 2;
     }
 
     /// <summary>Builds the fixed 8-byte SOCKS4 reply (<c>VN=0, CD, DSTPORT, DSTIP</c>).</summary>
     internal static byte[] BuildSocks4(byte code, IPEndPoint? bound)
     {
         var frame = new byte[8];
-        frame[0] = 0;
-        frame[1] = code;
+        FillSocks4(frame, code, bound);
+        return frame;
+    }
+
+    /// <summary>Writes the fixed 8-byte SOCKS4 reply into <paramref name="destination"/>.</summary>
+    internal static void FillSocks4(Span<byte> destination, byte code, IPEndPoint? bound)
+    {
+        destination[0] = 0;
+        destination[1] = code;
         var address = bound?.Address ?? IPAddress.Any;
         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        var bytes = address.AddressFamily == AddressFamily.InterNetworkV6
-            ? new byte[] { 0, 0, 0, 0 }
-            : address.GetAddressBytes();
         var port = bound?.Port ?? 0;
-        frame[2] = (byte)(port >> 8);
-        frame[3] = (byte)port;
-        bytes.CopyTo(frame, 4);
-        return frame;
+        destination[2] = (byte)(port >> 8);
+        destination[3] = (byte)port;
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            destination[4] = 0;
+            destination[5] = 0;
+            destination[6] = 0;
+            destination[7] = 0;
+            return;
+        }
+
+        address.GetAddressBytes().CopyTo(destination[4..]);
     }
 }

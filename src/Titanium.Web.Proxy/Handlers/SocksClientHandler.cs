@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -126,15 +127,25 @@ public partial class ProxyServer
     private async Task<SocksRequest?> ReadSocks4RequestAsync(SocksProxyEndPoint endPoint, Stream stream,
         CancellationToken cancellationToken)
     {
-        // Fixed header after VN: CD(1) DSTPORT(2) DSTIP(4).
-        var header = new byte[7];
-        if (!await SocksIo.ReadExactAsync(stream, header, 0, header.Length, cancellationToken)
-                .ConfigureAwait(false))
-            return null;
+        // Fixed header after VN: CD(1) DSTPORT(2) DSTIP(4). Rented so the handshake does not allocate.
+        var header = ArrayPool<byte>.Shared.Rent(7);
+        byte command;
+        int port;
+        IPAddress address;
+        try
+        {
+            if (!await SocksIo.ReadExactAsync(stream, header, 0, 7, cancellationToken)
+                    .ConfigureAwait(false))
+                return null;
 
-        var command = header[0];
-        var port = (header[1] << 8) | header[2];
-        var address = new IPAddress(header.AsSpan(3, 4));
+            command = header[0];
+            port = (header[1] << 8) | header[2];
+            address = new IPAddress(header.AsSpan(3, 4));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
 
         // SOCKS4 has no password authentication, so an endpoint that requires credentials cannot grant it.
         if (HasSocksAuthenticator(endPoint))
@@ -248,62 +259,104 @@ public partial class ProxyServer
             return null;
         }
 
-        var methods = new byte[countByte.Value];
-        if (!await SocksIo.ReadExactAsync(stream, methods, 0, methods.Length, cancellationToken)
-                .ConfigureAwait(false))
-            return null;
+        var methods = ArrayPool<byte>.Shared.Rent(countByte.Value);
+        try
+        {
+            if (!await SocksIo.ReadExactAsync(stream, methods, 0, countByte.Value, cancellationToken)
+                    .ConfigureAwait(false))
+                return null;
 
-        var requiresCredentials = HasSocksAuthenticator(endPoint);
-        var gssapiEnabled = IsSocksGssapiEnabled(endPoint);
+            var requiresCredentials = HasSocksAuthenticator(endPoint);
+            var gssapiEnabled = IsSocksGssapiEnabled(endPoint);
+            var offered = methods.AsSpan(0, countByte.Value);
 
-        byte selected = 0xFF;
-        if (requiresCredentials && Array.IndexOf(methods, Socks5AuthMethod.UserPassword) >= 0)
-            selected = Socks5AuthMethod.UserPassword;
-        else if (gssapiEnabled && Array.IndexOf(methods, Socks5AuthMethod.Gssapi) >= 0)
-            selected = Socks5AuthMethod.Gssapi;
-        else if (!requiresCredentials && !gssapiEnabled && Array.IndexOf(methods, Socks5AuthMethod.None) >= 0)
-            selected = Socks5AuthMethod.None;
+            byte selected = 0xFF;
+            if (requiresCredentials && offered.IndexOf(Socks5AuthMethod.UserPassword) >= 0)
+                selected = Socks5AuthMethod.UserPassword;
+            else if (gssapiEnabled && offered.IndexOf(Socks5AuthMethod.Gssapi) >= 0)
+                selected = Socks5AuthMethod.Gssapi;
+            else if (!requiresCredentials && !gssapiEnabled && offered.IndexOf(Socks5AuthMethod.None) >= 0)
+                selected = Socks5AuthMethod.None;
 
-        await WriteSocks5MethodAsync(stream, selected, cancellationToken).ConfigureAwait(false);
-        return selected == 0xFF ? null : selected;
+            await WriteSocks5MethodAsync(stream, selected, cancellationToken).ConfigureAwait(false);
+            return selected == 0xFF ? null : selected;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(methods);
+        }
     }
 
-    private static Task WriteSocks5MethodAsync(Stream stream, byte method, CancellationToken cancellationToken)
+    private static async Task WriteSocks5MethodAsync(Stream stream, byte method, CancellationToken cancellationToken)
     {
-        return stream.WriteAsync(new[] { (byte)5, method }, cancellationToken).AsTask();
+        var frame = ArrayPool<byte>.Shared.Rent(2);
+        try
+        {
+            frame[0] = 5;
+            frame[1] = method;
+            await stream.WriteAsync(frame.AsMemory(0, 2), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
 
     /// <summary>RFC 1929 username/password subnegotiation.</summary>
     private async Task<bool> AuthenticateSocks5UserPasswordAsync(SocksProxyEndPoint endPoint,
         TcpClientConnection clientConnection, Stream stream, CancellationToken cancellationToken)
     {
-        var header = new byte[2];
-        if (!await SocksIo.ReadExactAsync(stream, header, 0, 2, cancellationToken).ConfigureAwait(false))
-            return false;
-        if (header[0] != 1) return false;
+        var header = ArrayPool<byte>.Shared.Rent(2);
+        byte[]? userNameBytes = null;
+        byte[]? passwordBytes = null;
+        try
+        {
+            if (!await SocksIo.ReadExactAsync(stream, header, 0, 2, cancellationToken).ConfigureAwait(false))
+                return false;
+            if (header[0] != 1) return false;
 
-        var userNameBytes = new byte[header[1]];
-        if (!await SocksIo.ReadExactAsync(stream, userNameBytes, 0, userNameBytes.Length, cancellationToken)
-                .ConfigureAwait(false))
-            return false;
+            var userLength = header[1];
+            userNameBytes = RentHandshake(userLength);
+            if (userLength > 0 &&
+                !await SocksIo.ReadExactAsync(stream, userNameBytes, 0, userLength, cancellationToken)
+                    .ConfigureAwait(false))
+                return false;
 
-        var lengthByte = await SocksIo.ReadByteAsync(stream, cancellationToken).ConfigureAwait(false);
-        if (lengthByte is null) return false;
+            var lengthByte = await SocksIo.ReadByteAsync(stream, cancellationToken).ConfigureAwait(false);
+            if (lengthByte is null) return false;
 
-        var passwordBytes = new byte[lengthByte.Value];
-        if (passwordBytes.Length > 0 &&
-            !await SocksIo.ReadExactAsync(stream, passwordBytes, 0, passwordBytes.Length, cancellationToken)
-                .ConfigureAwait(false))
-            return false;
+            var passwordLength = lengthByte.Value;
+            passwordBytes = RentHandshake(passwordLength);
+            if (passwordLength > 0 &&
+                !await SocksIo.ReadExactAsync(stream, passwordBytes, 0, passwordLength, cancellationToken)
+                    .ConfigureAwait(false))
+                return false;
 
-        var userName = Encoding.ASCII.GetString(userNameBytes);
-        var password = Encoding.ASCII.GetString(passwordBytes);
-        var success = await ValidateSocksCredentialsAsync(endPoint, clientConnection, userName, password)
-            .ConfigureAwait(false);
+            var userName = Encoding.ASCII.GetString(userNameBytes, 0, userLength);
+            var password = Encoding.ASCII.GetString(passwordBytes, 0, passwordLength);
+            var success = await ValidateSocksCredentialsAsync(endPoint, clientConnection, userName, password)
+                .ConfigureAwait(false);
 
-        await stream.WriteAsync(new[] { (byte)1, success ? (byte)0 : (byte)1 }, cancellationToken)
-            .ConfigureAwait(false);
-        return success;
+            var status = ArrayPool<byte>.Shared.Rent(2);
+            try
+            {
+                status[0] = 1;
+                status[1] = success ? (byte)0 : (byte)1;
+                await stream.WriteAsync(status.AsMemory(0, 2), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(status);
+            }
+
+            return success;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+            ReturnHandshake(userNameBytes, clear: true);
+            ReturnHandshake(passwordBytes, clear: true);
+        }
     }
 
     /// <summary>RFC 1961 GSS-API greeting on a <see cref="SocksProxyEndPoint" />.</summary>
@@ -326,20 +379,29 @@ public partial class ProxyServer
     private async Task<SocksRequest?> ReadSocks5RequestFrameAsync(SocksProxyEndPoint endPoint, Stream stream,
         CancellationToken cancellationToken)
     {
-        var header = new byte[4];
-        if (!await SocksIo.ReadExactAsync(stream, header, 0, header.Length, cancellationToken)
-                .ConfigureAwait(false))
-            return null;
-
-        if (header[0] != 5)
+        var header = ArrayPool<byte>.Shared.Rent(4);
+        byte command;
+        byte addressType;
+        try
         {
-            await WriteSocks5ReplyAsync(stream, Socks5Reply.GeneralFailure, null, cancellationToken)
-                .ConfigureAwait(false);
-            return null;
-        }
+            if (!await SocksIo.ReadExactAsync(stream, header, 0, 4, cancellationToken)
+                    .ConfigureAwait(false))
+                return null;
 
-        var command = header[1];
-        var addressType = header[3];
+            if (header[0] != 5)
+            {
+                await WriteSocks5ReplyAsync(stream, Socks5Reply.GeneralFailure, null, cancellationToken)
+                    .ConfigureAwait(false);
+                return null;
+            }
+
+            command = header[1];
+            addressType = header[3];
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
 
         if (!IsSupportedSocks5AddressType(addressType))
         {
@@ -411,13 +473,20 @@ public partial class ProxyServer
         {
             case 1:
             {
-                var buffer = new byte[6];
-                if (!await SocksIo.ReadExactAsync(stream, buffer, 0, buffer.Length, cancellationToken)
-                        .ConfigureAwait(false))
-                    return (null, 0, null);
+                var buffer = ArrayPool<byte>.Shared.Rent(6);
+                try
+                {
+                    if (!await SocksIo.ReadExactAsync(stream, buffer, 0, 6, cancellationToken)
+                            .ConfigureAwait(false))
+                        return (null, 0, null);
 
-                var address = new IPAddress(buffer.AsSpan(0, 4));
-                return (address.ToString(), (buffer[4] << 8) | buffer[5], address);
+                    var address = new IPAddress(buffer.AsSpan(0, 4));
+                    return (address.ToString(), (buffer[4] << 8) | buffer[5], address);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
             }
             case 3:
             {
@@ -425,27 +494,38 @@ public partial class ProxyServer
                 if (lengthByte is null) return (null, 0, null);
 
                 var length = lengthByte.Value;
-                var buffer = new byte[length + 2];
-                if (length > 0 &&
-                    !await SocksIo.ReadExactAsync(stream, buffer, 0, buffer.Length, cancellationToken)
-                        .ConfigureAwait(false))
-                    return (null, 0, null);
-                if (length == 0 && !await SocksIo.ReadExactAsync(stream, buffer, 0, 2, cancellationToken)
-                        .ConfigureAwait(false))
-                    return (null, 0, null);
+                var size = length + 2;
+                var buffer = RentHandshake(size);
+                try
+                {
+                    if (!await SocksIo.ReadExactAsync(stream, buffer, 0, size, cancellationToken)
+                            .ConfigureAwait(false))
+                        return (null, 0, null);
 
-                var host = Encoding.ASCII.GetString(buffer, 0, length);
-                return (host, (buffer[length] << 8) | buffer[length + 1], null);
+                    var host = Encoding.ASCII.GetString(buffer, 0, length);
+                    return (host, (buffer[length] << 8) | buffer[length + 1], null);
+                }
+                finally
+                {
+                    ReturnHandshake(buffer);
+                }
             }
             case 4:
             {
-                var buffer = new byte[18];
-                if (!await SocksIo.ReadExactAsync(stream, buffer, 0, buffer.Length, cancellationToken)
-                        .ConfigureAwait(false))
-                    return (null, 0, null);
+                var buffer = ArrayPool<byte>.Shared.Rent(18);
+                try
+                {
+                    if (!await SocksIo.ReadExactAsync(stream, buffer, 0, 18, cancellationToken)
+                            .ConfigureAwait(false))
+                        return (null, 0, null);
 
-                var address = new IPAddress(buffer.AsSpan(0, 16));
-                return (address.ToString(), (buffer[16] << 8) | buffer[17], address);
+                    var address = new IPAddress(buffer.AsSpan(0, 16));
+                    return (address.ToString(), (buffer[16] << 8) | buffer[17], address);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
             }
             default:
                 return (null, 0, null);
@@ -495,16 +575,49 @@ public partial class ProxyServer
         return last is null ? Socks5Reply.GeneralFailure : Socks5Reply.FromException(last);
     }
 
-    private static Task WriteSocks4ReplyAsync(Stream stream, byte code, IPEndPoint? bound,
+    private static async Task WriteSocks4ReplyAsync(Stream stream, byte code, IPEndPoint? bound,
         CancellationToken cancellationToken)
     {
-        return stream.WriteAsync(SocksReplies.BuildSocks4(code, bound), cancellationToken).AsTask();
+        var frame = ArrayPool<byte>.Shared.Rent(8);
+        try
+        {
+            SocksReplies.FillSocks4(frame.AsSpan(0, 8), code, bound);
+            await stream.WriteAsync(frame.AsMemory(0, 8), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
 
-    private static Task WriteSocks5ReplyAsync(Stream stream, byte code, IPEndPoint? bound,
+    private static async Task WriteSocks5ReplyAsync(Stream stream, byte code, IPEndPoint? bound,
         CancellationToken cancellationToken)
     {
-        return stream.WriteAsync(SocksReplies.BuildSocks5(code, bound), cancellationToken).AsTask();
+        var length = SocksReplies.Socks5Length(bound);
+        var frame = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            SocksReplies.FillSocks5(frame.AsSpan(0, length), code, bound);
+            await stream.WriteAsync(frame.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
+        }
+    }
+
+    /// <summary>Zero-length handshake fields stay on <see cref="Array.Empty{T}"/> so the pool is never rented past 65,536 bytes.</summary>
+    private static byte[] RentHandshake(int length) =>
+        length <= 0 ? [] : ArrayPool<byte>.Shared.Rent(length);
+
+    private static void ReturnHandshake(byte[]? buffer, bool clear = false)
+    {
+        if (buffer is null || buffer.Length == 0)
+        {
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer, clear);
     }
 
     private bool HasSocksAuthenticator(SocksProxyEndPoint endPoint) =>

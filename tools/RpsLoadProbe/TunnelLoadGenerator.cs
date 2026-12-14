@@ -132,6 +132,7 @@ internal static class TunnelLoadGenerator
     internal static string GeneratorName(TunnelKind kind) => kind switch
     {
         TunnelKind.HttpConnect => "h1-connect-tunnel",
+        TunnelKind.Socks4 => "socks4-tunnel",
         TunnelKind.Socks5 => "socks5-tunnel",
         TunnelKind.MasqueConnectUdp => "masque-connect-udp",
         _ => "tunnel"
@@ -140,6 +141,7 @@ internal static class TunnelLoadGenerator
     private static string VersionHint(TunnelKind kind) => kind switch
     {
         TunnelKind.HttpConnect => "h1.1-connect",
+        TunnelKind.Socks4 => "socks4",
         TunnelKind.Socks5 => "socks5",
         TunnelKind.MasqueConnectUdp => "h2-connect-udp",
         _ => "tunnel"
@@ -149,6 +151,7 @@ internal static class TunnelLoadGenerator
         CancellationToken cancellationToken) => kind switch
     {
         TunnelKind.HttpConnect => HttpConnectTunnel.OpenAsync(target, tunnelTarget, cancellationToken),
+        TunnelKind.Socks4 => Socks4Tunnel.OpenAsync(target, tunnelTarget, cancellationToken),
         TunnelKind.Socks5 => Socks5Tunnel.OpenAsync(target, tunnelTarget, cancellationToken),
         TunnelKind.MasqueConnectUdp => MasqueTunnel.OpenAsync(target, tunnelTarget, cancellationToken),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
@@ -363,6 +366,80 @@ internal static class TunnelLoadGenerator
         }
     }
 
+    /// <summary>SOCKS4 <c>CONNECT</c> (no authentication) to the opaque echo target.</summary>
+    private sealed class Socks4Tunnel : ITunnel
+    {
+        private readonly TcpClient tcp;
+        private readonly NetworkStream stream;
+        private readonly byte[] readBuffer = new byte[8192];
+        private int readLength;
+
+        private Socks4Tunnel(TcpClient tcp, NetworkStream stream)
+        {
+            this.tcp = tcp;
+            this.stream = stream;
+        }
+
+        public bool IsOpen => tcp.Connected;
+
+        public static async Task<ITunnel> OpenAsync(Uri target, IPEndPoint tunnelTarget,
+            CancellationToken cancellationToken)
+        {
+            if (tunnelTarget.AddressFamily != AddressFamily.InterNetwork)
+                throw new InvalidOperationException("SOCKS4 tunnel target must be IPv4.");
+
+            var tcp = new TcpClient { NoDelay = true };
+            await tcp.ConnectAsync(target.Host, target.Port, cancellationToken).ConfigureAwait(false);
+            var stream = tcp.GetStream();
+
+            var request = new byte[9];
+            request[0] = 0x04;
+            request[1] = 0x01;
+            BinaryPrimitives.WriteUInt16BigEndian(request.AsSpan(2), (ushort)tunnelTarget.Port);
+            tunnelTarget.Address.GetAddressBytes().CopyTo(request, 4);
+            await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            var reply = new byte[8];
+            await ReadExactAsync(stream, reply, cancellationToken).ConfigureAwait(false);
+            if (reply[1] != 90)
+                throw new InvalidOperationException($"SOCKS4 CONNECT reply code {reply[1]} (want 90).");
+
+            return new Socks4Tunnel(tcp, stream);
+        }
+
+        public async ValueTask<int> ExchangeAsync(byte[] payload, CancellationToken cancellationToken)
+        {
+            await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var filled = 0;
+            while (filled < payload.Length)
+            {
+                if (readLength == 0)
+                {
+                    readLength = await stream.ReadAsync(readBuffer, cancellationToken).ConfigureAwait(false);
+                    if (readLength == 0)
+                        throw new EndOfStreamException("tunnel closed during echo.");
+                }
+
+                var take = Math.Min(readLength, payload.Length - filled);
+                filled += take;
+                readLength -= take;
+                if (readLength > 0)
+                    Buffer.BlockCopy(readBuffer, take, readBuffer, 0, readLength);
+            }
+
+            return filled;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            stream.Dispose();
+            tcp.Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+
     /// <summary>
     /// MASQUE <c>CONNECT-UDP</c> (RFC 9298) over an HTTP/2 TLS listener: one DATAGRAM capsule in,
     /// one echo capsule out per sample.
@@ -394,12 +471,13 @@ internal static class TunnelLoadGenerator
 
             var tcp = new TcpClient { NoDelay = true };
             await tcp.ConnectAsync(target.Host, target.Port, cancellationToken).ConfigureAwait(false);
-            var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, static (_, _, _, _) => true);
+            var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = string.IsNullOrWhiteSpace(target.Host) ? "localhost" : target.Host,
                 ApplicationProtocols = [SslApplicationProtocol.Http2],
-                EnabledSslProtocols = SslProtocols.Tls13
+                EnabledSslProtocols = SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true
             }, cancellationToken).ConfigureAwait(false);
 
             await ssl.WriteAsync(Http2Helper.ConnectionPreface, cancellationToken).ConfigureAwait(false);

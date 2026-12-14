@@ -24,6 +24,9 @@ internal enum TunnelKind
     /// <summary>HTTP/1.1 <c>CONNECT host:port</c> tunnel to the opaque echo target.</summary>
     HttpConnect,
 
+    /// <summary>SOCKS4 CONNECT to the opaque echo target.</summary>
+    Socks4,
+
     /// <summary>SOCKS5 CONNECT to the opaque echo target.</summary>
     Socks5,
 

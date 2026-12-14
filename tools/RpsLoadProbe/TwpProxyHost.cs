@@ -42,6 +42,31 @@ internal sealed class TwpProxyHost : IDisposable
     }
 
     /// <summary>
+    /// Cleartext reverse whose origin dial goes through a loopback explicit HTTP hop.
+    /// <paramref name="upstreamPort"/> is that hop. Loopback is not bypassed, so the sample
+    /// pays for both hops.
+    /// </summary>
+    public static TwpProxyHost StartReverseHttp1ViaUpstream(int originHttpPort, int upstreamPort)
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false);
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", upstreamPort)
+        {
+            BypassLocalhost = false,
+            ProxyType = ExternalProxyType.Http
+        };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = originHttpPort,
+            ForwardCleartext = true,
+            MaxCachedConnections = 256
+        };
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
+    }
+
+    /// <summary>
     /// TLS-terminating reverse HTTP/1 — client TLS to cleartext HTTP origin (industry-standard topology).
     /// Cleartext <see cref="StartReverseHttp1"/> is kept as a separate raw-TCP baseline.
     /// </summary>
@@ -1047,5 +1072,30 @@ internal sealed class TwpProxyHost : IDisposable
     {
         proxyServer.Stop();
         proxyServer.Dispose();
+    }
+}
+
+/// <summary>Owns a front proxy and the loopback hop it dials. The front stops first.</summary>
+internal sealed class ProxyAndHop : IDisposable
+{
+    private readonly IDisposable front;
+    private readonly IDisposable hop;
+
+    public ProxyAndHop(IDisposable front, IDisposable hop)
+    {
+        this.front = front;
+        this.hop = hop;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            front.Dispose();
+        }
+        finally
+        {
+            hop.Dispose();
+        }
     }
 }

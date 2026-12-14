@@ -401,7 +401,31 @@ internal enum ProbeMode
     TwpCliSocks5Tunnel,
 
     /// <summary>Shipped CLI daemon: MASQUE <c>CONNECT-UDP</c> listener.</summary>
-    TwpCliMasqueConnectUdp
+    TwpCliMasqueConnectUdp,
+
+    /// <summary>SOCKS4 <c>CONNECT</c> tunnel through the library SOCKS listener.</summary>
+    Socks4Tunnel,
+
+    /// <summary>Shipped CLI daemon: SOCKS4 tunnel on the SOCKS listener.</summary>
+    TwpCliSocks4Tunnel,
+
+    /// <summary>Explicit HTTP forward proxy to a cleartext origin.</summary>
+    ForwardHttp1,
+
+    /// <summary>Explicit HTTP forward proxy, then TLS to an HTTPS origin.</summary>
+    ForwardHttps,
+
+    /// <summary>Shipped CLI explicit forward proxy to a cleartext origin.</summary>
+    TwpCliForwardHttp1,
+
+    /// <summary>Shipped CLI explicit forward proxy, then TLS to an HTTPS origin.</summary>
+    TwpCliForwardHttps,
+
+    /// <summary>Library reverse proxy that reaches the origin through a loopback HTTP hop.</summary>
+    UpstreamChainHttp1,
+
+    /// <summary>Shipped CLI reverse proxy that reaches the origin through a loopback HTTP hop.</summary>
+    TwpCliUpstreamChainHttp1
 }
 
 internal sealed class RampOptions
@@ -1817,6 +1841,17 @@ internal static class RampOrchestrator
             ProbeMode.CompareBulk => BuildBulkArms(haproxyAvailable, envoyAvailable),
             ProbeMode.CompareSse => BuildSseArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareHeaders => BuildHeaderArms(nginxAvailable, haproxyAvailable, envoyAvailable),
+            ProbeMode.Socks4Tunnel =>
+                [new("twp-socks4-tunnel", ProbeMode.Socks4Tunnel, null, WorkloadOptions.ForTunnel(TunnelKind.Socks4))],
+            ProbeMode.TwpCliSocks4Tunnel =>
+                [new("twp-cli-socks4-tunnel", ProbeMode.TwpCliSocks4Tunnel, null, WorkloadOptions.ForTunnel(TunnelKind.Socks4))],
+            ProbeMode.ForwardHttp1 => [new("twp-forward-http1", ProbeMode.ForwardHttp1, null)],
+            ProbeMode.TwpCliForwardHttp1 => [new("twp-cli-forward-http1", ProbeMode.TwpCliForwardHttp1, null)],
+            ProbeMode.ForwardHttps => [new("twp-forward-https", ProbeMode.ForwardHttps, null)],
+            ProbeMode.TwpCliForwardHttps => [new("twp-cli-forward-https", ProbeMode.TwpCliForwardHttps, null)],
+            ProbeMode.UpstreamChainHttp1 => [new("twp-upstream-chain-http1", ProbeMode.UpstreamChainHttp1, null)],
+            ProbeMode.TwpCliUpstreamChainHttp1 =>
+                [new("twp-cli-upstream-chain-http1", ProbeMode.TwpCliUpstreamChainHttp1, null)],
             ProbeMode.CompareTunnels => BuildTunnelArms(),
             ProbeMode.CompareScale => BuildScaleArms(),
             ProbeMode.CompareManagedVsPlatform => BuildManagedVsPlatformArms(),
@@ -2950,22 +2985,31 @@ internal static class RampOrchestrator
     }
 
     /// <summary>
-    /// <c>compare-tunnels</c>: the three opaque tunnel families, library host beside its shipped-CLI
-    /// twin, so the row reads tunnel overhead rather than an HTTP request shape.
+    /// <c>compare-tunnels</c>: opaque tunnels, explicit forward, and an upstream hop, library host
+    /// beside its shipped-CLI twin.
     /// </summary>
     private static IReadOnlyList<ArmSpec> BuildTunnelArms()
     {
         var connect = WorkloadOptions.ForTunnel(TunnelKind.HttpConnect);
+        var socks4 = WorkloadOptions.ForTunnel(TunnelKind.Socks4);
         var socks = WorkloadOptions.ForTunnel(TunnelKind.Socks5);
         var masque = WorkloadOptions.ForTunnel(TunnelKind.MasqueConnectUdp);
         return
         [
             new("twp-connect-tunnel", ProbeMode.ConnectTunnel, null, connect),
             new("twp-cli-connect-tunnel", ProbeMode.TwpCliConnectTunnel, null, connect),
+            new("twp-socks4-tunnel", ProbeMode.Socks4Tunnel, null, socks4),
+            new("twp-cli-socks4-tunnel", ProbeMode.TwpCliSocks4Tunnel, null, socks4),
             new("twp-socks5-tunnel", ProbeMode.Socks5Tunnel, null, socks),
             new("twp-cli-socks5-tunnel", ProbeMode.TwpCliSocks5Tunnel, null, socks),
             new("twp-masque-connect-udp", ProbeMode.MasqueConnectUdp, null, masque),
-            new("twp-cli-masque-connect-udp", ProbeMode.TwpCliMasqueConnectUdp, null, masque)
+            new("twp-cli-masque-connect-udp", ProbeMode.TwpCliMasqueConnectUdp, null, masque),
+            new("twp-forward-http1", ProbeMode.ForwardHttp1, null),
+            new("twp-cli-forward-http1", ProbeMode.TwpCliForwardHttp1, null),
+            new("twp-forward-https", ProbeMode.ForwardHttps, null),
+            new("twp-cli-forward-https", ProbeMode.TwpCliForwardHttps, null),
+            new("twp-upstream-chain-http1", ProbeMode.UpstreamChainHttp1, null),
+            new("twp-cli-upstream-chain-http1", ProbeMode.TwpCliUpstreamChainHttp1, null)
         ];
     }
 
