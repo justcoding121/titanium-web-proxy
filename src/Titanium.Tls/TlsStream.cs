@@ -33,11 +33,21 @@ public sealed class TlsStream : Stream
     internal int SlowReadFallbacks => _slowReadFallbacks;
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
-    private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
-    // Three records stay in the 65,536-byte array-pool bucket. Four records are 65,652 bytes and
-    // the pool rounds that up to 131,072, which is the large-object heap.
-    internal const int RecordsPerTransportWrite = 3;
-    internal const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
+
+    /// <summary>
+    /// TLS 1.3 application records are plaintext + 22 bytes (5-byte header, inner content type, 16-byte tag).
+    /// TLS 1.2 AEAD records add an 8-byte explicit nonce, so the overhead is 29 bytes.
+    /// Four such records are exactly 65,536 bytes, the largest small-object pool bucket.
+    /// </summary>
+    internal const int RecordsPerTransportWrite = 4;
+    internal const int Tls13RecordOverhead = TlsRecordProtector.HeaderLength + 1 + TlsRecordProtector.TagLength;
+    internal const int Tls12RecordOverhead = TlsRecordProtector.HeaderLength + TlsRecordProtector.Tls12ExplicitNonceLength + TlsRecordProtector.TagLength;
+    internal const int BatchCapacity = 65536;
+    internal const int Tls13BatchedPlaintext = (BatchCapacity / RecordsPerTransportWrite) - Tls13RecordOverhead;
+    internal const int Tls12BatchedPlaintext = (BatchCapacity / RecordsPerTransportWrite) - Tls12RecordOverhead;
+
+    /// <summary>Plaintext that seals into one transport write on TLS 1.3.</summary>
+    internal const int Tls13BatchPlaintext = RecordsPerTransportWrite * Tls13BatchedPlaintext;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;
     private TlsEngine? _engine;
@@ -760,6 +770,8 @@ public sealed class TlsStream : Stream
         int used = 0;
         try
         {
+            int plainCap = BatchedPlaintext();
+            int overhead = BatchedOverhead();
             ReadOnlyMemory<byte> rest = buffer;
             while (rest.Length > 0)
             {
@@ -769,8 +781,8 @@ public sealed class TlsStream : Stream
                     await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
-                if (used + MaxRecordLength > BatchCapacity)
+                int count = rest.Length < plainCap ? rest.Length : plainCap;
+                if (used > 0 && used + count + overhead > BatchCapacity)
                 {
                     used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
                 }
@@ -1541,6 +1553,43 @@ public sealed class TlsStream : Stream
         }
     }
 
+    private bool ShouldPullAnotherRecord(int callerLength)
+    {
+        if (HasBufferedPlaintext())
+        {
+            return true;
+        }
+
+        // An ioctl on every small read costs a tiny keep-alive GET. Only a body-sized
+        // caller buffer is worth another socket read of bytes the kernel already has.
+        return callerLength > TlsRecordProtector.MaxPlaintext && HasPendingTransportBytes();
+    }
+
+    private bool HasPendingTransportBytes()
+    {
+        if (_inner is NetworkStream network)
+        {
+            return network.Socket.Available > 0;
+        }
+
+        if (_inner is IPendingByteSource pending)
+        {
+            return pending.HasPendingBytes();
+        }
+
+        return false;
+    }
+
+    private bool HasBufferedPlaintext()
+    {
+        if (_engine is { PlaintextAvailable: > 0 })
+        {
+            return true;
+        }
+
+        return !NeedsMoreSocketBytes();
+    }
+
     private bool NeedsMoreSocketBytes()
     {
         int available = _inboundCount - _inboundUsed;
@@ -1678,6 +1727,12 @@ public sealed class TlsStream : Stream
         }
     }
 
+    private int BatchedPlaintext() =>
+        _engine!.NegotiatedProtocol == SslProtocols.Tls12 ? Tls12BatchedPlaintext : Tls13BatchedPlaintext;
+
+    private int BatchedOverhead() =>
+        _engine!.NegotiatedProtocol == SslProtocols.Tls12 ? Tls12RecordOverhead : Tls13RecordOverhead;
+
     /// <summary>
     /// A write that spans several records over a socket stream, where each transport write is a system call, seals up to <see cref="RecordsPerTransportWrite"/> of them into one rented buffer and hands that to the transport in one call.
     /// A pending key update flushes the batch first, so the records leave in the order they were sealed.
@@ -1688,6 +1743,8 @@ public sealed class TlsStream : Stream
         int used = 0;
         try
         {
+            int plainCap = BatchedPlaintext();
+            int overhead = BatchedOverhead();
             ReadOnlySpan<byte> rest = buffer;
             while (rest.Length > 0)
             {
@@ -1697,8 +1754,8 @@ public sealed class TlsStream : Stream
                     SendPendingKeyUpdateSync();
                 }
 
-                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
-                if (used + MaxRecordLength > BatchCapacity)
+                int count = rest.Length < plainCap ? rest.Length : plainCap;
+                if (used > 0 && used + count + overhead > BatchCapacity)
                 {
                     FlushBatchSync(batch, ref used);
                 }
@@ -2083,6 +2140,8 @@ public sealed class TlsStream : Stream
         private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _readAwaiter;
         private Step _step;
         private int _produced;
+        private int _filled;
+        private int _callerLength;
         private int _consumed;
         private int _readResult;
         private bool _entered;
@@ -2103,6 +2162,8 @@ public sealed class TlsStream : Stream
             _entered = false;
             _waitRead = false;
             _produced = 0;
+            _filled = 0;
+            _callerLength = buffer.Length;
             _consumed = 0;
             _step = Step.Gate;
             short version = _core.Version;
@@ -2318,7 +2379,16 @@ public sealed class TlsStream : Stream
                     case Step.AfterFlush:
                         if (_produced > 0)
                         {
-                            Finish(_produced);
+                            _filled += _produced;
+                            if (_produced < _buffer.Length && stream.ShouldPullAnotherRecord(_callerLength))
+                            {
+                                _buffer = _buffer[_produced..];
+                                _produced = 0;
+                                _step = stream.HasBufferedPlaintext() ? Step.Consume : Step.Loop;
+                                continue;
+                            }
+
+                            Finish(_filled);
                             return;
                         }
 
@@ -2363,13 +2433,13 @@ public sealed class TlsStream : Stream
                         _step = Step.Loop;
                         continue;
                     default:
-                        if (_buffer.Length == 0 || stream._engine!.PlaintextAvailable == 0)
+                        if (_buffer.Length > 0 && stream._engine!.PlaintextAvailable > 0)
                         {
-                            Finish(0);
+                            Finish(_filled + stream._engine.ReadPlaintext(_buffer.Span));
                         }
                         else
                         {
-                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
+                            Finish(_filled);
                         }
 
                         return;

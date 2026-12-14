@@ -57,12 +57,35 @@ internal static class TcpTransportFactory
         return LinuxTransportMode.NetworkStream;
     }
 
+    /// <summary>
+    /// True when this socket should bring the io_uring reactor up. Auto on four or fewer
+    /// processors resolves to epoll (or the socket stream) and must not start the reactor.
+    /// An explicit epoll or socket-stream mode never starts it. Explicit io_uring starts
+    /// only after the probe succeeds.
+    /// </summary>
+    internal static bool ShouldStartIoUring(
+        LinuxTransportMode mode, int processorCount, bool ioUringDisabled, bool probeReady)
+    {
+        if (mode is LinuxTransportMode.Epoll or LinuxTransportMode.NetworkStream)
+            return false;
+
+        if (mode == LinuxTransportMode.IoUring)
+            return probeReady;
+
+        if (processorCount <= 4)
+            return false;
+
+        return !ioUringDisabled && probeReady;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers)
     {
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
         bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
-        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, probe && LinuxIoUringEngine.EnsureStarted(shards, buffers), LinuxEpollEngine.IsEnabled);
+        bool start = ShouldStartIoUring(mode, Environment.ProcessorCount, disabled, probe);
+        bool reactorStarted = start && LinuxIoUringEngine.EnsureStarted(shards, buffers);
+        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
     }
 
     /// <summary>

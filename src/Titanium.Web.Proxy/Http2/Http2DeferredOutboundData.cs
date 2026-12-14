@@ -387,7 +387,15 @@ internal sealed class Http2DeferredOutboundData
 
                 var remaining = pending.PayloadLength - reserved;
                 var endStreamNow = pending.EndStream && remaining == 0;
-                EnqueueDataFrame(writer, streamId, pending.Rented.AsSpan(pending.Offset, reserved), endStreamNow);
+                // Whole payload fits this drain and the frame is still at the head of its buffer's
+                // reserved headroom: stamp the header in place and hand that exact buffer to the writer,
+                // so a frame parked on a short window costs no payload copy when it drains. A split drain
+                // moves the remainder's header, so it still needs the copy below.
+                var handedOff = remaining == 0 && pending.Offset == Http2FrameIntake.FrameHeaderPrefix;
+                if (handedOff)
+                    EnqueueDataFrameInPlace(writer, streamId, pending.Rented, pending.Offset, reserved, endStreamNow);
+                else
+                    EnqueueDataFrame(writer, streamId, pending.Rented.AsSpan(pending.Offset, reserved), endStreamNow);
                 wrote = true;
                 if (endStreamNow)
                 {
@@ -407,7 +415,8 @@ internal sealed class Http2DeferredOutboundData
                 }
                 else
                 {
-                    ArrayPool<byte>.Shared.Return(pending.Rented);
+                    if (!handedOff)
+                        ArrayPool<byte>.Shared.Return(pending.Rented);
                     if (endStreamNow)
                         NoteEndStream(streamId, onEndStreamQueued, ref endedStreams);
                     else if (q.Count == 0)
@@ -509,5 +518,19 @@ internal sealed class Http2DeferredOutboundData
             endStream ? Http2FrameFlag.EndStream : 0, streamId);
         payload.CopyTo(rented.AsSpan(9));
         writer.EnqueueRented(rented, total);
+    }
+
+    /// <summary>
+    ///     Stamps the DATA frame header in the headroom the payload buffer already reserved (immediately in
+    ///     front of the payload) and hands that same buffer to the writer, so parking a short-window frame no
+    ///     longer costs a payload copy when it finally drains.
+    /// </summary>
+    private static void EnqueueDataFrameInPlace(Http2FrameWriter writer, int streamId, byte[] rented,
+        int payloadOffset, int payloadLength, bool endStream)
+    {
+        var headerOffset = payloadOffset - Http2FrameIntake.FrameHeaderPrefix;
+        Http2FrameHeader.Write(rented.AsSpan(headerOffset), payloadLength, Http2FrameType.Data,
+            endStream ? Http2FrameFlag.EndStream : 0, streamId);
+        writer.EnqueueRentedSlice(rented, headerOffset, Http2FrameIntake.FrameHeaderPrefix + payloadLength);
     }
 }

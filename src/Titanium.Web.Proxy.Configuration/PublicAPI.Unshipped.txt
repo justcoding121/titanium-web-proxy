@@ -138,6 +138,8 @@ Titanium.Web.Proxy.Configuration.Models.ListenerConfig.EnableHttp3.set -> void
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardHost.get -> string
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardHost.get -> string?
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardHost.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardHttps.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardHttps.set -> void
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardPort.get -> int?
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.ForwardPort.set -> void
 Titanium.Web.Proxy.Configuration.Models.ListenerConfig.GenericCertificateName.get -> string?

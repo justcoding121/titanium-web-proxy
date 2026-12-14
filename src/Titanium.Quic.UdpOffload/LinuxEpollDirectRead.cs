@@ -377,7 +377,7 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            _core.SetException(error);
+            ReactorResume.Publish(ref _core, 0, error);
         }
 
         internal void Cancel(Lock gate)
@@ -399,7 +399,7 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            _core.SetException(new OperationCanceledException(_token));
+            ReactorResume.Publish(ref _core, 0, new OperationCanceledException(_token));
         }
 
         public int GetResult(short token) => _core.GetResult(token);
@@ -419,7 +419,7 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            _core.SetResult(count);
+            ReactorResume.Publish(ref _core, count, null);
         }
 
         private bool TryInstall(

@@ -465,6 +465,9 @@
           "forwardHost": {
             "type": "string"
           },
+          "forwardHttps": {
+            "type": "boolean"
+          },
           "forwardPort": {
             "type": "integer"
           },

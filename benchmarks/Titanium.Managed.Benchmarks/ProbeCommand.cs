@@ -73,7 +73,7 @@ internal static class ProbeCommand
 
         if (kind is "gcm-micro")
         {
-            GcmMicroProbe.Run();
+            GcmMicroProbe.Run(args[1..]);
             return;
         }
 

@@ -24,8 +24,14 @@ internal sealed class QuicFlow
     internal const int ReassemblyCap = 16384;
 
     // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
-    // The local early64k sweep at 64, 256, and 512 KiB was 0% errors at every cap. 64 KiB had the highest RPS.
-    internal const int ApplicationFlightCap = 64 * 1024;
+    // 256 KiB lets a 256 KiB body and a duplex upload share one window once slow start passes 64 KiB.
+    // This is a byte limit, not a buffer: packet copies stay small.
+    // A 16 KiB Darwin cap was measured against the shared UDP receive buffer. It did not stop the
+    // cross-repeat loss spiral and it cut a 256 KiB body, so every platform uses this cap.
+    internal const int ApplicationFlightCap = 256 * 1024;
+
+    /// <summary>1-RTT bytes one connection may have in flight.</summary>
+    internal static int OneRttFlightCap => ApplicationFlightCap;
 
     /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
     internal const ulong ReceiveWindowBytes = 2UL << 20;

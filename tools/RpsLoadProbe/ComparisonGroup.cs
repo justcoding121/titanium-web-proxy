@@ -6,13 +6,19 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </summary>
 internal static class ComparisonGroup
 {
+    /// <summary>
+    /// Workload suffixes stripped before a group key is classified. Longer forms first, so a key
+    /// ending in <c>-nc-resume</c> is not read as a bare <c>-nc</c> row.
+    /// </summary>
     private static readonly string[] WorkloadSuffixes =
     [
         "-body64k", "-body256k", "-post64k", "-lossy",
         "-slow256k", "-early64k", "-duplex-h2",
         // Longer WS suffixes first so ExtractWorkloadSuffix does not stop at "-duplex-ws".
         "-duplex-ws-h1tls", "-duplex-ws-h2", "-duplex-ws",
-        "-ka-tiny", "-nc-tiny", "-ka-256k"
+        "-ka-tiny", "-nc-tiny", "-ka-256k",
+        // Phase C3 real-world workloads, longest first so "-nc-resume" never matches a bare "-nc".
+        "-nc-resume", "-bulk4m", "-upload4m", "-hdr4k", "-sse"
     ];
 
     /// <summary>
@@ -21,16 +27,62 @@ internal static class ComparisonGroup
     /// </summary>
     private static readonly Dictionary<ProbeMode, string> WireByMode = BuildWireMap();
 
+    /// <summary>
+    /// Arm names whose wiki row is a shape name rather than a Client×Origin wire: the opaque
+    /// tunnel rows, the connection-scale rows, and the HTTP/1.0 close row. The library arm and its
+    /// CLI twin must land in one row so the ratio is read on one host.
+    /// </summary>
+    private static readonly Dictionary<string, string> ArmKeyOverrides =
+        new(StringComparer.Ordinal)
+        {
+            ["twp-connect-tunnel"] = "connect-tunnel",
+            ["twp-cli-connect-tunnel"] = "connect-tunnel",
+            ["twp-socks5-tunnel"] = "socks5-tunnel",
+            ["twp-cli-socks5-tunnel"] = "socks5-tunnel",
+            ["twp-masque-connect-udp"] = "masque-connect-udp",
+            ["twp-cli-masque-connect-udp"] = "masque-connect-udp",
+            ["twp-reverse-http1-tls-c2048-mixed"] = "c2048-mixed",
+            ["twp-cli-reverse-http1-tls-c2048-mixed"] = "c2048-mixed",
+            ["twp-reverse-http1-tls-abort-storm"] = "client-abort-storm",
+            ["twp-cli-reverse-http1-tls-abort-storm"] = "client-abort-storm",
+            ["twp-reverse-http1-tls-expect-continue"] = "expect-100-continue",
+            ["twp-cli-reverse-http1-tls-expect-continue"] = "expect-100-continue",
+            // TLS 1.2 rows are a separate wire in the wiki table, not a variant of the TLS 1.3 row.
+            ["twp-reverse-http1-tls12-ka-tiny"] = "h1tls12-h1c-ka-tiny",
+            ["twp-reverse-http1-tls12-nc-tiny"] = "h1tls12-h1c-nc-tiny",
+            ["yarp-reverse-http1-tls12-ka-tiny"] = "h1tls12-h1c-ka-tiny",
+            ["yarp-reverse-http1-tls12-nc-tiny"] = "h1tls12-h1c-nc-tiny",
+            // HTTP/1.0 close-after-response is its own wire: the connection never returns to the pool.
+            ["twp-reverse-http10-close"] = "h10-h1c-close",
+            ["yarp-reverse-http10-close"] = "h10-h1c-close",
+            // The shipped CLI on the resumption row: PSK reuse is a listener property, so the daemon
+            // has to be measured on the same wire as the library.
+            ["twp-cli-reverse-http1-tls-nc-resume"] = "h1tls-h1c-nc-resume"
+        };
+
     public static string Key(ProbeMode mode, string armName)
     {
         var suffix = ExtractWorkloadSuffix(armName);
 
-        // Unary gRPC wiki rows — distinguish H2 TLS↔H2 TLS vs H2 TLS→h2c.
+        // gRPC wiki rows: unary, server-stream, and duplex-stream, each split H2 TLS↔H2 TLS vs h2c.
+        if (armName.Contains("-grpc-bidi-stream", StringComparison.OrdinalIgnoreCase))
+            return armName.Contains("-h2c", StringComparison.OrdinalIgnoreCase)
+                ? "grpc-bidi-stream-h2c"
+                : "grpc-bidi-stream";
+        if (armName.Contains("-grpc-server-stream", StringComparison.OrdinalIgnoreCase))
+            return armName.Contains("-h2c", StringComparison.OrdinalIgnoreCase)
+                ? "grpc-server-stream-h2c"
+                : "grpc-server-stream";
         if (armName.Contains("-grpc-h2c", StringComparison.OrdinalIgnoreCase))
             return "grpc-unary-h2c";
         if (armName.Contains("-grpc-", StringComparison.OrdinalIgnoreCase)
             || armName.StartsWith("grpc-", StringComparison.OrdinalIgnoreCase))
             return suffix == null ? "grpc-unary" : "grpc-unary" + suffix;
+
+        // Opaque tunnel and scale rows are named after the shape, not a Client×Origin wire, so a
+        // name override keeps the library and CLI twins in one wiki row.
+        if (ArmKeyOverrides.TryGetValue(armName, out var overridden))
+            return overridden;
 
         // CONNECT MITM pair: both Lite and Full use HttpsMitm.
         if (mode is ProbeMode.HttpsMitm)
@@ -48,7 +100,7 @@ internal static class ComparisonGroup
     /// </summary>
     private static readonly HashSet<string> TcpTlsLegs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "h1tls", "h2tls"
+        "h1tls", "h2tls", "h1tls12"
     };
 
     /// <summary>
@@ -81,7 +133,21 @@ internal static class ComparisonGroup
         // A CONNECT MITM row and every unary-gRPC row terminate TLS on the client leg.
         if (wire.Equals("https-connect", StringComparison.OrdinalIgnoreCase))
             return true;
-        if (wire.StartsWith("grpc-unary", StringComparison.OrdinalIgnoreCase))
+        if (wire.StartsWith("grpc-unary", StringComparison.OrdinalIgnoreCase)
+            || wire.StartsWith("grpc-server-stream", StringComparison.OrdinalIgnoreCase)
+            || wire.StartsWith("grpc-bidi-stream", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // MASQUE terminates TLS on the client leg; HTTP/1.1 CONNECT and SOCKS5 are cleartext tunnels.
+        if (wire.Equals("masque-connect-udp", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (wire.Equals("connect-tunnel", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("socks5-tunnel", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // The scale/chaos rows are named after the shape, not a wire, and all three run on the TLS
+        // listen leg, so macOS has to skip them for the same dotnet/runtime#138774 reason.
+        if (wire.Equals("c2048-mixed", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("client-abort-storm", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("expect-100-continue", StringComparison.OrdinalIgnoreCase))
             return true;
         // Explicit cleartext proxy row: both legs are plain HTTP/1.
         if (wire.Equals("http-mitm", StringComparison.OrdinalIgnoreCase))
@@ -262,6 +328,17 @@ internal static class ComparisonGroup
         Wire("https-connect", ProbeMode.HttpsMitm);
         Wire("http-mitm", ProbeMode.HttpMitm);
 
+        // Shipped-CLI reverse arms land on the same wire id as their library twin, so a wiki row
+        // can hold "library, CLI, and peer" and the two product surfaces are compared same-VM.
+        // The h2 arm re-encrypts to an HTTPS origin (`forwardHttps: true`), which is the same wire
+        // as the library `reverse-http2`; the h3 arm is a dual-listen H3 terminate onto a cleartext
+        // H1 origin, the same wire as `reverse-http3-cleartext`.
+        Wire("h1tls-h1c", ProbeMode.TwpCliReverseHttp1Tls);
+        Wire("h2tls-h2tls", ProbeMode.TwpCliReverseHttp2);
+        Wire("h3-h1c", ProbeMode.TwpCliReverseHttp3Cleartext);
+        // The plain-H1 CLI daemon is the same wire as the library `reverse-http1`.
+        Wire("h1c-h1c", ProbeMode.TwpCliReverseHttp1);
+
         return map;
     }
 
@@ -317,6 +394,11 @@ internal static class ComparisonGroup
         ("edition-compress-zstd", ["twp-cli-compress-zstd-http1", "twp-cli-reverse-http1-route"]),
         ("edition-overload", ["twp-cli-overload-http1", "twp-cli-reverse-http1-route"]),
         ("edition-hotrestart", ["twp-cli-hotrestart-http1", "twp-cli-reverse-http1-route"]),
+        // Phase C3 real-world edition rows. Each is divided by the closest CLI baseline so its own
+        // per-request cost (handshake, two policies, one log write) is what the ratio reports.
+        ("edition-cli-mtls", ["twp-cli-mtls-http1", "twp-cli-reverse-http1-tls"]),
+        ("edition-cli-jwt-ratelimit", ["twp-cli-jwt-ratelimit-http1", "twp-cli-reverse-http1"]),
+        ("edition-cli-accesslog-json", ["twp-cli-accesslog-json-http1", "twp-cli-reverse-http1"]),
     ];
 
     public static IReadOnlyList<(string Key, int ArmCount)> ListEditionGroups() =>
@@ -475,7 +557,77 @@ internal static class ComparisonGroup
         new(StringComparer.OrdinalIgnoreCase)
         {
             "h1tls-h1c-nc-tiny",
-            "h1tls-h1c-ka-tiny"
+            "h1tls-h1c-ka-tiny",
+            // Phase C3: PSK resumption, TLS 1.2 legs, and the HTTP/1.0 close row.
+            "h1tls-h1c-nc-resume",
+            "h1tls12-h1c-ka-tiny",
+            "h1tls12-h1c-nc-tiny",
+            "h10-h1c-close"
+        };
+
+    /// <summary>
+    /// <c>compare-bulk</c> headline rows: the 4 MiB download on each headline wire plus the H1 TLS
+    /// and H2 upload rows. The H3 upload row is exotic (its client write path is not the proxy's).
+    /// </summary>
+    private static readonly HashSet<string> CoreBulkKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "h1tls-h1c-bulk4m",
+            "h2tls-h1c-bulk4m",
+            "h2tls-h2tls-bulk4m",
+            "h3-h1c-bulk4m",
+            "h1tls-h1c-upload4m",
+            "h2tls-h1c-upload4m"
+        };
+
+    /// <summary><c>compare-sse</c> headline rows: all three wire families.</summary>
+    private static readonly HashSet<string> CoreSseKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "h1tls-h1c-sse",
+            "h2tls-h1c-sse",
+            "h3-h1c-sse"
+        };
+
+    /// <summary><c>compare-headers</c> headline rows: all four wire families.</summary>
+    private static readonly HashSet<string> CoreHeaderKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "h1tls-h1c-hdr4k",
+            "h2tls-h1c-hdr4k",
+            "h2tls-h2tls-hdr4k",
+            "h3-h1c-hdr4k"
+        };
+
+    /// <summary><c>compare-tunnels</c>: every tunnel family is a headline row.</summary>
+    private static readonly HashSet<string> CoreTunnelKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "connect-tunnel",
+            "socks5-tunnel",
+            "masque-connect-udp"
+        };
+
+    /// <summary>
+    /// <c>compare-scale</c> is a Tier-3 nightly mode: held-open connection mass, abort storms, and the
+    /// interim-response handshake are all headline rows, so the mode is wholly core and a small
+    /// <c>--tier</c> dispatch still runs it.
+    /// </summary>
+    private static readonly HashSet<string> CoreScaleKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "c2048-mixed",
+            "client-abort-storm",
+            "expect-100-continue"
+        };
+
+    /// <summary><c>compare-grpc</c> headline rows: unary and both streaming shapes over H2 TLS.</summary>
+    private static readonly HashSet<string> CoreGrpcKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "grpc-unary",
+            "grpc-server-stream",
+            "grpc-bidi-stream"
         };
 
     private static readonly HashSet<string> CoreEditionKeys =
@@ -499,7 +651,10 @@ internal static class ComparisonGroup
             "edition-plus-metrics",
             "edition-script-lua-header",
             "edition-script-wasm-noop",
-            "edition-plugin-dotnet-noop"
+            "edition-plugin-dotnet-noop",
+            "edition-cli-mtls",
+            "edition-cli-jwt-ratelimit",
+            "edition-cli-accesslog-json"
         };
 
     private static HashSet<string> BuildCoreArchKeys()
@@ -540,6 +695,18 @@ internal static class ComparisonGroup
             return CoreLossyKeys.Contains(groupKey);
         if (name.Equals("compare-tls-cost", StringComparison.OrdinalIgnoreCase))
             return CoreTlsCostKeys.Contains(groupKey);
+        if (name.Equals("compare-bulk", StringComparison.OrdinalIgnoreCase))
+            return CoreBulkKeys.Contains(groupKey);
+        if (name.Equals("compare-sse", StringComparison.OrdinalIgnoreCase))
+            return CoreSseKeys.Contains(groupKey);
+        if (name.Equals("compare-headers", StringComparison.OrdinalIgnoreCase))
+            return CoreHeaderKeys.Contains(groupKey);
+        if (name.Equals("compare-tunnels", StringComparison.OrdinalIgnoreCase))
+            return CoreTunnelKeys.Contains(groupKey);
+        if (name.Equals("compare-scale", StringComparison.OrdinalIgnoreCase))
+            return CoreScaleKeys.Contains(groupKey);
+        if (name.Equals("compare-grpc", StringComparison.OrdinalIgnoreCase))
+            return CoreGrpcKeys.Contains(groupKey);
         if (name.Equals("compare-editions", StringComparison.OrdinalIgnoreCase))
             return CoreEditionKeys.Contains(groupKey);
 

@@ -68,11 +68,15 @@ public sealed class QuicCommit9HTests
     [TestMethod]
     public void ListenerDefersStandaloneAckWhenAStreamIsWaitingBelowTheBurst()
     {
+        Assert.AreEqual(2, ManagedQuicListener.StandaloneAckDeferLimit);
         Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1));
-        Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 7));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 2));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 7));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 8));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: false, awaitingAck: 2));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: false, awaitingAck: 8));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, uploadFlowActive: true));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, sendRoomOpened: true));
     }
 
     [TestMethod]

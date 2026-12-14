@@ -411,8 +411,11 @@ internal sealed class YarpProxyHost : IDisposable
                     listen.UseHttps(https =>
                     {
                         https.ServerCertificate = cert!;
-                        // HTTP/3 needs TLS 1.3; keep 1.2 for H1/H2 terminate arms.
-                        https.SslProtocols = SslProtocols.Tls13;
+                        // HTTP/3 needs TLS 1.3; keep 1.2 for H1/H2 terminate arms. A --tls12 run
+                        // pins the peer to 1.2 so the compare-tls-cost h1tls12-* rows stay comparable.
+                        https.SslProtocols = TitaniumCliHost.Tls12Requested
+                            ? SslProtocols.Tls12
+                            : SslProtocols.Tls13;
                     });
                 }
             }

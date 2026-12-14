@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Titanium.Web.Proxy;
 
@@ -16,14 +17,24 @@ internal static class LoopbackCertificateAuthority
     public const string CertDirEnvironmentVariable = "TWP_RPS_CERT_DIR";
     public const string RootPfxFileName = "root.pfx";
     public const string ServerPfxFileName = "server.pfx";
+    public const string ClientPfxFileName = "client.pfx";
+    public const string RootPemFileName = "root.pem";
 
     private static readonly Lazy<X509Certificate2> rootCertificate = new(CreateRootCertificate);
     private static readonly Lazy<byte[]> serverCertificateBytes = new(CreateServerCertificateBytes);
+    private static readonly Lazy<byte[]> clientCertificateBytes = new(CreateClientCertificateBytes);
 
     public static X509Certificate2 RootCertificate => rootCertificate.Value;
 
     public static X509Certificate2 ServerCertificate =>
         X509CertificateLoader.LoadPkcs12(serverCertificateBytes.Value, null, X509KeyStorageFlags.Exportable);
+
+    /// <summary>
+    /// Client certificate for the mTLS arms: issued by the same shared root, carrying the
+    /// client-authentication EKU the listener's custom-root check requires.
+    /// </summary>
+    public static X509Certificate2 ClientCertificate =>
+        X509CertificateLoader.LoadPkcs12(clientCertificateBytes.Value, null, X509KeyStorageFlags.Exportable);
 
     /// <summary>
     /// Materialize root + server PFX into a directory and point <see cref="CertDirEnvironmentVariable"/> at it.
@@ -42,10 +53,20 @@ internal static class LoopbackCertificateAuthority
 
         var rootPath = Path.Combine(directory, RootPfxFileName);
         var serverPath = Path.Combine(directory, ServerPfxFileName);
+        var clientPath = Path.Combine(directory, ClientPfxFileName);
+        var rootPemPath = Path.Combine(directory, RootPemFileName);
         if (!File.Exists(rootPath))
             File.WriteAllBytes(rootPath, RootCertificate.Export(X509ContentType.Pkcs12));
         if (!File.Exists(serverPath))
             File.WriteAllBytes(serverPath, serverCertificateBytes.Value);
+        if (!File.Exists(clientPath))
+            File.WriteAllBytes(clientPath, clientCertificateBytes.Value);
+        if (!File.Exists(rootPemPath))
+        {
+            // The CLI mTLS arm points clientCertificateCaPath at PEM trust anchors.
+            File.WriteAllText(rootPemPath,
+                new string(PemEncoding.Write("CERTIFICATE", RootCertificate.RawData)));
+        }
 
         return directory;
     }
@@ -97,6 +118,35 @@ internal static class LoopbackCertificateAuthority
         var cert = proxy.CertificateManager.CreateServerCertificate("localhost").GetAwaiter().GetResult()
                    ?? throw new InvalidOperationException("Could not create the load-probe server certificate.");
         return cert.Export(X509ContentType.Pkcs12);
+    }
+
+    /// <summary>
+    /// Client certificate signed by the shared root with only the client-authentication EKU. The
+    /// listener's custom-root check refuses a certificate with no EKU or with the server EKU, so
+    /// this has to be built explicitly rather than reused from the server leaf.
+    /// </summary>
+    private static byte[] CreateClientCertificateBytes()
+    {
+        if (TryReadSharedPfx(ClientPfxFileName, out var shared))
+            return shared;
+
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=twp-rps-client", key, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, critical: false));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new("1.3.6.1.5.5.7.3.2") }, critical: false));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+
+        var serial = new byte[16];
+        RandomNumberGenerator.Fill(serial);
+        // Backdate by a minute so a clock skew between the two processes cannot reject the client.
+        using var client = request.Create(RootCertificate, DateTimeOffset.UtcNow.AddMinutes(-1),
+            DateTimeOffset.UtcNow.AddDays(1), serial);
+        using var withKey = client.CopyWithPrivateKey(key);
+        return withKey.Export(X509ContentType.Pkcs12);
     }
 
     private static X509Certificate2 CreateRootCertificate()

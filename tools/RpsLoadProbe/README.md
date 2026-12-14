@@ -94,6 +94,8 @@ pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-saturation
 
 **CSV resource columns** (every measure step): `proxy_rss_peak_bytes`, `proxy_cpu_avg_pct`, `sample_cpu_count` (wiki label: **Memory (RSS)**). Names stay `proxy_*` even on origin-direct arms (those sample the **origin** child PID). Otherwise sample the **proxy** child PID plus its **full descendant tree** (so nginx workers under the serve-proxy → master chain are included). Empty when the PID cannot be sampled. Poll ~200ms during the measure window.
 
+**CSV telemetry columns.** Two more are appended at the end, after `client_connections`: `os` (`linux` / `windows` / `macos`, so a pasted row can never be attributed to the wrong host) and `proxy_cpu_us` (proxy CPU microseconds per successful request, `proxy_cpu_avg_pct × sample_cpu_count / 100 / rps` — the same figure `rps-cpu-per-request.py` derives). They are last because every consumer selects columns by name, so older CSVs and older scripts keep working unchanged; `proxy_cpu_us` is blank rather than `0` when the PID could not be sampled or nothing succeeded.
+
 **What the two numbers mean — read before publishing a CPU or memory column:**
 
 - **`proxy_rss_peak_bytes` is PSS on Linux** (from `/proc/<pid>/smaps_rollup`), falling back to `VmRSS` only where `smaps_rollup` is unavailable. This matters: summing `VmRSS` across a process tree counts every shared page once per process, and measured on nginx's own 12-worker tree that over-reported **39,848 kB against a true 8,388 kB — 4.75×** — which silently penalises multi-process peers. macOS and Windows still sum Working Set, which has no PSS equivalent; treat those rows as upper bounds.
@@ -114,19 +116,80 @@ Tiny keep-alive GET stresses the per-request path hardest. These modes exercise 
 
 ```powershell
 pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-bodies
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-bulk
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-sse
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-headers
 pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-post
 pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-lossy
 pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-tls-cost
 pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-arch
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-tunnels
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-scale
 ```
 
 | Mode | Workload |
 |---|---|
 | `compare-bodies` | GET, keep-alive, **64 KiB** and **256 KiB** responses |
+| `compare-bulk` | **4 MiB** download (H1 TLS / H2 TLS / H3) and **4 MiB** upload (H1 TLS / H2 TLS / H3), streamed both ways |
+| `compare-sse` | `text/event-stream`: **8** flushed events of 128 B, **8 ms** apart (anti-coalescing) |
+| `compare-headers` | 4 KiB request header + 4 KiB response header (realistic header block) on the four headline wires |
 | `compare-post` | POST **64 KiB** request + **64 KiB** response |
 | `compare-lossy` | GET **64 KiB**, userspace **5 ms** delay + **1%** stall/drop on H1/H2 (TCP); H3 gets **1%** UDP datagram drop only (per-datagram delay breaks MsQuic through the shim) |
-| `compare-tls-cost` | H1 TLS only: keep-alive tiny, **new-connection** tiny, keep-alive **256 KiB** |
+| `compare-tls-cost` | H1 TLS only: keep-alive tiny, **new-connection** tiny, **new-connection with TLS 1.3 PSK resumption**, **TLS 1.2** keep-alive and new-connection, **HTTP/1.0 close**, keep-alive **256 KiB** |
 | `compare-arch` | Slow consumer (256 KiB GET, throttled read), early response (POST overlap), H2 TLS↔H2 TLS duplex, WebSocket echo |
+| `compare-tunnels` | Opaque tunnels: HTTP/1.1 `CONNECT`, SOCKS5 `CONNECT`, MASQUE `CONNECT-UDP` (RFC 9298 capsules), library beside the shipped CLI |
+| `compare-scale` | Tier-3 nightly: **2,048** held-open connections with **64** active workers, **mid-POST abort storm** with a descriptor/RSS leak assertion, and **`Expect: 100-continue`** |
+
+`compare-bulk`, `compare-sse`, and `compare-headers` pair the library host with a peer on the same
+wire (`-reverse-http1-tls`, `-reverse-http2-cleartext`, `-reverse-http3-cleartext` for TWP; the
+`yarp-`/`nginx-`/`haproxy-`/`envoy-` twins for the peers), so a ratio is always same-VM. The bulk
+rows also carry the shipped CLI (`twp-cli-reverse-*)` on the three headline wires, which makes the
+standalone reverse-proxy comparison a three-way library / `titanium run` / peer read.
+
+`compare-tunnels` is measured as a raw echo round-trip, not an HTTP request: the payload is
+non-HTTP so the sample is the relay itself. `compare-scale` reads the proxy child's descriptor count
+and RSS before and after the abort storm and records a `LEAK` verdict in the CSV's
+`http_versions` column, which `validate-realworld-gates.ps1 -Suite scale` fails on.
+
+## Stack no-regression and shipped-CLI parity
+
+Two gate modes exist to prove the shipping configuration, not to publish a new table:
+
+```powershell
+# Run the same three headline rows twice, once per TLS/QUIC stack, then score the pair.
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-managed-vs-platform -ResultsDir tools/RpsLoadProbe/results
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-managed-vs-platform -PlatformStack -ResultsDir tools/RpsLoadProbe/results/platform
+pwsh tools/RpsLoadProbe/validate-managed-vs-platform.ps1 `
+  -ManagedCsv tools/RpsLoadProbe/results/rps-ramp-<stamp>.csv `
+  -PlatformCsv tools/RpsLoadProbe/results/platform/rps-ramp-<stamp>.csv -Os linux
+
+# Library arm beside its `titanium run` twin on the four standalone reverse wires.
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-cli
+pwsh tools/RpsLoadProbe/validate-cli-parity.ps1 -CsvPath tools/RpsLoadProbe/results/rps-ramp-<stamp>.csv
+```
+
+`compare-managed-vs-platform` is `twp-reverse-http1-tls`, `twp-reverse-http2`, and
+`twp-reverse-http3-cleartext` with no peers, one row per wire. The managed leg is the shipping
+default; `--platform-stack` swaps the proxy to the platform stacks (`SslStream` and `MsQuic`) at
+the same pool caps. `validate-managed-vs-platform.ps1` owns the floors and the quality bounds:
+
+| OS | Floor (managed ÷ platform, peak shared concurrency) | Quality (every paired row) |
+|---|---|---|
+| Linux | H1 TLS ≥ 1.05 (`IoUring` ≥ 1.10), H2 TLS ≥ 1.03, H3 ≥ 1.10, H3 bulk ≥ 0.95 | 0 errors, p99 ≤ +3%, proxy RSS peak ≤ +5% |
+| Windows | TLS (H1 or H2) ≥ 0.98, H3 ≥ 1.05, H3 bulk ≥ 1.00 | same |
+| macOS | none — scored against native peers (`-NativeCsv`) | same |
+
+`compare-cli` is `h1c-h1c`, `h1tls-h1c`, `h2tls-h2tls`, and `h3-h1c`, each holding the library arm
+and its shipped-CLI twin, so the row reads the standalone reverse binary against the library.
+`validate-cli-parity.ps1` fails on a missing arm or a non-zero error count (a broken CLI wiring
+measures 0 RPS at 100% errors) and prints the CLI ÷ library ratio. Its `-MinRatio` floor defaults
+to 0 (report only): a parity floor is a maintainer decision, not a guess baked into the harness.
+
+In CI, `rps-suite.yml` dispatches `mode=compare-managed-vs-platform` and each Linux and Windows leg
+ramps both stacks and runs the ratio gate itself; `mode=compare-cli` runs the same four rows and
+runs the parity gate. `compare-managed-vs-platform` dispatches no macOS leg (there is no
+managed ÷ platform floor for it); `compare-cli` runs the cleartext macOS rows, and
+`client_tls=managed` keeps the TCP TLS ones.
 
 Lossy link is a userspace shim (not kernel netem): TCP gets per-buffer delay + occasional whole-connection stalls (HOL for multiplexed H2); UDP gets delay + datagram drops (QUIC). PUT with the same body is the same proxy work as POST; DELETE with no body matches GET.
 

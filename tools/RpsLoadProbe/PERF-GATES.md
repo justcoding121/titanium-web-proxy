@@ -79,9 +79,32 @@ Do **not** run full `compare-product` on every develop PR. Thresholds change onl
 | Beta / stable publish | push to `beta`/`stable` | Linux `compare-editions` + parallel `compare-spot` ([`run-spot-matrix.ps1`](run-spot-matrix.ps1)) | ~60 min wall |
 | Pre-wiki smoke (required) | after Core / harness changes | **`compare-product-smoke`** Linux **2** comparison-group shards (`repeats=1`) before full product | ~30–60 min |
 | Release / wiki refresh | release SHA | `compare-product` reverse, `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, `grpc`, both WebSocket modes, and `compare-saturation` (median of 3) via the [RPS suite](../../.github/workflows/rps-suite.yml) on Win/Linux/macOS. TWP MITM arms stay on Linux, in the same product job as that row's reverse peers. `compare-editions` is Linux only | ~5h wall on a Free account when macOS runs |
-| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c) | ~20–50 min |
+| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c, plus server-stream and bidi-stream) | ~20–50 min |
 | WebSocket dual-TLS / RFC 8441 | as needed | `compare-ws-h1tls` / `compare-ws-h2` on Win/Linux/macOS | ~15–40 min each |
 | Heavier wiki tables | as needed | `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, and `compare-saturation` on all three OS | one row per job |
+| Bulk / SSE / headers | as needed | `compare-bulk` (c=32), `compare-sse`, `compare-headers` on Win/Linux/macOS | ~20–45 min each |
+| Opaque tunnels | as needed | `compare-tunnels` (HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP; library + shipped CLI) | ~15–30 min |
+| Scale / chaos (Tier 3) | nightly, pre-release | `compare-scale` (2,048-connection mass, abort storm, `Expect: 100-continue`) at c=64, **one** repeat | ~30–60 min |
+
+### Shipped-CLI H2/H3 reverse arms
+
+`twp-cli-reverse-http2` and `twp-cli-reverse-http3-cleartext` run as ordinary rows. They were
+previously blocked because `titanium run` with a `forwardHost` listener advertised `h2`/`h3` in ALPN
+and then served HTTP/1 bytes on the same connection, so a conforming client aborted with
+`PROTOCOL_ERROR` and the arm measured 0 RPS.
+
+The cause was the origin scheme, not the ALPN offer. A TLS-terminating `forwardHost` listener always
+spoke **cleartext** to its origin, so an HTTPS origin was sent HTTP/1: the client ALPN and the origin
+leg then disagreed, and the listener either answered an advertised `h2` with HTTP/1 bytes or (against
+an H1-only origin) refused to offer `h2` at all, which a `RequestVersionExact = 2.0` client reports as
+`tlsv1 alert no application protocol`.
+
+`listeners[].forwardHttps: true` selects the re-encrypting shape (`ForwardCleartext = false`), so the
+origin leg keeps its own TLS and its own ALPN and `h2` stays negotiable end to end. The default is
+unchanged, so no existing file means anything different. Verified on linuxmini at c=8, one rep:
+`twp-cli-reverse-http2` 49,361 RPS and `twp-cli-reverse-http3-cleartext` 30,853 RPS, both at
+`0.0000` errors.
+
 
 ### One job per wiki row
 

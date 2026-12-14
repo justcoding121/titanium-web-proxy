@@ -248,6 +248,28 @@ internal enum ProbeMode
     /// Product editions: library H1 baselines + CLI daemon / CLI+Plus / CLI+Intercept arms.
     /// </summary>
     CompareEditions,
+    /// <summary>Bulk transfer: 4 MiB download and 4 MiB upload across the four headline wires.</summary>
+    CompareBulk,
+    /// <summary>Server-sent events: small flushed events on H1 TLS, H2 TLS, and H3.</summary>
+    CompareSse,
+    /// <summary>Realistic 4-8 KiB request and response header blocks on the four headline wires.</summary>
+    CompareHeaders,
+    /// <summary>Opaque tunnels: HTTP/1.1 CONNECT, SOCKS5, and MASQUE CONNECT-UDP, library and CLI.</summary>
+    CompareTunnels,
+    /// <summary>Nightly scale and chaos: held-open connection mass, abort storms, Expect: 100-continue.</summary>
+    CompareScale,
+    /// <summary>
+    /// Managed-versus-platform proxy stack no-regression gate: the three headline reverse wires
+    /// (H1 TLS, H2 TLS, H3) run twice, once on the shipping managed stack and once with
+    /// <c>--platform-stack</c>, and <c>validate-managed-vs-platform.ps1</c> scores the pair.
+    /// </summary>
+    CompareManagedVsPlatform,
+    /// <summary>
+    /// Shipped-CLI versus library parity: each of the four standalone reverse wires runs the library
+    /// arm beside its <c>titanium run</c> twin in one comparison group, so a wiki row can hold the
+    /// library, the shipped binary, and any native peer measured in the same job.
+    /// </summary>
+    CompareCli,
     /// <summary>Shipped CLI daemon: H1 plain forwardHost (product defaults).</summary>
     TwpCliReverseHttp1,
     /// <summary>Shipped CLI daemon: H1 TLS terminate → cleartext origin.</summary>
@@ -346,7 +368,40 @@ internal enum ProbeMode
     /// <summary>Leftover placeholder (F01): overload protection; same as reverse-http1-route until P12.</summary>
     TwpCliOverloadHttp1,
     /// <summary>Leftover placeholder (F01): hot restart; same as reverse-http1-route until P11.</summary>
-    TwpCliHotRestartHttp1
+    TwpCliHotRestartHttp1,
+
+    /// <summary>Shipped CLI daemon: H2 TLS terminate → cleartext HTTP/1 origin (<c>enableHttp2</c>).</summary>
+    TwpCliReverseHttp2,
+
+    /// <summary>Shipped CLI daemon: dual-listen H3 terminate → cleartext HTTP/1 origin (<c>enableHttp3</c>).</summary>
+    TwpCliReverseHttp3Cleartext,
+
+    /// <summary>Shipped CLI daemon: mTLS listener (client certificate required) → cleartext HTTP/1 origin.</summary>
+    TwpCliMutualTlsHttp1,
+
+    /// <summary>Shipped CLI daemon: Plus JWT authentication plus an in-memory rate limit on one route.</summary>
+    TwpCliPlusJwtRateLimitHttp1,
+
+    /// <summary>Shipped CLI daemon: JSON access log line on every request → cleartext HTTP/1 origin.</summary>
+    TwpCliAccessLogJson,
+
+    /// <summary>Opaque HTTP/1.1 <c>CONNECT</c> tunnel through the library explicit listener.</summary>
+    ConnectTunnel,
+
+    /// <summary>SOCKS5 <c>CONNECT</c> tunnel through the library SOCKS listener.</summary>
+    Socks5Tunnel,
+
+    /// <summary>MASQUE <c>CONNECT-UDP</c> tunnel through the library MASQUE listener.</summary>
+    MasqueConnectUdp,
+
+    /// <summary>Shipped CLI daemon: opaque HTTP/1.1 <c>CONNECT</c> tunnel listener.</summary>
+    TwpCliConnectTunnel,
+
+    /// <summary>Shipped CLI daemon: SOCKS5 tunnel listener.</summary>
+    TwpCliSocks5Tunnel,
+
+    /// <summary>Shipped CLI daemon: MASQUE <c>CONNECT-UDP</c> listener.</summary>
+    TwpCliMasqueConnectUdp
 }
 
 internal sealed class RampOptions
@@ -1212,6 +1267,16 @@ internal static class RampOrchestrator
         bool BackgroundControlPlaneScrape = false, bool RewriteDiscoveryMidRamp = false,
         bool WarmCacheFirst = false);
 
+    /// <summary>Body size of the <c>compare-bulk</c> rows: well past one pooled buffer.</summary>
+    internal const int BulkBodyBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Shipped-CLI H2/H3 reverse arms. Both are ordinary rows now: a <c>forwardHost</c> listener only
+    /// offers <c>h2</c>/<c>h3</c> when the origin leg can answer that protocol, which is what
+    /// <c>forwardHttps</c> (HTTPS origin, its own ALPN) provides.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> CliHttp23Arms(string name, ProbeMode mode) => [new(name, mode, null)];
+
     private static IReadOnlyList<ArmSpec> HeavierReverseArms(bool nginxAvailable, bool nginxHttp3Available,
         bool haproxyAvailable, bool haproxyHttp3Available, bool envoyAvailable, bool envoyHttp3Available,
         WorkloadOptions workload, string nameSuffix, bool includeHttp3 = true)
@@ -1709,6 +1774,18 @@ internal static class RampOrchestrator
                 [new("twp-cli-overload-http1", ProbeMode.TwpCliOverloadHttp1, null)],
             ProbeMode.TwpCliHotRestartHttp1 =>
                 [new("twp-cli-hotrestart-http1", ProbeMode.TwpCliHotRestartHttp1, null)],
+            // Harness-complete but product-blocked: `titanium run` with a forwardHost listener
+            // advertises h2/h3 via ALPN and then serves HTTP/1 bytes, so a real client aborts with
+            // PROTOCOL_ERROR and the arm measures 0 RPS. Off by default; see CliHttp23Arms.
+            ProbeMode.TwpCliReverseHttp2 => CliHttp23Arms("twp-cli-reverse-http2", ProbeMode.TwpCliReverseHttp2),
+            ProbeMode.TwpCliReverseHttp3Cleartext =>
+                CliHttp23Arms("twp-cli-reverse-http3-cleartext", ProbeMode.TwpCliReverseHttp3Cleartext),
+            ProbeMode.TwpCliMutualTlsHttp1 =>
+                [new("twp-cli-mtls-http1", ProbeMode.TwpCliMutualTlsHttp1, null)],
+            ProbeMode.TwpCliPlusJwtRateLimitHttp1 =>
+                [new("twp-cli-jwt-ratelimit-http1", ProbeMode.TwpCliPlusJwtRateLimitHttp1, null)],
+            ProbeMode.TwpCliAccessLogJson =>
+                [new("twp-cli-accesslog-json-http1", ProbeMode.TwpCliAccessLogJson, null)],
             ProbeMode.CompareProduct =>
             [
                 ..BuildFullMatrixArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
@@ -1737,6 +1814,13 @@ internal static class RampOrchestrator
             ProbeMode.CompareArch => BuildArchArms(nginxAvailable, nginxHttp3Available, haproxyAvailable,
                 haproxyQuicAvailable, envoyAvailable, envoyHttp3Available),
             ProbeMode.CompareGrpc => BuildCompareGrpcArms(nginxAvailable, haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareBulk => BuildBulkArms(haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareSse => BuildSseArms(nginxAvailable, haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareHeaders => BuildHeaderArms(nginxAvailable, haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareTunnels => BuildTunnelArms(),
+            ProbeMode.CompareScale => BuildScaleArms(),
+            ProbeMode.CompareManagedVsPlatform => BuildManagedVsPlatformArms(),
+            ProbeMode.CompareCli => BuildCliParityArms(),
             ProbeMode.CompareWsH1Tls => BuildCompareWsH1TlsArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareWsH2 => BuildCompareWsH2Arms(haproxyAvailable, envoyAvailable),
             ProbeMode.YarpReverseHttp2ToHttps =>
@@ -1755,8 +1839,9 @@ internal static class RampOrchestrator
     }
 
     /// <summary>
-    /// Unary gRPC Echo: H2 TLS→H2 TLS (all five products) and H2 TLS→h2c (TWP/YARP/HAProxy/Envoy;
-    /// nginx has no H2 upstream — omitted).
+    /// gRPC Echo: unary, server-stream (eight 64 KiB messages plus trailers), and duplex streaming,
+    /// each over H2 TLS→H2 TLS (all five products) and H2 TLS→h2c (TWP/YARP/HAProxy/Envoy; nginx has
+    /// no H2 upstream — omitted).
     /// </summary>
     private static IReadOnlyList<ArmSpec> BuildCompareGrpcArms(bool nginxAvailable, bool haproxyAvailable,
         bool envoyAvailable)
@@ -1781,7 +1866,37 @@ internal static class RampOrchestrator
             arms.Add(new("haproxy-grpc-h2c", ProbeMode.HaproxyReverseHttp2ToH2c, null, grpc));
         if (envoyAvailable)
             arms.Add(new("envoy-grpc-h2c", ProbeMode.EnvoyReverseHttp2ToH2c, null, grpc));
+
+        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, serverStream: true);
+        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, serverStream: false);
         return arms;
+    }
+
+    /// <summary>
+    /// Streaming gRPC rows: one long-lived H2 stream with 64 KiB messages and trailing metadata, on
+    /// both the H2 TLS origin and the h2c origin.
+    /// </summary>
+    private static void AppendGrpcStreamingArms(List<ArmSpec> arms, bool haproxyAvailable, bool envoyAvailable,
+        bool serverStream)
+    {
+        var shape = serverStream ? "server-stream" : "bidi-stream";
+        var workload = serverStream
+            ? WorkloadOptions.ForGrpcServerStream()
+            : WorkloadOptions.ForGrpcBidiStream();
+
+        arms.Add(new($"twp-grpc-{shape}-http2", ProbeMode.ReverseHttp2, null, workload));
+        arms.Add(new($"yarp-grpc-{shape}-http2", ProbeMode.YarpReverseHttp2ToHttps, null, workload));
+        if (haproxyAvailable)
+            arms.Add(new($"haproxy-grpc-{shape}-http2", ProbeMode.HaproxyReverseHttp2ToHttps, null, workload));
+        if (envoyAvailable)
+            arms.Add(new($"envoy-grpc-{shape}-http2", ProbeMode.EnvoyReverseHttp2ToHttps, null, workload));
+
+        arms.Add(new($"twp-grpc-{shape}-h2c", ProbeMode.ReverseHttp2ToH2c, null, workload));
+        arms.Add(new($"yarp-grpc-{shape}-h2c", ProbeMode.YarpReverseHttp2ToH2c, null, workload));
+        if (haproxyAvailable)
+            arms.Add(new($"haproxy-grpc-{shape}-h2c", ProbeMode.HaproxyReverseHttp2ToH2c, null, workload));
+        if (envoyAvailable)
+            arms.Add(new($"envoy-grpc-{shape}-h2c", ProbeMode.EnvoyReverseHttp2ToH2c, null, workload));
     }
 
     /// <summary>WebSocket echo @ H1 TLS→H1 TLS (dual-TLS / proxy_ssl style).</summary>
@@ -2105,7 +2220,11 @@ internal static class RampOrchestrator
         new("twp-ws-h3", ProbeMode.TwpWsH3, null),
         new("twp-cli-compress-zstd-http1", ProbeMode.TwpCliCompressZstdHttp1, null),
         new("twp-cli-overload-http1", ProbeMode.TwpCliOverloadHttp1, null),
-        new("twp-cli-hotrestart-http1", ProbeMode.TwpCliHotRestartHttp1, null)
+        new("twp-cli-hotrestart-http1", ProbeMode.TwpCliHotRestartHttp1, null),
+        // Phase C3 real-world edition rows: mTLS, JWT plus rate limit on one route, JSON access log.
+        new("twp-cli-mtls-http1", ProbeMode.TwpCliMutualTlsHttp1, null, WorkloadOptions.ForMutualTls()),
+        new("twp-cli-jwt-ratelimit-http1", ProbeMode.TwpCliPlusJwtRateLimitHttp1, null),
+        new("twp-cli-accesslog-json-http1", ProbeMode.TwpCliAccessLogJson, null)
     ];
 
     private static IReadOnlyList<ArmSpec> BuildFullMatrixArms(bool nginxAvailable, bool nginxHttp3Available,
@@ -2635,50 +2754,69 @@ internal static class RampOrchestrator
     {
         var tinyKa = WorkloadOptions.ForTlsKeepAlive(WorkloadOptions.TinyJsonBytes);
         var tinyNc = WorkloadOptions.ForTlsNewConnection();
+        var tinyResume = WorkloadOptions.ForTlsResume();
+        var tinyKa12 = WorkloadOptions.ForTls12KeepAlive();
+        var tinyNc12 = WorkloadOptions.ForTls12NewConnection();
+        var tiny10Close = WorkloadOptions.ForHttp10Close();
         var largeKa = WorkloadOptions.ForTlsKeepAlive(256 * 1024);
+
         var arms = new List<ArmSpec>
         {
             new("twp-reverse-http1-tls-ka-tiny", ProbeMode.ReverseHttp1Tls, null, tinyKa),
-            new("yarp-reverse-http1-tls-ka-tiny", ProbeMode.YarpReverseHttp1Tls, null, tinyKa),
             new("twp-reverse-http1-tls-nc-tiny", ProbeMode.ReverseHttp1Tls, null, tinyNc),
-            new("yarp-reverse-http1-tls-nc-tiny", ProbeMode.YarpReverseHttp1Tls, null, tinyNc),
+            new("twp-reverse-http1-tls-nc-resume", ProbeMode.ReverseHttp1Tls, null, tinyResume),
+            new("twp-reverse-http1-tls12-ka-tiny", ProbeMode.ReverseHttp1Tls, null, tinyKa12),
+            new("twp-reverse-http1-tls12-nc-tiny", ProbeMode.ReverseHttp1Tls, null, tinyNc12),
+            new("twp-reverse-http10-close", ProbeMode.ReverseHttp1, null, tiny10Close),
             new("twp-reverse-http1-tls-ka-256k", ProbeMode.ReverseHttp1Tls, null, largeKa),
-            new("yarp-reverse-http1-tls-ka-256k", ProbeMode.YarpReverseHttp1Tls, null, largeKa)
+            // The TLS 1.2 and close-after-response rows need a same-wire peer, or the row has no
+            // ratio at all. YARP honors TWP_RPS_TLS12 for its listener and serves `Connection: close`
+            // on its cleartext H1 listener, so both shapes stay a real pair.
+            new("yarp-reverse-http1-tls12-ka-tiny", ProbeMode.YarpReverseHttp1Tls, null, tinyKa12),
+            new("yarp-reverse-http1-tls12-nc-tiny", ProbeMode.YarpReverseHttp1Tls, null, tinyNc12),
+            new("yarp-reverse-http10-close", ProbeMode.YarpReverseHttp1, null, tiny10Close)
         };
+
+        // The shipped CLI beside the library on the resumption row: PSK reuse depends on the listener
+        // TLS implementation, so the daemon has to be measured on the same wire.
+        arms.Add(new("twp-cli-reverse-http1-tls-nc-resume", ProbeMode.TwpCliReverseHttp1Tls, null, tinyResume));
+
+        AppendTlsCostPeers(arms, "yarp", ProbeMode.YarpReverseHttp1Tls, tinyKa, tinyNc, tinyResume, largeKa);
         if (nginxAvailable)
-        {
-            arms.Insert(1, new("nginx-reverse-http1-tls-ka-tiny", ProbeMode.NginxReverseHttp1Tls, null, tinyKa));
-            arms.Insert(4, new("nginx-reverse-http1-tls-nc-tiny", ProbeMode.NginxReverseHttp1Tls, null, tinyNc));
-            arms.Insert(7, new("nginx-reverse-http1-tls-ka-256k", ProbeMode.NginxReverseHttp1Tls, null, largeKa));
-        }
-
+            AppendTlsCostPeers(arms, "nginx", ProbeMode.NginxReverseHttp1Tls, tinyKa, tinyNc, tinyResume, largeKa);
         if (haproxyAvailable)
-        {
-            var i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-ka-tiny");
-            if (i >= 0)
-                arms.Insert(i, new("haproxy-reverse-http1-tls-ka-tiny", ProbeMode.HaproxyReverseHttp1Tls, null, tinyKa));
-            i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-nc-tiny");
-            if (i >= 0)
-                arms.Insert(i, new("haproxy-reverse-http1-tls-nc-tiny", ProbeMode.HaproxyReverseHttp1Tls, null, tinyNc));
-            i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-ka-256k");
-            if (i >= 0)
-                arms.Insert(i, new("haproxy-reverse-http1-tls-ka-256k", ProbeMode.HaproxyReverseHttp1Tls, null, largeKa));
-        }
-
+            AppendTlsCostPeers(arms, "haproxy", ProbeMode.HaproxyReverseHttp1Tls, tinyKa, tinyNc, tinyResume, largeKa);
         if (envoyAvailable)
-        {
-            var i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-ka-tiny");
-            if (i >= 0)
-                arms.Insert(i, new("envoy-reverse-http1-tls-ka-tiny", ProbeMode.EnvoyReverseHttp1Tls, null, tinyKa));
-            i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-nc-tiny");
-            if (i >= 0)
-                arms.Insert(i, new("envoy-reverse-http1-tls-nc-tiny", ProbeMode.EnvoyReverseHttp1Tls, null, tinyNc));
-            i = arms.FindIndex(a => a.Name == "yarp-reverse-http1-tls-ka-256k");
-            if (i >= 0)
-                arms.Insert(i, new("envoy-reverse-http1-tls-ka-256k", ProbeMode.EnvoyReverseHttp1Tls, null, largeKa));
-        }
-
+            AppendTlsCostPeers(arms, "envoy", ProbeMode.EnvoyReverseHttp1Tls, tinyKa, tinyNc, tinyResume, largeKa);
         return arms;
+    }
+
+    /// <summary>
+    /// Append one peer's <c>compare-tls-cost</c> rows in the TWP order, so each peer sits directly
+    /// after the row it is divided by inside the same comparison group. The TLS 1.2 rows are
+    /// left to TWP and YARP: the native peers here are configured TLS 1.3-only on purpose, so a
+    /// 1.2 client against them would measure a failed handshake rather than a TLS cost.
+    /// </summary>
+    private static void AppendTlsCostPeers(List<ArmSpec> arms, string peer, ProbeMode mode,
+        WorkloadOptions tinyKa, WorkloadOptions tinyNc, WorkloadOptions tinyResume, WorkloadOptions largeKa)
+    {
+        var rows = new (string Suffix, WorkloadOptions Workload)[]
+        {
+            ("ka-tiny", tinyKa),
+            ("nc-tiny", tinyNc),
+            ("nc-resume", tinyResume),
+            ("ka-256k", largeKa)
+        };
+        foreach (var (suffix, workload) in rows)
+        {
+            var name = $"{peer}-reverse-http1-tls-{suffix}";
+            var anchor = $"twp-reverse-http1-tls-{suffix}";
+            var index = arms.FindIndex(a => a.Name == anchor);
+            if (index >= 0)
+                arms.Insert(index + 1, new(name, mode, null, workload));
+            else
+                arms.Add(new(name, mode, null, workload));
+        }
     }
 
     private static IReadOnlyList<ArmSpec> BuildArchArms(bool nginxAvailable, bool nginxHttp3Available,
@@ -2709,6 +2847,178 @@ internal static class RampOrchestrator
         arms.Add(new("yarp-reverse-http1-tls-duplex-ws", ProbeMode.YarpReverseHttp1Tls, null, ws));
         return arms;
     }
+
+    /// <summary>
+    /// <c>compare-bulk</c>: a 4 MiB body in each direction on the four headline wires. The body is
+    /// far past one pooled buffer, so the arm measures the streamed relay instead of a coalesced
+    /// small response. H3 is download-only: a QUIC upload row would measure the client's
+    /// hand-written stream write, not the proxy.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildBulkArms(bool haproxyAvailable, bool envoyAvailable)
+    {
+        var download = WorkloadOptions.ForBulkDownload(BulkBodyBytes);
+        var upload = WorkloadOptions.ForBulkUpload(BulkBodyBytes);
+        var arms = new List<ArmSpec>
+        {
+            new("twp-reverse-http1-tls-bulk4m", ProbeMode.ReverseHttp1Tls, null, download),
+            // The shipped CLI on the same wire, so the standalone reverse-proxy comparison is
+            // library vs `titanium run` vs peer on one VM rather than three separate runs.
+            new("twp-cli-reverse-http1-tls-bulk4m", ProbeMode.TwpCliReverseHttp1Tls, null, download),
+            new("twp-reverse-http2-cleartext-bulk4m", ProbeMode.ReverseHttp2Cleartext, null, download),
+            new("twp-reverse-http2-bulk4m", ProbeMode.ReverseHttp2, null, download),
+            new("twp-reverse-http3-cleartext-bulk4m", ProbeMode.ReverseHttp3Cleartext, null, download),
+            new("twp-reverse-http1-tls-upload4m", ProbeMode.ReverseHttp1Tls, null, upload),
+            new("twp-cli-reverse-http1-tls-upload4m", ProbeMode.TwpCliReverseHttp1Tls, null, upload),
+            new("twp-reverse-http2-cleartext-upload4m", ProbeMode.ReverseHttp2Cleartext, null, upload),
+            new("twp-reverse-http3-cleartext-upload4m", ProbeMode.ReverseHttp3Cleartext, null, upload)
+        };
+        if (haproxyAvailable)
+        {
+            arms.Add(new("haproxy-reverse-http2-bulk4m", ProbeMode.HaproxyReverseHttp2ToHttps, null, download));
+            arms.Add(new("haproxy-reverse-http2-upload4m", ProbeMode.HaproxyReverseHttp2ToHttps, null, upload));
+        }
+
+        if (envoyAvailable)
+        {
+            arms.Add(new("envoy-reverse-http2-bulk4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, download));
+            arms.Add(new("envoy-reverse-http2-upload4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, upload));
+        }
+
+        arms.Add(new("yarp-reverse-http1-tls-bulk4m", ProbeMode.YarpReverseHttp1Tls, null, download));
+        arms.Add(new("yarp-reverse-http2-bulk4m", ProbeMode.YarpReverseHttp2, null, download));
+        arms.Add(new("yarp-reverse-http2-to-https-bulk4m", ProbeMode.YarpReverseHttp2ToHttps, null, download));
+        arms.Add(new("yarp-reverse-http3-cleartext-bulk4m", ProbeMode.YarpReverseHttp3Cleartext, null, download));
+        arms.Add(new("yarp-reverse-http1-tls-upload4m", ProbeMode.YarpReverseHttp1Tls, null, upload));
+        arms.Add(new("yarp-reverse-http2-upload4m", ProbeMode.YarpReverseHttp2, null, upload));
+        arms.Add(new("yarp-reverse-http3-cleartext-upload4m", ProbeMode.YarpReverseHttp3Cleartext, null, upload));
+        return arms;
+    }
+
+    /// <summary>
+    /// <c>compare-sse</c>: <c>text/event-stream</c> with eight flushed small events. This is the
+    /// anti-coalescing shape — a relay that buffers the body before forwarding shows up as a much
+    /// lower event rate than one that forwards each flush.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildSseArms(bool nginxAvailable, bool haproxyAvailable,
+        bool envoyAvailable)
+    {
+        var sse = WorkloadOptions.ForServerSentEvents();
+        var arms = new List<ArmSpec>
+        {
+            new("twp-reverse-http1-tls-sse", ProbeMode.ReverseHttp1Tls, null, sse),
+            new("twp-reverse-http2-cleartext-sse", ProbeMode.ReverseHttp2Cleartext, null, sse),
+            new("twp-reverse-http3-cleartext-sse", ProbeMode.ReverseHttp3Cleartext, null, sse)
+        };
+        if (nginxAvailable)
+            arms.Add(new("nginx-reverse-http2-sse", ProbeMode.NginxReverseHttp2, null, sse));
+        if (haproxyAvailable)
+            arms.Add(new("haproxy-reverse-http2-sse", ProbeMode.HaproxyReverseHttp2, null, sse));
+        if (envoyAvailable)
+            arms.Add(new("envoy-reverse-http2-sse", ProbeMode.EnvoyReverseHttp2, null, sse));
+        arms.Add(new("yarp-reverse-http1-tls-sse", ProbeMode.YarpReverseHttp1Tls, null, sse));
+        arms.Add(new("yarp-reverse-http2-sse", ProbeMode.YarpReverseHttp2, null, sse));
+        arms.Add(new("yarp-reverse-http3-cleartext-sse", ProbeMode.YarpReverseHttp3Cleartext, null, sse));
+        return arms;
+    }
+
+    /// <summary>
+    /// <c>compare-headers</c>: a 4 KiB request header and a 4 KiB response header on the four
+    /// headline wires, so the HPACK/H1 header path is measured with realistic header blocks.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildHeaderArms(bool nginxAvailable, bool haproxyAvailable,
+        bool envoyAvailable)
+    {
+        var headers = WorkloadOptions.ForLargeHeaders();
+        var arms = new List<ArmSpec>
+        {
+            new("twp-reverse-http1-tls-hdr4k", ProbeMode.ReverseHttp1Tls, null, headers),
+            new("twp-reverse-http2-cleartext-hdr4k", ProbeMode.ReverseHttp2Cleartext, null, headers),
+            new("twp-reverse-http2-hdr4k", ProbeMode.ReverseHttp2, null, headers),
+            new("twp-reverse-http3-cleartext-hdr4k", ProbeMode.ReverseHttp3Cleartext, null, headers)
+        };
+        if (nginxAvailable)
+            arms.Add(new("nginx-reverse-http2-hdr4k", ProbeMode.NginxReverseHttp2, null, headers));
+        if (haproxyAvailable)
+            arms.Add(new("haproxy-reverse-http2-hdr4k", ProbeMode.HaproxyReverseHttp2, null, headers));
+        if (envoyAvailable)
+            arms.Add(new("envoy-reverse-http2-hdr4k", ProbeMode.EnvoyReverseHttp2, null, headers));
+        arms.Add(new("yarp-reverse-http1-tls-hdr4k", ProbeMode.YarpReverseHttp1Tls, null, headers));
+        arms.Add(new("yarp-reverse-http2-hdr4k", ProbeMode.YarpReverseHttp2, null, headers));
+        arms.Add(new("yarp-reverse-http2-to-https-hdr4k", ProbeMode.YarpReverseHttp2ToHttps, null, headers));
+        arms.Add(new("yarp-reverse-http3-cleartext-hdr4k", ProbeMode.YarpReverseHttp3Cleartext, null, headers));
+        return arms;
+    }
+
+    /// <summary>
+    /// <c>compare-tunnels</c>: the three opaque tunnel families, library host beside its shipped-CLI
+    /// twin, so the row reads tunnel overhead rather than an HTTP request shape.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildTunnelArms()
+    {
+        var connect = WorkloadOptions.ForTunnel(TunnelKind.HttpConnect);
+        var socks = WorkloadOptions.ForTunnel(TunnelKind.Socks5);
+        var masque = WorkloadOptions.ForTunnel(TunnelKind.MasqueConnectUdp);
+        return
+        [
+            new("twp-connect-tunnel", ProbeMode.ConnectTunnel, null, connect),
+            new("twp-cli-connect-tunnel", ProbeMode.TwpCliConnectTunnel, null, connect),
+            new("twp-socks5-tunnel", ProbeMode.Socks5Tunnel, null, socks),
+            new("twp-cli-socks5-tunnel", ProbeMode.TwpCliSocks5Tunnel, null, socks),
+            new("twp-masque-connect-udp", ProbeMode.MasqueConnectUdp, null, masque),
+            new("twp-cli-masque-connect-udp", ProbeMode.TwpCliMasqueConnectUdp, null, masque)
+        ];
+    }
+
+    /// <summary>
+    /// <c>compare-scale</c>: Tier-3 nightly shapes. Held-open connection mass, an abort storm whose
+    /// descriptor/RSS growth is asserted, and the <c>Expect: 100-continue</c> handshake.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildScaleArms()
+    {
+        var mixed = WorkloadOptions.ForScaleMixed(ScaleLoadGenerator.MixedIdleConnections,
+            ScaleLoadGenerator.MixedActiveWorkers);
+        var abort = WorkloadOptions.ForClientAbortStorm();
+        var expect = WorkloadOptions.ForExpectContinue();
+        return
+        [
+            new("twp-reverse-http1-tls-c2048-mixed", ProbeMode.ReverseHttp1Tls, null, mixed),
+            new("twp-cli-reverse-http1-tls-c2048-mixed", ProbeMode.TwpCliReverseHttp1Tls, null, mixed),
+            new("twp-reverse-http1-tls-abort-storm", ProbeMode.ReverseHttp1Tls, null, abort),
+            new("twp-cli-reverse-http1-tls-abort-storm", ProbeMode.TwpCliReverseHttp1Tls, null, abort),
+            new("twp-reverse-http1-tls-expect-continue", ProbeMode.ReverseHttp1Tls, null, expect),
+            new("twp-cli-reverse-http1-tls-expect-continue", ProbeMode.TwpCliReverseHttp1Tls, null, expect)
+        ];
+    }
+
+    /// <summary>
+    /// <c>compare-managed-vs-platform</c>: the three rows <c>validate-managed-vs-platform.ps1</c>
+    /// scores, with no peers. Run the same mode twice — once on the shipping managed stack and once
+    /// with <c>--platform-stack</c> — and the script pairs the two CSVs.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildManagedVsPlatformArms() =>
+    [
+        new("twp-reverse-http1-tls", ProbeMode.ReverseHttp1Tls, null),
+        new("twp-reverse-http2", ProbeMode.ReverseHttp2, null),
+        new("twp-reverse-http3-cleartext", ProbeMode.ReverseHttp3Cleartext, null)
+    ];
+
+    /// <summary>
+    /// <c>compare-cli</c>: the four standalone reverse wires, library arm beside its shipped-CLI
+    /// twin. Each pair lands in one comparison group (<c>h1c-h1c</c>, <c>h1tls-h1c</c>,
+    /// <c>h2tls-h2tls</c>, <c>h3-h1c</c>), so <c>validate-arm-shards.ps1</c> can assert the CLI
+    /// twins are wired and sharded with the library arm they are divided by.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildCliParityArms() =>
+    [
+        new("twp-reverse-http1", ProbeMode.ReverseHttp1, null),
+        new("twp-cli-reverse-http1", ProbeMode.TwpCliReverseHttp1, null),
+        new("twp-reverse-http1-tls", ProbeMode.ReverseHttp1Tls, null),
+        new("twp-cli-reverse-http1-tls", ProbeMode.TwpCliReverseHttp1Tls, null),
+        new("twp-reverse-http2", ProbeMode.ReverseHttp2, null),
+        new("twp-cli-reverse-http2", ProbeMode.TwpCliReverseHttp2, null),
+        new("twp-reverse-http3-cleartext", ProbeMode.ReverseHttp3Cleartext, null),
+        new("twp-cli-reverse-http3-cleartext", ProbeMode.TwpCliReverseHttp3Cleartext, null)
+    ];
 
     private sealed record ArmPeakResult(double PeakRps, long? RssPeakBytes, double? CpuAvgPct);
 
@@ -2987,15 +3297,23 @@ internal static class RampOrchestrator
             var useGrpc = workload.IsGrpc;
             var useBombardier = !useGrpc && string.Equals(arm.PreferredGenerator, BombardierLoadGenerator.GeneratorName,
                 StringComparison.OrdinalIgnoreCase);
-            var generatorLabel = useQuic
-                ? "quic-http3"
-                : useGrpc
-                    ? GrpcLoadGenerator.GeneratorName
-                    : useBombardier
-                        ? BombardierLoadGenerator.GeneratorName
-                        : EmbeddedLoadGenerator.UseManagedClientTls
-                            ? EmbeddedLoadGenerator.ManagedGeneratorName
-                            : EmbeddedLoadGenerator.DotNetGeneratorName;
+            // The generator label must name the shape that will actually run, so a tunnel or scale row
+            // is never mislabelled as the tiny-GET HttpClient generator in the CSV or a gate.
+            var generatorLabel = workload.IsTunnel
+                ? TunnelLoadGenerator.GeneratorName(workload.TunnelKind)
+                : workload.IsExpectContinue
+                    ? Http1RawLoadGenerator.ExpectContinueGeneratorName
+                    : workload.IsHttp10Close
+                        ? Http1RawLoadGenerator.Http10GeneratorName
+                        : useQuic
+                            ? "quic-http3"
+                            : useGrpc
+                                ? GrpcLoadGenerator.GeneratorName(workload.GrpcMode)
+                                : useBombardier
+                                    ? BombardierLoadGenerator.GeneratorName
+                                    : EmbeddedLoadGenerator.UseManagedClientTls
+                                        ? EmbeddedLoadGenerator.ManagedGeneratorName
+                                        : EmbeddedLoadGenerator.DotNetGeneratorName;
             var loadOptions = new LoadRequestOptions
             {
                 Target = targetUri,
@@ -3003,7 +3321,11 @@ internal static class RampOrchestrator
                 ExplicitProxyUrl = stack.ExplicitProxyUrl,
                 HttpVersion = stack.RequestHttpVersion,
                 VersionPolicy = stack.VersionPolicy,
-                Workload = workload
+                Workload = workload,
+                TunnelTarget = stack.TunnelTargetPort is int tunnelPort
+                    ? new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, tunnelPort)
+                    : null,
+                SampledProcessId = stack.ProxyProcessId
             };
 
             // Column names stay proxy_*; origin-direct samples the origin child PID.

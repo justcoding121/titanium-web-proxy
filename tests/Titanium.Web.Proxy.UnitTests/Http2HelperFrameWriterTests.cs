@@ -504,6 +504,52 @@ public class Http2HelperFrameWriterTests
     }
 
     [TestMethod]
+    public async Task EnqueueDataFrames_EmitsOneContiguousRunWithEveryPayloadByteInOrder()
+    {
+        using var actual = new MemoryStream();
+        var payload = new byte[300];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(i & 0xFF);
+
+        await using (var writer = new Http2FrameWriter(actual))
+            Http2Helper.EnqueueDataFrames(writer, 1, payload, endStream: true, maxFrameSize: 100);
+
+        var wire = actual.ToArray();
+        // Three 100-byte DATA frames: header + payload each, END_STREAM only on the last.
+        Assert.AreEqual((3 * 9) + 300, wire.Length);
+
+        var reassembled = new byte[300];
+        var pos = 0;
+        var offset = 0;
+        var frameIndex = 0;
+        while (offset < wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            Assert.AreEqual((byte)Http2FrameType.Data, wire[offset + 3]);
+            var endStream = (wire[offset + 4] & (byte)Http2FrameFlag.EndStream) != 0;
+            Assert.AreEqual(frameIndex == 2, endStream);
+            Array.Copy(wire, offset + 9, reassembled, pos, len);
+            pos += len;
+            offset += 9 + len;
+            frameIndex++;
+        }
+
+        CollectionAssert.AreEqual(payload, reassembled);
+    }
+
+    [TestMethod]
+    public async Task EnqueueDataFrames_ZeroLength_WritesOnlyTheEmptyEndStreamFrame()
+    {
+        using var actual = new MemoryStream();
+        await using (var writer = new Http2FrameWriter(actual))
+            Http2Helper.EnqueueDataFrames(writer, 1, ReadOnlyMemory<byte>.Empty, endStream: true, maxFrameSize: 0);
+
+        var wire = actual.ToArray();
+        Assert.AreEqual(9, wire.Length);
+        Assert.AreEqual(0, (wire[0] << 16) | (wire[1] << 8) | wire[2]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, wire[4] & (byte)Http2FrameFlag.EndStream);
+    }
+
+    [TestMethod]
     public async Task EnqueueHeader_Response_WritesHeadersWithEndStream()
     {
         using var actual = new MemoryStream();

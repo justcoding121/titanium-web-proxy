@@ -518,6 +518,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
     {
         internal const int Capacity = 32;
 
+        // One datagram, or one GRO run. A segmented send is up to 65507 bytes, so each slot is 64 KiB.
         internal const int SliceBytes = 65536;
 
         // The most datagrams one Take hands out.
@@ -525,7 +526,8 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
         private const int ControlBytes = 64;
 
-        private readonly byte[] _storage = GC.AllocateUninitializedArray<byte>(Capacity * SliceBytes, pinned: true);
+        // One pinned slot per message. A single Capacity * SliceBytes slab is 2 MiB and lands on the large-object heap.
+        private readonly byte[][] _slots = new byte[Capacity][];
 
         private readonly MMsgHdr[] _headers = GC.AllocateArray<MMsgHdr>(Capacity, pinned: true);
 
@@ -558,11 +560,13 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         {
             unsafe // NOSONAR S6640 -- pinned recvmsg vectors stay inside this batch.
             {
-                byte* raw = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _storage[0]);
                 byte* control = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _controls[0]);
                 for (int i = 0; i < Capacity; i++)
                 {
-                    _vectors[i] = new IoVector { Base = (IntPtr)(raw + ((long)i * SliceBytes)), Length = SliceBytes };
+                    byte[] slot = GC.AllocateUninitializedArray<byte>(SliceBytes, pinned: true);
+                    _slots[i] = slot;
+                    byte* raw = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref slot[0]);
+                    _vectors[i] = new IoVector { Base = (IntPtr)raw, Length = SliceBytes };
                     fixed (IoVector* vector = &_vectors[i])
                     fixed (SockAddr* name = &_names[i])
                     {
@@ -606,7 +610,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
                 int segment = _segmentSize[_cursorMessage];
                 int size = segment > 0 && segment < remaining ? segment : remaining;
-                _takenStart[taken] = (_cursorMessage * SliceBytes) + _cursorOffset;
+                _takenStart[taken] = _cursorOffset;
                 _takenLength[taken] = size;
                 _takenMessage[taken] = _cursorMessage;
                 taken++;
@@ -623,7 +627,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         }
 
         /// <summary>The bytes of datagram <paramref name="index"/> from the last <see cref="Take"/>.</summary>
-        internal ReadOnlySpan<byte> Taken(int index) => _storage.AsSpan(_takenStart[index], _takenLength[index]);
+        internal ReadOnlySpan<byte> Taken(int index) => _slots[_takenMessage[index]].AsSpan(_takenStart[index], _takenLength[index]);
 
         /// <summary>Writes the four address bytes of the source of datagram <paramref name="index"/> from the last <see cref="Take"/> and returns its port.</summary>
         internal int TakenRemoteAddress(int index, Span<byte> address) => RemoteAddress(_takenMessage[index], address);
@@ -690,7 +694,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
         internal void Set(int count) => _count = count;
 
-        internal ReadOnlySpan<byte> Datagram(int index) => _storage.AsSpan(index * SliceBytes, (int)_headers[index].Length);
+        internal ReadOnlySpan<byte> Datagram(int index) => _slots[index].AsSpan(0, (int)_headers[index].Length);
 
         /// <summary>
         /// Writes the address bytes of datagram <paramref name="index"/> in network order and returns its port, without allocating. IPv4 writes four

@@ -9,7 +9,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
-using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.Abstractions.Routing;
@@ -886,11 +885,15 @@ internal static partial class H2H1SessionlessFastPath
         CancellationToken cancellationToken)
     {
         var sent = 0;
+        var maxFrame = MaxFrame(connectionState);
+        var readCap = Http2Helper.PlanDataBatch(maxFrame, long.MaxValue, int.MaxValue).Payload;
+        if (readCap <= 0)
+            readCap = 16 * 1024;
         if (headers.IsChunked || headers.ContentLength < 0)
         {
             using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
                 headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
-            var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            var buffer = ArrayPool<byte>.Shared.Rent(readCap);
             try
             {
                 var filled = 0;
@@ -898,7 +901,7 @@ internal static partial class H2H1SessionlessFastPath
                 {
                     if (ResponseAborted(state))
                         return sent;
-                    var n = await limited.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), cancellationToken)
+                    var n = await limited.ReadAsync(buffer.AsMemory(filled, readCap - filled), cancellationToken)
                         .ConfigureAwait(false);
                     if (n == 0)
                     {
@@ -912,7 +915,7 @@ internal static partial class H2H1SessionlessFastPath
                     }
 
                     filled += n;
-                    if (filled == buffer.Length)
+                    if (filled == readCap)
                     {
                         sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken)
                             .ConfigureAwait(false);
@@ -930,14 +933,14 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         var remaining = headers.ContentLength;
-        var chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var chunk = ArrayPool<byte>.Shared.Rent(readCap);
         try
         {
             while (remaining > 0)
             {
                 if (ResponseAborted(state))
                     return sent;
-                var toRead = (int)Math.Min(chunk.Length, remaining);
+                var toRead = (int)Math.Min(readCap, remaining);
                 var filled = 0;
                 while (filled < toRead)
                 {
@@ -1419,14 +1422,12 @@ internal static partial class H2H1SessionlessFastPath
         if (unread <= 0)
             return false;
 
-        var buf = ArrayPool<byte>.Shared.Rent(18 + (unread * 2) + 64);
-        var hpackCap = Math.Min(buf.Length - 18 - unread, unread + 64);
-        if (hpackCap < 16)
-        {
-            ArrayPool<byte>.Shared.Return(buf);
-            return false;
-        }
-
+        var maxFrame = MaxFrame(connectionState);
+        // Parse the head into a buffer just large enough for the HPACK block, then rent exactly the framed
+        // response. Sizing one buffer for head + body up front would either over-rent (and leave the shared
+        // pool's 64 KiB bucket) or have to guess the HPACK length before parsing.
+        var hpackCap = Math.Min(unread + 64, 16 * 1024);
+        var buf = ArrayPool<byte>.Shared.Rent(9 + hpackCap);
         var head = H2H1HpackResponseReader.TryParseInline(origin.Stream.UnreadSpan, responsePatch, buf, 9, hpackCap);
         if (head.Kind != H2H1HpackResponseReader.InlineKind.Ok)
         {
@@ -1435,7 +1436,7 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         var headOnly = method == "HEAD" || head.StatusCode is 204 or 304 || head.ContentLength == 0;
-        if (head.IsInterim || head.IsChunked || head.ContentLength < 0 || head.HpackLength > MaxFrame(connectionState)
+        if (head.IsInterim || head.IsChunked || head.ContentLength < 0 || head.HpackLength > maxFrame
             || (method == "HEAD" && head.ContentLength > 0)
             || (headOnly && head.ContentLength > 0 && method != "HEAD"))
         {
@@ -1445,25 +1446,36 @@ internal static partial class H2H1SessionlessFastPath
 
         var hpackLen = head.HpackLength;
         if (!TryAppendClientAltSvc(connectionState, buf.AsSpan(9, hpackCap), ref hpackLen)
-            || hpackLen > MaxFrame(connectionState))
+            || hpackLen > maxFrame)
         {
             ArrayPool<byte>.Shared.Return(buf);
             return false;
         }
 
         var bodyLen = headOnly ? 0 : (int)head.ContentLength;
-        if (bodyLen > CoalescedResponseBytes || bodyLen > MaxFrame(connectionState)
-            || unread - head.Consumed < bodyLen)
+        if (bodyLen > CoalescedResponseBytes || unread - head.Consumed < bodyLen)
         {
             ArrayPool<byte>.Shared.Return(buf);
             return false;
         }
 
-        var total = bodyLen == 0 ? 9 + hpackLen : 18 + hpackLen + bodyLen;
-        if (total > buf.Length)
+        var frames = bodyLen == 0 ? 0 : (bodyLen + maxFrame - 1) / maxFrame;
+        var total = 9 + hpackLen + bodyLen + (9 * frames);
+        if (total > MaxCoalescedFrameBytes)
         {
+            // A header block big enough to push the framed response past one pooled bucket: stream the body
+            // instead, so this path never rents from the large-object heap.
             ArrayPool<byte>.Shared.Return(buf);
             return false;
+        }
+
+        if (total > buf.Length)
+        {
+            // Re-rent once for the exact framed size rather than sizing every call for the worst case.
+            var exact = ArrayPool<byte>.Shared.Rent(total);
+            buf.AsSpan(0, 9 + hpackLen).CopyTo(exact);
+            ArrayPool<byte>.Shared.Return(buf);
+            buf = exact;
         }
 
         if (bodyLen > 0 && !TryReserveResponse(connectionState, state, bodyLen))
@@ -1472,17 +1484,26 @@ internal static partial class H2H1SessionlessFastPath
             return false;
         }
 
-        if (bodyLen == 0)
+        WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers,
+            (byte)(Http2FrameFlag.EndHeaders | (bodyLen == 0 ? Http2FrameFlag.EndStream : 0)), streamId);
+        if (bodyLen > 0)
         {
-            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers,
-                (byte)(Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), streamId);
-        }
-        else
-        {
-            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, streamId);
-            var dataAt = 9 + hpackLen;
-            WriteFrame(buf.AsSpan(dataAt), bodyLen, (byte)Http2FrameType.Data, (byte)Http2FrameFlag.EndStream, streamId);
-            origin.Stream.UnreadSpan.Slice(head.Consumed, bodyLen).CopyTo(buf.AsSpan(dataAt + 9));
+            // Headers and every DATA frame of the body go out as one coalesced transport write, so a
+            // 64 KiB response no longer pays a socket write (and a TLS record) per 16 KiB frame.
+            var body = origin.Stream.UnreadSpan.Slice(head.Consumed, bodyLen);
+            var offset = 9 + hpackLen;
+            var cursor = 0;
+            while (cursor < bodyLen)
+            {
+                var chunk = Math.Min(maxFrame, bodyLen - cursor);
+                var last = cursor + chunk >= bodyLen;
+                WriteFrame(buf.AsSpan(offset), chunk, (byte)Http2FrameType.Data,
+                    (byte)(last ? Http2FrameFlag.EndStream : 0), streamId);
+                offset += 9;
+                body.Slice(cursor, chunk).CopyTo(buf.AsSpan(offset));
+                offset += chunk;
+                cursor += chunk;
+            }
         }
 
         origin.Stream.ConsumeUnread(head.Consumed + bodyLen);
@@ -1531,12 +1552,79 @@ internal static partial class H2H1SessionlessFastPath
             return;
         }
 
-        var headers = FrameBlock(streamId, hpack.AsSpan(0, hpackLength), endStream: false, MaxFrame(connectionState), out var headerLength);
-        var data = FrameData(streamId, body.AsSpan(0, bodyLength), true, MaxFrame(connectionState), out var dataLength);
-        var writer = Writer(connectionState);
-        writer.EnqueueCopiedPair(headers.AsSpan(0, headerLength), data.AsSpan(0, dataLength), flushImmediately: true);
-        ArrayPool<byte>.Shared.Return(headers);
-        ArrayPool<byte>.Shared.Return(data);
+        // HEADERS and the whole body live in one rented buffer, in frame order, and leave as one
+        // contiguous transport write: no pair copy, no per-frame allocation, no writer coalesce pass.
+        var maxFrame = MaxFrame(connectionState);
+        var framed = FrameHeadersAndBody(streamId, hpack, hpackLength, body, bodyLength, maxFrame, out var framedLength);
+        if (framed != null)
+        {
+            Writer(connectionState).EnqueueRented(framed, framedLength, flushImmediately: true);
+            return;
+        }
+
+        // A header block large enough to push the framed response past one pooled bucket: send HEADERS first and
+        // then the body in window-sized DATA runs. Credit for the whole body is already reserved above, so
+        // EmitDataAsync never waits here, and it frames each run into one pooled bucket — this path therefore
+        // never rents from the large-object heap.
+        EnqueueBlock(connectionState, streamId, hpack.AsSpan(0, hpackLength), endStream: false);
+        await EmitDataAsync(connectionState, streamId, state, body.AsMemory(0, bodyLength), true, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Lays out the response HEADERS frame followed by DATA frames for <paramref name="body"/> in one
+    ///     rented buffer. Caller must have reserved send-window credit for every body byte. Returns
+    ///     <see langword="null" /> when the framed result would not fit <see cref="MaxCoalescedFrameBytes" />.
+    /// </summary>
+    private static byte[]? FrameHeadersAndBody(int streamId, byte[] hpack, int hpackLength, byte[] body,
+        int bodyLength, int maxFrame, out int length)
+    {
+        length = 0;
+        if (maxFrame < 16384)
+            maxFrame = 16384;
+
+        var headerFrames = Math.Max(1, (hpackLength + maxFrame - 1) / maxFrame);
+        var dataFrames = bodyLength > 0 ? (bodyLength + maxFrame - 1) / maxFrame : 0;
+        var total = hpackLength + (9 * headerFrames) + bodyLength + (9 * dataFrames);
+        if (total > MaxCoalescedFrameBytes)
+            return null;
+
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(total, 9));
+
+        var offset = 0;
+        var cursor = 0;
+        for (var i = 0; i < headerFrames; i++)
+        {
+            var chunk = Math.Min(maxFrame, hpackLength - cursor);
+            var last = i == headerFrames - 1;
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk,
+                i == 0 ? Http2FrameType.Headers : Http2FrameType.Continuation,
+                last ? Http2FrameFlag.EndHeaders : (Http2FrameFlag)0,
+                streamId);
+            offset += 9;
+            if (chunk > 0)
+            {
+                hpack.AsSpan(cursor, chunk).CopyTo(buffer.AsSpan(offset));
+                offset += chunk;
+                cursor += chunk;
+            }
+        }
+
+        cursor = 0;
+        for (var i = 0; i < dataFrames; i++)
+        {
+            var chunk = Math.Min(maxFrame, bodyLength - cursor);
+            var last = i == dataFrames - 1;
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk, Http2FrameType.Data,
+                last ? Http2FrameFlag.EndStream : (Http2FrameFlag)0, streamId);
+            offset += 9;
+            body.AsSpan(cursor, chunk).CopyTo(buffer.AsSpan(offset));
+            offset += chunk;
+            cursor += chunk;
+        }
+
+        length = offset;
+        return buffer;
     }
 
     private static async Task<int> EmitDataAsync(
@@ -1563,7 +1651,10 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (ResponseAborted(state))
                 return offset;
-            var want = Math.Min(max, body.Length - offset);
+            var batch = Http2Helper.PlanDataBatch(max, body.Length - offset, int.MaxValue).Payload;
+            var want = batch > 0 ? batch : max;
+            if (want > body.Length - offset)
+                want = body.Length - offset;
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
             {
@@ -1654,32 +1745,23 @@ internal static partial class H2H1SessionlessFastPath
         return buffer;
     }
 
-    private static byte[] FrameData(int streamId, ReadOnlySpan<byte> body, bool endStream, int maxFrame, out int length)
-    {
-        if (maxFrame < 16384)
-            maxFrame = 16384;
-        var frames = Math.Max(1, (body.Length + maxFrame - 1) / maxFrame);
-        var buffer = ArrayPool<byte>.Shared.Rent(body.Length + (9 * frames));
-        var offset = 0;
-        var cursor = 0;
-        for (var i = 0; i < frames; i++)
-        {
-            var chunk = Math.Min(maxFrame, body.Length - cursor);
-            var last = i == frames - 1;
-            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk, Http2FrameType.Data,
-                last && endStream ? Http2FrameFlag.EndStream : 0, streamId);
-            offset += 9;
-            body.Slice(cursor, chunk).CopyTo(buffer.AsSpan(offset));
-            offset += chunk;
-            cursor += chunk;
-        }
+    /// <summary>
+    ///     Responses at most this large stay one headers+data write. Larger bodies stream as DATA arrives.
+    /// </summary>
+    /// <remarks>
+    ///     Bounded so the worst-case framed response still fits the shared pool's 65,536-byte small-object
+    ///     bucket: <c>9 + MaxHpackBytes + 32 KiB body + one 9-byte header per 16 KiB frame</c>. Raising it to
+    ///     the full 64 KiB body would rent past that bucket, and <see cref="ArrayPool{T}.Shared" /> answers such
+    ///     a rent with a 128 KiB large-object buffer on every coalesced response — a measured RSS regression
+    ///     against the per-frame stream it was meant to replace.
+    /// </remarks>
+    internal const int CoalescedResponseBytes = 32 * 1024;
 
-        length = offset;
-        return buffer;
-    }
+    /// <summary>Largest HPACK block the inline parser is given room for; bounds the coalesced response rent.</summary>
+    internal const int MaxHpackBytes = 16 * 1024;
 
-    /// <summary>Responses at most this large stay one headers+data write. Larger bodies stream as DATA arrives.</summary>
-    internal const int CoalescedResponseBytes = 8 * 1024;
+    /// <summary>Largest framed response the coalesced path will build, kept inside one 64 KiB pooled bucket.</summary>
+    internal const int MaxCoalescedFrameBytes = 64 * 1024;
 
     private static int MaxFrame(Http2ConnectionState connectionState)
     {
@@ -1804,33 +1886,27 @@ internal sealed class H2H1BridgeContext
 
 internal sealed class H2H1InboundBody
 {
-    private readonly struct InChunk
-    {
-        public InChunk(byte[] buffer, int length, bool end)
-        {
-            Buffer = buffer;
-            Length = length;
-            End = end;
-        }
-
-        public byte[] Buffer { get; }
-        public int Length { get; }
-        public bool End { get; }
-    }
-
     private static readonly byte[] FinalChunk = "0\r\n\r\n"u8.ToArray();
+
+    /// <summary>
+    ///     Most framed bytes the origin pump takes in one transport write. The ring already hands whole
+    ///     records, so a batch of this size is 64 KiB of body behind one socket write instead of sixteen
+    ///     4 KiB writes; going wider only delays the first byte reaching the origin.
+    /// </summary>
+    private const int OriginPumpBatchBytes = 64 * 1024;
+
+    /// <summary>Framed bytes accumulated before the origin stream is flushed. Network writes are unbuffered, so this only bounds SslStream record flushes.</summary>
+    private const int OriginFlushBytes = 32 * 1024;
 
     private readonly byte[] _buffer;
     private readonly int _declared;
     private readonly bool _streaming;
-    private readonly Channel<InChunk>? _chunks;
-    private readonly object _releaseGate = new();
+    private readonly H2H1InboundRing? _ring;
     private int _length;
     private int _readers;
     private int _declaredReturned;
+    private int _releasePending;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    private const int OriginFlushBytes = 8 * 1024;
 
     public H2H1InboundBody(int declared)
         : this(declared, streaming: false)
@@ -1844,14 +1920,9 @@ internal sealed class H2H1InboundBody
         {
             _declared = 0;
             _buffer = Array.Empty<byte>();
-            // Unbounded so the connection reader can enqueue eight 8 KiB DATA frames plus the
-            // empty END_STREAM frame without dropping the ninth item. The origin pump drains it.
-            _chunks = Channel.CreateUnbounded<InChunk>(new UnboundedChannelOptions
-            {
-                SingleReader = false,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false,
-            });
+            // Backpressure-free: the connection reader must never await the origin, so the ring refuses
+            // an append past its ceiling instead. The pump drains it as fast as the origin accepts.
+            _ring = new H2H1InboundRing();
             _ready.TrySetResult(true);
             return;
         }
@@ -1880,7 +1951,7 @@ internal sealed class H2H1InboundBody
     public bool TryAppend(ReadOnlySpan<byte> data, bool endStream)
     {
         if (_streaming)
-            return TryEnqueue(data, endStream);
+            return _ring!.TryAppend(data, endStream);
 
         if ((uint)(_length + data.Length) > (uint)_declared)
             return false;
@@ -1897,16 +1968,13 @@ internal sealed class H2H1InboundBody
     public void Cancel()
     {
         _ready.TrySetCanceled();
-        _chunks?.Writer.TryComplete();
-        // An active pump returns each chunk it takes. Drain here only when nobody is reading,
-        // so a cancel before the pump starts still returns every rented buffer.
-        if (Volatile.Read(ref _readers) == 0)
-            ReleaseUnread();
+        _ring?.Cancel();
+        ReleaseUnread();
     }
 
     public void Return()
     {
-        _chunks?.Writer.TryComplete();
+        _ring?.Complete();
         ReleaseUnread();
     }
 
@@ -1914,7 +1982,15 @@ internal sealed class H2H1InboundBody
     {
         if (_streaming)
         {
-            DrainQueued();
+            // A running pump owns the slab until it exits: returning a segment it is writing from would
+            // hand live bytes to the next renter. Hand the release to the pump's own exit instead.
+            if (Volatile.Read(ref _readers) != 0)
+            {
+                Interlocked.Exchange(ref _releasePending, 1);
+                return;
+            }
+
+            _ring!.Release();
             return;
         }
 
@@ -1922,122 +1998,85 @@ internal sealed class H2H1InboundBody
             ArrayPool<byte>.Shared.Return(_buffer);
     }
 
-    private void DrainQueued()
-    {
-        if (_chunks == null)
-            return;
-        lock (_releaseGate)
-        {
-            var reader = _chunks.Reader;
-            while (reader.TryRead(out var chunk))
-                ReturnChunk(chunk);
-        }
-    }
-
-    private bool TryTake(out InChunk chunk)
-    {
-        lock (_releaseGate)
-            return _chunks!.Reader.TryRead(out chunk);
-    }
-
-    private static void ReturnChunk(in InChunk chunk)
-    {
-        if (chunk.Buffer.Length > 0)
-            ArrayPool<byte>.Shared.Return(chunk.Buffer);
-    }
-
-    /// <summary>Writes chunks already queued. Does not wait for the HTTP/2 stream to end.</summary>
+    /// <summary>Writes batches already queued. Does not wait for the HTTP/2 stream to end.</summary>
     internal async Task<(long Bytes, bool Ended)> WriteQueuedAsync(Stream destination, CancellationToken cancellationToken)
     {
         long total = 0;
+        var ring = _ring!;
         Interlocked.Increment(ref _readers);
         try
         {
-            while (TryTake(out var chunk))
+            while (ring.TryTakeBatch(OriginPumpBatchBytes, out var batch, out var payloadBytes, out var ended))
             {
-                try
-                {
-                    if (chunk.Length > 0)
-                    {
-                        await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
-                            .ConfigureAwait(false);
-                        total += chunk.Length;
-                    }
-                }
-                finally
-                {
-                    ReturnChunk(chunk);
-                }
-
-                if (chunk.End)
-                {
-                    await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                await destination.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                ring.Consume(batch.Length, payloadBytes);
+                total += payloadBytes;
+                if (ended)
                     return (total, true);
-                }
             }
         }
         finally
         {
             Interlocked.Decrement(ref _readers);
+            if (Interlocked.Exchange(ref _releasePending, 0) != 0)
+                ring.Release();
         }
 
         return (total, false);
     }
 
-    /// <summary>Writes each queued HTTP/2 DATA payload as one HTTP/1.1 chunk, then the terminator.</summary>
+    /// <summary>
+    ///     Writes the queued request body to the origin as HTTP/1.1 chunks. Every batch is already framed in
+    ///     the ring, so this is one transport write per <see cref="OriginPumpBatchBytes" /> of body with no
+    ///     framing copy, and the terminal chunk arrives inside the last batch instead of as an extra write.
+    /// </summary>
     internal async Task<long> WriteChunksAsync(Stream destination, CancellationToken cancellationToken)
     {
         long total = 0;
         var sinceFlush = 0;
-        var reader = _chunks!.Reader;
+        var ring = _ring!;
         Interlocked.Increment(ref _readers);
         try
         {
-            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            while (true)
             {
-                while (TryTake(out var chunk))
+                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out var batch, out var payloadBytes, out var ended))
                 {
-                    try
-                    {
-                        if (chunk.Length > 0)
-                        {
-                            await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
-                                .ConfigureAwait(false);
-                            total += chunk.Length;
-                            sinceFlush += chunk.Length;
-                        }
+                    if (ring.IsCompleted)
+                        break;
 
-                        if (DeferredStreamCredit != null)
-                            await DeferredStreamCredit(CreditStreamId, chunk.Length, chunk.End).ConfigureAwait(false);
-
-                        if (chunk.End || sinceFlush >= OriginFlushBytes)
-                        {
-                            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-                            sinceFlush = 0;
-                        }
-                    }
-                    finally
-                    {
-                        ReturnChunk(chunk);
-                    }
-
-                    if (chunk.End)
-                    {
-                        await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
-                        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-                        return total;
-                    }
+                    await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
                 }
+
+                await destination.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                ring.Consume(batch.Length, payloadBytes);
+                total += payloadBytes;
+                sinceFlush += batch.Length;
+
+                if (DeferredStreamCredit != null)
+                    await DeferredStreamCredit(CreditStreamId, payloadBytes, ended).ConfigureAwait(false);
+
+                if (ended || sinceFlush >= OriginFlushBytes)
+                {
+                    await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    sinceFlush = 0;
+                }
+
+                if (ended)
+                    return total;
             }
         }
         catch
         {
-            DrainQueued();
+            ring.Cancel();
             throw;
         }
         finally
         {
             Interlocked.Decrement(ref _readers);
+            if (Interlocked.Exchange(ref _releasePending, 0) != 0)
+                ring.Release();
         }
 
         await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
@@ -2045,48 +2084,6 @@ internal sealed class H2H1InboundBody
         if (DeferredStreamCredit != null)
             await DeferredStreamCredit(CreditStreamId, 0, true).ConfigureAwait(false);
         return total;
-    }
-
-    private bool TryEnqueue(ReadOnlySpan<byte> data, bool endStream)
-    {
-        byte[] rented = Array.Empty<byte>();
-        if (data.Length > 0)
-        {
-            rented = ArrayPool<byte>.Shared.Rent(data.Length);
-            data.CopyTo(rented);
-        }
-
-        if (!_chunks!.Writer.TryWrite(new InChunk(rented, data.Length, endStream)))
-        {
-            if (data.Length > 0)
-                ArrayPool<byte>.Shared.Return(rented);
-            return false;
-        }
-
-        if (endStream)
-            _chunks.Writer.TryComplete();
-        return true;
-    }
-
-    private static async Task WriteOneChunkAsync(Stream destination, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
-    {
-        var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
-        try
-        {
-            if (!Utf8Formatter.TryFormat(payload.Length, scratch, out var n, new StandardFormat('x')))
-                n = Encoding.ASCII.GetBytes(payload.Length.ToString("x"), scratch);
-            scratch[n++] = (byte)'\r';
-            scratch[n++] = (byte)'\n';
-            payload.Span.CopyTo(scratch.AsSpan(n));
-            n += payload.Length;
-            scratch[n++] = (byte)'\r';
-            scratch[n++] = (byte)'\n';
-            await destination.WriteAsync(scratch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(scratch);
-        }
     }
 }
 

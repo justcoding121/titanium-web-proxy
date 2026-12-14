@@ -53,8 +53,22 @@ public partial class ProxyServer
     /// </param>
     private async Task<Http2NegotiationResult> NegotiateHttp2Async(SessionEventArgsBase sessionArgs,
         string remoteHostName, int remotePort, string? connectHost, int? connectPort, bool enablePrefetch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool originIsHttps = true)
     {
+        // Auto mode discovers HTTP/2 by TLS ALPN only; it never speaks cleartext h2c prior-knowledge.
+        // A cleartext destination (transparent ForwardCleartext reverse, or SOCKS to a plain port)
+        // therefore has no h2 capability this path can prove. Probing it over TLS would open a
+        // TLS handshake to a plain port (always failing, sometimes after burning the ServerHello
+        // budget) and, worse, would record a capability keyed on a TLS destination that the session
+        // then reopens in cleartext - which is exactly the shape that made a `forwardHost` listener
+        // advertise `h2` and then answer with HTTP/1 bytes. Report "no h2" instead, so ALPN and the
+        // origin leg can never disagree.
+        if (!originIsHttps)
+        {
+            ProxyLog.Http2ProbeResult(logger, remoteHostName, false, false, null);
+            return new Http2NegotiationResult(false, null);
+        }
+
         var customUpStreamProxy = sessionArgs.CustomUpStreamProxy;
         if (customUpStreamProxy == null && GetCustomUpStreamProxyFunc != null)
             customUpStreamProxy = await GetCustomUpStreamProxyFunc(sessionArgs);
@@ -383,7 +397,7 @@ public partial class ProxyServer
                 if (!clientOffersHttp2) return new Http2NegotiationResult(false, null);
 
                 return await NegotiateHttp2Async(sessionArgs, remoteHostName, remotePort, connectHost, connectPort,
-                    enablePrefetch, cancellationToken);
+                    enablePrefetch, cancellationToken, originIsHttps);
         }
     }
 

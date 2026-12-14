@@ -21,6 +21,14 @@ internal sealed class OriginServer : IAsyncDisposable
 {
     public const string ResponseBody = "{\"ok\":true,\"payload\":\"0123456789abcdef0123456789abcdef\"}";
 
+    /// <summary>Value of the single realistic request/response header the <c>-hdr</c> arms carry.</summary>
+    public static readonly string LargeHeaderValue = new('h', 4 * 1024);
+
+    /// <summary>Events one <c>-sse</c> response writes, and the pause between them.</summary>
+    public const int ServerSentEventCount = 8;
+
+    public const int ServerSentEventDelayMs = 8;
+
     private readonly IHost host;
     private readonly X509Certificate2? serverCertificate;
     private readonly List<X509Certificate2> extraCertificates = new();
@@ -69,6 +77,8 @@ internal sealed class OriginServer : IAsyncDisposable
             EarlyResponseAfterBytes = workload.EarlyResponseAfterBytes,
             EnableWebSockets = workload.IsWebSocket,
             EnableGrpc = workload.IsGrpc,
+            EnableServerSentEvents = workload.IsServerSentEvents,
+            EnableLargeResponseHeaders = workload.IsLargeHeaders,
             CacheControl = options.CacheControl,
             ResponseDelayMs = options.ResponseDelayMs
         };
@@ -92,6 +102,8 @@ internal sealed class OriginServer : IAsyncDisposable
         var earlyAfter = Math.Max(0, options.EarlyResponseAfterBytes);
         var enableWebSockets = options.EnableWebSockets;
         var enableGrpc = options.EnableGrpc;
+        var enableSse = options.EnableServerSentEvents;
+        var largeHeaders = options.EnableLargeResponseHeaders;
         var responseDelayMs = Math.Max(0, options.ResponseDelayMs);
         var cacheControl = options.CacheControl
                            ?? Environment.GetEnvironmentVariable("TWP_RPS_ORIGIN_CACHE_CONTROL");
@@ -186,6 +198,8 @@ internal sealed class OriginServer : IAsyncDisposable
                                       || context.Request.Headers.ContainsKey("Transfer-Encoding");
                         if (hasBody && earlyAfter > 0)
                             await HandleEarlyResponseAsync(context, responseBody, earlyAfter);
+                        else if (enableSse)
+                            await HandleServerSentEventsAsync(context, responseBody);
                         else
                         {
                             if (hasBody)
@@ -194,6 +208,8 @@ internal sealed class OriginServer : IAsyncDisposable
                             context.Response.ContentType = "application/octet-stream";
                             if (!string.IsNullOrWhiteSpace(cacheControl))
                                 context.Response.Headers["Cache-Control"] = cacheControl;
+                            if (largeHeaders)
+                                context.Response.Headers["x-rps-blob"] = LargeHeaderValue;
                             // Fixed Content-Length avoids Transfer-Encoding: chunked, which stressed the
                             // H2→H1 bridge keep-alive path under multiplexed load.
                             context.Response.ContentLength = responseBody.Length;
@@ -206,6 +222,34 @@ internal sealed class OriginServer : IAsyncDisposable
         var host = builder.Build();
         await host.StartAsync(cancellationToken);
         return new OriginServer(host, httpPort, httpsPort, extraHttpsPorts, cert);
+    }
+
+    /// <summary>
+    /// <c>text/event-stream</c> reply: <see cref="ServerSentEventCount"/> events of
+    /// <c>responseBody.Length</c> bytes, flushed <see cref="ServerSentEventDelayMs"/> apart, so a
+    /// streaming relay has to forward many small DATA/body chunks rather than one coalesced body.
+    /// </summary>
+    private static async Task HandleServerSentEventsAsync(HttpContext context, byte[] responseBody)
+    {
+        context.Response.StatusCode = 200;
+        context.Response.ContentType = "text/event-stream";
+        context.Response.Headers.CacheControl = "no-store";
+        await context.Response.StartAsync(context.RequestAborted);
+        for (var i = 0; i < ServerSentEventCount; i++)
+        {
+            var payload = new byte[responseBody.Length + 6];
+            responseBody.CopyTo(payload, 0);
+            payload[^6] = (byte)'\n';
+            payload[^5] = (byte)'\n';
+            payload[^4] = (byte)'i';
+            payload[^3] = (byte)'d';
+            payload[^2] = (byte)':';
+            payload[^1] = (byte)('0' + (i % 10));
+            await context.Response.Body.WriteAsync(payload, context.RequestAborted);
+            await context.Response.Body.FlushAsync(context.RequestAborted);
+            if (i + 1 < ServerSentEventCount)
+                await Task.Delay(ServerSentEventDelayMs, context.RequestAborted);
+        }
     }
 
     private static async Task HandleEarlyResponseAsync(HttpContext context, byte[] responseBody, int earlyAfter)
@@ -299,6 +343,10 @@ internal sealed class OriginListenOptions
     /// cleartext listen → h2c origin (compare-grpc H2→h2c arms).
     /// </summary>
     public bool EnableGrpc { get; init; }
+    /// <summary>Answer with a <c>text/event-stream</c> body of small flushed events (compare-sse arms).</summary>
+    public bool EnableServerSentEvents { get; init; }
+    /// <summary>Echo a 4 KiB response header so the <c>-hdr</c> arms measure real header blocks.</summary>
+    public bool EnableLargeResponseHeaders { get; init; }
     /// <summary>Optional Cache-Control response header (edition cache-hit arm).</summary>
     public string? CacheControl { get; init; }
     /// <summary>Wait before every response, so the origin looks slow (slow-upstream script arms). 0 = none.</summary>

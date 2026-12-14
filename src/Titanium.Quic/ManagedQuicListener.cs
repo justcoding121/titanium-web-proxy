@@ -36,6 +36,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
+    // How many live connections use each destination connection ID length. A short header omits the length, so the
+    // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
+    private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
@@ -621,7 +625,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
         }
 
-        // A short-header datagram was matched to its connection by the scan in TryDestination, so it needs no key. A long-header
+        // A short-header datagram was matched to its connection by the lookup in TryDestination, so it needs no key. A long-header
         // datagram is looked up by its hex ID built in a stack buffer and used as a span key, so no string is allocated per datagram.
         Tracked? tracked = known;
         bool created = false;
@@ -635,6 +639,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     tracked = StartServer(id.ToArray(), remote);
                     _connections.Add(Convert.ToHexString(id), tracked);
+                    NoteIdLength(id.Length, 1);
                     created = true;
                 }
             }
@@ -837,11 +842,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     /// <summary>
-    /// A stream delivery below the burst cap keeps the acknowledgement on the response packet.
-    /// A PING, or eight ack-eliciting packets with no reply, still flushes a standalone acknowledgement.
+    /// Ack-eliciting packets that may still ride on the response. Matches the default two-packet acknowledgement threshold.
     /// </summary>
-    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck, bool flowCreditPending = false)
-        => streamsWaiting && awaitingAck < 8 && !flowCreditPending;
+    internal const int StandaloneAckDeferLimit = 2;
+
+    /// <summary>
+    /// A stream delivery below the acknowledgement threshold keeps the acknowledgement on the response packet.
+    /// The threshold, an upload that has filled a small send buffer, pending <c>MAX_DATA</c>, or an acknowledgement
+    /// that opened send room all flush in this turn instead of waiting out <c>max_ack_delay</c>.
+    /// </summary>
+    internal static bool DeferStandaloneAckFlush(
+        bool streamsWaiting,
+        int awaitingAck,
+        bool flowCreditPending = false,
+        bool uploadFlowActive = false,
+        bool sendRoomOpened = false)
+        => streamsWaiting
+            && awaitingAck < StandaloneAckDeferLimit
+            && !flowCreditPending
+            && !uploadFlowActive
+            && !sendRoomOpened;
 
     private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
     {
@@ -870,13 +890,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         held = false;
         queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
         NoteBulkProgress(queue, taken);
-        // A packet that opened a stream leaves the acknowledgement queued. The response STREAM frame is
-        // packed into the same datagram. A standalone acknowledgement is forced when eight ack-eliciting
-        // packets have arrived with no reply, or when this batch did not deliver a stream (a PING). The
-        // max_ack_delay timer still fires when neither a reply nor that burst arrives.
+        // A packet that opened a stream leaves the acknowledgement queued so the response can carry it.
+        // Two ack-eliciting packets, an upload past the prompt budget, pending MAX_DATA, or an acknowledgement
+        // that opened the send window flush now. Otherwise the max_ack_delay timer still fires.
         bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
         bool flowCreditPending = queue.Session.TakeFlowCreditPending();
-        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending))
+        bool uploadFlowActive = queue.Session.TakeUploadFlowActive();
+        bool sendRoomOpened = queue.Session.TakeSendRoomOpened();
+        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
             return;
@@ -1016,19 +1037,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     // The part of a datagram's work that waits for the end of a batch: send what the core staged, wake the readers once, and check the
-    // handshake deadline.
-    private async Task CompleteAsync(Tracked tracked)
+    // handshake deadline. The send is queued, not awaited: this runs on the receive loop, and a flush that waits cannot read the
+    // acknowledgement that would free the socket.
+    private Task CompleteAsync(Tracked tracked)
     {
         tracked.Session.ReleaseAcknowledgement();
-        await tracked.Session.FlushAsync().ConfigureAwait(false);
+        tracked.Session.RequestFlush();
         tracked.Session.NotifyStreams();
         if (Expire(tracked))
         {
-            await tracked.Session.FlushAsync().ConfigureAwait(false);
-            return;
+            tracked.Session.RequestFlush();
+            return Task.CompletedTask;
         }
 
         Publish(tracked);
+        return Task.CompletedTask;
     }
 
     private Tracked StartServer(byte[] localId, IPEndPoint remote)
@@ -1056,7 +1079,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             tracked.Session.Close(0);
-            await tracked.Session.FlushAsync().ConfigureAwait(false);
+            tracked.Session.RequestFlush();
             Fail(tracked, new QuicException(QuicError.CallbackError, null, exception.Message));
             return;
         }
@@ -1096,7 +1119,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task OnTimeoutAsync(DateTimeOffset now)
+    // The receive loop calls this on its own thread. A send here deadlocks when the socket buffer is full: the
+    // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
+    private Task OnTimeoutAsync(DateTimeOffset now)
     {
         Tracked[] tracked;
         lock (_gate)
@@ -1114,17 +1139,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
 
             tracked[i].Session.Timeout(now);
-            await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+            tracked[i].Session.RequestFlush();
             tracked[i].Session.NotifyStreams();
             if (Expire(tracked[i]))
             {
-                await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+                tracked[i].Session.RequestFlush();
             }
             else
             {
                 Publish(tracked[i]);
             }
         }
+
+        return Task.CompletedTask;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1135,6 +1162,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
                 _connections.Remove(key);
+                NoteIdLength(tracked.LocalId.Length, -1);
             }
         }
     }
@@ -1265,21 +1293,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if ((datagram[0] & 0x80) == 0)
         {
-            Tracked? match = null;
-            lock (_gate)
-            {
-                foreach (Tracked tracked in _connections.Values)
-                {
-                    if (datagram.Length > 1 + tracked.LocalId.Length
-                        && datagram.Slice(1, tracked.LocalId.Length).SequenceEqual(tracked.LocalId)
-                        && (match is null || tracked.LocalId.Length > match.LocalId.Length))
-                    {
-                        match = tracked;
-                    }
-                }
-            }
-
-            if (match is null)
+            if (!TryMatchShort(datagram, out Tracked? match) || match is null)
             {
                 return false;
             }
@@ -1298,6 +1312,53 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         id = packet.DestinationConnectionId;
         initial = packet.Kind == QuicPacketKind.Initial;
         return true;
+    }
+
+    // The caller does not hold _gate. A short header has no length, so each live length is looked up, longest first.
+    // One byte must remain after the identifier for the packet number, matching the previous scan.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+    {
+        known = null;
+        int max = Math.Min(datagram.Length - 2, QuicDatagramReader.MaxConnectionIdLength);
+        if (max < 1)
+        {
+            return false;
+        }
+
+        Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
+        lock (_gate)
+        {
+            Dictionary<string, Tracked>.AlternateLookup<ReadOnlySpan<char>> lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+            for (int length = max; length >= 1; length--)
+            {
+                if (_idLengthCounts[length] == 0)
+                {
+                    continue;
+                }
+
+                Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
+                if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+                {
+                    known = tracked;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // The caller holds _gate.
+    private void NoteIdLength(int length, int delta)
+    {
+        if ((uint)length - 1u >= (uint)QuicDatagramReader.MaxConnectionIdLength)
+        {
+            return;
+        }
+
+        int updated = _idLengthCounts[length] + delta;
+        _idLengthCounts[length] = updated < 0 ? 0 : updated;
     }
 
     private sealed class Tracked

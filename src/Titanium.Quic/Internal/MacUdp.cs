@@ -7,12 +7,13 @@ using Titanium.Quic.UdpOffload;
 namespace Titanium.Quic;
 
 /// <summary>
-/// macOS UDP send and receive. <c>sendto</c> and <c>recvfrom</c> use <c>MSG_DONTWAIT</c>, so one datagram
-/// does not wait and the socket's blocking mode stays as the posted receive left it.
+/// macOS UDP send and receive. <c>sendto</c> and <c>recvfrom</c> use <c>MSG_DONTWAIT</c>, so one datagram does not wait and the socket's blocking mode stays as the posted receive left it.
+/// A run of datagrams leaves with one XNU <c>sendmsg_x</c> and a drain comes back with one <c>recvmsg_x</c>; either falls back to the single-datagram calls when
+/// the kernel refuses the batch call (<c>EOPNOTSUPP</c>, <c>ENOSYS</c>, or a missing symbol).
 /// Address packing is managed and allocates nothing, so every host can test the Darwin <c>sockaddr</c> layout.
 /// </summary>
-[System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "sendto and recvfrom write into caller-sized spans. The pointers do not escape the call.")]
-internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvfrom use caller-sized spans.
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "sendto, recvfrom, sendmsg_x, and recvmsg_x write into caller-sized spans. The pointers do not escape the call.")]
+internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls use caller-sized spans.
 {
     /// <summary><c>AF_INET</c> on Darwin.</summary>
     internal const int FamilyInet = 2;
@@ -21,19 +22,19 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
     internal const int FamilyInet6 = 30;
 
     /// <summary><c>EAGAIN</c>. A non-blocking call found an empty queue or a full send buffer.</summary>
-    internal const int Again = 35;
+    internal const int Again = MacUdpNative.Again;
 
     /// <summary><c>EINTR</c>. The call was interrupted and can be issued again.</summary>
-    internal const int Interrupted = 4;
+    internal const int Interrupted = MacUdpNative.Interrupted;
 
     /// <summary><c>MSG_DONTWAIT</c> on Darwin. One call does not wait, and the socket stays blocking.</summary>
-    internal const int MessageDontWait = 0x80;
+    internal const int MessageDontWait = MacUdpNative.MessageDontWait;
 
     /// <summary>Bytes in a Darwin <c>sockaddr_in</c>.</summary>
-    internal const int AddressLengthV4 = 16;
+    internal const int AddressLengthV4 = MacUdpNative.AddressLengthV4;
 
     /// <summary>Bytes in a Darwin <c>sockaddr_in6</c>.</summary>
-    internal const int AddressLengthV6 = 28;
+    internal const int AddressLengthV6 = MacUdpNative.AddressLengthV6;
 
     /// <summary>
     /// Stands in for <c>sendto</c> so the retry and would-block decisions run on every operating system.
@@ -51,6 +52,35 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
 
     [ThreadStatic]
     internal static MacReceiveProbe? ReceiveProbe;
+
+    /// <summary>
+    /// True when a batch send can be issued on this host: <c>sendmsg_x</c> is available (macOS, or a hook standing in for it) and this host has
+    /// not already refused it. A single-datagram probe keeps the whole send path on one <c>sendto</c> per datagram, so it turns the batch off.
+    /// </summary>
+    internal static bool BatchSendAvailable =>
+        !MacUdpNative.SendBatchUnavailable
+        && (MacUdpNative.SendHook != null || (SendProbe == null && OperatingSystem.IsMacOS()));
+
+    /// <summary>
+    /// True when a batch read can be issued on this host: <c>recvmsg_x</c> is available (macOS, or a hook standing in for it) and this host has
+    /// not already refused it. A single-datagram probe keeps the one-syscall-per-datagram loop, which is what the drain tests drive.
+    /// </summary>
+    internal static bool BatchReceiveAvailable =>
+        !MacUdpNative.ReceiveBatchUnavailable
+        && (MacUdpNative.ReceiveHook != null || (ReceiveProbe == null && OperatingSystem.IsMacOS()));
+
+    /// <summary>
+    /// True when this host reads datagrams through the Darwin calls: macOS itself, or a probe standing in for <c>recvfrom</c> or
+    /// <c>recvmsg_x</c> so those paths run on every operating system.
+    /// </summary>
+    internal static bool ReceivePathActive =>
+        OperatingSystem.IsMacOS() || ReceiveProbe != null || MacUdpNative.ReceiveHook != null;
+
+    /// <summary>
+    /// True when this host sends through the Darwin calls: macOS itself, or a probe standing in for <c>sendto</c> or <c>sendmsg_x</c>.
+    /// </summary>
+    internal static bool SendPathActive =>
+        OperatingSystem.IsMacOS() || SendProbe != null || MacUdpNative.SendHook != null;
 
     /// <summary>
     /// Writes a Darwin <c>sockaddr_in</c> or <c>sockaddr_in6</c>. Returns false when the family is neither, or the span is short.
@@ -178,9 +208,9 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
     }
 
     /// <summary>
-    /// Several non-blocking <c>sendto</c> calls to one destination. The socket handle is pinned once and the
-    /// <c>sockaddr</c> is packed once for the whole batch. <paramref name="wouldBlock"/> is true when a later
-    /// datagram sees <c>EAGAIN</c>. Datagrams already accepted stay in <paramref name="sentDatagrams"/>.
+    /// Several non-blocking sends to one destination. One <c>sendmsg_x</c> carries the whole run; when the kernel refuses that call, the
+    /// datagrams go one <c>sendto</c> at a time on the same packed <c>sockaddr</c>. <paramref name="wouldBlock"/> is true when a datagram sees
+    /// <c>EAGAIN</c>. Datagrams already accepted stay in <paramref name="sentDatagrams"/>.
     /// </summary>
     internal static bool TrySendBatch(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock)
     {
@@ -198,7 +228,26 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
             return false;
         }
 
-        if (SendProbe == null && !OperatingSystem.IsMacOS())
+        // A single-datagram probe stands in for sendto, so the run goes one datagram at a time with the probe answering each call.
+        if (SendProbe != null)
+        {
+            return SendBatchLeased(socket, datagrams, raw.Slice(0, addressLength), out sentDatagrams, out sentBytes, out wouldBlock);
+        }
+
+        // One datagram is a send, not a batch. No batch call here, or this host already refused it.
+        if (datagrams.Length < 2 || !BatchSendAvailable)
+        {
+            return false;
+        }
+
+        if (SendBatchNative(socket, datagrams, raw.Slice(0, addressLength), out sentDatagrams, out sentBytes, out wouldBlock))
+        {
+            return true;
+        }
+
+        // A run the batch call would not carry keeps one sendto per datagram on the same packed address. Off macOS there is no such call,
+        // and the caller's portable send takes over instead.
+        if (!OperatingSystem.IsMacOS())
         {
             return false;
         }
@@ -225,6 +274,86 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
         }
 
         return ReceiveLeased(socket, buffer, rawAddress, out addressLength, out received);
+    }
+
+    /// <summary>
+    /// The datagrams the socket already holds, in one <c>recvmsg_x</c>. Returns the count copied, zero when the queue is empty, or -1 when the
+    /// batch call cannot be used on this host, so the caller drains with <see cref="TryReceiveOne"/>. Each source is the raw
+    /// <c>sockaddr</c> the kernel gave, written at a stride of <see cref="AddressLengthV6"/>.
+    /// </summary>
+    internal static int TryReceiveBatch(Socket socket, Span<byte> storage, int sliceBytes, int limit, Span<int> lengths, Span<byte> rawAddresses, Span<int> addressLengths)
+    {
+        if (!BatchReceiveAvailable || sliceBytes <= 0 || limit <= 0)
+        {
+            return -1;
+        }
+
+        SafeSocketHandle? handle = null;
+        bool added = false;
+        try
+        {
+            handle = socket.SafeHandle;
+            handle.DangerousAddRef(ref added);
+            if (!added)
+            {
+                return -1;
+            }
+
+            if (!TryDescriptor(socket, out int fd))
+            {
+                return -1;
+            }
+
+            return MacUdpNative.TryReceiveBatch(fd, storage, sliceBytes, limit, lengths, rawAddresses, addressLengths);
+        }
+        catch (ObjectDisposedException)
+        {
+            return -1;
+        }
+        finally
+        {
+            if (added)
+            {
+                handle!.DangerousRelease();
+            }
+        }
+    }
+
+    // One sendmsg_x for the run. False when the call cannot carry it, and the caller then sends one datagram at a time.
+    private static bool SendBatchNative(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, ReadOnlySpan<byte> address, out int sentDatagrams, out int sentBytes, out bool wouldBlock)
+    {
+        sentDatagrams = 0;
+        sentBytes = 0;
+        wouldBlock = false;
+        SafeSocketHandle? handle = null;
+        bool added = false;
+        try
+        {
+            handle = socket.SafeHandle;
+            handle.DangerousAddRef(ref added);
+            if (!added)
+            {
+                return false;
+            }
+
+            if (!TryDescriptor(socket, out int fd))
+            {
+                return false;
+            }
+
+            return MacUdpNative.TrySendBatch(fd, datagrams, address, out sentDatagrams, out sentBytes, out wouldBlock);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (added)
+            {
+                handle!.DangerousRelease();
+            }
+        }
     }
 
     private static bool SendLeased(Socket socket, ReadOnlySpan<byte> datagram, ReadOnlySpan<byte> address, out int sent, out bool wouldBlock)

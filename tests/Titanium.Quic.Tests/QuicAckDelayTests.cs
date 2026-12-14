@@ -339,6 +339,50 @@ public sealed class QuicAckDelayTests
     }
 
     [TestMethod]
+    public void AnUploadPastThePromptBudgetAndAnAckThatOpensTheWindowAreNotDeferred()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            server.TakeSendRoomOpened();
+            Assert.IsFalse(server.TakeUploadFlowActive());
+
+            byte[] upload = new byte[QuicConnectionCore.UploadPromptBytes];
+            Assert.AreEqual(upload.Length, client.SendStream(0, upload));
+            foreach (byte[] datagram in Poll(client, Now))
+            {
+                Handle(server, Now, datagram);
+            }
+
+            Assert.IsTrue(server.TakeUploadFlowActive(), "an upload of the prompt budget must not wait out max_ack_delay");
+            Assert.IsFalse(server.TakeUploadFlowActive());
+
+            byte[] response = new byte[48 * 1024];
+            Assert.IsTrue(server.SendStream(0, response) > 0);
+            List<byte[]> flight = Poll(server, Now);
+            Assert.IsTrue(flight.Count > 1, "the response leaves as more than one datagram under the initial window");
+            foreach (byte[] datagram in flight)
+            {
+                Handle(client, Now, datagram);
+            }
+
+            List<byte[]> acks = Poll(client, Now);
+            Assert.IsTrue(acks.Count > 0, "the client acknowledges the response flight");
+            long before = server.BytesInFlight;
+            foreach (byte[] datagram in acks)
+            {
+                Handle(server, Now, datagram);
+            }
+
+            Assert.IsTrue(server.BytesInFlight < before, "the acknowledgement freed bytes in flight");
+            Assert.IsTrue(server.TakeSendRoomOpened(), "an acknowledgement that opens the window continues the send");
+            Assert.IsFalse(server.TakeSendRoomOpened());
+        }
+    }
+
+    [TestMethod]
     public void ALonePacketIsAcknowledgedWhenTheDelayRunsOut()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();

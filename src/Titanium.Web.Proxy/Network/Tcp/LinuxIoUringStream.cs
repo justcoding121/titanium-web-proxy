@@ -14,7 +14,7 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// Linux TCP stream over a single-issuer <c>io_uring</c> reactor. The multishot receive is armed on the
 /// first read, after the accept path's zero-byte receive has completed. A failed arm keeps the epoll stream.
 /// </summary>
-internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
+internal sealed class LinuxIoUringStream : Stream, ISyscallTransport, IPendingByteSource
 {
     private readonly Socket _socket;
 
@@ -53,6 +53,16 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
         _socket = socket;
         _ownsSocket = ownsSocket;
         _bind = bind;
+    }
+
+    public bool HasPendingBytes()
+    {
+        if (Volatile.Read(ref _mode) == 3)
+        {
+            return false;
+        }
+
+        return _socket.Available > 0;
     }
 
     public override bool CanRead => Volatile.Read(ref _mode) != 3;

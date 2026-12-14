@@ -7,7 +7,9 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading.Tasks;
 using Titanium.Net.Http;
+using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -40,6 +42,12 @@ internal sealed class LoadRequestOptions
     public Version HttpVersion { get; init; } = System.Net.HttpVersion.Version11;
     public HttpVersionPolicy VersionPolicy { get; init; } = HttpVersionPolicy.RequestVersionOrLower;
     public WorkloadOptions Workload { get; init; } = WorkloadOptions.TinyGet;
+
+    /// <summary>Loopback echo target an opaque tunnel arm connects to through the proxy.</summary>
+    public IPEndPoint? TunnelTarget { get; init; }
+
+    /// <summary>Proxy child PID the scale arms sample for the leak assertion (null when unknown).</summary>
+    public int? SampledProcessId { get; init; }
 }
 
 /// <summary>
@@ -57,6 +65,7 @@ internal static class EmbeddedLoadGenerator
 
     internal static bool UseManagedClientTls =>
         string.Equals(Environment.GetEnvironmentVariable(ClientTlsEnvironmentVariable), "managed", StringComparison.OrdinalIgnoreCase);
+
     public static Task WarmupAsync(LoadRequestOptions options, int concurrency, TimeSpan duration,
         CancellationToken cancellationToken) =>
         RunAsync(options, concurrency, duration, collectLatency: false, cancellationToken);
@@ -78,6 +87,10 @@ internal static class EmbeddedLoadGenerator
     private static Task<LoadResult> RunAsync(LoadRequestOptions options, int concurrency,
         TimeSpan duration, bool collectLatency, CancellationToken cancellationToken)
     {
+        if (options.Workload.IsTunnel)
+            return TunnelLoadGenerator.RunAsync(options, concurrency, duration, cancellationToken);
+        if (options.Workload.ScaleShape is ScaleShape.MixedConnections or ScaleShape.ClientAbortStorm)
+            return ScaleLoadGenerator.RunAsync(options, concurrency, duration, collectLatency, cancellationToken);
         if (options.Workload.IsHttp2WebSocket)
             return Http2WebSocketLoadGenerator.RunAsync(options, concurrency, duration, collectLatency,
                 cancellationToken);
@@ -85,7 +98,13 @@ internal static class EmbeddedLoadGenerator
             return WebSocketLoadGenerator.RunAsync(options, concurrency, duration, collectLatency, cancellationToken);
         if (options.Workload.IsGrpc)
             return GrpcLoadGenerator.RunAsync(options.Target ?? throw new InvalidOperationException("gRPC requires Target"),
-                concurrency, duration, cancellationToken);
+                concurrency, duration, cancellationToken, options.Workload);
+        if (options.Workload.IsExpectContinue)
+            return Http1RawLoadGenerator.RunExpectContinueAsync(options, concurrency, duration, collectLatency,
+                cancellationToken);
+        if (options.Workload.IsHttp10Close)
+            return Http1RawLoadGenerator.RunHttp10CloseAsync(options, concurrency, duration, collectLatency,
+                cancellationToken);
 
         var useRawH1 = options.Workload.IsEarlyResponse
                        && options.HttpVersion.Major < 2
@@ -115,7 +134,7 @@ internal static class EmbeddedLoadGenerator
             // opens another socket after the peer stream cap, which is above this ramp, so a
             // shared handler stays on one TCP connection and pins nginx/HAProxy/Envoy to one worker.
             var handler = CreateHandler(options.ExplicitProxyUrl, workload.KeepAlive,
-                pinOneConnection: multiplexed);
+                pinOneConnection: multiplexed, workload);
             clients[c] = new HttpClient(handler)
             {
                 Timeout = TimeSpan.FromSeconds(30),
@@ -163,15 +182,25 @@ internal static class EmbeddedLoadGenerator
                         }
                         if (requestBody != null)
                         {
+                            // A StreamContent can be serialized exactly once. An early-response arm
+                            // makes the origin answer while the body is still going out, and
+                            // SocketsHttpHandler then retries the request on a fresh HTTP/2 stream
+                            // (RST_STREAM before the server saw it) - re-serializing a consumed
+                            // StreamContent throws "The stream was already consumed. It cannot be
+                            // read again." and that surfaced as 10-28% errors on early64k/duplex-h2.
+                            // ReplayableChunkedContent hands out a new reader per attempt instead.
                             request.Content = workload.IsEarlyResponse
-                                ? new StreamContent(new ChunkedReadStream(requestBody, 8 * 1024))
-                                : new ByteArrayContent(requestBody);
+                                ? new ReplayableChunkedContent(requestBody, 8 * 1024)
+                                : workload.IsBulkStream
+                                    ? new ReplayableChunkedContent(requestBody, 64 * 1024)
+                                    : new ByteArrayContent(requestBody);
                         }
 
                         // Prefer headers-first so slow-consumer sleep applies true backpressure.
                         // (H3 previously needed ContentRead because the reverse fast path dropped
                         // large bodies — that is fixed via StreamBodyWriter on ForwardOverTcpFastAsync.)
                         var completion = workload.IsEarlyResponse || workload.IsSlowConsumer
+                                         || workload.IsBulkStream || workload.IsServerSentEvents
                             ? HttpCompletionOption.ResponseHeadersRead
                             : HttpCompletionOption.ResponseContentRead;
                         using var response = await client.SendAsync(request, completion, cts.Token);
@@ -310,9 +339,19 @@ internal static class EmbeddedLoadGenerator
         throw new ArgumentException("LoadRequestOptions requires Target or Targets.");
     }
 
+    /// <summary>TLS protocols for one arm: TLS 1.2 when the arm asks for it, else the probe default.</summary>
+    internal static SslProtocols ResolveSslProtocols(WorkloadOptions workload) =>
+        workload.IsTls12 ? SslProtocols.Tls12 : TitaniumCliHost.ProbeSslProtocol;
+
     private static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
-        bool pinOneConnection = false)
+        bool pinOneConnection = false, WorkloadOptions? workload = null)
     {
+        workload ??= WorkloadOptions.TinyGet;
+        // An mTLS arm must present the probe CA's client certificate, or the listener refuses the
+        // handshake before a single request is counted.
+        X509CertificateCollection? clientCertificates = workload.IsMutualTls
+            ? new X509CertificateCollection { LoopbackCertificateAuthority.ClientCertificate }
+            : null;
         if (UseManagedClientTls)
         {
             var managed = new TitaniumHttpHandler
@@ -325,7 +364,10 @@ internal static class EmbeddedLoadGenerator
                 {
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                    EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol
+                    // A resumed TLS 1.3 handshake is only offered while resumption is allowed.
+                    AllowTlsResume = true,
+                    ClientCertificates = clientCertificates,
+                    EnabledSslProtocols = ResolveSslProtocols(workload)
                 }
             };
             if (!string.IsNullOrEmpty(explicitProxyUrl))
@@ -348,7 +390,11 @@ internal static class EmbeddedLoadGenerator
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 // Avoid OCSP/CRL round-trips on every new-connection TLS request (Darwin especially).
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol
+                // New-connection arms must be allowed to offer a resumption PSK, otherwise the
+                // h1tls-h1c-nc-resume row would silently measure the same handshake as nc-tiny.
+                AllowTlsResume = true,
+                ClientCertificates = clientCertificates,
+                EnabledSslProtocols = ResolveSslProtocols(workload)
             }
         };
 
@@ -378,6 +424,48 @@ internal static class EmbeddedLoadGenerator
         if (sorted.Length == 0) return 0;
         var index = (int)Math.Clamp(Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1);
         return sorted[index];
+    }
+}
+
+/// <summary>
+///     Request body that can be serialized more than once, unlike <see cref="StreamContent" />.
+///     <para>
+///         <see cref="System.Net.Http.StreamContent" /> consumes its stream on the first
+///         <c>SerializeToStreamAsync</c> and throws <c>"The stream was already consumed. It cannot be
+///         read again."</c> on the second. That second call is legitimate: an early-response arm makes
+///         the origin answer while the body is still being written, and
+///         <c>SocketsHttpHandler</c> retries such a request on a fresh HTTP/2 stream when the origin
+///         reset it before processing. A per-attempt reader keeps the streaming overlap (small chunk
+///         writes) while making the retry legal, which is what took <c>early64k</c> and
+///         <c>duplex-h2</c> from 10-28% errors to zero.
+///     </para>
+/// </summary>
+internal sealed class ReplayableChunkedContent : HttpContent
+{
+    private readonly byte[] data;
+    private readonly int chunkSize;
+
+    public ReplayableChunkedContent(byte[] data, int chunkSize)
+    {
+        this.data = data;
+        this.chunkSize = Math.Max(1, chunkSize);
+    }
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        using var source = new ChunkedReadStream(data, chunkSize);
+        await source.CopyToAsync(stream).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Unknown length on purpose: the previous <see cref="StreamContent" /> over a non-seekable
+    ///     <see cref="ChunkedReadStream" /> could not report one either, so the arm keeps its streamed
+    ///     (no pre-declared length) request shape.
+    /// </summary>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
     }
 }
 
@@ -447,6 +535,7 @@ internal sealed class ThrottledSink : Stream
     }
 
     public long BytesWritten { get; private set; }
+
     public override bool CanRead => false;
     public override bool CanSeek => false;
     public override bool CanWrite => true;
@@ -735,6 +824,7 @@ internal static class Http1OverlapLoadGenerator
                     readPos = 0;
                 }
 
+                _ = consumed;
                 return Encoding.ASCII.GetString(bytes, 0, sep);
             }
         }

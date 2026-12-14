@@ -94,6 +94,15 @@ public sealed class ListenerConfig
 
     public int? ForwardPort { get; set; }
 
+    /// <summary>
+    ///     Origin scheme for <see cref="ForwardHost" />. <see langword="null" /> or <see langword="false" />
+    ///     keeps the classic TLS-terminate-to-cleartext shape (default port 80). <see langword="true" />
+    ///     on a TLS-terminating listener re-encrypts to the origin instead (default port 443), so an
+    ///     HTTPS origin keeps its own TLS and its own ALPN and HTTP/2 stays negotiable end to end.
+    ///     Ignored on a plain listener, which is cleartext on both legs.
+    /// </summary>
+    public bool? ForwardHttps { get; set; }
+
     /// <summary>When false, forces <c>ProxyServer.EnableHttp2=false</c>. Null inherits proxy default.</summary>
     public bool? EnableHttp2 { get; set; }
 

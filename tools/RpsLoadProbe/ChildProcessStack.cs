@@ -36,6 +36,9 @@ internal sealed class ChildProcessStack : IAsyncDisposable
     public string? DiscoveryFilePath { get; }
     public int? OriginHttpPort { get; }
 
+    /// <summary>Loopback echo port an opaque tunnel arm connects to through the proxy.</summary>
+    public int? TunnelTargetPort { get; }
+
     /// <summary>
     ///     PID of the proxy child. Null for origin-direct arms. Use for <c>dotnet-dump</c> / <c>dotnet-trace</c>.
     /// </summary>
@@ -56,7 +59,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         string? loadGenerator = null, int? quicPort = null, int? originQuicPort = null,
         string? yarpVersion = null, string? controlPlaneUrl = null, string? controlPlaneSecret = null,
         string? dashboardUrl = null, string? authorizationBearer = null, string? discoveryFilePath = null,
-        int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null)
+        int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null,
+        int? tunnelTargetPort = null)
     {
         this.originProcess = originProcess;
         this.originStdout = originStdout;
@@ -80,6 +84,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         AuthorizationBearer = authorizationBearer;
         DiscoveryFilePath = discoveryFilePath;
         OriginHttpPort = originHttpPort;
+        TunnelTargetPort = tunnelTargetPort;
         ProxyProcessId = proxyProcess?.Id;
         IsCombinedServe = originProcess == null ||
                           (proxyProcess != null && ReferenceEquals(originProcess, proxyProcess));
@@ -194,7 +199,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             discoveryFilePath: TryGet(proxyLines, "discovery_file"),
             originHttpPort: originHttpPort,
             haproxyVersion: haproxyVersion,
-            envoyVersion: envoyVersion);
+            envoyVersion: envoyVersion,
+            tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"));
         if (stack.OriginProcessId is null)
             throw new InvalidOperationException("Ramp requires a split origin child; combined --serve is not used.");
         return stack;
@@ -234,6 +240,13 @@ internal sealed class ChildProcessStack : IAsyncDisposable
 
         return mode switch
         {
+        // The shipped CLI's Auto mode offers h2 to a client only after it has probed the origin and
+        // seen an h2 ALPN answer over TLS. A cleartext H1 origin therefore makes it advertise
+        // http/1.1 only, and a client h2 request dies with "no application protocol". The arm
+        // consequently needs an HTTPS h2 origin, which is exactly the library `reverse-http2` wire.
+        ProbeMode.TwpCliReverseHttp2 => OriginRecipe.HttpsOnly,
+        // The shipped CLI H3 arm is a dual-listen H3 terminate onto a cleartext H1 origin.
+        ProbeMode.TwpCliReverseHttp3Cleartext => OriginRecipe.CleartextH1,
         ProbeMode.ReverseHttp2ToH2c or ProbeMode.ReverseH2cToH2c
             or ProbeMode.YarpReverseHttp2ToH2c or ProbeMode.YarpReverseH2cToH2c
             or ProbeMode.ReverseHttp3ToH2c or ProbeMode.YarpReverseHttp3ToH2c
@@ -311,6 +324,14 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             env["TWP_RPS_CAPTURE_TLS"] = "1";
         if (workload.IsHttp2WebSocket)
             env["TWP_RPS_ENABLE_RFC8441"] = "1";
+        // A TLS 1.2 arm must pin the proxy child's listener to 1.2 as well, or the client's
+        // 1.2-only handshake has nothing to negotiate with.
+        if (workload.IsTls12)
+            env[TitaniumCliHost.Tls12EnvironmentVariable] = "1";
+        // The strict Expect: 100-continue arm needs the proxy to forward the interim response;
+        // the product default drains the body first, so the client would only see its fallback.
+        if (workload.IsExpectContinue)
+            env[TitaniumCliHost.Strict100ContinueEnvironmentVariable] = "1";
         if (mode is ProbeMode.TwpCliPlusCacheHitHttp1)
             env["TWP_RPS_ORIGIN_CACHE_CONTROL"] = "public, max-age=60";
         // Forward Mac parity pool-pick digs into the proxy child (ProcessStartInfo env is a copy;
@@ -366,6 +387,10 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             sb.Append(" --websocket");
         if (workload.IsGrpc)
             sb.Append(" --grpc");
+        // The child re-derives the workload from these args, so a flag missing here makes the child
+        // run a different shape than the parent measured.
+        if (workload.IsExpectContinue)
+            sb.Append(" --expect-100-continue");
         // Lossy serve children need IsLossy so H2→H1 hosts can set MaxConcurrentStreams=8.
         if (workload.DelayMs > 0)
             sb.Append(CultureInfo.InvariantCulture, $" --delay-ms {workload.DelayMs}");

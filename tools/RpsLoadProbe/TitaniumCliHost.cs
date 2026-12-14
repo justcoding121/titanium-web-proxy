@@ -5,6 +5,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -84,6 +85,7 @@ internal sealed class TitaniumCliHost : IDisposable
     private readonly CancellationTokenSource? jwksCts;
     private readonly IAsyncDisposable? secondOrigin;
     private readonly RSA? jwtRsa;
+    private readonly ReadinessProbeKind probeKind;
 
     public int Port { get; }
     public string ListenUrl { get; }
@@ -107,7 +109,8 @@ internal sealed class TitaniumCliHost : IDisposable
         CancellationTokenSource? jwksCts,
         RSA? jwtRsa,
         IAsyncDisposable? secondOrigin,
-        int? secondOriginHttpPort)
+        int? secondOriginHttpPort,
+        ReadinessProbeKind probeKind)
     {
         this.process = process;
         this.workDir = workDir;
@@ -122,6 +125,17 @@ internal sealed class TitaniumCliHost : IDisposable
         this.jwtRsa = jwtRsa;
         this.secondOrigin = secondOrigin;
         SecondOriginHttpPort = secondOriginHttpPort;
+        this.probeKind = probeKind;
+    }
+
+    /// <summary>How the probe decides the daemon bound its listener.</summary>
+    public enum ReadinessProbeKind
+    {
+        /// <summary>An ordinary HTTP GET that must answer 2xx-4xx.</summary>
+        Http,
+
+        /// <summary>A completed TCP handshake; used by listeners with no plain HTTP surface.</summary>
+        TcpConnect
     }
 
     public enum CliArmKind
@@ -178,11 +192,50 @@ internal sealed class TitaniumCliHost : IDisposable
         ScriptOneInFifty,
 
         /// <summary>Route middleware: .NET <c>PassthroughPlugin</c> that only calls <c>next</c>.</summary>
-        PluginDotNetNoop
+        PluginDotNetNoop,
+
+        /// <summary>TLS-terminating reverse with <c>enableHttp2</c> so the client leg negotiates H2.</summary>
+        ForwardHostHttp2,
+
+        /// <summary>TLS-terminating reverse with <c>enableHttp3</c> so the client leg can negotiate H3.</summary>
+        ForwardHostHttp3,
+
+        /// <summary>TLS-terminating reverse that requires a client certificate (mTLS).</summary>
+        MutualTls,
+
+        /// <summary>TLS-terminating reverse with Plus JWT authentication and an in-memory rate limit.</summary>
+        PlusJwtRateLimit,
+
+        /// <summary>TLS-terminating reverse that writes a JSON access-log line per request.</summary>
+        AccessLogJson,
+
+        /// <summary>Cleartext explicit listener: opaque HTTP/1.1 <c>CONNECT</c> tunnelling only.</summary>
+        ConnectTunnel,
+
+        /// <summary>Cleartext SOCKS5 listener: opaque <c>CONNECT</c> tunnelling only.</summary>
+        Socks5Tunnel,
+
+        /// <summary>MASQUE <c>CONNECT-UDP</c> listener (RFC 9298 capsules).</summary>
+        MasqueConnectUdp,
+
+        /// <summary>
+        /// TLS-terminating reverse with <c>server.enable100ContinueBehaviour</c> on, so the interim
+        /// <c>100 Continue</c> is forwarded instead of the body being drained first.
+        /// </summary>
+        ForwardHostTlsStrict100
     }
 
     /// <summary>Per-request delay of the slow origin used by the slow-upstream arms.</summary>
     public const int SlowUpstreamDelayMs = 20;
+
+    /// <summary>
+    /// <c>1</c> makes the proxy satisfy <c>Expect: 100-continue</c> strictly: the interim response is
+    /// forwarded instead of the body being drained first. The probe sets it for the
+    /// <c>expect-100-continue</c> arm only, because that arm *is* the strict handshake — with the
+    /// product default a client waits for a <c>100</c> the proxy will not send until the body
+    /// arrives, so every sample pays the client's fallback timeout and the arm measures the timeout.
+    /// </summary>
+    public const string Strict100ContinueEnvironmentVariable = "TWP_RPS_STRICT_100_CONTINUE";
 
     /// <summary>Routes in the <see cref="CliArmKind.ScriptOneInFifty"/> table.</summary>
     internal const int OneInFiftyRouteCount = 50;
@@ -197,6 +250,7 @@ internal sealed class TitaniumCliHost : IDisposable
         CliArmKind.PlusBase or CliArmKind.PlusCache or CliArmKind.PlusWaf or CliArmKind.PlusWafScreen
         or CliArmKind.PlusCidr
         or CliArmKind.PlusJwt or CliArmKind.PlusRateLimit or CliArmKind.PlusFleetRateLimit
+        or CliArmKind.PlusJwtRateLimit
         or CliArmKind.PlusManagerAgent
         or CliArmKind.PlusResilience
         or CliArmKind.PlusDiscoveryFile or CliArmKind.PlusMetricsScrape or CliArmKind.PlusCacheHit
@@ -219,8 +273,31 @@ internal sealed class TitaniumCliHost : IDisposable
         or CliArmKind.SlowUpstream or CliArmKind.ScriptLuaSlowUpstream or CliArmKind.ScriptOneInFifty
         or CliArmKind.PluginDotNetNoop;
 
+    /// <summary>Arm kinds that terminate tunnel traffic and therefore need no HTTP origin.</summary>
+    public static bool IsTunnelArm(CliArmKind kind) =>
+        kind is CliArmKind.ConnectTunnel or CliArmKind.Socks5Tunnel or CliArmKind.MasqueConnectUdp;
+
+    /// <summary>
+    /// Arm kinds whose listener has no plain-HTTP readiness surface: opaque tunnel listeners, and the
+    /// mTLS listener, whose handshake refuses the probe client (it presents no certificate).
+    /// </summary>
+    public static bool NeedsTcpReadinessProbe(CliArmKind kind) =>
+        IsTunnelArm(kind) || kind is CliArmKind.MutualTls;
+
+    /// <summary>Arm kinds that validate a bearer JWT against a probe-minted JWKS document.</summary>
+    public static bool NeedsJwt(CliArmKind kind) =>
+        kind is CliArmKind.PlusJwt or CliArmKind.PlusJwtRateLimit;
+
+    /// <summary>
+    ///     Arm kinds that re-encrypt to an HTTPS origin instead of terminating TLS onto a cleartext
+    ///     one. Only HTTP/2 needs it: the shipped CLI offers <c>h2</c> to a client after it has seen an
+    ///     <c>h2</c> ALPN answer from the origin, which an HTTP/1-only origin never gives.
+    /// </summary>
+    public static bool ForwardHttpsOrigin(CliArmKind kind) => kind is CliArmKind.ForwardHostHttp2;
+
     public static async Task<TitaniumCliHost> StartAsync(int originHttpPort, CliArmKind kind,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, int? tunnelAllowedPort = null,
+        int? originHttpsPort = null)
     {
         var cliDir = LocateCliDirectory();
         var cliDll = Path.Combine(cliDir, "titanium.dll");
@@ -248,7 +325,7 @@ internal sealed class TitaniumCliHost : IDisposable
         IAsyncDisposable? secondOrigin = null;
         int? secondOriginPort = null;
 
-        if (kind == CliArmKind.PlusJwt)
+        if (NeedsJwt(kind))
         {
             jwtRsa = RSA.Create(2048);
             (jwksListener, var jwksPort) = StartJwksListenerOrRetry();
@@ -281,6 +358,18 @@ internal sealed class TitaniumCliHost : IDisposable
 
         // The slow arms front their own origin so the shared origin stays fast for every other arm.
         var upstreamPort = originHttpPort;
+        // A re-encrypting arm connects to the HTTPS origin; the cleartext port may not even exist
+        // for its origin recipe (HttpsOnly starts no HTTP listener at all).
+        if (ForwardHttpsOrigin(kind))
+        {
+            if (originHttpsPort is not > 0)
+            {
+                throw new ArgumentException(
+                    $"{kind} re-encrypts to an HTTPS origin and needs its port (originHttpsPort).");
+            }
+
+            upstreamPort = originHttpsPort.Value;
+        }
         if (UsesSlowOrigin(kind))
         {
             var slow = await OriginServer.StartAsync(new OriginListenOptions
@@ -329,7 +418,7 @@ internal sealed class TitaniumCliHost : IDisposable
             configPath = Path.Combine(workDir, "twp.yaml");
             string? jwtAuthority = null;
             string? jwksUrl = null;
-            if (kind == CliArmKind.PlusJwt)
+            if (NeedsJwt(kind))
             {
                 var meta = (await File.ReadAllTextAsync(Path.Combine(workDir, "jwt-meta.txt"), cancellationToken))
                     .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -359,13 +448,21 @@ internal sealed class TitaniumCliHost : IDisposable
                 await File.WriteAllTextAsync(managerTokenFile, "rps-agent-token", cancellationToken);
             }
 
+            var accessLogPath = kind == CliArmKind.AccessLogJson ? AccessLogPath(workDir) : null;
+            // A re-encrypting arm points at the HTTPS origin port; every other arm keeps the cleartext one.
+            var forwardPortForConfig = ForwardHttpsOrigin(kind) ? originHttpsPort!.Value : originHttpPort;
             await File.WriteAllTextAsync(configPath,
-                BuildYaml(kind, port, originHttpPort, controlPlanePort, jwtAuthority, jwksUrl, staticRoot, logFile,
-                    dashboardPort, managerTokenFile),
+                BuildYaml(kind, port, forwardPortForConfig, controlPlanePort, jwtAuthority, jwksUrl, staticRoot, logFile,
+                    dashboardPort, managerTokenFile, tunnelAllowedPort, accessLogPath, ForwardHttpsOrigin(kind)),
                 Encoding.UTF8, cancellationToken);
         }
 
-        var listenScheme = kind == CliArmKind.ForwardHostTls ? "https" : "http";
+        // A tunnel listener publishes a raw port; https only for the TLS-terminating MASQUE family.
+        var listenScheme = kind is CliArmKind.ForwardHostTls or CliArmKind.ForwardHostHttp2
+            or CliArmKind.ForwardHostHttp3 or CliArmKind.MutualTls or CliArmKind.PlusJwtRateLimit
+            or CliArmKind.MasqueConnectUdp or CliArmKind.ForwardHostTlsStrict100
+            ? "https"
+            : "http";
         var listenUrl = $"{listenScheme}://127.0.0.1:{port}/";
         var controlPlaneUrl = controlPlanePort > 0 ? $"http://127.0.0.1:{controlPlanePort}/" : null;
         var dashboardUrl = dashboardPort > 0 ? $"http://127.0.0.1:{dashboardPort}/" : null;
@@ -411,7 +508,8 @@ internal sealed class TitaniumCliHost : IDisposable
                       ?? throw new InvalidOperationException("Failed to start titanium CLI.");
 
         var host = new TitaniumCliHost(process, workDir, port, listenUrl, controlPlaneUrl, dashboardUrl, bearer,
-            discoveryFile, jwksListener, jwksCts, jwtRsa, secondOrigin, secondOriginPort);
+            discoveryFile, jwksListener, jwksCts, jwtRsa, secondOrigin, secondOriginPort,
+            NeedsTcpReadinessProbe(kind) ? ReadinessProbeKind.TcpConnect : ReadinessProbeKind.Http);
         process.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
@@ -504,6 +602,8 @@ internal sealed class TitaniumCliHost : IDisposable
 
     private async Task<bool> TryListenProbeAsync(CancellationToken cancellationToken)
     {
+        if (probeKind == ReadinessProbeKind.TcpConnect)
+            return await TryTcpProbeAsync(cancellationToken);
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -523,8 +623,32 @@ internal sealed class TitaniumCliHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// Readiness for a listener with no HTTP surface (SOCKS5, or a MASQUE/`CONNECT` endpoint whose
+    /// only accepted request is an extended CONNECT): a completed TCP handshake is the signal that
+    /// the daemon bound its port.
+    /// </summary>
+    private async ValueTask<bool> TryTcpProbeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(2));
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, Port, cts.Token).ConfigureAwait(false);
+            return tcp.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task SettleListenAsync(CancellationToken cancellationToken)
     {
+        // A listener with no HTTP surface has nothing to warm; the TCP probe already succeeded.
+        if (probeKind == ReadinessProbeKind.TcpConnect)
+            return;
         try
         {
             using var handler = new HttpClientHandler
@@ -799,7 +923,8 @@ internal sealed class TitaniumCliHost : IDisposable
 
     internal static string BuildYaml(CliArmKind kind, int listenPort, int originPort, int controlPlanePort,
         string? jwtAuthority = null, string? jwksUrl = null, string? staticRoot = null, string? logFile = null,
-        int dashboardPort = 0, string? managerTokenFile = null)
+        int dashboardPort = 0, string? managerTokenFile = null, int? tunnelAllowedPort = null,
+        string? accessLogPath = null, bool forwardHttps = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine("schemaVersion: \"7.0\"");
@@ -827,6 +952,13 @@ internal sealed class TitaniumCliHost : IDisposable
                 break;
             case CliArmKind.ForwardHostTls:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
+                break;
+            case CliArmKind.ForwardHostTlsStrict100:
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
+                // Forward the origin's interim 100 rather than draining the body first; the arm
+                // exists to measure the strict handshake, not the drain-then-answer path.
+                sb.AppendLine("server:");
+                sb.AppendLine("  enable100ContinueBehaviour: true");
                 break;
             case CliArmKind.StaticFiles:
                 // Transparent + ForwardHost (unused when static handles /) so the listen path
@@ -943,6 +1075,63 @@ internal sealed class TitaniumCliHost : IDisposable
             case CliArmKind.ScriptLuaSlowUpstream:
             case CliArmKind.ScriptOneInFifty:
                 throw new InvalidOperationException($"{kind} must use BuildJson / BuildSiteFile, not BuildYaml.");
+            case CliArmKind.ForwardHostHttp2:
+                // Re-encrypt to the HTTPS origin: only then does the origin answer an h2 ALPN probe,
+                // so only then can the listener offer h2 to the client.
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp2: true,
+                    forwardHttps: true);
+                // The origin leg is the probe's own loopback CA, which the OS store does not trust.
+                // This is the same trust the library hosts express through their certificate callback;
+                // it is not a performance switch.
+                sb.AppendLine("server:");
+                sb.AppendLine("  ignoreServerCertificateErrors: true");
+                break;
+            case CliArmKind.ForwardHostHttp3:
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp3: true);
+                break;
+            case CliArmKind.MutualTls:
+                // Client certificate required on the listener; the probe CA is the trust anchor.
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, extraListenerLines:
+                [
+                    "    clientCertificateMode: require",
+                    $"    clientCertificateCaPath: \"{ClientCaPemPath().Replace("\\", "/", StringComparison.Ordinal)}\""
+                ]);
+                break;
+            case CliArmKind.PlusJwtRateLimit:
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
+                AppendPlus(sb, controlPlanePort, new Dictionary<string, string>
+                {
+                    ["security.allowCidrs"] = "127.0.0.0/8",
+                    ["state.mode"] = "memory",
+                    ["state.rateLimitPerMinute"] = "10000000"
+                }, dashboardPort, jwtAuthority, jwksUrl);
+                break;
+            case CliArmKind.AccessLogJson:
+                AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: false);
+                sb.AppendLine("server:");
+                sb.AppendLine("  accessLog:");
+                sb.AppendLine($"    path: \"{(accessLogPath ?? "access.ndjson").Replace("\\", "/", StringComparison.Ordinal)}\"");
+                break;
+            case CliArmKind.ConnectTunnel:
+                AppendForwardHostListener(sb, listenPort, originPort: null, decryptSsl: false, listenerType: "explicit");
+                break;
+            case CliArmKind.Socks5Tunnel:
+                AppendForwardHostListener(sb, listenPort, originPort: null, decryptSsl: false, listenerType: "socks");
+                break;
+            case CliArmKind.MasqueConnectUdp:
+                AppendForwardHostListener(sb, listenPort, originPort: null, decryptSsl: true, listenerType: "masque",
+                    extraListenerLines:
+                    [
+                        "    masque:",
+                        "      requireAuth: false",
+                        "      blockPrivateTargets: false",
+                        $"      allowedPorts: [{tunnelAllowedPort ?? 0}]",
+                        "      maxDatagramsPerSecond: 1000000",
+                        "      maxBytesPerSecond: 1000000000",
+                        "      maxTunnels: 4096",
+                        "      maxTunnelsPerClient: 4096"
+                    ]);
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
         }
@@ -959,19 +1148,43 @@ internal sealed class TitaniumCliHost : IDisposable
         sb.AppendLine("    enableHttp2: false");
     }
 
-    private static void AppendForwardHostListener(StringBuilder sb, int listenPort, int originPort, bool decryptSsl)
+    /// <summary>
+    /// One listener block. <paramref name="originPort"/> null omits the classic ForwardHost reverse
+    /// (tunnel listeners have no HTTP origin), and <paramref name="listenerType"/> selects the
+    /// endpoint kind (<c>explicit</c>, <c>socks</c>, <c>masque</c>, or null for transparent).
+    /// </summary>
+    private static void AppendForwardHostListener(StringBuilder sb, int listenPort, int? originPort, bool decryptSsl,
+        bool enableHttp2 = false, bool enableHttp3 = false, string? listenerType = null,
+        IReadOnlyList<string>? extraListenerLines = null, bool forwardHttps = false)
     {
         sb.AppendLine("listeners:");
         sb.AppendLine("  - host: \"127.0.0.1\"");
         sb.AppendLine($"    port: {listenPort}");
         sb.AppendLine($"    decryptSsl: {(decryptSsl ? "true" : "false")}");
-        sb.AppendLine("    forwardHost: \"127.0.0.1\"");
-        sb.AppendLine($"    forwardPort: {originPort}");
-        sb.AppendLine("    enableHttp2: false");
+        if (listenerType != null)
+            sb.AppendLine($"    type: {listenerType}");
+        if (originPort is int forwardPort)
+        {
+            sb.AppendLine("    forwardHost: \"127.0.0.1\"");
+            sb.AppendLine($"    forwardPort: {forwardPort}");
+            // Re-encrypt to an HTTPS origin, so the origin leg keeps its own TLS and its own ALPN.
+            // The default (absent) is the classic TLS-terminate -> cleartext origin shape.
+            if (forwardHttps)
+                sb.AppendLine("    forwardHttps: true");
+        }
+
+        sb.AppendLine($"    enableHttp2: {(enableHttp2 ? "true" : "false")}");
+        if (enableHttp3)
+            sb.AppendLine("    enableHttp3: true");
+        if (extraListenerLines != null)
+        {
+            foreach (var line in extraListenerLines)
+                sb.AppendLine(line);
+        }
     }
 
     private static void AppendPlus(StringBuilder sb, int controlPlanePort, Dictionary<string, string>? options,
-        int dashboardPort = 0)
+        int dashboardPort = 0, string? jwtAuthority = null, string? jwksUrl = null)
     {
         sb.AppendLine("plus:");
         sb.AppendLine("  enabled: true");
@@ -986,8 +1199,23 @@ internal sealed class TitaniumCliHost : IDisposable
             sb.AppendLine("  options:");
             foreach (var (key, value) in options)
                 sb.AppendLine($"    {key}: \"{value}\"");
+            // JWT needs a live JWKS document; the probe mints one per arm from its own RSA key.
+            if (jwtAuthority != null)
+                sb.AppendLine($"    security.jwtAuthority: \"{jwtAuthority}\"");
+            if (jwksUrl != null)
+                sb.AppendLine($"    security.jwksUrl: \"{jwksUrl}\"");
         }
     }
+
+    /// <summary>PEM trust anchor for the mTLS listener, seeded beside the probe's shared certificates.</summary>
+    internal static string ClientCaPemPath()
+    {
+        var dir = LoopbackCertificateAuthority.SeedDirectory();
+        return Path.Combine(dir, LoopbackCertificateAuthority.RootPemFileName);
+    }
+
+    /// <summary>NDJSON access-log path inside the arm's own work directory (removed on dispose).</summary>
+    internal static string AccessLogPath(string workDir) => Path.Combine(workDir, "access.ndjson");
 
     /// <summary>
     /// Bind JWKS <see cref="HttpListener"/> with retries against Windows TOCTOU / excluded-port races

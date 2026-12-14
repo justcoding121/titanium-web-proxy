@@ -1127,7 +1127,7 @@ internal sealed class H3FlatRequestRunner
                 var body = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
                 try
                 {
-                    var got = await ReadKnownBodyAsync(stream, body, length, token).ConfigureAwait(false);
+                    var got = await ReadKnownBodyAsync(stream, body.AsMemory(0, length), token).ConfigureAwait(false);
                     if (got != length)
                         _closeOrigin = true;
                     await WriteH3BodyAsync(body.AsMemory(0, got)).ConfigureAwait(false);
@@ -1151,22 +1151,22 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
-    private async Task<int> ReadKnownBodyAsync(HttpStream stream, byte[] dest, int length, CancellationToken token)
+    private async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
     {
         var got = 0;
-        while (got < length)
+        while (got < dest.Length)
         {
             var unread = stream.UnreadCount;
             if (unread > 0)
             {
-                var take = Math.Min(unread, length - got);
-                if (!stream.TryCopyAvailableExact(dest.AsSpan(got, take)))
+                var take = Math.Min(unread, dest.Length - got);
+                if (!stream.TryCopyAvailableExact(dest.Span.Slice(got, take)))
                     break;
                 got += take;
                 continue;
             }
 
-            var n = await stream.Transport.ReadAsync(dest.AsMemory(got, length - got), token).ConfigureAwait(false);
+            var n = await stream.Transport.ReadAsync(dest.Slice(got), token).ConfigureAwait(false);
             if (n <= 0)
                 break;
             got += n;
@@ -1202,13 +1202,14 @@ internal sealed class H3FlatRequestRunner
     private async Task StreamKnownBodyAsync(HttpStream stream, long length, CancellationToken token)
     {
         var left = length;
-        var chunk = ArrayPool<byte>.Shared.Rent(CoalescedResponseBytes);
+        var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
         try
         {
             while (left > 0)
             {
-                var want = (int)Math.Min(chunk.Length, left);
-                var got = await ReadKnownBodyAsync(stream, chunk, want, token).ConfigureAwait(false);
+                var want = (int)Math.Min(H3DataWire.MaxPayload, left);
+                var got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
+                    .ConfigureAwait(false);
                 if (got <= 0)
                 {
                     _closeOrigin = true;
@@ -1216,27 +1217,16 @@ internal sealed class H3FlatRequestRunner
                 }
 
                 left -= got;
-                await WriteH3DataAsync(chunk.AsMemory(0, got), completeWrites: left == 0).ConfigureAwait(false);
+                var start = H3DataWire.PrefixDataHeader(buf, got);
+                var complete = left == 0;
+                await _stream.WriteAsync(buf.AsMemory(start, H3DataWire.HeaderReserve - start + got), complete, _token)
+                    .ConfigureAwait(false);
+                MarkResponseWritten(complete);
             }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(chunk);
-        }
-    }
-
-    private async Task WriteH3DataAsync(ReadOnlyMemory<byte> body, bool completeWrites)
-    {
-        var wire = ArrayPool<byte>.Shared.Rent(Math.Max(16 + body.Length, 64));
-        try
-        {
-            var n = FrameCodec.Write(wire, Http3FrameType.Data, body.Span);
-            await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites, _token).ConfigureAwait(false);
-            MarkResponseWritten(completeWrites);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(wire);
+            ArrayPool<byte>.Shared.Return(buf);
         }
     }
 
@@ -1457,6 +1447,36 @@ internal sealed class H3FlatRequestRunner
             if (_pooled < PoolCapacity)
                 Pool[_pooled++] = this;
         }
+    }
+}
+
+/// <summary>
+/// HTTP/3 DATA frames for a known-length body. The payload is read at
+/// <see cref="HeaderReserve"/> and the frame header is written immediately in front of it,
+/// so the QUIC write is one contiguous span and never a second buffer.
+/// </summary>
+internal static class H3DataWire
+{
+    internal const int HeaderReserve = 10;
+
+    internal const int BufferBytes = 65536;
+
+    internal const int MaxPayload = BufferBytes - HeaderReserve;
+
+    /// <summary>
+    /// Writes the DATA frame header so it ends at <see cref="HeaderReserve"/>.
+    /// Returns the index where the contiguous frame begins.
+    /// </summary>
+    internal static int PrefixDataHeader(Span<byte> buffer, int payloadLength)
+    {
+        if ((uint)payloadLength > MaxPayload)
+            throw new ArgumentOutOfRangeException(nameof(payloadLength));
+
+        var headerLen = Titanium.Http3.Http3VarInt.GetByteCount(Http3FrameType.Data)
+            + Titanium.Http3.Http3VarInt.GetByteCount((ulong)payloadLength);
+        var at = HeaderReserve - headerLen;
+        FrameCodec.WriteHeader(buffer.Slice(at), Http3FrameType.Data, (ulong)payloadLength);
+        return at;
     }
 }
 #pragma warning restore CA1416

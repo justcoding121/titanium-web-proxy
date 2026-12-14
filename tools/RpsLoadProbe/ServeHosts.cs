@@ -108,7 +108,10 @@ internal static class ServeProxyHost
             or ProbeMode.ComparePost or ProbeMode.CompareLossy or ProbeMode.CompareTlsCost
             or ProbeMode.CompareArch or ProbeMode.CompareSaturation or ProbeMode.CompareEditions
             or ProbeMode.CompareSpot or ProbeMode.ExplicitPoolSweep
-            or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2)
+            or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
+            or ProbeMode.CompareBulk or ProbeMode.CompareSse or ProbeMode.CompareHeaders
+            or ProbeMode.CompareTunnels or ProbeMode.CompareScale
+            or ProbeMode.CompareManagedVsPlatform or ProbeMode.CompareCli)
         {
             ProbeLog.Error("--serve-proxy requires a single arm mode");
             return 2;
@@ -127,6 +130,9 @@ internal static class ServeProxyHost
         string? cliDashboardUrl = null;
         string? cliAuthorizationBearer = null;
         string? cliDiscoveryFile = null;
+        // Tunnel arms own a loopback echo target inside the proxy child; it is disposed with the arm.
+        EchoServer? tunnelEcho = null;
+        int? tunnelTargetPort = null;
 
         if (PeerWire.TryGet(mode, out var nativeWire))
         {
@@ -242,11 +248,22 @@ internal static class ServeProxyHost
             case ProbeMode.TwpCliCompressZstdHttp1:
             case ProbeMode.TwpCliOverloadHttp1:
             case ProbeMode.TwpCliHotRestartHttp1:
+            case ProbeMode.TwpCliReverseHttp2:
+            case ProbeMode.TwpCliReverseHttp3Cleartext:
+            case ProbeMode.TwpCliMutualTlsHttp1:
+            case ProbeMode.TwpCliPlusJwtRateLimitHttp1:
+            case ProbeMode.TwpCliAccessLogJson:
             {
-                if (originHttpPort <= 0) throw new ArgumentException("origin-http-port required");
                 var kind = mode switch
                 {
-                    ProbeMode.TwpCliReverseHttp1Tls => TitaniumCliHost.CliArmKind.ForwardHostTls,
+                    ProbeMode.TwpCliReverseHttp1Tls => workload.IsExpectContinue
+                        ? TitaniumCliHost.CliArmKind.ForwardHostTlsStrict100
+                        : TitaniumCliHost.CliArmKind.ForwardHostTls,
+                    ProbeMode.TwpCliReverseHttp2 => TitaniumCliHost.CliArmKind.ForwardHostHttp2,
+                    ProbeMode.TwpCliReverseHttp3Cleartext => TitaniumCliHost.CliArmKind.ForwardHostHttp3,
+                    ProbeMode.TwpCliMutualTlsHttp1 => TitaniumCliHost.CliArmKind.MutualTls,
+                    ProbeMode.TwpCliPlusJwtRateLimitHttp1 => TitaniumCliHost.CliArmKind.PlusJwtRateLimit,
+                    ProbeMode.TwpCliAccessLogJson => TitaniumCliHost.CliArmKind.AccessLogJson,
                     ProbeMode.TwpCliReverseHttp1Route => TitaniumCliHost.CliArmKind.SingleRoute,
                     ProbeMode.TwpCliPlusBaseHttp1 => TitaniumCliHost.CliArmKind.PlusBase,
                     ProbeMode.TwpCliPlusCacheHttp1 => TitaniumCliHost.CliArmKind.PlusCache,
@@ -295,7 +312,15 @@ internal static class ServeProxyHost
                     ProbeMode.TwpCliHotRestartHttp1 => TitaniumCliHost.CliArmKind.SingleRoute,
                     _ => TitaniumCliHost.CliArmKind.ForwardHost
                 };
-                var cli = await TitaniumCliHost.StartAsync(originHttpPort, kind, cancellationToken);
+                // A re-encrypting arm forwards to the HTTPS origin and its recipe starts no cleartext
+                // listener at all; every other CLI reverse arm needs the cleartext origin port.
+                if (TitaniumCliHost.ForwardHttpsOrigin(kind))
+                {
+                    if (originHttpsPort <= 0) throw new ArgumentException("origin-https-port required");
+                }
+                else if (originHttpPort <= 0) throw new ArgumentException("origin-http-port required");
+                var cli = await TitaniumCliHost.StartAsync(originHttpPort, kind, cancellationToken,
+                    originHttpsPort: originHttpsPort);
                 proxy = cli;
                 listenUrl = cli.ListenUrl;
                 targetForClient = cli.ListenUrl;
@@ -1108,6 +1133,25 @@ internal static class ServeProxyHost
                 extraClientTargets.AddRange(extraHttpsPorts.Select(p => $"https://127.0.0.1:{p}/"));
                 break;
             }
+            case ProbeMode.ConnectTunnel:
+            case ProbeMode.Socks5Tunnel:
+            case ProbeMode.MasqueConnectUdp:
+            case ProbeMode.TwpCliConnectTunnel:
+            case ProbeMode.TwpCliSocks5Tunnel:
+            case ProbeMode.TwpCliMasqueConnectUdp:
+            {
+                var tunnel = await TunnelArmHost.StartAsync(mode, cancellationToken);
+                tunnelEcho = tunnel.Echo;
+                tunnelTargetPort = tunnel.TargetPort;
+                proxy = tunnel.Proxy;
+                listenUrl = tunnel.ListenUrl;
+                targetForClient = tunnel.ListenUrl;
+                cliControlPlaneUrl = tunnel.Cli?.ControlPlaneUrl;
+                cliDashboardUrl = tunnel.Cli?.DashboardUrl;
+                cliAuthorizationBearer = tunnel.Cli?.AuthorizationBearer;
+                cliDiscoveryFile = tunnel.Cli?.DiscoveryFilePath;
+                break;
+            }
             default:
                 throw new ArgumentOutOfRangeException(nameof(mode));
         }
@@ -1129,6 +1173,9 @@ internal static class ServeProxyHost
                 or ProbeMode.ReverseH2cToH3 or ProbeMode.YarpReverseH2c or ProbeMode.YarpReverseH2cToH2c
                 or ProbeMode.YarpReverseH2cToH1 or ProbeMode.YarpReverseH2cToH3
                 or ProbeMode.MitmHttp2ToHttp1 or ProbeMode.ExplicitHttp2Multi => "2.0",
+            // Shipped-CLI arms that terminate H2/H3 on the client leg.
+            ProbeMode.TwpCliReverseHttp2 => "2.0",
+            ProbeMode.TwpCliReverseHttp3Cleartext => "3.0",
             ProbeMode.ReverseHttp3 or ProbeMode.ReverseHttp3Cleartext or ProbeMode.ReverseHttp3ToHttp2
                 or ProbeMode.ReverseHttp3ToH2c or ProbeMode.YarpReverseHttp3ToH2c
                 or ProbeMode.YarpReverseHttp3Cleartext or ProbeMode.YarpReverseHttp3ToHttp2
@@ -1152,6 +1199,8 @@ internal static class ServeProxyHost
             foreach (var extra in extraClientTargets)
                 await ProbeLog.WriteProtocolLineAsync($"target_for_client_extra={extra}", cancellationToken);
             await ProbeLog.WriteProtocolLineAsync($"http_version={httpVersion}", cancellationToken);
+            if (tunnelTargetPort is { } tunnelPort)
+                await ProbeLog.WriteProtocolLineAsync($"tunnel_target_port={tunnelPort}", cancellationToken);
             if (loadGenerator != null)
                 await ProbeLog.WriteProtocolLineAsync($"load_generator={loadGenerator}", cancellationToken);
             if (originQuicPort > 0)
@@ -1189,6 +1238,9 @@ internal static class ServeProxyHost
             {
             }
         }
+
+        if (tunnelEcho != null)
+            await tunnelEcho.DisposeAsync();
 
         return 0;
     }
@@ -1347,6 +1399,24 @@ internal static class ServeProxyHost
         ProbeMode.TwpCliCompressZstdHttp1 => "twp-cli-compress-zstd-http1",
         ProbeMode.TwpCliOverloadHttp1 => "twp-cli-overload-http1",
         ProbeMode.TwpCliHotRestartHttp1 => "twp-cli-hotrestart-http1",
+        ProbeMode.TwpCliReverseHttp2 => "twp-cli-reverse-http2",
+        ProbeMode.TwpCliReverseHttp3Cleartext => "twp-cli-reverse-http3-cleartext",
+        ProbeMode.TwpCliMutualTlsHttp1 => "twp-cli-mtls-http1",
+        ProbeMode.TwpCliPlusJwtRateLimitHttp1 => "twp-cli-jwt-ratelimit-http1",
+        ProbeMode.TwpCliAccessLogJson => "twp-cli-accesslog-json-http1",
+        ProbeMode.ConnectTunnel => "connect-tunnel",
+        ProbeMode.Socks5Tunnel => "socks5-tunnel",
+        ProbeMode.MasqueConnectUdp => "masque-connect-udp",
+        ProbeMode.TwpCliConnectTunnel => "twp-cli-connect-tunnel",
+        ProbeMode.TwpCliSocks5Tunnel => "twp-cli-socks5-tunnel",
+        ProbeMode.TwpCliMasqueConnectUdp => "twp-cli-masque-connect-udp",
+        ProbeMode.CompareBulk => "compare-bulk",
+        ProbeMode.CompareSse => "compare-sse",
+        ProbeMode.CompareHeaders => "compare-headers",
+        ProbeMode.CompareTunnels => "compare-tunnels",
+        ProbeMode.CompareScale => "compare-scale",
+        ProbeMode.CompareManagedVsPlatform => "compare-managed-vs-platform",
+        ProbeMode.CompareCli => "compare-cli",
         ProbeMode.OriginDirect => "origin-direct",
         ProbeMode.ExplicitPoolSweep => "explicit-pool-sweep",
         _ => mode.ToString()
@@ -1450,6 +1520,8 @@ internal static class ServeHost
                 await ProbeLog.WriteProtocolLineAsync($"load_generator={stack.LoadGenerator}", cancellationToken);
             if (stack.QuicPort is { } qp)
                 await ProbeLog.WriteProtocolLineAsync($"quic_port={qp}", cancellationToken);
+            if (stack.TunnelTargetPort is { } tunnelPort)
+                await ProbeLog.WriteProtocolLineAsync($"tunnel_target_port={tunnelPort}", cancellationToken);
             if (stack.OriginQuicPort is { } oqp)
                 await ProbeLog.WriteProtocolLineAsync($"origin_quic_port={oqp}", cancellationToken);
             if (stack.NginxVersion != null)
@@ -1509,6 +1581,12 @@ internal static class ServeHost
         public int? QuicPort { get; }
         public int? OriginQuicPort { get; }
         public Func<int>? ServerConnectionProbe { get; }
+
+        /// <summary>
+        /// UDP or TCP echo port the tunnel arms connect to through the proxy. Set only by the
+        /// tunnel serve stacks; every other arm leaves it null.
+        /// </summary>
+        public int? TunnelTargetPort { get; init; }
 
         private ServeStack(IAsyncDisposable origin, IDisposable? proxy, TwpProxyHost? twp, string originHttpUrl,
             string? originHttpsUrl, IReadOnlyList<string> extraOriginHttpsUrls, string listenUrl,
@@ -2582,6 +2660,21 @@ internal static class ServeHost
                     var extras = origin.ExtraHttpsPorts.Select(p => $"https://127.0.0.1:{p}/").ToList();
                     return new ServeStack(origin, twp, twp, origin.HttpUrl, origin.HttpsUrl, extras, twp.ListenUrl,
                         twp.ListenUrl, targets[0], targets, null, httpVersion);
+                }
+                case ProbeMode.ConnectTunnel:
+                case ProbeMode.Socks5Tunnel:
+                case ProbeMode.MasqueConnectUdp:
+                case ProbeMode.TwpCliConnectTunnel:
+                case ProbeMode.TwpCliSocks5Tunnel:
+                case ProbeMode.TwpCliMasqueConnectUdp:
+                {
+                    var tunnel = await TunnelArmHost.StartAsync(mode, cancellationToken);
+                    return new ServeStack(tunnel.Echo, tunnel.Proxy, tunnel.Twp,
+                        $"tcp://127.0.0.1:{tunnel.Echo.TcpPort}/", null, [], tunnel.ListenUrl, null,
+                        tunnel.ListenUrl, [tunnel.ListenUrl], null, tunnel.HttpVersion)
+                    {
+                        TunnelTargetPort = tunnel.TargetPort
+                    };
                 }
                 default:
                     throw new ArgumentOutOfRangeException(nameof(mode));

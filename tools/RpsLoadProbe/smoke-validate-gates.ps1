@@ -9,14 +9,20 @@ New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
 $header = 'timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count'
 
-function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsSlo = 1) {
+function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsSlo = 1, [int] $errors = 0) {
     $ts = [DateTime]::UtcNow.ToString('o')
-    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,$errors,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
 }
 
 function New-RatioRow([string] $arm, [int] $concurrency, [double] $rps, [int] $responseBytes, [double] $p99, [long] $rss) {
     $ts = [DateTime]::UtcNow.ToString('o')
     return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,$p99,$p99,1,,,,,2.0,,GET,$responseBytes,0,0,0.00,1,$rss,,"
+}
+
+# Same column order as New-Row, with http_versions (column 18) set to the given hint.
+function New-VersionRow([string] $arm, [int] $concurrency, [double] $rps, [string] $versionHint, [int] $meetsSlo = 1) {
+    $ts = [DateTime]::UtcNow.ToString('o')
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,$versionHint,,GET,65536,0,0,0.00,1,,,"
 }
 
 function Write-Fixture([string] $path, [string[]] $rows) {
@@ -68,6 +74,61 @@ try {
     Write-Fixture $grpcCsv @((New-Row 'twp-grpc-placeholder' 64 1))
     & pwsh -NoProfile -File (Join-Path $root 'validate-grpc-yarp-gates.ps1') -CsvPath $grpcCsv
     if ($LASTEXITCODE -ne 0) { throw "grpc gate smoke failed (exit $LASTEXITCODE)" }
+
+    Write-Host '=== smoke: validate-realworld-gates ===' -ForegroundColor Cyan
+    $bulkCsv = Join-Path $tmp 'bulk.csv'
+    Write-Fixture $bulkCsv @(
+        (New-Row 'twp-reverse-http1-tls-bulk4m' 64 900),
+        (New-Row 'yarp-reverse-http1-tls-bulk4m' 64 1000),
+        (New-Row 'twp-reverse-http3-cleartext-upload4m' 64 400),
+        (New-Row 'yarp-reverse-http3-cleartext-upload4m' 64 450)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $bulkCsv -Suite bulk
+    if ($LASTEXITCODE -ne 0) { throw "bulk real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $sseCsv = Join-Path $tmp 'sse.csv'
+    Write-Fixture $sseCsv @(
+        (New-Row 'twp-reverse-http2-cleartext-sse' 64 500),
+        (New-Row 'yarp-reverse-http2-sse' 64 600)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $sseCsv -Suite sse
+    if ($LASTEXITCODE -ne 0) { throw "sse real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $tunnelCsv = Join-Path $tmp 'tunnels.csv'
+    Write-Fixture $tunnelCsv @(
+        (New-Row 'twp-connect-tunnel' 64 4000),
+        (New-Row 'twp-cli-connect-tunnel' 64 5000),
+        (New-Row 'twp-socks5-tunnel' 64 3000),
+        (New-Row 'twp-cli-socks5-tunnel' 64 3500)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $tunnelCsv -Suite tunnels
+    if ($LASTEXITCODE -ne 0) { throw "tunnel real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $scaleCsv = Join-Path $tmp 'scale.csv'
+    Write-Fixture $scaleCsv @(
+        (New-Row 'twp-reverse-http1-tls-c2048-mixed' 64 2000),
+        (New-Row 'twp-reverse-http1-tls-abort-storm' 64 900),
+        (New-VersionRow 'twp-reverse-http1-tls-expect-continue' 64 3000 '1.1-expect100-interim9000')
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleCsv -Suite scale
+    if ($LASTEXITCODE -ne 0) { throw "scale real-world smoke failed (exit $LASTEXITCODE)" }
+
+    # An expect-100 row that never saw an interim response measured the client fallback, not the proxy.
+    $scaleFallbackCsv = Join-Path $tmp 'scale-fallback.csv'
+    Write-Fixture $scaleFallbackCsv @(
+        (New-VersionRow 'twp-reverse-http1-tls-expect-continue' 64 15 '1.1-expect100-nointerim')
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleFallbackCsv -Suite scale
+    if ($LASTEXITCODE -eq 0) { throw 'expect-100 without an interim response must fail the gate' }
+
+    # A leak verdict in http_versions must fail the scale gate.
+    $scaleLeakCsv = Join-Path $tmp 'scale-leak.csv'
+    $ts = [DateTime]::UtcNow.ToString('o')
+    # Same column order as New-Row, with http_versions (column 18) carrying the leak verdict.
+    $leakRow = "$ts,twp-reverse-http1-tls-abort-storm,scale-abort-storm,64,8.0,100,0,900,0.0000,1.0,2.0,3.0,1,,,,,abort-leak-fd900+rss180pct,,GET,262144,0,0,0.00,1,,,"
+    Write-Fixture $scaleLeakCsv @($leakRow)
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleLeakCsv -Suite scale
+    if ($LASTEXITCODE -eq 0) { throw 'scale leak verdict must fail the gate' }
 
     Write-Host '=== smoke: validate-managed-vs-platform ===' -ForegroundColor Cyan
     $ratioScript = Join-Path $root 'validate-managed-vs-platform.ps1'
@@ -137,6 +198,47 @@ try {
     Write-Fixture $p99Platform @((New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000))
     & pwsh -NoProfile -File $ratioScript -ManagedCsv $p99Managed -PlatformCsv $p99Platform -Os linux -LinuxTransport Epoll
     if ($LASTEXITCODE -eq 0) { throw 'p99 +5% should fail the +3% gate' }
+
+    Write-Host '=== smoke: validate-cli-parity ===' -ForegroundColor Cyan
+    $cliScript = Join-Path $root 'validate-cli-parity.ps1'
+    $cliCsv = Join-Path $tmp 'cli.csv'
+    Write-Fixture $cliCsv @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 8800),
+        (New-Row 'twp-reverse-http1-tls' 64 7000),
+        (New-Row 'twp-cli-reverse-http1-tls' 64 6900),
+        (New-Row 'twp-reverse-http2' 64 5000),
+        (New-Row 'twp-cli-reverse-http2' 64 4800),
+        (New-Row 'twp-reverse-http3-cleartext' 64 3000),
+        (New-Row 'twp-cli-reverse-http3-cleartext' 64 2900)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliCsv -Concurrency 64
+    if ($LASTEXITCODE -ne 0) { throw "CLI parity smoke failed (exit $LASTEXITCODE)" }
+
+    # A CLI arm that measured 0 RPS with errors is exactly what a broken CLI wiring looks like.
+    $cliBroken = Join-Path $tmp 'cli-broken.csv'
+    Write-Fixture $cliBroken @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 0 1 1000),
+        (New-Row 'twp-reverse-http1-tls' 64 7000),
+        (New-Row 'twp-cli-reverse-http1-tls' 64 6900),
+        (New-Row 'twp-reverse-http2' 64 5000),
+        (New-Row 'twp-cli-reverse-http2' 64 4800),
+        (New-Row 'twp-reverse-http3-cleartext' 64 3000),
+        (New-Row 'twp-cli-reverse-http3-cleartext' 64 2900)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliBroken -Concurrency 64
+    if ($LASTEXITCODE -eq 0) { throw 'CLI parity must fail a CLI arm that measured 0 RPS with errors' }
+
+    # A partial pair (library row, CLI arm absent) must fail rather than being skipped.
+    $cliPartial = Join-Path $tmp 'cli-partial.csv'
+    Write-Fixture $cliPartial @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 8800),
+        (New-Row 'twp-reverse-http2' 64 5000)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliPartial -Concurrency 64
+    if ($LASTEXITCODE -eq 0) { throw 'CLI parity must fail a partial pair (H2 library row with no CLI twin)' }
 
     Write-Host 'All post-ramp gate smokes passed.' -ForegroundColor Green
 }

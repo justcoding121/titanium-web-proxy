@@ -10,7 +10,7 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
-        Assert.AreEqual(64 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
         Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
         Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
@@ -21,8 +21,12 @@ public sealed class QuicCommit9QTests
         Assert.AreEqual(QuicFlow.ReceiveWindowBytes, read.InitialMaxData);
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: true));
         Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: false));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, uploadFlowActive: true));
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, sendRoomOpened: true));
 
         using var core = new QuicConnectionCore();
+        Assert.IsFalse(core.TakeUploadFlowActive());
+        Assert.IsFalse(core.TakeSendRoomOpened());
         Assert.IsFalse(core.TakeFlowCreditPending());
         byte[] rented = ArrayPool<byte>.Shared.Rent(32);
         Assert.AreEqual(0, core.SendStreamOwned(0, rented, 32));

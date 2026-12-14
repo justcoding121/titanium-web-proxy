@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -496,6 +497,174 @@ public class Http2BodyWriterAndOriginSettingsTests
         }
 
         Assert.AreEqual(before, proxy.ServerConnectionCount);
+    }
+
+    [TestMethod]
+    public void PlanDataBatch_PacksFullFramesAndKeepsTheDefaultWindowTail()
+    {
+        var full = Http2Helper.PlanDataBatch(16384, 256 * 1024, 1024 * 1024);
+        Assert.AreEqual(49152, full.Payload);
+        Assert.AreEqual(49179, full.Wire);
+        Assert.AreEqual(0, full.Payload % 16384);
+        Assert.IsTrue(full.Wire <= 65536);
+
+        // 20,000 leaves a 3,616-byte scrap under the floor. That scrap stays unsent so the peer is
+        // not trained onto it; the next update covers a full frame.
+        var credit = Http2Helper.PlanDataBatch(16384, 256 * 1024, 20000);
+        Assert.AreEqual(16384, credit.Payload);
+        Assert.AreEqual(16393, credit.Wire);
+
+        // The default 65,535 window: three full frames fit this rent, and the 16,383-byte tail is
+        // itself at least the floor, so the next plan sends it whole. Cutting the third frame to
+        // fill the rent would leave 123 bytes that this plan refuses and the peer never replenishes.
+        var window = Http2Helper.PlanDataBatch(16384, 256 * 1024, 65535);
+        Assert.AreEqual(49152, window.Payload);
+        var leftover = 65535 - window.Payload;
+        Assert.IsTrue(leftover >= Http2FlowController.PartialDataFrameFloor);
+        var windowTail = Http2Helper.PlanDataBatch(16384, 256 * 1024 - window.Payload, leftover);
+        Assert.AreEqual(leftover, windowTail.Payload);
+        Assert.AreEqual(9 + leftover, windowTail.Wire);
+
+        var tail = Http2Helper.PlanDataBatch(16384, 100, 65535);
+        Assert.AreEqual(100, tail.Payload);
+        Assert.AreEqual(109, tail.Wire);
+
+        Assert.AreEqual(0, Http2Helper.PlanDataBatch(16384, 256 * 1024, 100).Payload);
+        Assert.AreEqual(0, Http2Helper.PlanDataBatch(16384, 0, 65535).Payload);
+    }
+
+    [TestMethod]
+    public async Task CopyFromAsync_BatchesA256KiBBodyIntoFullFrames()
+    {
+        const int length = 256 * 1024;
+        var (wire, writes) = await CopyOriginBodyAsync(length, window: 8 * 1024 * 1024);
+        Assert.AreEqual(6, writes.Count);
+        for (var i = 0; i < 5; i++)
+            Assert.AreEqual(49179, writes[i]);
+        Assert.AreEqual(16393, writes[5]);
+        Assert.AreEqual(length, PayloadOf(wire));
+        AssertEndStreamOnlyOnLast(wire);
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
+    public async Task CopyFromAsync_DefaultConnectionWindowEmitsThe16383Tail()
+    {
+        const int length = 65535;
+        var (wire, writes) = await CopyOriginBodyAsync(length, window: length);
+        Assert.AreEqual(2, writes.Count);
+        Assert.AreEqual(49179, writes[0]);
+        Assert.AreEqual(9 + 16383, writes[1]);
+        Assert.AreEqual(length, PayloadOf(wire));
+        AssertEndStreamOnlyOnLast(wire);
+    }
+
+    [TestMethod]
+    public async Task CopyFromAsync_SmallWindowStillSendsOneFrame()
+    {
+        var flow = new Http2FlowController();
+        flow.OnInitialWindowSizeChanged(100);
+        flow.RegisterStream(1);
+        var (wire, writes) = await CopyOriginBodyAsync(50, window: 0, flow);
+        Assert.AreEqual(1, writes.Count);
+        Assert.AreEqual(59, writes[0]);
+        Assert.AreEqual(50, PayloadOf(wire));
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, wire[4]);
+    }
+
+    [TestMethod]
+    public async Task CopyFromAsync_ShortOriginDoesNotMarkEndStream()
+    {
+        var (wire, writes) = await CopyOriginBodyAsync(200, window: 65535, stopAfter: 40);
+        Assert.AreEqual(1, writes.Count);
+        Assert.AreEqual(49, writes[0]);
+        Assert.AreEqual(0, wire[4] & (byte)Http2FrameFlag.EndStream);
+        Assert.AreEqual(40, PayloadOf(wire));
+    }
+
+    private static async Task<(byte[] Wire, List<int> Writes)> CopyOriginBodyAsync(
+        int length, int window, Http2FlowController? flow = null, int? stopAfter = null)
+    {
+        var writerType = typeof(Http2Helper).GetNestedType("Http2BodyStreamWriter", BindingFlags.NonPublic)!;
+        var sink = new WriteCountStream();
+        using var cts = new CancellationTokenSource();
+        var connectionState = new Http2ConnectionState(1, cts, 100);
+        flow ??= new Http2FlowController();
+        if (window > 0)
+        {
+            flow.OnInitialWindowSizeChanged(window);
+            flow.OnWindowUpdate(0, window);
+        }
+
+        flow.RegisterStream(1);
+        var writer = Activator.CreateInstance(writerType, PrivateInstance, binder: null,
+            args: [1, connectionState, sink, flow, CancellationToken.None, (long)length, 16384], culture: null)!;
+
+        var payload = new byte[length];
+        for (var i = 0; i < payload.Length; i++)
+            payload[i] = (byte)(i * 17);
+        var cursor = 0;
+        var limit = stopAfter ?? length;
+        Func<Memory<byte>, CancellationToken, ValueTask<int>> read = (dest, _) =>
+        {
+            if (cursor >= limit)
+                return new ValueTask<int>(0);
+            var n = Math.Min(dest.Length, limit - cursor);
+            payload.AsSpan(cursor, n).CopyTo(dest.Span);
+            cursor += n;
+            return new ValueTask<int>(n);
+        };
+
+        var copy = writerType.GetMethod("CopyFromAsync", PrivateInstance)!;
+        var pending = (ValueTask)copy.Invoke(writer, [read, CancellationToken.None])!;
+        await pending;
+        await connectionState.ClientWriteChain;
+        return (sink.ToArray(), sink.Writes);
+    }
+
+    private static int PayloadOf(byte[] wire)
+    {
+        var payload = 0;
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var length = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            payload += length;
+            offset += 9 + length;
+        }
+
+        return payload;
+    }
+
+    private static void AssertEndStreamOnlyOnLast(byte[] wire)
+    {
+        var offset = 0;
+        var frames = 0;
+        var endFrames = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var length = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            frames++;
+            if ((wire[offset + 4] & (byte)Http2FrameFlag.EndStream) != 0)
+                endFrames++;
+            offset += 9 + length;
+        }
+
+        Assert.IsTrue(frames > 1);
+        Assert.AreEqual(1, endFrames);
+        Assert.AreEqual(wire.Length, offset);
+    }
+
+    private sealed class WriteCountStream : MemoryStream
+    {
+        public List<int> Writes { get; } = new();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Writes.Add(buffer.Length);
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
     }
 
     private static async Task<Http2OriginConnection> CreateOriginConnectionShellAsync()

@@ -143,7 +143,7 @@ internal sealed class QuicLossRecovery
     internal bool Allows(long bytes, QuicPacketKind kind = QuicPacketKind.OneRtt)
     {
         long window = _controller.CongestionWindow;
-        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.ApplicationFlightCap : QuicFlow.ReassemblyCap;
+        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.OneRttFlightCap : QuicFlow.ReassemblyCap;
         if (window > cap)
         {
             window = cap;
@@ -161,7 +161,7 @@ internal sealed class QuicLossRecovery
     internal long StagingRoom(QuicPacketKind kind = QuicPacketKind.OneRtt)
     {
         long window = _controller.CongestionWindow;
-        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.ApplicationFlightCap : QuicFlow.ReassemblyCap;
+        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.OneRttFlightCap : QuicFlow.ReassemblyCap;
         if (window > cap)
         {
             window = cap;

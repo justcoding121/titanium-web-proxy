@@ -116,6 +116,23 @@ public sealed class LinuxTransportModeTests
     }
 
     [TestMethod]
+    public void ShouldStartIoUring_SkipsTheReactorWhenAutoResolvesToEpoll()
+    {
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 1, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 4, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 4, false, false));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 5, false, true));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 8, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 8, true, false));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, 8, false, false));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Epoll, 32, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.NetworkStream, 32, false, true));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, 4, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, 8, false, false));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, 8, true, false));
+    }
+
+    [TestMethod]
     public void SelectAuto_UsesEpollOnFourProcessorsAndIoUringAboveThat()
     {
         Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, true, true, 1));

@@ -38,6 +38,11 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
             socket.SetRawSocketOption(ProtocolUdp, UdpSendMessageSize, value);
             return true;
         }
+        catch (SocketException e) when (IsUnsupportedSegmentError(e.SocketErrorCode))
+        {
+            // WSAEOPNOTSUPP and WSAENOPROTOOPT: this socket, family, or stack has no such option. The socket keeps one send per datagram.
+            return false;
+        }
         catch (SocketException)
         {
             return false;
@@ -51,6 +56,13 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
             return false;
         }
     }
+
+    /// <summary>
+    /// True for the two errors a stack returns when it has no <c>UDP_SEND_MSG_SIZE</c> for this socket: <c>WSAEOPNOTSUPP</c> (10045) and
+    /// <c>WSAENOPROTOOPT</c> (10042). An IPv6 socket that answers either one stays on one send per datagram.
+    /// </summary>
+    internal static bool IsUnsupportedSegmentError(SocketError error) =>
+        error == SocketError.OperationNotSupported || error == SocketError.ProtocolOption;
 
     // A fresh pair, so a socket that carries traffic never sees the option unless the transport asks for it. One send of 19 bytes with a piece size of 8 must
     // arrive as 8, 8, and 3, and after the size is set back to zero a send of the same bytes must arrive whole. Each family is probed on its own loopback,

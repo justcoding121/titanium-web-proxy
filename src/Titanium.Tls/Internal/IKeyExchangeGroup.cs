@@ -31,9 +31,11 @@ internal static class KeyExchangeGroups
             NamedGroup.X25519 => new X25519KeyExchange(),
             NamedGroup.Secp256r1 => new NistKeyExchange(group, ECCurveNamed.P256),
             NamedGroup.Secp384r1 => new NistKeyExchange(group, ECCurveNamed.P384),
-            // Managed ML-KEM. The platform generator keeps a native key object after the first
-            // call, and that working set stays with the process for every later handshake.
-            NamedGroup.X25519MlKem768 => new HybridKeyExchange(forceManaged: true),
+            // Managed key generation keeps a per-handshake key object out of the platform provider,
+            // whose working set would otherwise stay resident. Encapsulation and decapsulation run on
+            // the platform implementation where it exists: both are import, one operation, dispose, and
+            // they are the two multi-hundred-microsecond steps on the handshake path.
+            NamedGroup.X25519MlKem768 => new HybridKeyExchange(forceManaged: true, platformOperations: true),
             _ => throw new ArgumentOutOfRangeException(nameof(group)),
         };
     }

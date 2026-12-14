@@ -89,6 +89,11 @@ on:
         required: false
         type: boolean
         default: false
+      platform_stack:
+        description: 'Ramp the platform TLS/QUIC stacks (SslStream + MsQuic) instead of the shipping managed default'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       mode:
@@ -163,6 +168,11 @@ on:
           - compare-editions
           - compare-ceiling
           - compare-bodies
+          - compare-bulk
+          - compare-sse
+          - compare-headers
+          - compare-tunnels
+          - compare-scale
           - compare-post
           - compare-lossy
           - compare-tls-cost
@@ -172,6 +182,8 @@ on:
           - compare-ws-h2
           - compare-saturation
           - compare-spot
+          - compare-managed-vs-platform
+          - compare-cli
           - origin-direct
           - compare
           - compare-tls
@@ -295,6 +307,11 @@ on:
         required: false
         type: boolean
         default: false
+      platform_stack:
+        description: 'Ramp the platform TLS/QUIC stacks (SslStream + MsQuic) instead of the shipping managed default'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -319,6 +336,9 @@ jobs:
       # Load-generator TLS stack. 'managed' keeps the macOS TCP TLS rows running (no platform
       # Network.framework handshake) and labels the CSV titanium-httpclient.
       RPS_CLIENT_TLS: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.client_tls || '' }}
+      # Proxy TLS/QUIC stack. Empty ramps the shipping managed default; 1 ramps the platform
+      # stacks (SslStream + MsQuic). The managed-vs-platform gate runs each row once per stack.
+      RPS_PLATFORM_STACK: ${{ inputs.platform_stack && '1' || '' }}
       # 1 on macos-15, 0 elsewhere. .NET reads this only on Apple. 1 selects Network.framework
       # so SslStream can negotiate TLS 1.3. 0 keeps Secure Transport. Windows and Linux ignore it.
       # Network.framework TCP TLS 1.3 is blocked upstream (dotnet/runtime#138774), so macOS legs
@@ -909,6 +929,7 @@ jobs:
           RPS_ARM_CONTAINS: ${{ env.RPS_ARM_CONTAINS }}
           RPS_ARM_EXCLUDES: ${{ env.RPS_ARM_EXCLUDES }}
           RPS_TIER: ${{ env.RPS_TIER }}
+          RPS_PLATFORM_STACK: ${{ env.RPS_PLATFORM_STACK }}
         run: |
           $hap = Join-Path $env:RUNNER_TEMP 'haproxy-quic/sbin/haproxy'
           $hapArgs = @()
@@ -925,18 +946,49 @@ jobs:
             Write-Host "Arm name exclude: $($env:RPS_ARM_EXCLUDES)"
             $containsArgs += @('-ArmExcludes', $env:RPS_ARM_EXCLUDES)
           }
-          pwsh tools/RpsLoadProbe/run-rps.ps1 `
-            -Mode $env:RPS_MODE `
-            -Tier $env:RPS_TIER `
-            -Concurrency $env:RPS_CONCURRENCY `
-            -WarmupSec ([int]$env:RPS_WARMUP_SEC) `
-            -DurationSec ([int]$env:RPS_DURATION_SEC) `
-            -Repeats ([int]$env:RPS_REPEATS) `
-            -ArmShard $env:RPS_ARM_SHARD `
-            -ResultsDir tools/RpsLoadProbe/results `
-            -BombardierCheck `
-            @containsArgs `
-            @hapArgs
+          $common = @(
+            '-Mode', $env:RPS_MODE,
+            '-Tier', $env:RPS_TIER,
+            '-Concurrency', $env:RPS_CONCURRENCY,
+            '-WarmupSec', [int]$env:RPS_WARMUP_SEC,
+            '-DurationSec', [int]$env:RPS_DURATION_SEC,
+            '-Repeats', [int]$env:RPS_REPEATS,
+            '-ArmShard', $env:RPS_ARM_SHARD
+          ) + $containsArgs + $hapArgs
+          # Switches are always passed literally with an explicit boolean. A dynamically built
+          # array of switch strings mis-binds when it collapses to a scalar, so it is not used here.
+          $platform = $env:RPS_PLATFORM_STACK -eq '1'
+          if ($platform) {
+            Write-Host 'Ramping the platform TLS/QUIC stacks (--platform-stack).'
+          }
+
+          if ($env:RPS_MODE -ne 'compare-managed-vs-platform') {
+            pwsh tools/RpsLoadProbe/run-rps.ps1 @common -BombardierCheck -PlatformStack:$platform -ResultsDir tools/RpsLoadProbe/results
+            if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe ramp exited with code $LASTEXITCODE" }
+            return
+          }
+
+          # No-regression gate: the same rows twice — shipping managed stack, then the platform
+          # stack — each in its own results directory so the two CSVs never mix. The managed leg
+          # writes to the normal results directory, so every existing gate, the completeness assert,
+          # and the paste scripts keep scoring the shipping default unchanged.
+          # RPS_PLATFORM_STACK is a job-level env var, so the managed leg clears it explicitly;
+          # otherwise an input meant for a single-stack spot check would flip both legs.
+          $failures = @()
+          $managedDir = 'tools/RpsLoadProbe/results'
+          $platformDir = 'tools/RpsLoadProbe/results/platform'
+          $savedPlatformStack = $env:RPS_PLATFORM_STACK
+          try {
+            $env:RPS_PLATFORM_STACK = ''
+            pwsh tools/RpsLoadProbe/run-rps.ps1 @common -BombardierCheck -PlatformStack:$false -ResultsDir $managedDir
+            if ($LASTEXITCODE -ne 0) { $failures += "managed leg exit $LASTEXITCODE" }
+          }
+          finally {
+            $env:RPS_PLATFORM_STACK = $savedPlatformStack
+          }
+          pwsh tools/RpsLoadProbe/run-rps.ps1 @common -BombardierCheck -PlatformStack:$true -ResultsDir $platformDir
+          if ($LASTEXITCODE -ne 0) { $failures += "platform leg exit $LASTEXITCODE" }
+          if ($failures) { throw ("managed-vs-platform ramp failed: " + ($failures -join '; ')) }
 
       - name: Mark incomplete ramp
         if: always() && steps.ramp.outcome != 'success'
@@ -978,13 +1030,19 @@ jobs:
         id: completeness
         shell: pwsh
         run: |
-          pwsh tools/RpsLoadProbe/assert-ramp-complete.ps1 `
-            -ResultsDir tools/RpsLoadProbe/results `
-            -Mode $env:RPS_MODE `
-            -Tier $env:RPS_TIER `
-            -ArmShard $env:RPS_ARM_SHARD `
-            -Repeats ([int]$env:RPS_REPEATS) `
-            -ArmExcludes $env:RPS_ARM_EXCLUDES
+          $common = @(
+            '-Mode', $env:RPS_MODE,
+            '-Tier', $env:RPS_TIER,
+            '-ArmShard', $env:RPS_ARM_SHARD,
+            '-Repeats', [int]$env:RPS_REPEATS,
+            '-ArmExcludes', $env:RPS_ARM_EXCLUDES
+          )
+          pwsh tools/RpsLoadProbe/assert-ramp-complete.ps1 -ResultsDir tools/RpsLoadProbe/results @common
+          # The managed-vs-platform gate ramps the same rows twice; both legs must be complete or
+          # the paired ratio would silently drop the stack that wedged.
+          if ($env:RPS_MODE -eq 'compare-managed-vs-platform') {
+            pwsh tools/RpsLoadProbe/assert-ramp-complete.ps1 -ResultsDir tools/RpsLoadProbe/results/platform @common
+          }
 
       # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774): the probe drops
       # them before the ramp, and a leg whose shard is entirely TLS resolves to zero arms and exits 0.
@@ -1119,6 +1177,86 @@ jobs:
           }
           pwsh tools/RpsLoadProbe/validate-grpc-yarp-gates.ps1 -CsvPath $csv.FullName
 
+      - name: Validate real-world gates (bulk / sse / headers / tunnels / scale)
+        id: gate-realworld
+        if: ${{ env.RPS_MODE == 'compare-bulk' || env.RPS_MODE == 'compare-sse' || env.RPS_MODE == 'compare-headers' || env.RPS_MODE == 'compare-tunnels' || env.RPS_MODE == 'compare-scale' }}
+        shell: pwsh
+        env:
+          TLS13_SKIP: ${{ steps.tls13skip.outputs.skip }}
+          GATE_MODE: ${{ env.RPS_MODE }}
+          GATE_CONCURRENCY: ${{ env.RPS_CONCURRENCY }}
+        run: |
+          $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $csv) {
+            if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
+            throw "No CSV found for $($env:GATE_MODE) gate validation"
+          }
+          $suite = switch ($env:GATE_MODE) {
+            'compare-bulk' { 'bulk' }
+            'compare-sse' { 'sse' }
+            'compare-headers' { 'headers' }
+            'compare-tunnels' { 'tunnels' }
+            default { 'scale' }
+          }
+          # The scale rows measure at a single step; pass it so the gate reads the row it produced.
+          $concurrency = 64
+          if ($env:GATE_CONCURRENCY) {
+            $last = @($env:GATE_CONCURRENCY.Split(','))[-1].Trim()
+            if ($last -match '^\d+$') { $concurrency = [int]$last }
+          }
+          pwsh tools/RpsLoadProbe/validate-realworld-gates.ps1 -CsvPath $csv.FullName -Suite $suite -Concurrency $concurrency
+
+      # Managed-versus-platform no-regression gate: the same rows were ramped once on the shipping
+      # managed stack and once with --platform-stack. validate-managed-vs-platform.ps1 owns the
+      # floors (Linux H1 TLS >= 1.05, H2 TLS >= 1.03, H3 >= 1.10, H3 bulk >= 0.95; Windows TLS
+      # >= 0.98, H3 >= 1.05) and the quality bounds on every paired row (0% errors, p99 <= +3%,
+      # proxy RSS peak <= +5%).
+      - name: Validate managed-vs-platform gate
+        id: gate-managed-vs-platform
+        if: env.RPS_MODE == 'compare-managed-vs-platform'
+        shell: pwsh
+        env:
+          TLS13_SKIP: ${{ steps.tls13skip.outputs.skip }}
+          GATE_OS: ${{ runner.os }}
+        run: |
+          $managed = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $platform = Get-ChildItem tools/RpsLoadProbe/results/platform -Filter 'rps-ramp-*.csv' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $managed -or -not $platform) {
+            if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
+            throw "Missing managed or platform CSV for the managed-vs-platform gate (managed=$($null -ne $managed) platform=$($null -ne $platform))"
+          }
+          $os = switch ($env:GATE_OS) { 'Linux' { 'linux' } 'Windows' { 'windows' } 'macOS' { 'macos' } default { 'linux' } }
+          pwsh tools/RpsLoadProbe/validate-managed-vs-platform.ps1 `
+            -ManagedCsv $managed.FullName -PlatformCsv $platform.FullName -Os $os
+
+      # Shipped-CLI versus library parity: the same four standalone reverse wires run the library
+      # arm beside its `titanium run` twin in one comparison group. A broken CLI wiring shows up as
+      # 0 RPS at 100% errors, so the gate fails on a missing arm or a non-zero error count and
+      # prints the CLI ÷ library ratio for the row.
+      - name: Validate CLI parity
+        id: gate-cli
+        if: env.RPS_MODE == 'compare-cli'
+        shell: pwsh
+        env:
+          TLS13_SKIP: ${{ steps.tls13skip.outputs.skip }}
+          GATE_CONCURRENCY: ${{ env.RPS_CONCURRENCY }}
+        run: |
+          $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $csv) {
+            if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
+            throw 'No CSV found for CLI parity validation'
+          }
+          $concurrency = 64
+          if ($env:GATE_CONCURRENCY) {
+            $last = @($env:GATE_CONCURRENCY.Split(','))[-1].Trim()
+            if ($last -match '^\d+$') { $concurrency = [int]$last }
+          }
+          pwsh tools/RpsLoadProbe/validate-cli-parity.ps1 -CsvPath $csv.FullName -Concurrency $concurrency
+
       # One status file per leg, overwritten on re-run, so the suite aggregator reads the
       # last attempt rather than a stale incomplete marker from an earlier attempt.
       - name: Write leg status
@@ -1134,10 +1272,13 @@ jobs:
           GATE_LOSSY: ${{ steps.gate-lossy.outcome }}
           GATE_ARCH: ${{ steps.gate-arch.outcome }}
           GATE_GRPC: ${{ steps.gate-grpc.outcome }}
+          GATE_REALWORLD: ${{ steps.gate-realworld.outcome }}
+          GATE_MANAGED_VS_PLATFORM: ${{ steps.gate-managed-vs-platform.outcome }}
+          GATE_CLI: ${{ steps.gate-cli.outcome }}
         run: |
           $dir = 'tools/RpsLoadProbe/results'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $gateOutcomes = @($env:GATE_EDITIONS, $env:GATE_PRODUCT, $env:GATE_BODIES, $env:GATE_POST, $env:GATE_LOSSY, $env:GATE_ARCH, $env:GATE_GRPC)
+          $gateOutcomes = @($env:GATE_EDITIONS, $env:GATE_PRODUCT, $env:GATE_BODIES, $env:GATE_POST, $env:GATE_LOSSY, $env:GATE_ARCH, $env:GATE_GRPC, $env:GATE_REALWORLD, $env:GATE_MANAGED_VS_PLATFORM, $env:GATE_CLI)
           $gateOutcome = if ($gateOutcomes -contains 'failure') { 'failure' }
                          elseif ($env:RAMP_OUTCOME -eq 'success' -and $env:COMPLETENESS_OUTCOME -eq 'success') { 'success' }
                          else { 'skipped' }
@@ -1170,6 +1311,8 @@ jobs:
           path: |
             tools/RpsLoadProbe/results/rps-ramp-*.csv
             tools/RpsLoadProbe/results/rps-ramp-*.tls.tsv
+            tools/RpsLoadProbe/results/platform/rps-ramp-*.csv
+            tools/RpsLoadProbe/results/platform/rps-ramp-*.tls.tsv
           # A macOS leg where every arm needs TCP TLS 1.3 (dotnet/runtime#138774) never writes a CSV.
           if-no-files-found: ${{ steps.tls13skip.outputs.skip == 'true' && 'ignore' || 'error' }}
 

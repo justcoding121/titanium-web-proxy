@@ -34,14 +34,21 @@ on:
         options:
           - compare-product
           - compare-bodies
+          - compare-bulk
+          - compare-sse
+          - compare-headers
           - compare-post
           - compare-lossy
           - compare-tls-cost
           - compare-arch
           - compare-grpc
+          - compare-tunnels
+          - compare-scale
           - compare-ws-h1tls
           - compare-ws-h2
           - compare-saturation
+          - compare-managed-vs-platform
+          - compare-cli
           - compare-editions
       tier:
         description: 'Group tier: core = headline rows, exotic = long tail, all = every row'
@@ -82,6 +89,11 @@ on:
         type: string
       allow_macos_tls13:
         description: 'Re-enable macOS TCP TLS 1.3 rows (only after dotnet/runtime#138774 is fixed)'
+        required: false
+        default: false
+        type: boolean
+      platform_stack:
+        description: 'Ramp the platform TLS/QUIC stacks instead of the shipping managed default (spot checks; the managed-vs-platform gate sets this per leg)'
         required: false
         default: false
         type: boolean
@@ -173,7 +185,13 @@ jobs:
               $windowsKeys = $groupKeys
             }
 
-            if ($env:ALLOW_MACOS_TLS13 -eq 'true' -or $env:CLIENT_TLS -eq 'managed') {
+            if ($mode -eq 'compare-managed-vs-platform') {
+              # The managed-versus-platform floor contract is per OS (Linux and Windows only); macOS
+              # is scored against native peers instead, so this mode dispatches no macOS leg.
+              $macosKeys = @()
+              Write-Host 'macOS: managed-vs-platform has no macOS floor; the mode runs Linux and Windows only.'
+            }
+            elseif ($env:ALLOW_MACOS_TLS13 -eq 'true' -or $env:CLIENT_TLS -eq 'managed') {
               # Maintainer re-test after the upstream fix, or the managed client TLS stack,
               # which does not use the blocked Network.framework backend.
               $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' | Select-Object -ExpandProperty Key) }
@@ -252,12 +270,19 @@ jobs:
           # Concurrency and repeats: an explicit dispatch value wins; otherwise the tier picks
           # them. Exotic rows are long-tail evidence, not headline numbers, so one repeat at a
           # single concurrency step keeps a batch inside a short VM.
+          # compare-scale is the Tier-3 nightly scale/chaos mode: one concurrency step, one repeat,
+          # because its arms hold 2,048 connections open or assert a leak across an abort storm.
+          # compare-bulk is a 4 MiB streaming shape: its headline number is a single c=32 step, since a
+          # deeper ramp only multiplies the per-request byte cost without adding a breaking point.
           $concurrency = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_CONCURRENCY)) { $env:INPUT_CONCURRENCY.Trim() }
             elseif ($mode -eq 'compare-saturation') { '8,16,32,64' }
+            elseif ($mode -eq 'compare-scale') { '64' }
+            elseif ($mode -eq 'compare-bulk') { '32' }
             elseif ($tier -eq 'exotic') { '64' }
             else { '16,64' }
           $repeats = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_REPEATS)) { $env:INPUT_REPEATS.Trim() }
             elseif ($tier -eq 'exotic') { '1' }
+            elseif ($mode -eq 'compare-scale') { '1' }
             else { '3' }
           "concurrency=$concurrency" >> $env:GITHUB_OUTPUT
           "repeats=$repeats" >> $env:GITHUB_OUTPUT
@@ -280,6 +305,7 @@ jobs:
       repeats: ${{ needs.prep.outputs.repeats }}
       concurrency: ${{ needs.prep.outputs.concurrency }}
       client_tls: ${{ inputs.client_tls }}
+      platform_stack: ${{ inputs.platform_stack }}
       allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
   windows:
@@ -300,6 +326,8 @@ jobs:
       repeats: ${{ needs.prep.outputs.repeats }}
       concurrency: ${{ needs.prep.outputs.concurrency }}
       client_tls: ${{ inputs.client_tls }}
+      # Only the single-stack path uses this; compare-managed-vs-platform ramps both stacks itself.
+      platform_stack: ${{ inputs.platform_stack }}
       allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
 
@@ -391,7 +419,15 @@ jobs:
             "Status artifacts found: $($statusNames.Count)."
           )
           $macSkipped = $keys.Count - $macosKeys.Count
-          if ($macSkipped -gt 0 -and $env:SUITE_MODE -ne 'compare-saturation') {
+          if ($env:SUITE_MODE -eq 'compare-managed-vs-platform') {
+            $summary += ""
+            $summary += ("Each leg ramped the same rows twice — shipping managed stack, then the " +
+              "platform stack (--platform-stack) — and scored the pair with " +
+              "validate-managed-vs-platform.ps1 (RPS floor per OS, p99 <= +3%, proxy RSS peak " +
+              "<= +5%, zero errors). macOS has no managed/platform floor; it is scored against " +
+              "native peers instead.")
+          }
+          elseif ($macSkipped -gt 0 -and $env:SUITE_MODE -ne 'compare-saturation') {
             $summary += ""
             $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
               "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +

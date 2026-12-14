@@ -95,7 +95,7 @@ public sealed class ManagedAesGcmTests
     public void ChunkedPayloadsAndPartialBlocksMatchThePlatformCipher()
     {
         SkipWithoutInstructions();
-        int[] lengths = [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 80, 127, 128, 200, 255, 256, 1000, 4095, 4096, 8192, 20000];
+        int[] lengths = [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 80, 127, 128, 129, 200, 255, 256, 1000, 1200, 4095, 4096, 8192, 16384, 20000];
         foreach (int keyLength in new[] { 16, 32 })
         {
             byte[] key = Random(keyLength);
@@ -117,6 +117,82 @@ public sealed class ManagedAesGcmTests
                 Assert.IsTrue(gcm.Decrypt(nonce, inplace, inplaceTag, inplace, aad));
                 CollectionAssert.AreEqual(plain, inplace);
             }
+        }
+    }
+
+    [TestMethod]
+    public void BulkLengthsAcrossTheEightBlockGroupMatchThePlatformCipher()
+    {
+        SkipWithoutInstructions();
+
+        // The counter mode runs eight blocks per group and then four, and the GHASH reduction has to agree with the platform cipher at every
+        // remainder in between: one byte either side of each group, and the group boundary itself. A wrong power on any lane of the group shows up
+        // here and nowhere else, because below 128 bytes only the four-block loop runs.
+        int[] lengths =
+        [
+            128, 129, 191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512, 513,
+            1023, 1024, 1025, 1200, 1440, 2047, 2048, 2049, 16383, 16384, 16385,
+            65535, 65536, 65537,
+        ];
+        foreach (int keyLength in new[] { 16, 32 })
+        {
+            byte[] key = Random(keyLength);
+            using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+            foreach (int length in lengths)
+            {
+                byte[] plain = Random(length);
+                byte[] nonce = Random(12);
+
+                // Alternate the associated data so both the empty-AAD and the padded-AAD paths are crossed with a bulk payload.
+                byte[] aad = length % 3 == 0 ? [] : Random(length % 37);
+                byte[] cipher = new byte[length];
+                byte[] tag = new byte[16];
+                gcm.Encrypt(nonce, plain, cipher, tag, aad);
+                AssertMatchesPlatform(key, nonce, plain, aad, cipher, tag);
+
+                byte[] opened = new byte[length];
+                Assert.IsTrue(gcm.Decrypt(nonce, cipher, tag, opened, aad), "length " + length + " key " + keyLength);
+                CollectionAssert.AreEqual(plain, opened, "length " + length + " key " + keyLength);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void BulkRecordsInPlaceAndWithATrailerMatchThePlatformCipher()
+    {
+        SkipWithoutInstructions();
+
+        // The TLS record path encrypts from and into one buffer through EncryptWithTrailer, which runs the same eight-block group over the
+        // aligned prefix and must produce the same bytes as a contiguous plaintext of the same inner length.
+        byte[] key = Random(16);
+        using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+        foreach (int length in new[] { 127, 128, 129, 1200, 1500, 16384, 20000 })
+        {
+            byte[] plain = Random(length);
+            byte[] nonce = Random(12);
+            byte[] aad = Random(5);
+            const byte trailer = 0x17;
+            int padding = length % 5;
+
+            byte[] inner = new byte[length + 1 + padding];
+            plain.CopyTo(inner, 0);
+            inner[length] = trailer;
+
+            byte[] split = new byte[inner.Length];
+            byte[] splitTag = new byte[16];
+            gcm.EncryptWithTrailer(nonce, plain, trailer, padding, split, splitTag, aad);
+
+            byte[] whole = new byte[inner.Length];
+            byte[] wholeTag = new byte[16];
+            gcm.Encrypt(nonce, inner, whole, wholeTag, aad);
+            CollectionAssert.AreEqual(whole, split, "length " + length);
+            CollectionAssert.AreEqual(wholeTag, splitTag, "tag length " + length);
+            AssertMatchesPlatform(key, nonce, inner, aad, whole, wholeTag);
+
+            // The split form must open back to the same inner plaintext, trailer and padding included.
+            byte[] fromSplit = new byte[inner.Length];
+            Assert.IsTrue(gcm.Decrypt(nonce, split, splitTag, fromSplit, aad), "open length " + length);
+            CollectionAssert.AreEqual(inner, fromSplit, "open length " + length);
         }
     }
 
@@ -167,6 +243,24 @@ public sealed class ManagedAesGcmTests
         byte[] badCipher = (byte[])cipher.Clone();
         badCipher[0] ^= 1;
         Assert.IsFalse(gcm.Decrypt(nonce, badCipher, tag, new byte[plain.Length], aad));
+
+        // The same rejection over an eight-block group: a flipped byte in the middle lane and a flipped tag byte both fail, and the
+        // plaintext is cleared rather than left holding a partial decrypt of the good blocks.
+        byte[] bulkPlain = Random(4096 + 96);
+        byte[] bulkNonce = Random(12);
+        byte[] bulkCipher = new byte[bulkPlain.Length];
+        byte[] bulkTag = new byte[16];
+        gcm.Encrypt(bulkNonce, bulkPlain, bulkCipher, bulkTag, aad);
+        byte[] bulkOut = new byte[bulkPlain.Length];
+        Array.Fill(bulkOut, (byte)0x5A);
+        byte[] bulkBadTag = (byte[])bulkTag.Clone();
+        bulkBadTag[^1] ^= 0x01;
+        Assert.IsFalse(gcm.Decrypt(bulkNonce, bulkCipher, bulkBadTag, bulkOut, aad));
+        CollectionAssert.AreEqual(new byte[bulkPlain.Length], bulkOut);
+
+        byte[] bulkBadCipher = (byte[])bulkCipher.Clone();
+        bulkBadCipher[(8 * 16) + 7] ^= 0x10;
+        Assert.IsFalse(gcm.Decrypt(bulkNonce, bulkBadCipher, bulkTag, new byte[bulkPlain.Length], aad));
 
         Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.Create(new byte[24]));
         Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.Create(new byte[0]));

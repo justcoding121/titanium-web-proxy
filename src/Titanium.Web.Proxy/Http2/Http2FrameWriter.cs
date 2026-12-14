@@ -20,9 +20,9 @@ namespace Titanium.Web.Proxy.Http2;
 /// </summary>
 internal sealed class Http2FrameWriter : IAsyncDisposable
 {
-    // Enough for HEADERS + a full 256 KiB known-CL body (sixteen 16 KiB DATA frames) in one
-    // SslStream write after flatten. Smaller budgets force several coalesce passes mid-body.
-    private const int CoalesceByteBudget = 288 * 1024;
+    // One TLS batch: four records seal into a single 64 KiB send. A larger flatten rents from
+    // the large-object heap on every body. Frames that do not fit stay for the next write.
+    private const int CoalesceByteBudget = 64 * 1024;
     private const int CoalesceMaxFrames = 64;
 
     // Watermark thresholds for Metrics (sparse samples on crossing only — not every enqueue).
@@ -77,10 +77,18 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     /// <summary>
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
     ///     <see cref="ArrayPool{T}.Shared" /> after the write (or on writer fault/dispose).
-    ///     <paramref name="flushImmediately"/> skips the coalesce spin for a buffer that already
+    ///     <paramref name="flushImmediately" /> skips the coalesce spin for a buffer that already
     ///     holds a complete response.
     /// </summary>
-    public void EnqueueRented(byte[] rented, int length, bool flushImmediately)
+    public void EnqueueRented(byte[] rented, int length, bool flushImmediately) =>
+        EnqueueRentedSlice(rented, 0, length, flushImmediately);
+
+    /// <summary>
+    ///     Enqueues an already-framed region starting at <paramref name="offset"/>. Producers that stamp a
+    ///     frame header in front of a payload they already own use this to hand the same buffer over with
+    ///     no payload copy; the whole array still returns to <see cref="ArrayPool{T}.Shared" /> once written.
+    /// </summary>
+    public void EnqueueRentedSlice(byte[] rented, int offset, int length, bool flushImmediately = false)
     {
         if (disposed != 0)
         {
@@ -96,7 +104,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         ObserveWatermarkCrossing(depth);
 
-        if (!channel.Writer.TryWrite(new FrameItem(rented, length, flushImmediately)))
+        if (!channel.Writer.TryWrite(new FrameItem(rented, offset, length, flushImmediately)))
         {
             Interlocked.Decrement(ref pendingFrames);
             ArrayPool<byte>.Shared.Return(rented);
@@ -183,6 +191,8 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                         var count = 1;
                         while (count < CoalesceMaxFrames
                                && total < CoalesceByteBudget
+                               && reader.TryPeek(out var peekedNext)
+                               && total + peekedNext.Segment.Count <= CoalesceByteBudget
                                && reader.TryRead(out var nextItem))
                         {
                             Interlocked.Decrement(ref pendingFrames);
@@ -358,19 +368,22 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     private readonly struct FrameItem
     {
-        public FrameItem(byte[] buffer, int length, bool flushImmediately)
+        public FrameItem(byte[] buffer, int offset, int length, bool flushImmediately)
         {
             Buffer = buffer;
+            Offset = offset;
             Length = length;
             FlushImmediately = flushImmediately;
         }
 
         public byte[] Buffer { get; }
 
+        public int Offset { get; }
+
         public int Length { get; }
 
         public bool FlushImmediately { get; }
 
-        public ArraySegment<byte> Segment => new(Buffer, 0, Length);
+        public ArraySegment<byte> Segment => new(Buffer, Offset, Length);
     }
 }

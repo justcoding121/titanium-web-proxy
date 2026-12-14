@@ -144,10 +144,20 @@ internal static class CsvWriter
     /// machine busy). The column is emitted next to it because a percentage without its denominator
     /// cannot be converted back to busy cores, and the analysis scripts previously assumed the
     /// measuring host had the same CPU count as the machine that produced the file.
+    /// <para>
+    /// <c>os</c> and <c>proxy_cpu_us</c> are appended last on purpose: every existing consumer selects
+    /// columns by name (<c>Import-Csv</c>, <c>csv.DictReader</c>), so adding at the end keeps older
+    /// CSVs and older scripts working unchanged. <c>os</c> is <c>linux</c>/<c>windows</c>/<c>macos</c>
+    /// as measured, so a pasted table cannot be attributed to the wrong host. <c>proxy_cpu_us</c> is
+    /// microseconds of proxy CPU per successful request
+    /// (<c>proxy_cpu_avg_pct × sample_cpu_count / 100 / rps</c>), the same figure
+    /// <c>rps-cpu-per-request.py</c> derives, recorded at write time so a chart no longer has to
+    /// recompute it from two columns and a host CPU count.
+    /// </para>
     /// </remarks>
     public static Task WriteHeaderAsync(StreamWriter writer) =>
         writer.WriteLineAsync(
-            "timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count,client_connections");
+            "timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count,client_connections,os,proxy_cpu_us");
 
     public static Task WriteRowAsync(StreamWriter writer, string arm, LoadResult result, bool meetsSlo,
         string? nginxVersion, int? maxCachedConnections = null, WorkloadOptions? workload = null,
@@ -161,7 +171,31 @@ internal static class CsvWriter
             ? pct.ToString("F2", CultureInfo.InvariantCulture)
             : "";
         return writer.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
-            $"{DateTime.UtcNow:O},{arm},{result.Generator},{result.Concurrency},{result.DurationSeconds:F3},{result.Ok},{result.Errors},{result.Rps:F1},{result.ErrorRatePercent:F4},{result.P50Ms:F2},{result.P99Ms:F2},{result.MaxMs:F2},{(meetsSlo ? 1 : 0)},{Escape(nginxVersion)},{Escape(haproxyVersion)},{Escape(envoyVersion)},{Escape(yarpVersion)},{Escape(result.NegotiatedVersionHint)},{(maxCachedConnections?.ToString(CultureInfo.InvariantCulture) ?? "")},{workload.Method},{workload.ResponseBytes},{workload.RequestBytes},{workload.DelayMs},{workload.LossPercent:F2},{(workload.KeepAlive ? 1 : 0)},{rss},{cpu},{Environment.ProcessorCount},{result.ClientConnections}"));
+            $"{DateTime.UtcNow:O},{arm},{result.Generator},{result.Concurrency},{result.DurationSeconds:F3},{result.Ok},{result.Errors},{result.Rps:F1},{result.ErrorRatePercent:F4},{result.P50Ms:F2},{result.P99Ms:F2},{result.MaxMs:F2},{(meetsSlo ? 1 : 0)},{Escape(nginxVersion)},{Escape(haproxyVersion)},{Escape(envoyVersion)},{Escape(yarpVersion)},{Escape(result.NegotiatedVersionHint)},{(maxCachedConnections?.ToString(CultureInfo.InvariantCulture) ?? "")},{workload.Method},{workload.ResponseBytes},{workload.RequestBytes},{workload.DelayMs},{workload.LossPercent:F2},{(workload.KeepAlive ? 1 : 0)},{rss},{cpu},{Environment.ProcessorCount},{result.ClientConnections},{OsName},{CpuMicrosecondsPerRequest(resources, result.Rps)}"));
+    }
+
+    /// <summary>
+    ///     Measurement host family, so a pasted row can never be attributed to the wrong OS. Spelled as
+    ///     the wiki tables spell it (<c>linux</c>, <c>windows</c>, <c>macos</c>).
+    /// </summary>
+    public static string OsName =>
+        OperatingSystem.IsWindows() ? "windows"
+        : OperatingSystem.IsMacOS() ? "macos"
+        : OperatingSystem.IsLinux() ? "linux"
+        : "unknown";
+
+    /// <summary>
+    ///     Microseconds of proxy CPU per successful request: the busy-core fraction
+    ///     (<c>proxy_cpu_avg_pct × sample_cpu_count / 100</c>) divided by throughput. Blank when the PID
+    ///     could not be sampled or nothing succeeded, never a fabricated zero.
+    /// </summary>
+    private static string CpuMicrosecondsPerRequest(ProcessResourceSample? resources, double rps)
+    {
+        if (resources?.AvgCpuPercent is not { } pct || rps <= 0)
+            return string.Empty;
+        var busyCores = pct / 100.0 * Environment.ProcessorCount;
+        var micros = busyCores / rps * 1_000_000.0;
+        return micros.ToString("F2", CultureInfo.InvariantCulture);
     }
 
     private static string Escape(string? value)

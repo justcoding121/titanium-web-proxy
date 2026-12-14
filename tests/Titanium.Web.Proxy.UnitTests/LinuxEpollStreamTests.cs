@@ -1,12 +1,17 @@
 using System;
 using System.IO;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
@@ -163,6 +168,86 @@ public sealed class LinuxEpollStreamTests
         server.Dispose();
         Assert.IsInstanceOfType<LinuxEpollStream>(stream);
         Assert.IsInstanceOfType<ISyscallTransport>(stream);
+        Assert.IsInstanceOfType<IPendingByteSource>(stream);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task Epoll_HasPendingBytesTracksBytesQueuedOnTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        await using var stream = new LinuxEpollStream(client, ownsSocket: true);
+        await using var peer = new NetworkStream(server, ownsSocket: true);
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+        await peer.WriteAsync(new byte[] { 1, 2, 3, 4 });
+        Assert.IsTrue(((IPendingByteSource)stream).HasPendingBytes());
+        var buffer = new byte[4];
+        int read = await stream.ReadAsync(buffer);
+        Assert.AreEqual(4, read);
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+        await stream.DisposeAsync();
+        Assert.IsFalse(((IPendingByteSource)stream).HasPendingBytes());
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task IoUring_HasPendingBytesTracksBytesQueuedOnTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        await using var stream = new LinuxIoUringStream(client, ownsSocket: true);
+        await using var peer = new NetworkStream(server, ownsSocket: true);
+        var probe = (IPendingByteSource)stream;
+        Assert.IsFalse(probe.HasPendingBytes());
+        await peer.WriteAsync(new byte[] { 9, 8, 7 });
+        Assert.IsTrue(probe.HasPendingBytes());
+        await stream.DisposeAsync();
+        Assert.IsFalse(probe.HasPendingBytes());
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task EpollTlsBulkReadDecryptsEveryQueuedRecord()
+    {
+        RequireLinux();
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var clientTcp = new TcpClient();
+        await clientTcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+        using TcpClient serverTcp = await listener.AcceptTcpClientAsync();
+        listener.Stop();
+        await using var clientInner = new LinuxEpollStream(clientTcp.Client, ownsSocket: true);
+        await using var serverInner = new LinuxEpollStream(serverTcp.Client, ownsSocket: true);
+        await using var client = new TlsStream(clientInner, leaveInnerStreamOpen: true);
+        await using var server = new TlsStream(serverInner, leaveInnerStreamOpen: true);
+        Task serverAuth = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificate = certificate,
+            EnabledSslProtocols = SslProtocols.Tls13,
+        });
+        await client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            EnabledSslProtocols = SslProtocols.Tls13,
+            RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+        });
+        await serverAuth;
+
+        byte[] first = new byte[12000];
+        byte[] second = new byte[12000];
+        first[0] = 1;
+        second[0] = 2;
+        await client.WriteAsync(first);
+        await client.WriteAsync(second);
+        var got = new byte[first.Length + second.Length];
+        int read = await server.ReadAsync(got);
+        Assert.AreEqual(got.Length, read, "both records should arrive in one read");
+        Assert.AreEqual(1, got[0]);
+        Assert.AreEqual(2, got[first.Length]);
     }
 
     [TestMethod]
@@ -209,6 +294,198 @@ public sealed class LinuxEpollStreamTests
         process.WaitForExit();
         Assert.AreEqual(0, process.ExitCode, output);
         Assert.IsTrue(LinuxEpollEngine.IsEnabled);
+    }
+
+    [TestMethod]
+    public void ReactorResume_CapsInlineDepthAndStaysOffTheCallerThread()
+    {
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
+
+        LinuxEpollEngine.ReactorResume.Enter();
+        try
+        {
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.OnReactor);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int first));
+            Assert.AreEqual(0, first);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int second));
+            Assert.AreEqual(1, second);
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out int blocked));
+            Assert.AreEqual(LinuxEpollEngine.ReactorResume.MaxDepth, blocked);
+            LinuxEpollEngine.ReactorResume.End(1);
+            LinuxEpollEngine.ReactorResume.End(0);
+        }
+        finally
+        {
+            LinuxEpollEngine.ReactorResume.Leave();
+        }
+
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
+    }
+
+    [TestMethod]
+    public void ReactorResume_PublishSetsResultAndExceptionOnAndOffTheReactor()
+    {
+        PublishAndCheck(11, null, onReactor: false);
+        PublishAndCheck(0, new InvalidOperationException("off-reactor"), onReactor: false);
+
+        LinuxEpollEngine.ReactorResume.Enter();
+        try
+        {
+            PublishAndCheck(13, null, onReactor: true);
+            PublishAndCheck(0, new InvalidOperationException("on-reactor"), onReactor: true);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int depth));
+            Assert.AreEqual(0, depth);
+            LinuxEpollEngine.ReactorResume.End(depth);
+        }
+        finally
+        {
+            LinuxEpollEngine.ReactorResume.Leave();
+        }
+
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+    }
+
+    private static void PublishAndCheck(int result, Exception? error, bool onReactor)
+    {
+        var core = new ManualResetValueTaskSourceCore<int> { RunContinuationsAsynchronously = true };
+        var box = new PublishBox();
+        short version = core.Version;
+        core.OnCompleted(
+            static state =>
+            {
+                var captured = (PublishBox)state!;
+                captured.SawReactor = LinuxEpollEngine.ReactorResume.OnReactor;
+                captured.Ran = true;
+            },
+            box,
+            version,
+            ValueTaskSourceOnCompletedFlags.None);
+
+        LinuxEpollEngine.ReactorResume.Publish(ref core, result, error);
+        if (onReactor)
+        {
+            Assert.IsTrue(box.Ran);
+            Assert.IsTrue(box.SawReactor);
+        }
+        else
+        {
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        }
+
+        if (error == null)
+        {
+            Assert.AreEqual(result, core.GetResult(version));
+            return;
+        }
+
+        InvalidOperationException thrown = Assert.ThrowsExactly<InvalidOperationException>(() => core.GetResult(version));
+        Assert.AreEqual(error.Message, thrown.Message);
+    }
+
+    private sealed class PublishBox
+    {
+        internal bool SawReactor;
+        internal bool Ran;
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ParkedReadResumesOnTheEpollReactor()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        byte[] buffer = new byte[8];
+        Task<int> pending = pair.Client.ReadAsync(buffer).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted, "The read completed before the peer wrote.");
+
+        string? resumed = null;
+        Task observed = pending.ContinueWith(
+            task => resumed = Thread.CurrentThread.Name,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        await pair.Server.WriteAsync(new byte[] { 4, 5 });
+        await observed;
+
+        Assert.AreEqual(2, pending.Result);
+        Assert.IsNotNull(resumed);
+        StringAssert.StartsWith(resumed, "titanium-epoll-");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ParkedWriteResumesOnTheEpollReactor()
+    {
+        RequireLinux();
+        (Socket client, Socket server) = Pair();
+        client.SendBufferSize = 4 * 1024;
+        await using var clientStream = EpollOf(client);
+        await using var serverStream = EpollOf(server);
+        byte[] blob = new byte[512 * 1024];
+        Task write = clientStream.WriteAsync(blob).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(write.IsCompleted, "The send buffer absorbed the whole write.");
+
+        string? resumed = null;
+        Task observed = write.ContinueWith(
+            _ => resumed = Thread.CurrentThread.Name,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        byte[] sink = new byte[64 * 1024];
+        while (!write.IsCompleted)
+        {
+            int n = await serverStream.ReadAsync(sink);
+            if (n == 0)
+            {
+                break;
+            }
+        }
+
+        await write;
+        await observed;
+        Assert.IsNotNull(resumed);
+        StringAssert.StartsWith(resumed, "titanium-epoll-");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task SyncReadOnTheReactorFailsInsteadOfDeadlocking()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        byte[] buffer = new byte[4];
+        Task<int> pending = pair.Client.ReadAsync(buffer).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted);
+
+        Exception? caught = null;
+        Task observed = pending.ContinueWith(
+            task =>
+            {
+                try
+                {
+                    Assert.AreEqual(1, task.Result);
+                    int read = pair.Client.Read(new byte[4]);
+                    throw new AssertFailedException("Synchronous read returned " + read + " on the reactor.");
+                }
+                catch (Exception ex)
+                {
+                    caught = ex;
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        await pair.Server.WriteAsync(new byte[] { 9 });
+        await observed;
+
+        Assert.IsInstanceOfType(caught, typeof(InvalidOperationException));
+        StringAssert.Contains(caught!.Message, "reactor thread");
     }
 
     [TestMethod]

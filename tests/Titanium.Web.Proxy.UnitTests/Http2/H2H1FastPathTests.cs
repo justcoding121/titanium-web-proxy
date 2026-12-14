@@ -662,6 +662,55 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task StreamingContentLengthResponse_BatchesFullDataFrames()
+    {
+        const int bodyBytes = 256 * 1024;
+        var body = new string('B', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        var batched = 0;
+        foreach (var n in lengths)
+        {
+            if (n == 49179)
+                batched++;
+        }
+
+        Assert.AreEqual(5, batched, "a 256 KiB body is five three-frame DATA batches, got [" + string.Join(',', lengths) + "]");
+
+        var payloads = new List<int>();
+        var wire = capture.ToArray();
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            if (wire[offset + 3] == (byte)Http2FrameType.Data)
+                payloads.Add(len);
+            offset += 9 + len;
+        }
+
+        var payloadTotal = 0;
+        foreach (var n in payloads)
+            payloadTotal += n;
+        Assert.AreEqual(bodyBytes, payloadTotal);
+        Assert.AreEqual(16, payloads.Count);
+        foreach (var n in payloads)
+            Assert.AreEqual(16384, n);
+        var lastStart = offset - (9 + payloads[^1]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[lastStart + 4] & (byte)Http2FrameFlag.EndStream));
+    }
+
+    [TestMethod]
     public async Task BodilessRunner_ParksTheOriginReadThenCompletes()
     {
         await using var origin = new ScriptedOrigin { KeepOpen = true };
@@ -1246,6 +1295,56 @@ public class H2H1FastPathTests
         {
             lock (Records)
                 Records.Add(record);
+        }
+    }
+
+    private sealed class RecordingStream : Stream
+    {
+        private readonly MemoryStream _bytes = new();
+        public List<int> Lengths { get; } = new();
+
+        public byte[] ToArray()
+        {
+            lock (Lengths)
+                return _bytes.ToArray();
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            lock (Lengths)
+            {
+                Lengths.Add(count);
+                _bytes.Write(buffer, offset, count);
+            }
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            lock (Lengths)
+            {
+                Lengths.Add(buffer.Length);
+                _bytes.Write(buffer.Span);
+            }
+
+            return default;
         }
     }
 

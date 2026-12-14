@@ -165,15 +165,40 @@ public sealed class QuicIdentityTests
     }
 
     [TestMethod]
-    public void TheHighestSequenceIsTheSendTarget()
+    public void TheLowestLiveSequenceIsTheSendTarget()
     {
         var ids = new QuicIdentity();
         var retire = new System.Collections.Generic.List<ulong>();
-        byte[] older = PeerId(1);
-        byte[] newer = PeerId(3);
-        Assert.IsTrue(ids.TryAddPeer(1, 0, older, ResetToken, retire, out _));
-        Assert.IsTrue(ids.TryAddPeer(3, 0, newer, ResetToken, retire, out _));
-        CollectionAssert.AreEqual(newer, ids.ActivePeer());
+        byte[] current = PeerId(1);
+        byte[] spare = PeerId(3);
+        Assert.IsTrue(ids.TryAddPeer(1, 0, current, ResetToken, retire, out _));
+        Assert.IsTrue(ids.TryAddPeer(3, 0, spare, ResetToken, retire, out _));
+        CollectionAssert.AreEqual(current, ids.ActivePeer());
+
+        byte[] replacement = PeerId(4);
+        Assert.IsTrue(ids.TryAddPeer(4, 2, replacement, ResetToken, retire, out _));
+        CollectionAssert.AreEqual(spare, ids.ActivePeer());
+    }
+
+    [TestMethod]
+    public void ASparePeerConnectionIdStaysOffTheSendPath()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        client.StartClient(Path, ClientId, ServerId, LimitedParameters(client: true));
+        server.StartServer(ServerId, certificate, LimitedParameters(client: false));
+        Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete, "client closed 0x" + client.CloseError.ToString("x"));
+        server.IssueConnectionId();
+        Pump(client, server);
+        Assert.AreEqual(2, client.PeerConnectionIds);
+        client.SendStreamByte(0x2A);
+        byte[] buffer = new byte[2048];
+        int count = client.PollTransmit(Now, buffer, out _);
+        Assert.IsTrue(count > 1 + ServerId.Length, "no application datagram");
+        Assert.AreEqual(0, buffer[0] & 0x80, "the application datagram is a short header");
+        CollectionAssert.AreEqual(ServerId, buffer.AsSpan(1, ServerId.Length).ToArray());
     }
 
     [TestMethod]
@@ -275,6 +300,28 @@ public sealed class QuicIdentityTests
         byte[] id = new byte[8];
         id[0] = (byte)sequence;
         return id;
+    }
+
+    private static byte[] LimitedParameters(bool client)
+    {
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = client ? ClientId : ServerId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = 4,
+            InitialMaxStreamsUni = 4,
+        };
+        if (!client)
+        {
+            parameters.OriginalDestinationConnectionId = ServerId;
+        }
+
+        byte[] buffer = new byte[256];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
     }
 
     private static byte[] Parameters(bool client, bool reset)
