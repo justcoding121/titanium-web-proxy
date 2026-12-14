@@ -115,6 +115,21 @@ internal sealed class Http2StreamState
     public bool ResponseClosed { get; set; }
 
     /// <summary>
+    ///     True once the origin reset this stream after it had already answered, while the client was still
+    ///     uploading. The request half is dead toward the origin, so no further request bytes may be
+    ///     forwarded, but the client→proxy half is still open: the trailing DATA must be consumed for
+    ///     flow-control hygiene and the shell must stay registered until the client's own END_STREAM.
+    ///     <para>
+    ///         Distinct from <see cref="RequestClosed"/> on purpose. Setting that flag here would make
+    ///         <see cref="IsClosed"/> true immediately (the response half is already closed), which
+    ///         removed the shell mid-upload and answered the client's remaining DATA with
+    ///         <c>RST_STREAM(STREAM_CLOSED)</c> — the exact failure an early-response origin (origin
+    ///         answers after 8 KiB of a 64 KiB upload) produces.
+    ///     </para>
+    /// </summary>
+    public bool UploadAbandoned { get; set; }
+
+    /// <summary>
     ///     Set once a synthetic (proxy-generated) response has been dispatched for this stream so its
     ///     background task (tracked in <see cref="Http2ConnectionState.PendingSynthetics" />) can be found
     ///     and observed/cancelled on RST_STREAM/GOAWAY without scanning the whole bag.
@@ -300,6 +315,7 @@ internal sealed class Http2StreamState
 
         RequestClosed = false;
         ResponseClosed = false;
+        UploadAbandoned = false;
         SyntheticTask = null;
         FinalizedFlag = 0;
         IsExtendedConnect = false;

@@ -1,9 +1,11 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
@@ -137,5 +139,363 @@ public class Http2CopyOriginBenignRstFatGapTests
         Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
         Assert.AreEqual("second", await second.Content.ReadAsStringAsync());
         Assert.AreEqual(2, hits);
+    }
+
+    /// <summary>
+    ///     Reads frames for <paramref name="streamId" /> until its response half ends, collecting the
+    ///     body and every RST_STREAM error code the proxy sent for it.
+    /// </summary>
+    private static async Task<(string Body, List<Http2ErrorCode> Resets)> ReadResponseAsync(
+        Http2RawClient raw, int streamId, TimeSpan timeout)
+    {
+        var body = new StringBuilder();
+        var resets = new List<Http2ErrorCode>();
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            Http2RawFrame.Frame frame;
+            try
+            {
+                frame = await raw.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
+            }
+            catch (TimeoutException)
+            {
+                break;
+            }
+
+            if (frame.StreamId != streamId)
+                continue;
+
+            if (frame.Type == Http2FrameType.RstStream)
+            {
+                resets.Add((Http2ErrorCode)BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
+                return (body.ToString(), resets);
+            }
+
+            if (frame.Type == Http2FrameType.Data)
+                body.Append(Encoding.UTF8.GetString(frame.Payload));
+
+            if (frame.Type is Http2FrameType.Data or Http2FrameType.Headers &&
+                (frame.Flags & Http2FrameFlag.EndStream) != 0)
+                return (body.ToString(), resets);
+        }
+
+        Assert.Fail($"Timed out waiting for the response half of stream {streamId} to end.");
+        return default;
+    }
+
+    /// <summary>
+    ///     Reads frames for <paramref name="streamId" /> until the stream has been quiet for
+    ///     <paramref name="quietFor" />, so a reset the proxy sends in reaction to a *later* client frame
+    ///     is still observed. Returns the response body and every RST_STREAM code seen for the stream.
+    /// </summary>
+    private static async Task<(string Body, List<Http2ErrorCode> Resets)> DrainUntilQuietAsync(
+        Http2RawClient raw, int streamId, TimeSpan quietFor, TimeSpan overall)
+    {
+        var body = new StringBuilder();
+        var resets = new List<Http2ErrorCode>();
+        var deadline = DateTime.UtcNow + overall;
+        while (DateTime.UtcNow < deadline)
+        {
+            var budget = DateTime.UtcNow + quietFor;
+            if (budget > deadline)
+                budget = deadline;
+
+            Http2RawFrame.Frame frame;
+            try
+            {
+                frame = await raw.Connection.ReadFrameAsync().WaitAsync(budget - DateTime.UtcNow);
+            }
+            catch (TimeoutException)
+            {
+                // Quiet for the whole grace window: nothing more is coming for this stream.
+                break;
+            }
+
+            if (frame.StreamId != streamId)
+                continue;
+
+            if (frame.Type == Http2FrameType.RstStream)
+                resets.Add((Http2ErrorCode)BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
+            else if (frame.Type == Http2FrameType.Data)
+                body.Append(Encoding.UTF8.GetString(frame.Payload));
+        }
+
+        return (body.ToString(), resets);
+    }
+
+    /// <summary>
+    ///     Bug class: an origin that answers while the request body is still being uploaded, then resets
+    ///     the stream (NO_ERROR / CANCEL), made the proxy tear the stream shell down mid-upload. Every
+    ///     remaining client DATA frame then landed on a "closed" stream and earned
+    ///     <c>RST_STREAM(STREAM_CLOSED)</c>, which HttpClient reports as
+    ///     "Error while copying content to a stream" — the 0.84–1.00 % error rate on the
+    ///     <c>h2tls-h2tls-early64k</c> row.
+    ///     <para>
+    ///         The fix keeps the shell registered with the request half abandoned, so the trailing DATA
+    ///         is drained for flow-control credit without ever being forwarded, and the single finalize
+    ///         happens on the client's own END_STREAM.
+    ///     </para>
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public Task OriginEarlyAnswerThenRst_NoError_TrailingUploadDrainedWithoutReset() =>
+        AssertEarlyAnswerRstDrainsTrailingUploadAsync(Http2ErrorCode.NoError, interception: false);
+
+    /// <summary>Same defect, origin using CANCEL instead of NO_ERROR for the post-response reset.</summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public Task OriginEarlyAnswerThenRst_Cancel_TrailingUploadDrainedWithoutReset() =>
+        AssertEarlyAnswerRstDrainsTrailingUploadAsync(Http2ErrorCode.Cancel, interception: false);
+
+    /// <summary>
+    ///     Same defect on the intercepted relay: interception turns the compressed-relay shortcut off, so
+    ///     the trailing upload is drained by the session-path DATA handler rather than the relay's own.
+    ///     Both paths must consume the tail and leave the client's stream unreset.
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public Task OriginEarlyAnswerThenRst_NoError_Intercepted_TrailingUploadDrainedWithoutReset() =>
+        AssertEarlyAnswerRstDrainsTrailingUploadAsync(Http2ErrorCode.NoError, interception: true);
+
+    /// <summary>STREAM_CLOSED is the third benign post-response reset code, on the intercepted relay.</summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public Task OriginEarlyAnswerThenRst_StreamClosed_Intercepted_TrailingUploadDrainedWithoutReset() =>
+        AssertEarlyAnswerRstDrainsTrailingUploadAsync(Http2ErrorCode.StreamClosed, interception: true);
+
+    private static async Task AssertEarlyAnswerRstDrainsTrailingUploadAsync(Http2ErrorCode resetCode,
+        bool interception)
+    {
+        const string replyBody = "early-answer-body";
+        const int uploadBytes = 8192;
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                Http2RawFrame.Frame frame;
+                try
+                {
+                    frame = await conn.ReadFrameAsync();
+                }
+                catch (Exception)
+                {
+                    // The exchange (or the whole connection) ended.
+                    return;
+                }
+
+                if (frame.Type != Http2FrameType.Headers ||
+                    (frame.Flags & Http2FrameFlag.EndHeaders) == 0)
+                    continue;
+
+                var headers = conn.DecodeHeaders(frame.Payload);
+                var hasUpload = headers.Any(h =>
+                    h.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase));
+
+                var payload = Encoding.UTF8.GetBytes(replyBody);
+                var resp = conn.EncodeHeaders(
+                    [(":status", "200"), ("content-length", payload.Length.ToString())], []);
+                await conn.WriteHeaderBlockAsync(frame.StreamId, resp, endStream: false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, frame.StreamId,
+                    Http2FrameFlag.EndStream, payload);
+
+                if (!hasUpload)
+                    continue;
+
+                // Early-response shape: the origin answered before the body finished, so reset the
+                // unread upload. That reset is what used to tear the proxy's stream shell down.
+                var rst = new byte[4];
+                BinaryPrimitives.WriteInt32BigEndian(rst, (int)resetCode);
+                await conn.WriteFrameAsync(Http2FrameType.RstStream, frame.StreamId, (Http2FrameFlag)0, rst);
+            }
+        });
+
+        using var suite = new TestSuite(sharedServer);
+        var proxy = suite.GetProxy();
+        proxy.EnableHttp2 = true;
+        proxy.EnableHttpInterception = interception;
+
+        var uri = new Uri(origin.Url);
+        using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+
+        var block = raw.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/early"),
+             ("content-length", (uploadBytes * 4).ToString())],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: false);
+
+        // The upload outlives the origin's answer: DATA frames keep arriving with no END_STREAM yet.
+        for (var i = 0; i < 3; i++)
+            await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, (Http2FrameFlag)0, new byte[uploadBytes]);
+
+        // Let the origin's body END_STREAM + RST land on the frame loop before the tail is sent.
+        await Task.Delay(750);
+
+        // The tail: still no END_STREAM, so the stream must stay open and drain without a reset.
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, (Http2FrameFlag)0, new byte[uploadBytes]);
+
+        // Only now does the client half-close. This is the single close the stream gets.
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, Http2FrameFlag.EndStream, new byte[4]);
+
+        var (body, resets) = await DrainUntilQuietAsync(raw, 1,
+            quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
+        CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), resets,
+            $"A benign origin reset after an early answer must not reach the client " +
+            $"(code {resetCode}, interception {interception}).");
+        Assert.AreEqual(replyBody, body,
+            "The client must still receive the full early response body.");
+
+        // The connection survives: a reset leaked onto it would refuse or fail this next stream too.
+        var followUp = raw.Connection.EncodeHeaders(
+            [(":method", "GET"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/after")],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(3, followUp, endStream: true);
+        var (followUpBody, followUpResets) = await DrainUntilQuietAsync(raw, 3,
+            quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
+        CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), followUpResets);
+        Assert.AreEqual(replyBody, followUpBody);
+    }
+
+    /// <summary>
+    ///     Guard against over-draining: DATA for a stream that is genuinely closed (both halves ended)
+    ///     must still be rejected with <c>RST_STREAM(STREAM_CLOSED)</c>. The early-response drain is
+    ///     scoped to a still-open client upload, not to every closed stream id.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Data_AfterBothHalvesClosed_StillRstStreamClosed()
+    {
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, _, _) = await conn.ReadRequestAsync();
+                var resp = conn.EncodeHeaders([(":status", "204")], []);
+                await conn.WriteHeaderBlockAsync(streamId, resp, endStream: true);
+            }
+        });
+
+        using var suite = new TestSuite(sharedServer);
+        var proxy = suite.GetProxy();
+        proxy.EnableHttp2 = true;
+        proxy.EnableHttpInterception = false;
+
+        var uri = new Uri(origin.Url);
+        using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+
+        // A bodiless GET closes both halves as soon as the origin answers.
+        var block = raw.Connection.EncodeHeaders(
+            [(":method", "GET"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/closed")],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: true);
+        _ = await ReadResponseAsync(raw, 1, TimeSpan.FromSeconds(8));
+
+        await raw.Connection.WriteFrameAsync(
+            Http2FrameType.Data, 1, Http2FrameFlag.EndStream, Encoding.ASCII.GetBytes("late"));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(8);
+        while (DateTime.UtcNow < deadline)
+        {
+            var frame = await raw.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
+            if (frame.Type == Http2FrameType.GoAway)
+                Assert.Fail("DATA on a closed stream must be a stream error, not a connection error.");
+            if (frame.Type == Http2FrameType.RstStream && frame.StreamId == 1)
+            {
+                Assert.AreEqual((int)Http2ErrorCode.StreamClosed,
+                    BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
+                return;
+            }
+        }
+
+        Assert.Fail("Expected RST_STREAM(STREAM_CLOSED) for DATA on a fully closed stream.");
+    }
+
+    /// <summary>
+    ///     A client that half-closes an abandoned upload with a trailer block instead of a DATA
+    ///     END_STREAM must also be drained, not forwarded: the origin leg for the stream is already
+    ///     released, so writing the trailer HEADERS on its old wire id would be a protocol violation.
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginEarlyAnswerThenRst_TrailerEndStream_DrainedWithoutReset()
+    {
+        const string replyBody = "early-answer-body";
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                Http2RawFrame.Frame frame;
+                try
+                {
+                    frame = await conn.ReadFrameAsync();
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+
+                if (frame.Type != Http2FrameType.Headers ||
+                    (frame.Flags & Http2FrameFlag.EndHeaders) == 0)
+                    continue;
+
+                var headers = conn.DecodeHeaders(frame.Payload);
+                var hasUpload = headers.Any(h =>
+                    h.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase));
+
+                var payload = Encoding.UTF8.GetBytes(replyBody);
+                var resp = conn.EncodeHeaders(
+                    [(":status", "200"), ("content-length", payload.Length.ToString())], []);
+                await conn.WriteHeaderBlockAsync(frame.StreamId, resp, endStream: false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, frame.StreamId,
+                    Http2FrameFlag.EndStream, payload);
+
+                if (!hasUpload)
+                    continue;
+
+                var rst = new byte[4];
+                BinaryPrimitives.WriteInt32BigEndian(rst, (int)Http2ErrorCode.NoError);
+                await conn.WriteFrameAsync(Http2FrameType.RstStream, frame.StreamId, (Http2FrameFlag)0, rst);
+            }
+        });
+
+        using var suite = new TestSuite(sharedServer);
+        var proxy = suite.GetProxy();
+        proxy.EnableHttp2 = true;
+        proxy.EnableHttpInterception = false;
+
+        var uri = new Uri(origin.Url);
+        using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+
+        var block = raw.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/early-trailers"),
+             ("content-length", "32768")],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: false);
+
+        for (var i = 0; i < 3; i++)
+            await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, (Http2FrameFlag)0, new byte[8192]);
+
+        await Task.Delay(750);
+
+        // Half-close with a trailer block: the only close this stream gets, and it must not be
+        // forwarded onto the released origin leg.
+        var trailers = raw.Connection.EncodeHeaders([], [("x-trailer", "done")]);
+        await raw.Connection.WriteHeaderBlockAsync(1, trailers, endStream: true);
+
+        var (body, resets) = await DrainUntilQuietAsync(raw, 1,
+            quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
+        CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), resets,
+            "A trailer-terminated abandoned upload must not be reset.");
+        Assert.AreEqual(replyBody, body);
     }
 }
