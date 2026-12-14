@@ -85,7 +85,12 @@ internal sealed class H1InlineConnection
     private int _trailerIndex;
     private bool _awaitingInterimHead;
 
-    /// <summary>Trailer section progress: 0..3 counts consecutive CR/LF toward the terminating empty line.</summary>
+    /// <summary>
+    ///     Trailer section progress, tracking whether the current line is empty.
+    ///     <c>0</c> at the start of a line, <c>1</c> mid-line with content, <c>2</c> after a CR that closed a
+    ///     non-empty line, <c>3</c> after a CR at the start of a line. The section ends only on the LF that closes
+    ///     an <em>empty</em> line, which is state <c>3</c>.
+    /// </summary>
     private int TrailerIndex
     {
         get => _trailerIndex;
@@ -96,15 +101,20 @@ internal sealed class H1InlineConnection
 
     private static int AdvanceTrailer(int state, byte b)
     {
-        // The trailer block ends with CRLF CRLF. A bare LF after a CR keeps its place; anything else restarts.
-        return (state, b) switch
+        return state switch
         {
-            (0, (byte)'\r') => 1,
-            (1, (byte)'\n') => 2,
-            (2, (byte)'\r') => 3,
-            (3, (byte)'\n') => TrailerComplete,
-            (_, (byte)'\r') => 1,
-            (_, (byte)'\n') => 0,
+            // Start of a line: a CR may be opening the terminating empty line, anything else is trailer content.
+            0 when b == (byte)'\r' => 3,
+            0 => 1,
+            // Mid-line: a CR may end this trailer line.
+            1 when b == (byte)'\r' => 2,
+            1 => 1,
+            // A non-empty trailer line closed; the next byte begins a new line.
+            2 when b == (byte)'\n' => 0,
+            2 => 1,
+            // An empty line closed: this LF terminates the trailer section.
+            3 when b == (byte)'\n' => TrailerComplete,
+            3 => 3,
             _ => 0,
         };
     }
