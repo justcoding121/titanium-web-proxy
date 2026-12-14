@@ -1,7 +1,6 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -529,9 +528,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
     // macOS keeps the socket blocking so the posted receive still waits. One datagram is a MSG_DONTWAIT
-    // sendto on this thread. A send that finds the send buffer full is retried in place for a short bounded window first:
-    // the portable fallback posts one kqueue completion per datagram and back, and a bulk profile put about a quarter of
-    // the process inside Socket.SendToAsync because every full-buffer datagram took that route.
+    // sendto on this thread. A send that finds the send buffer full leaves for the portable send, which parks
+    // the thread and lets the kernel and the peer drain the queue.
+    //
+    // This used to retry in place for a bounded 100 us window first, on the reasoning that a loopback queue
+    // drains inside it and that the portable path pays one kqueue completion per datagram. A bulk profile put
+    // about a quarter of the process inside Socket.SendToAsync, but re-measuring the in-place retry on a
+    // three-core macOS runner showed the cost: a spinning sender holds the core the receive pump, the load
+    // generator, and the kernel's own drain work all need, so the queue it is waiting on drains later, not
+    // sooner. The datagram-body cells lost a third of their throughput and doubled CPU per request. Yielding
+    // costs one parked thread per full-buffer datagram and keeps the other three cores free.
     private ValueTask<int> SendMacNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         ThrowIfClosed();
@@ -540,45 +546,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             QuicPathCounters.Send(1);
         }
 
-        if (MacUdp.TrySendOne(_socket, datagram.Span, destination, out int nativeSent, out bool wouldBlock))
+        if (MacUdp.TrySendOne(_socket, datagram.Span, destination, out int nativeSent, out _))
         {
             return new ValueTask<int>(nativeSent);
         }
 
-        if (wouldBlock && RetryMacSend(datagram.Span, destination, out nativeSent))
-        {
-            return new ValueTask<int>(nativeSent);
-        }
-
+        // A would-block and any other native refusal share the portable send: it waits for writability rather
+        // than burning this thread on a buffer only another thread can drain.
         return SendPortableAsync(datagram, destination, cancellationToken);
-    }
-
-    // How long a full-buffer send stays on this thread, and how many attempts it makes. A loopback queue drains inside this
-    // window, so the async engine is reached only when the peer is genuinely behind, which is the case it exists for.
-    private static readonly long MacSendRetryTicks = Math.Max(1, Stopwatch.Frequency * 100 / 1_000_000);
-
-    private const int MacSendRetries = 64;
-
-    private bool RetryMacSend(ReadOnlySpan<byte> datagram, IPEndPoint destination, out int sent)
-    {
-        sent = 0;
-        long start = Stopwatch.GetTimestamp();
-        for (int attempt = 0; attempt < MacSendRetries; attempt++)
-        {
-            if (MacUdp.TrySendOne(_socket, datagram, destination, out sent, out bool wouldBlock))
-            {
-                return true;
-            }
-
-            if (!wouldBlock || Stopwatch.GetTimestamp() - start >= MacSendRetryTicks)
-            {
-                return false;
-            }
-
-            Thread.SpinWait(24);
-        }
-
-        return false;
     }
 
     // The Windows socket is non-blocking. A send that fits the buffer completes here, with no async state machine. WouldBlock falls

@@ -482,6 +482,35 @@ public sealed class MacUdpTests
     }
 
     [TestMethod]
+    public async Task AFullSendBufferWaitsForWritabilityInsteadOfSpinning()
+    {
+        // A send that finds the queue full used to be re-read in place for a bounded 100 us window. On a
+        // three-core runner that spin held the core the receive pump needs, so the queue drained later and CPU
+        // per request doubled. The probe is consulted once and the send then waits for writability.
+        using UdpSocketTransport sender = Open(AddressFamily.InterNetwork);
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        byte[] payload = [1, 2, 3, 4];
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                error = MacUdp.Again;
+                return -1;
+            };
+
+            int sent = await sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
+            Assert.AreEqual(payload.Length, sent);
+            Assert.AreEqual(1, calls, "a full buffer is offered to sendto once, not re-read in a spin");
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
     public async Task ReceiveAsyncAndQueuedDrainUseTheMacProbe()
     {
         await AssertProbeReceive(AddressFamily.InterNetwork, new IPEndPoint(IPAddress.Parse("192.0.2.20"), 4500));
@@ -820,9 +849,9 @@ public sealed class MacUdpTests
             Assert.AreEqual(8, sent);
             Assert.AreEqual(2, calls);
 
-            // The batch call finds the queue full on its first datagram. The remainder keeps this connection's own
-            // sendto path, which is the probe here, instead of leaving for an async kqueue send per datagram: the
-            // whole batch finishes on the caller's thread with no completion-engine hop.
+            // The batch call finds the queue full on its first datagram. The remainder keeps this connection's
+            // own sendto path, which is the probe here. A datagram the queue still refuses is offered to sendto
+            // once and then waits for writability instead of re-reading the same full buffer in a spin.
             calls = 0;
             MacUdp.SendProbe = (out int error) =>
             {
@@ -837,10 +866,9 @@ public sealed class MacUdpTests
                 return 4;
             };
 
-            ValueTask<int> remainder = transport.SendBatchAsync(batch, destination, CancellationToken.None);
-            Assert.IsTrue(remainder.IsCompletedSuccessfully, "a full queue is retried on this thread, not posted");
-            Assert.AreEqual(8, remainder.Result);
-            Assert.AreEqual(3, calls);
+            int remainder = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
+            Assert.AreEqual(8, remainder);
+            Assert.AreEqual(3, calls, "one batch call plus one sendto per datagram, with no repeat on a full buffer");
         }
         finally
         {
