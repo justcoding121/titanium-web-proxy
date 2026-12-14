@@ -149,7 +149,16 @@ if (-not (Test-Path $tarball) -or (Get-FileHash -Algorithm SHA256 $tarball).Hash
 $srcRoot = Join-Path $cacheDir $lua.sourceDir
 if (-not (Test-Path (Join-Path $srcRoot "src/lua.h"))) {
     Push-Location $cacheDir
-    try { tar -xzf $tarball; if ($LASTEXITCODE -ne 0) { throw "tar failed" } }
+    try {
+        # Git's usr\bin\tar is often first on PATH and cannot open a Windows drive path.
+        $tar = if ($isWin -and (Test-Path "$env:SystemRoot\System32\tar.exe")) {
+            "$env:SystemRoot\System32\tar.exe"
+        } else {
+            "tar"
+        }
+        & $tar -xzf $tarball
+        if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+    }
     finally { Pop-Location }
 }
 $srcDir = Join-Path $srcRoot "src"
