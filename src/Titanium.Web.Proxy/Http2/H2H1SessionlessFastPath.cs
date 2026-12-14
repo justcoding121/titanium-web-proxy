@@ -885,11 +885,15 @@ internal static partial class H2H1SessionlessFastPath
         CancellationToken cancellationToken)
     {
         var sent = 0;
+        var maxFrame = MaxFrame(connectionState);
+        var readCap = Http2Helper.PlanDataBatch(maxFrame, long.MaxValue, int.MaxValue).Payload;
+        if (readCap <= 0)
+            readCap = 16 * 1024;
         if (headers.IsChunked || headers.ContentLength < 0)
         {
             using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
                 headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
-            var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            var buffer = ArrayPool<byte>.Shared.Rent(readCap);
             try
             {
                 var filled = 0;
@@ -897,7 +901,7 @@ internal static partial class H2H1SessionlessFastPath
                 {
                     if (ResponseAborted(state))
                         return sent;
-                    var n = await limited.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), cancellationToken)
+                    var n = await limited.ReadAsync(buffer.AsMemory(filled, readCap - filled), cancellationToken)
                         .ConfigureAwait(false);
                     if (n == 0)
                     {
@@ -911,7 +915,7 @@ internal static partial class H2H1SessionlessFastPath
                     }
 
                     filled += n;
-                    if (filled == buffer.Length)
+                    if (filled == readCap)
                     {
                         sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken)
                             .ConfigureAwait(false);
@@ -929,14 +933,14 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         var remaining = headers.ContentLength;
-        var chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var chunk = ArrayPool<byte>.Shared.Rent(readCap);
         try
         {
             while (remaining > 0)
             {
                 if (ResponseAborted(state))
                     return sent;
-                var toRead = (int)Math.Min(chunk.Length, remaining);
+                var toRead = (int)Math.Min(readCap, remaining);
                 var filled = 0;
                 while (filled < toRead)
                 {
@@ -1647,7 +1651,10 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (ResponseAborted(state))
                 return offset;
-            var want = Math.Min(max, body.Length - offset);
+            var batch = Http2Helper.PlanDataBatch(max, body.Length - offset, int.MaxValue).Payload;
+            var want = batch > 0 ? batch : max;
+            if (want > body.Length - offset)
+                want = body.Length - offset;
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
             {

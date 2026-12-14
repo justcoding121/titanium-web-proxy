@@ -20,9 +20,9 @@ namespace Titanium.Web.Proxy.Http2;
 /// </summary>
 internal sealed class Http2FrameWriter : IAsyncDisposable
 {
-    // Enough for HEADERS + a full 256 KiB known-CL body (sixteen 16 KiB DATA frames) in one
-    // SslStream write after flatten. Smaller budgets force several coalesce passes mid-body.
-    private const int CoalesceByteBudget = 288 * 1024;
+    // One TLS batch: four records seal into a single 64 KiB send. A larger flatten rents from
+    // the large-object heap on every body. Frames that do not fit stay for the next write.
+    private const int CoalesceByteBudget = 64 * 1024;
     private const int CoalesceMaxFrames = 64;
 
     // Watermark thresholds for Metrics (sparse samples on crossing only — not every enqueue).
@@ -191,6 +191,8 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                         var count = 1;
                         while (count < CoalesceMaxFrames
                                && total < CoalesceByteBudget
+                               && reader.TryPeek(out var peekedNext)
+                               && total + peekedNext.Segment.Count <= CoalesceByteBudget
                                && reader.TryRead(out var nextItem))
                         {
                             Interlocked.Decrement(ref pendingFrames);
