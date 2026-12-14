@@ -482,7 +482,17 @@ internal static class TunnelLoadGenerator
 
             await ssl.WriteAsync(Http2Helper.ConnectionPreface, cancellationToken).ConfigureAwait(false);
             var tunnel = new MasqueTunnel(tcp, ssl, streamId: 1);
-            await tunnel.WriteFrameAsync(Http2FrameType.Settings, 0, 0, [], cancellationToken).ConfigureAwait(false);
+            // The default 64 KiB window is spent during warmup, so the measure window then sees
+            // zero completed echoes. Open both windows wide before the first datagram.
+            var settings = new byte[6];
+            settings[1] = 4;
+            BinaryPrimitives.WriteInt32BigEndian(settings.AsSpan(2), 16_777_215);
+            await tunnel.WriteFrameAsync(Http2FrameType.Settings, 0, 0, settings, cancellationToken)
+                .ConfigureAwait(false);
+            var window = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(window, 16_777_215);
+            await tunnel.WriteFrameAsync(Http2FrameType.WindowUpdate, 0, 0, window, cancellationToken)
+                .ConfigureAwait(false);
             await tunnel.DrainPeerSettingsAsync(cancellationToken).ConfigureAwait(false);
             await tunnel.OpenTunnelAsync(tunnelTarget, cancellationToken).ConfigureAwait(false);
             return tunnel;
@@ -552,8 +562,10 @@ internal static class TunnelLoadGenerator
                     if (!CapsuleWriter.TryRead(span, out var capsuleType, out var capsulePayload, out var consumed))
                         break;
                     span = span[consumed..];
-                    if (capsuleType == CapsuleWriter.DatagramType)
-                        echoed += capsulePayload.Length;
+                    if (capsuleType == CapsuleWriter.DatagramType
+                    && capsulePayload.Length > 0
+                    && capsulePayload[0] == 0)
+                    echoed += capsulePayload.Length - 1;
                 }
             }
 
@@ -692,8 +704,11 @@ internal static class CapsuleWriter
 
     public static int WriteDatagram(Span<byte> destination, ReadOnlySpan<byte> payload)
     {
+        // RFC 9297 DATAGRAM body is a context-id varint plus the UDP payload. Context 0 is one byte.
+        var bodyLength = 1 + payload.Length;
         var offset = WriteVarint(destination, DatagramType);
-        offset += WriteVarint(destination[offset..], payload.Length);
+        offset += WriteVarint(destination[offset..], bodyLength);
+        destination[offset++] = 0;
         payload.CopyTo(destination[offset..]);
         return offset + payload.Length;
     }
