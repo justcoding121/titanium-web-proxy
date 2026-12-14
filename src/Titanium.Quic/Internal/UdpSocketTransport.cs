@@ -895,33 +895,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         return sent;
     }
 
-    private ValueTask<int> SendPortableRangeAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
-    {
-        for (int i = index; i < datagrams.Length; i++)
-        {
-            ValueTask<int> one = SendPortableAsync(datagrams.Span[i], destination, cancellationToken);
-            if (!one.IsCompletedSuccessfully)
-            {
-                return SendPortableRangeTailAsync(datagrams, i, sent, one, destination, cancellationToken);
-            }
-
-            sent += one.GetAwaiter().GetResult();
-        }
-
-        return new ValueTask<int>(sent);
-    }
-
-    private async ValueTask<int> SendPortableRangeTailAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, ValueTask<int> pending, IPEndPoint destination, CancellationToken cancellationToken)
-    {
-        sent += await pending.ConfigureAwait(false);
-        for (int i = index + 1; i < datagrams.Length; i++)
-        {
-            sent += await SendPortableAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
-        }
-
-        return sent;
-    }
-
     // Every datagram goes out with a synchronous SendTo when the socket has room. The async tail runs only for a contended
     // lock or a WouldBlock, and it keeps the lock the synchronous attempt already took.
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
