@@ -108,27 +108,7 @@ internal static class MasqueTunnel
             ? new ConnectUdpQuic(target, quic)
             : null;
         var toTarget = terminated is null
-            ? StartClientToTarget(channel, payload =>
-            {
-                if (!budget.TryTake(payload.Length))
-                {
-                    endPoint.CountDrop();
-                    return;
-                }
-
-                idle.Touch();
-                try
-                {
-                    udp.Send(payload);
-                }
-                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
-                {
-                    endPoint.CountDrop();
-                    return;
-                }
-
-                endPoint.CountDatagram(fromClient: true);
-            }, relay.Token)
+            ? StartClientToTargetAsync(channel, udp, endPoint, budget, idle, relay.Token)
             : StartTerminating(channel, udp, endPoint, terminated, budget, idle, relay.Token);
         var toClient = ReceiveTargetAsync(endPoint, channel, udp, budget, idle, relay.Token);
         var writer = StartWriter(channel, relay.Token);
@@ -188,9 +168,9 @@ internal static class MasqueTunnel
 
             try
             {
-                udp.Send(payload.Span);
+                await SendDatagramAsync(udp, payload, token).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
             {
                 endPoint.CountDrop();
                 return;
@@ -269,8 +249,49 @@ internal static class MasqueTunnel
         }
     }
 
-    private static Task StartClientToTarget(IHttpDatagramChannel channel, DatagramSend send, CancellationToken cancellationToken) =>
-        channel.RunClientToTargetAsync(send, cancellationToken).AsTask();
+    /// <summary>
+    /// Client datagrams go out with <see cref="Socket.SendAsync(ReadOnlyMemory{byte}, SocketFlags, CancellationToken)"/>
+    /// so a pending receive on the same socket cannot stall the relay thread.
+    /// </summary>
+    private static Task StartClientToTargetAsync(IHttpDatagramChannel channel, Socket udp, MasqueProxyEndPoint endPoint,
+        DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken) =>
+        channel.RunClientToTargetAsync(async (payload, token) =>
+        {
+            if (!budget.TryTake(payload.Length))
+            {
+                endPoint.CountDrop();
+                return;
+            }
+
+            idle.Touch();
+            try
+            {
+                await SendDatagramAsync(udp, payload, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+            {
+                endPoint.CountDrop();
+                return;
+            }
+
+            endPoint.CountDatagram(fromClient: true);
+        }, cancellationToken).AsTask();
+
+    /// <summary>One UDP datagram. The buffer is owned by the caller for the duration of the send.</summary>
+    private static async ValueTask SendDatagramAsync(Socket udp, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var sent = 0;
+        while (sent < payload.Length)
+        {
+            var wrote = await udp.SendAsync(payload[sent..], SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            if (wrote <= 0)
+            {
+                throw new SocketException((int)SocketError.ConnectionReset);
+            }
+
+            sent += wrote;
+        }
+    }
 
     private static Task StartWriter(IHttpDatagramChannel channel, CancellationToken cancellationToken) =>
         channel.WriteQueuedAsync(cancellationToken).AsTask();
@@ -305,8 +326,13 @@ internal static class MasqueTunnel
                     read = await udp.ReceiveAsync(buffer.AsMemory(0, CapsuleReader.DefaultMaxDatagramBytes),
                         cancellationToken).ConfigureAwait(false);
                 }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.MessageSize)
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset
+                    or SocketError.ConnectionRefused
+                    or SocketError.HostUnreachable
+                    or SocketError.NetworkUnreachable
+                    or SocketError.MessageSize)
                 {
+                    // ICMP port-unreachable arrives as a receive error. The tunnel stays open.
                     endPoint.CountDrop();
                     continue;
                 }

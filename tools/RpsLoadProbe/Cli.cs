@@ -1081,6 +1081,30 @@ internal static class Cli
             case "twp-cli-masque-connect-udp":
                 mode = ProbeMode.TwpCliMasqueConnectUdp;
                 return true;
+            case "socks4-tunnel":
+                mode = ProbeMode.Socks4Tunnel;
+                return true;
+            case "twp-cli-socks4-tunnel":
+                mode = ProbeMode.TwpCliSocks4Tunnel;
+                return true;
+            case "forward-http1":
+                mode = ProbeMode.ForwardHttp1;
+                return true;
+            case "twp-cli-forward-http1":
+                mode = ProbeMode.TwpCliForwardHttp1;
+                return true;
+            case "forward-https":
+                mode = ProbeMode.ForwardHttps;
+                return true;
+            case "twp-cli-forward-https":
+                mode = ProbeMode.TwpCliForwardHttps;
+                return true;
+            case "upstream-chain-http1":
+                mode = ProbeMode.UpstreamChainHttp1;
+                return true;
+            case "twp-cli-upstream-chain-http1":
+                mode = ProbeMode.TwpCliUpstreamChainHttp1;
+                return true;
             case "origin-direct":
                 mode = ProbeMode.OriginDirect;
                 return true;
@@ -1217,7 +1241,7 @@ internal static class Cli
               compare-bulk            4 MiB download and 4 MiB upload (H1 TLS / H2 / H3) vs control arms
               compare-sse             Server-sent events: 8 flushed small events vs control arms
               compare-headers         Realistic 4 KiB request + response header blocks vs control arms
-              compare-tunnels         Opaque tunnels: HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP
+              compare-tunnels         CONNECT, SOCKS4/5, MASQUE CONNECT-UDP, explicit forward, upstream hop
               compare-scale           Tier-3 nightly scale/chaos: 2,048-connection mass, abort storm,
                                       Expect: 100-continue
               compare-managed-vs-platform

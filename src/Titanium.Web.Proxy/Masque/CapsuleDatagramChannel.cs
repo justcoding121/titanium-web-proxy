@@ -48,7 +48,9 @@ internal sealed class CapsuleDatagramChannel : IHttpDatagramChannel
     public async ValueTask RunClientToTargetAsync(
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send, CancellationToken cancellationToken)
     {
-        var pending = new List<byte[]>();
+        // Rented copies outlive the capsule parser's span. 65,536 is the largest SOH rent.
+        const int MaxPooledDatagram = 65_536;
+        var pending = new List<RentedDatagram>();
         while (await inbound.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
         {
             while (inbound.TryRead(out var chunk))
@@ -56,13 +58,25 @@ internal sealed class CapsuleDatagramChannel : IHttpDatagramChannel
                 pending.Clear();
                 reader.Feed(chunk.Span, payload =>
                 {
-                    var copy = new byte[payload.Length];
-                    payload.CopyTo(copy);
-                    pending.Add(copy);
+                    if (payload.Length > MaxPooledDatagram)
+                    {
+                        return;
+                    }
+
+                    var rented = ArrayPool<byte>.Shared.Rent(payload.Length);
+                    payload.CopyTo(rented);
+                    pending.Add(new RentedDatagram(rented, payload.Length));
                 });
                 foreach (var payload in pending)
                 {
-                    await send(payload, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await send(payload.Bytes.AsMemory(0, payload.Length), cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(payload.Bytes);
+                    }
                 }
             }
         }
@@ -124,6 +138,8 @@ internal sealed class CapsuleDatagramChannel : IHttpDatagramChannel
     }
 
     private readonly record struct Pooled(byte[] Bytes, int Length);
+
+    private readonly record struct RentedDatagram(byte[] Bytes, int Length);
 }
 
 internal delegate void DatagramSend(ReadOnlySpan<byte> payload);

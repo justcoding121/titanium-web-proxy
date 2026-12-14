@@ -41,6 +41,14 @@ internal static class ComparisonGroup
             ["twp-cli-socks5-tunnel"] = "socks5-tunnel",
             ["twp-masque-connect-udp"] = "masque-connect-udp",
             ["twp-cli-masque-connect-udp"] = "masque-connect-udp",
+            ["twp-socks4-tunnel"] = "socks4-tunnel",
+            ["twp-cli-socks4-tunnel"] = "socks4-tunnel",
+            ["twp-forward-http1"] = "forward-http",
+            ["twp-cli-forward-http1"] = "forward-http",
+            ["twp-forward-https"] = "forward-https",
+            ["twp-cli-forward-https"] = "forward-https",
+            ["twp-upstream-chain-http1"] = "upstream-chain-http",
+            ["twp-cli-upstream-chain-http1"] = "upstream-chain-http",
             ["twp-reverse-http1-tls-c2048-mixed"] = "c2048-mixed",
             ["twp-cli-reverse-http1-tls-c2048-mixed"] = "c2048-mixed",
             ["twp-reverse-http1-tls-abort-storm"] = "client-abort-storm",
@@ -137,11 +145,16 @@ internal static class ComparisonGroup
             || wire.StartsWith("grpc-server-stream", StringComparison.OrdinalIgnoreCase)
             || wire.StartsWith("grpc-bidi-stream", StringComparison.OrdinalIgnoreCase))
             return true;
-        // MASQUE terminates TLS on the client leg; HTTP/1.1 CONNECT and SOCKS5 are cleartext tunnels.
-        if (wire.Equals("masque-connect-udp", StringComparison.OrdinalIgnoreCase))
+        // MASQUE and explicit HTTPS forward terminate TLS on the client leg. CONNECT, SOCKS, cleartext
+        // forward, and the upstream hop do not.
+        if (wire.Equals("masque-connect-udp", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("forward-https", StringComparison.OrdinalIgnoreCase))
             return true;
         if (wire.Equals("connect-tunnel", StringComparison.OrdinalIgnoreCase)
-            || wire.Equals("socks5-tunnel", StringComparison.OrdinalIgnoreCase))
+            || wire.Equals("socks4-tunnel", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("socks5-tunnel", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("forward-http", StringComparison.OrdinalIgnoreCase)
+            || wire.Equals("upstream-chain-http", StringComparison.OrdinalIgnoreCase))
             return false;
         // The scale/chaos rows are named after the shape, not a wire, and all three run on the TLS
         // listen leg, so macOS has to skip them for the same dotnet/runtime#138774 reason.
@@ -604,8 +617,12 @@ internal static class ComparisonGroup
         new(StringComparer.OrdinalIgnoreCase)
         {
             "connect-tunnel",
+            "socks4-tunnel",
             "socks5-tunnel",
-            "masque-connect-udp"
+            "masque-connect-udp",
+            "forward-http",
+            "forward-https",
+            "upstream-chain-http"
         };
 
     /// <summary>

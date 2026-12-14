@@ -51,18 +51,31 @@ public class Socks5UdpAssociateTests
             await client.SendToAsync(header, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, relayPort));
 
             var received = new byte[64];
-            client.ReceiveTimeout = 10_000;
-            var from = new IPEndPoint(IPAddress.Loopback, 0);
-            var result = await client.ReceiveFromAsync(received, SocketFlags.None, from);
+            using var firstWait = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var result = await client.ReceiveFromAsync(received, SocketFlags.None,
+                new IPEndPoint(IPAddress.Loopback, 0), firstWait.Token);
             Assert.IsTrue(result.ReceivedBytes > 10);
             CollectionAssert.AreEqual(payload, received.AsSpan(10, payload.Length).ToArray());
 
             control.Close();
             await Task.Delay(200);
+            var forwarded = echo.Received;
             await client.SendToAsync(header, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, relayPort));
-            client.ReceiveTimeout = 500;
-            await Assert.ThrowsExactlyAsync<SocketException>(async () =>
-                await client.ReceiveFromAsync(received, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, 0)));
+            using var closed = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(750));
+            try
+            {
+                var again = await client.ReceiveFromAsync(received, SocketFlags.None,
+                    new IPEndPoint(IPAddress.Loopback, 0), closed.Token);
+                Assert.Fail($"relayed {again.ReceivedBytes} bytes after the control connection closed");
+            }
+            catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+            {
+                // Windows reports ICMP port-unreachable as SocketException. Linux leaves an
+                // unconnected receive pending, so the wait ends by cancellation. A delivered
+                // datagram fails above; silence means the relay stopped.
+            }
+
+            Assert.AreEqual(forwarded, echo.Received);
         }
         finally
         {

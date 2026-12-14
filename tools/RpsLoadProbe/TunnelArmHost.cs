@@ -43,6 +43,7 @@ internal static class TunnelArmHost
                     var twp = TwpProxyHost.StartConnectTunnel();
                     return new TunnelArm(echo, twp, twp, null, twp.ListenUrl, targetPort, "1.1");
                 }
+                case ProbeMode.Socks4Tunnel:
                 case ProbeMode.Socks5Tunnel:
                 {
                     var twp = TwpProxyHost.StartSocks5Tunnel();
@@ -59,6 +60,7 @@ internal static class TunnelArmHost
                         cancellationToken);
                     return new TunnelArm(echo, cli, null, cli, cli.ListenUrl, targetPort, "1.1");
                 }
+                case ProbeMode.TwpCliSocks4Tunnel:
                 case ProbeMode.TwpCliSocks5Tunnel:
                 {
                     var cli = await TitaniumCliHost.StartAsync(0, TitaniumCliHost.CliArmKind.Socks5Tunnel,

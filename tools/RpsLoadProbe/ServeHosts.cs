@@ -133,6 +133,7 @@ internal static class ServeProxyHost
         // Tunnel arms own a loopback echo target inside the proxy child; it is disposed with the arm.
         EchoServer? tunnelEcho = null;
         int? tunnelTargetPort = null;
+        string? forcedHttpVersion = null;
 
         if (PeerWire.TryGet(mode, out var nativeWire))
         {
@@ -1134,9 +1135,11 @@ internal static class ServeProxyHost
                 break;
             }
             case ProbeMode.ConnectTunnel:
+            case ProbeMode.Socks4Tunnel:
             case ProbeMode.Socks5Tunnel:
             case ProbeMode.MasqueConnectUdp:
             case ProbeMode.TwpCliConnectTunnel:
+            case ProbeMode.TwpCliSocks4Tunnel:
             case ProbeMode.TwpCliSocks5Tunnel:
             case ProbeMode.TwpCliMasqueConnectUdp:
             {
@@ -1146,17 +1149,93 @@ internal static class ServeProxyHost
                 proxy = tunnel.Proxy;
                 listenUrl = tunnel.ListenUrl;
                 targetForClient = tunnel.ListenUrl;
+                forcedHttpVersion = tunnel.HttpVersion;
                 cliControlPlaneUrl = tunnel.Cli?.ControlPlaneUrl;
                 cliDashboardUrl = tunnel.Cli?.DashboardUrl;
                 cliAuthorizationBearer = tunnel.Cli?.AuthorizationBearer;
                 cliDiscoveryFile = tunnel.Cli?.DiscoveryFilePath;
                 break;
             }
+            case ProbeMode.ForwardHttp1:
+            case ProbeMode.TwpCliForwardHttp1:
+            case ProbeMode.ForwardHttps:
+            case ProbeMode.TwpCliForwardHttps:
+            {
+                var httpsForward = mode is ProbeMode.ForwardHttps or ProbeMode.TwpCliForwardHttps;
+                if (httpsForward)
+                {
+                    if (originHttpsPort <= 0) throw new ArgumentException("origin-https-port required");
+                }
+                else if (originHttpPort <= 0)
+                {
+                    throw new ArgumentException("origin-http-port required");
+                }
+
+                if (mode is ProbeMode.ForwardHttp1 or ProbeMode.ForwardHttps)
+                {
+                    var twp = TwpProxyHost.StartConnectTunnel();
+                    proxy = twp;
+                    listenUrl = twp.ListenUrl;
+                }
+                else
+                {
+                    var cli = await TitaniumCliHost.StartAsync(0, TitaniumCliHost.CliArmKind.ConnectTunnel,
+                        cancellationToken);
+                    proxy = cli;
+                    listenUrl = cli.ListenUrl;
+                    cliControlPlaneUrl = cli.ControlPlaneUrl;
+                    cliDashboardUrl = cli.DashboardUrl;
+                    cliAuthorizationBearer = cli.AuthorizationBearer;
+                    cliDiscoveryFile = cli.DiscoveryFilePath;
+                }
+
+                explicitProxy = listenUrl;
+                targetForClient = httpsForward
+                    ? $"https://127.0.0.1:{originHttpsPort}/"
+                    : $"http://127.0.0.1:{originHttpPort}/";
+                break;
+            }
+            case ProbeMode.UpstreamChainHttp1:
+            case ProbeMode.TwpCliUpstreamChainHttp1:
+            {
+                if (originHttpPort <= 0) throw new ArgumentException("origin-http-port required");
+                var hop = TwpProxyHost.StartConnectTunnel();
+                try
+                {
+                    if (mode == ProbeMode.UpstreamChainHttp1)
+                    {
+                        var front = TwpProxyHost.StartReverseHttp1ViaUpstream(originHttpPort, hop.Port);
+                        proxy = new ProxyAndHop(front, hop);
+                        listenUrl = front.ListenUrl;
+                    }
+                    else
+                    {
+                        var cli = await TitaniumCliHost.StartAsync(originHttpPort,
+                            TitaniumCliHost.CliArmKind.UpstreamChainHttp1, cancellationToken,
+                            upstreamHttpProxyPort: hop.Port);
+                        proxy = new ProxyAndHop(cli, hop);
+                        listenUrl = cli.ListenUrl;
+                        cliControlPlaneUrl = cli.ControlPlaneUrl;
+                        cliDashboardUrl = cli.DashboardUrl;
+                        cliAuthorizationBearer = cli.AuthorizationBearer;
+                        cliDiscoveryFile = cli.DiscoveryFilePath;
+                    }
+
+                    targetForClient = listenUrl;
+                }
+                catch
+                {
+                    hop.Dispose();
+                    throw;
+                }
+
+                break;
+            }
             default:
                 throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        var httpVersion = PeerWire.TryGet(mode, out var httpWire)
+        var httpVersion = forcedHttpVersion ?? (PeerWire.TryGet(mode, out var httpWire)
             ? PeerWire.ClientHttpVersion(httpWire)
             : mode switch
         {
@@ -1186,7 +1265,7 @@ internal static class ServeProxyHost
                 or ProbeMode.MitmHttp3ToHttp1 => "3.0",
             // H1 client arms (including H1→H2/H3 bridges) must stay 1.1 so ALPN negotiate is http/1.1.
             _ => "1.1"
-        };
+        });
         string? loadGenerator = null;
 
         using (proxy)
@@ -1410,6 +1489,14 @@ internal static class ServeProxyHost
         ProbeMode.TwpCliConnectTunnel => "twp-cli-connect-tunnel",
         ProbeMode.TwpCliSocks5Tunnel => "twp-cli-socks5-tunnel",
         ProbeMode.TwpCliMasqueConnectUdp => "twp-cli-masque-connect-udp",
+        ProbeMode.Socks4Tunnel => "socks4-tunnel",
+        ProbeMode.TwpCliSocks4Tunnel => "twp-cli-socks4-tunnel",
+        ProbeMode.ForwardHttp1 => "forward-http1",
+        ProbeMode.TwpCliForwardHttp1 => "twp-cli-forward-http1",
+        ProbeMode.ForwardHttps => "forward-https",
+        ProbeMode.TwpCliForwardHttps => "twp-cli-forward-https",
+        ProbeMode.UpstreamChainHttp1 => "upstream-chain-http1",
+        ProbeMode.TwpCliUpstreamChainHttp1 => "twp-cli-upstream-chain-http1",
         ProbeMode.CompareBulk => "compare-bulk",
         ProbeMode.CompareSse => "compare-sse",
         ProbeMode.CompareHeaders => "compare-headers",
@@ -2662,9 +2749,11 @@ internal static class ServeHost
                         twp.ListenUrl, targets[0], targets, null, httpVersion);
                 }
                 case ProbeMode.ConnectTunnel:
+                case ProbeMode.Socks4Tunnel:
                 case ProbeMode.Socks5Tunnel:
                 case ProbeMode.MasqueConnectUdp:
                 case ProbeMode.TwpCliConnectTunnel:
+                case ProbeMode.TwpCliSocks4Tunnel:
                 case ProbeMode.TwpCliSocks5Tunnel:
                 case ProbeMode.TwpCliMasqueConnectUdp:
                 {
