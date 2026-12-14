@@ -147,10 +147,10 @@ jobs:
           # owns that classification (ComparisonGroup.KeyUsesTcpTls); do not re-derive it here.
           # --for-os windows|macos on compare-editions additionally keeps only the cross-OS
           # CLI rows, so both legs come from the same single source of truth.
-          function Get-Groups([string] $ForOs) {
+          function Get-Groups([string] $ForOs, [string] $ClientTls = $env:CLIENT_TLS) {
             $extra = @('--tier', $tier)
             if ($ForOs) { $extra += @('--for-os', $ForOs) }
-            if ($env:CLIENT_TLS -eq 'managed') { $extra += @('--client-tls', 'managed') }
+            if ($ClientTls -eq 'managed') { $extra += @('--client-tls', 'managed') }
             $lines = & dotnet run --project tools/RpsLoadProbe/RpsLoadProbe.csproj --no-build -c Release -- `
               --ramp --mode $mode --print-groups @extra 2>$null
             return @($lines | Where-Object { $_ -match '^\S+\t\d+$' } | ForEach-Object {
@@ -185,22 +185,28 @@ jobs:
               $windowsKeys = $groupKeys
             }
 
+            # The macOS leg always measures with the managed client TLS stack unless the caller
+            # pins something else: the platform Network.framework backend cannot run the TCP-TLS
+            # rows (dotnet/runtime#138774), and those rows are most of the published chart. The
+            # matrix and the leg must use the same stack, or the leg ramps rows the matrix never
+            # dispatched and the status artifacts never line up.
+            $macClientTls = if ([string]::IsNullOrWhiteSpace($env:CLIENT_TLS)) { 'managed' } else { $env:CLIENT_TLS }
+
             if ($mode -eq 'compare-managed-vs-platform') {
               # The managed-versus-platform floor contract is per OS (Linux and Windows only); macOS
               # is scored against native peers instead, so this mode dispatches no macOS leg.
               $macosKeys = @()
               Write-Host 'macOS: managed-vs-platform has no macOS floor; the mode runs Linux and Windows only.'
             }
-            elseif ($env:ALLOW_MACOS_TLS13 -eq 'true' -or $env:CLIENT_TLS -eq 'managed') {
-              # Maintainer re-test after the upstream fix, or the managed client TLS stack,
-              # which does not use the blocked Network.framework backend.
-              $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' | Select-Object -ExpandProperty Key) }
+            elseif ($env:ALLOW_MACOS_TLS13 -eq 'true') {
+              # Maintainer re-test after the upstream fix: every row, on the same stack the leg runs.
+              $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' $macClientTls | Select-Object -ExpandProperty Key) }
                 else { $groupKeys }
             }
             else {
-              $macosKeys = @(Get-Groups 'macos' | Select-Object -ExpandProperty Key)
+              $macosKeys = @(Get-Groups 'macos' $macClientTls | Select-Object -ExpandProperty Key)
               $skipped = $groupKeys.Count - $macosKeys.Count
-              Write-Host ("macOS: {0} of {1} group(s) run; {2} skipped on TCP TLS 1.3 (dotnet/runtime#138774)." -f $macosKeys.Count, $groupKeys.Count, $skipped)
+              Write-Host ("macOS: {0} of {1} group(s) run on client TLS '{2}'; {3} skipped." -f $macosKeys.Count, $groupKeys.Count, $macClientTls, $skipped)
             }
             # Longest rows first so the slowest work starts in the first matrix wave.
             $armsByKey = @{}
@@ -350,7 +356,9 @@ jobs:
       arm_shard: ${{ matrix.key }}
       repeats: ${{ needs.prep.outputs.repeats }}
       concurrency: ${{ needs.prep.outputs.concurrency }}
-      client_tls: ${{ inputs.client_tls }}
+      # The macOS leg defaults to the managed client TLS stack: the platform backend cannot run the
+      # TCP-TLS rows at all (dotnet/runtime#138774), and those rows are the practical chart.
+      client_tls: ${{ inputs.client_tls || 'managed' }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
       allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
@@ -429,10 +437,10 @@ jobs:
           }
           elseif ($macSkipped -gt 0 -and $env:SUITE_MODE -ne 'compare-saturation') {
             $summary += ""
-            $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
-              "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +
-              "Cleartext TCP rows still run. Cleartext HTTP/3 rows (h3-h1c, h3-h2c, h3-h3) run on macOS; " +
-              "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) are skipped. Re-enable with allow_macos_tls13=true.")
+            $summary += ("macOS skipped $macSkipped row(s). The macOS leg runs the managed client TLS " +
+              "stack, so it measures the TCP TLS wires; rows it still skips are the ones that need " +
+              "the platform `Network.framework` backend ([dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774)), " +
+              "cleartext HTTP/3 with a TCP-TLS origin (h3-h1tls, h3-h2tls), and any peer that has no macOS build.")
           }
           if ($missing) {
             $summary += ""

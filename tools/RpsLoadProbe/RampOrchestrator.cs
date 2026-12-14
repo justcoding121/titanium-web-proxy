@@ -2912,14 +2912,23 @@ internal static class RampOrchestrator
         };
         if (haproxyAvailable)
         {
-            arms.Add(new("haproxy-reverse-http2-bulk4m", ProbeMode.HaproxyReverseHttp2ToHttps, null, download));
-            arms.Add(new("haproxy-reverse-http2-upload4m", ProbeMode.HaproxyReverseHttp2ToHttps, null, upload));
+            // H2 TLS→H1c and H2 TLS→H2 TLS are separate wiki rows, so their peer arms must not
+            // share a name: `*-reverse-http2-*` is the H1-origin row (same as compare-bodies), and
+            // `*-reverse-http2-to-https-*` is the re-encrypting row that YARP's arm already names.
+            arms.Add(new("haproxy-reverse-http2-bulk4m", ProbeMode.HaproxyReverseHttp2, null, download));
+            arms.Add(new("haproxy-reverse-http2-to-https-bulk4m", ProbeMode.HaproxyReverseHttp2ToHttps, null,
+                download));
+            arms.Add(new("haproxy-reverse-http2-upload4m", ProbeMode.HaproxyReverseHttp2, null, upload));
+            arms.Add(new("haproxy-reverse-http2-to-https-upload4m", ProbeMode.HaproxyReverseHttp2ToHttps, null,
+                upload));
         }
 
         if (envoyAvailable)
         {
-            arms.Add(new("envoy-reverse-http2-bulk4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, download));
-            arms.Add(new("envoy-reverse-http2-upload4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, upload));
+            arms.Add(new("envoy-reverse-http2-bulk4m", ProbeMode.EnvoyReverseHttp2, null, download));
+            arms.Add(new("envoy-reverse-http2-to-https-bulk4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, download));
+            arms.Add(new("envoy-reverse-http2-upload4m", ProbeMode.EnvoyReverseHttp2, null, upload));
+            arms.Add(new("envoy-reverse-http2-to-https-upload4m", ProbeMode.EnvoyReverseHttp2ToHttps, null, upload));
         }
 
         arms.Add(new("yarp-reverse-http1-tls-bulk4m", ProbeMode.YarpReverseHttp1Tls, null, download));

@@ -556,8 +556,15 @@ internal static class ComparisonGroup
             "http-mitm"
         };
 
+    /// <summary>
+    /// <c>compare-bodies</c> headline rows: the 256 KiB body on each headline wire plus the 64 KiB
+    /// body on the same wires. The 64 KiB rows are the ones the Practical chart plots, so they have
+    /// to be measured on the same commit as the rest of the headline set instead of drifting into
+    /// the exotic tail.
+    /// </summary>
     private static readonly HashSet<string> CoreBodiesKeys =
-        new(CoreHeavyWires.Select(w => w + "-body256k"), StringComparer.OrdinalIgnoreCase);
+        new(CoreHeavyWires.SelectMany(w => new[] { w + "-body64k", w + "-body256k" }),
+            StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> CorePostKeys =
         new(CoreHeavyWires.Select(w => w + "-post64k"), StringComparer.OrdinalIgnoreCase);
