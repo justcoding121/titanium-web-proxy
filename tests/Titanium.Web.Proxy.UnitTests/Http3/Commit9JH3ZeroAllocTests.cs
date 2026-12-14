@@ -211,17 +211,17 @@ public sealed class Commit9JH3ZeroAllocTests
 
     /// <summary>
     ///     Bug class: <c>PublishClientCompletion()</c> FINed <em>and disposed</em> the request stream
-    ///     from inside the request-body pump, <em>before</em> that pump had written the terminal
-    ///     zero-chunk to the origin. A disposed pooled wrapper is handed straight to the next request,
-    ///     so anything this pump or the response relay still did on that stream faulted with
-    ///     <see cref="ObjectDisposedException" />, which sets <c>_closeOrigin</c> and discards the warm
-    ///     origin connection. The exchange must terminate the origin body, never touch the stream after
-    ///     release, and leave the origin socket reusable.
+    ///     from inside the request-body pump as soon as the upload ended — while the response relay was
+    ///     still writing an origin body larger than the 8 KiB inline cap to that same stream. The
+    ///     dispose hands a pooled wrapper to the next request immediately, so the relay's next write
+    ///     faulted with <see cref="ObjectDisposedException" />, the runner set <c>_closeOrigin</c>, and
+    ///     the warm origin connection was thrown away. The stream must outlive the relay.
     /// </summary>
     [TestMethod]
     [Timeout(60_000)]
-    public async Task StreamingPostTerminatesTheOriginBodyAndReusesTheOriginConnection()
+    public async Task StreamingPostKeepsTheClientStreamAliveUntilTheResponseRelayFinishes()
     {
+        const int bodyBytes = 24 * 1024;
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -247,11 +247,16 @@ public sealed class Commit9JH3ZeroAllocTests
                     pending.Write(scratch, 0, n);
                 }
 
-                // A finished, keep-alive body written while the client is still uploading.
-                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
+                // A body past the 8 KiB inline cap streams to the client instead of coalescing into
+                // the response HEADERS, so the relay still owes writes after the upload has ended.
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 200 OK\r\nContent-Length: {bodyBytes}\r\n\r\n"));
+                await stream.WriteAsync(Marked(4096, "HEAD"));
                 await stream.FlushAsync();
-                release.TrySetResult();
 
+                // Wait for the whole upload to reach the origin. The pump publishes the exchange as
+                // soon as it does, which is exactly when the retired-stream write used to happen.
+                release.TrySetResult();
                 while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
                            .Contains("0\r\n\r\n"))
                 {
@@ -265,7 +270,14 @@ public sealed class Commit9JH3ZeroAllocTests
                 StringAssert.Contains(seenByOrigin, "tail-stream");
                 StringAssert.Contains(seenByOrigin, "0\r\n\r\n");
 
-                // Exchange 2 on the same socket: only reachable when exchange 1 kept it alive.
+                for (var written = 4096; written < bodyBytes; written += 4096)
+                {
+                    await stream.WriteAsync(Marked(4096, "TAIL"));
+                    await stream.FlushAsync();
+                    await Task.Delay(20);
+                }
+
+                // Exchange 2 on the same socket: only reachable when exchange 1 did not force-close.
                 var followUp = new System.IO.MemoryStream();
                 while (!Encoding.ASCII.GetString(followUp.GetBuffer(), 0, (int)followUp.Length)
                            .Contains("0\r\n\r\n"))
@@ -304,7 +316,7 @@ public sealed class Commit9JH3ZeroAllocTests
             await connection.DrainBackgroundForTest();
             await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
 
-            StringAssert.Contains(gate.Written, "pong");
+            StringAssert.Contains(gate.Written, "TAIL");
             Assert.AreEqual(before + 1, H3FlatRequestRunner.Completions,
                 "the streaming POST settles exactly once");
             Assert.IsFalse(gate.ReadAfterDispose,
@@ -337,13 +349,16 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     /// <summary>
-    ///     Bug class: the failure path used to dispose the request stream itself, and the success path
-    ///     disposed it from inside the body pump. Either way the wrapper could be retired before the
-    ///     runner stopped touching it, leaving the exchange to fault and the origin to be force-closed.
-    ///     A failed exchange must still release the stream exactly once and leave no active stream.
+    ///     Bug class: when the origin answered completely and then dropped the connection, the
+    ///     request-body pump had already published completion — which disposed the request stream —
+    ///     before its own remaining upload writes ran. The failure recovery then drained that same
+    ///     stream (<c>DrainH3RequestAsync</c>) and surfaced
+    ///     <see cref="ObjectDisposedException" /> instead of the origin's I/O failure.
+    ///     The stream must stay alive for the pump's recovery path.
     /// </summary>
     [TestMethod]
-    public async Task StreamingPostReleasesTheClientStreamWhenTheOriginFails()
+    [Timeout(60_000)]
+    public async Task StreamingPostDoesNotTouchTheClientStreamAfterReleasingIt()
     {
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -365,14 +380,20 @@ public sealed class Commit9JH3ZeroAllocTests
                         break;
                     pending.Write(scratch, 0, n);
                 }
+
+                // Complete the response, then reset the socket: the exchange is published while the
+                // client still owes its whole tail, so the pump's next origin write fails.
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
+                await stream.FlushAsync();
+                server.LingerState = new System.Net.Sockets.LingerOption(true, 0);
+                server.Close();
             }
             catch
             {
-                // The closed origin is the point of the test.
+                // The reset is the point of the test.
             }
             finally
             {
-                // Origin closes before answering anything: the pump's remaining upload writes fail.
                 release.TrySetResult();
             }
         });
@@ -386,16 +407,18 @@ public sealed class Commit9JH3ZeroAllocTests
             await sink.WriteAsync(Frame(0x0, Encoding.UTF8.GetBytes("hello-stream")));
             var gate = new GatedRequestStream(sink.ToArray(),
                 Frame(0x0, Marked(64 * 1024, "BULK")), release.Task);
-            var client = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
-            gate.Wrapper = client;
+            var clientStream = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
+            gate.Wrapper = clientStream;
 
-            connection.DispatchForTest(client, cts.Token);
+            connection.DispatchForTest(clientStream, cts.Token);
             await connection.DrainBackgroundForTest();
 
-            Assert.IsTrue(client.IsDisposedForTest,
-                "a failed exchange must still release the request stream");
             Assert.IsFalse(gate.ReadAfterDispose,
                 "the recovery drain read a request stream that had already been released");
+            Assert.IsFalse(gate.WroteAfterDispose,
+                "the response was written to a request stream that had already been released");
+            Assert.IsTrue(clientStream.IsDisposedForTest,
+                "the exchange must release the request stream exactly once");
             Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         }
         finally
