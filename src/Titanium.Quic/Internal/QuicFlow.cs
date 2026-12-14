@@ -26,22 +26,12 @@ internal sealed class QuicFlow
     // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
     // 256 KiB lets a 256 KiB body and a duplex upload share one window once slow start passes 64 KiB.
     // This is a byte limit, not a buffer: packet copies stay small.
+    // A 16 KiB Darwin cap was measured against the shared UDP receive buffer. It did not stop the
+    // cross-repeat loss spiral and it cut a 256 KiB body, so every platform uses this cap.
     internal const int ApplicationFlightCap = 256 * 1024;
 
-    // Darwin shares one ~786 KiB UDP receive buffer across every connection on the client socket.
-    // Thirty-two connections at ApplicationFlightCap overflow it together, the loss timer backs off,
-    // and a later repeat collapses. 16 KiB in flight keeps that aggregate inside the buffer.
-    internal const int DarwinFlightCap = 16 * 1024;
-
-    /// <summary>
-    /// 1-RTT bytes one connection may have in flight. Darwin uses <see cref="DarwinFlightCap"/> because the
-    /// peer receive buffer is shared. Everywhere else uses <see cref="ApplicationFlightCap"/>.
-    /// </summary>
-    internal static int OneRttFlightCap => FlightCap(OperatingSystem.IsMacOS());
-
-    /// <summary>Same bound as <see cref="OneRttFlightCap"/>, with the platform chosen by the caller so both arms are testable.</summary>
-    internal static int FlightCap(bool darwinSharedReceiveBuffer) =>
-        darwinSharedReceiveBuffer ? DarwinFlightCap : ApplicationFlightCap;
+    /// <summary>1-RTT bytes one connection may have in flight.</summary>
+    internal static int OneRttFlightCap => ApplicationFlightCap;
 
     /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
     internal const ulong ReceiveWindowBytes = 2UL << 20;

@@ -1171,7 +1171,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return TryLocateLongBody(datagram, sourceOffset, sourceLength, out located);
     }
 
-    private bool TryLocateLongBody(ReadOnlySpan<byte> datagram, int sourceOffset, int sourceLength, out PacketLocation located)
+    private static bool TryLocateLongBody(ReadOnlySpan<byte> datagram, int sourceOffset, int sourceLength, out PacketLocation located)
     {
         located = default;
         int at = sourceOffset + sourceLength;
@@ -1190,17 +1190,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
             tokenLength = (int)encodedToken;
             at += tokenUsed + tokenLength;
         }
-        else if (kind == QuicPacketKind.ZeroRtt)
-        {
-            if (!_zeroRtt)
-            {
-                return false;
-            }
-        }
-        else if (kind != QuicPacketKind.Handshake)
+        else if (kind != QuicPacketKind.ZeroRtt && kind != QuicPacketKind.Handshake)
         {
             return false;
         }
+
+        // 0-RTT is located even when this connection will not decrypt it. The length then skips the packet.
+        // Refusing to locate it used to drop every coalesced packet behind it, including Handshake, so a
+        // peer that offered a stale ticket never finished.
 
         if (!QuicVarInt.TryDecode(datagram[at..], out ulong bodyLength, out int lengthUsed)
             || bodyLength > (ulong)(datagram.Length - at - lengthUsed))

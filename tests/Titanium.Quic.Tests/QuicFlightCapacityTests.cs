@@ -40,11 +40,10 @@ public sealed class QuicFlightCapacityTests
     }
 
     [TestMethod]
-    public void DarwinFlightCap_KeepsThirtyTwoConnectionsInsideASharedReceiveBuffer()
+    public void OneRttFlightCap_IsTheApplicationCapOnEveryPlatform()
     {
-        Assert.AreEqual(16 * 1024, QuicFlow.FlightCap(darwinSharedReceiveBuffer: true));
-        Assert.AreEqual(QuicFlow.ApplicationFlightCap, QuicFlow.FlightCap(darwinSharedReceiveBuffer: false));
-        Assert.IsTrue(QuicFlow.DarwinFlightCap * 32 < 786 * 1024);
-        Assert.AreEqual(QuicFlow.FlightCap(OperatingSystem.IsMacOS()), QuicFlow.OneRttFlightCap);
+        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(QuicFlow.ApplicationFlightCap, QuicFlow.OneRttFlightCap);
+        Assert.IsTrue(QuicFlow.OneRttFlightCap > 16 * 1024);
     }
 }

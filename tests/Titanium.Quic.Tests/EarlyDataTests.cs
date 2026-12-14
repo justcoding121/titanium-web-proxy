@@ -128,6 +128,116 @@ public sealed class EarlyDataTests
         Assert.IsFalse(client.EarlyDataLacksForwardSecrecy);
     }
 
+    [TestMethod]
+    public void ATicketFromAnotherProcessFallsBackToAFullHandshake()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var issued = new QuicEarlyDataSession();
+        Handshake(issued, certificate, clientPayload: null, serverAccepts: true);
+        using var fresh = new QuicEarlyDataSession();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        issued.Apply(client, [0x5A], fingerprintProfile: false);
+        fresh.Apply(server, default, fingerprintProfile: false);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        Pump(client, server);
+        Assert.IsFalse(client.IsClosed, "client closed " + client.CloseError);
+        Assert.IsFalse(server.IsClosed, "server closed " + server.CloseError);
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsTrue(server.HandshakeComplete);
+        Assert.IsFalse(server.EarlyDataAccepted);
+        Assert.AreEqual((byte)0x5A, server.ReceivedStreamByte);
+    }
+
+    [TestMethod]
+    public void RejectedZeroRttCoalescedAheadOfHandshakeStillCompletes()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var session = new QuicEarlyDataSession();
+        Handshake(session, certificate, clientPayload: null, serverAccepts: true);
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        session.Apply(client, [0x11], fingerprintProfile: false);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+
+        byte[] buffer = new byte[16384];
+        byte[]? zeroRtt = null;
+        for (int i = 0; i < 8; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count <= 0)
+            {
+                break;
+            }
+
+            if ((buffer[0] & 0x80) != 0 && LongHeaderType(buffer[0]) == QuicPacketKind.ZeroRtt)
+            {
+                zeroRtt = buffer[..count];
+                continue;
+            }
+
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        if (zeroRtt is not byte[] savedZero)
+        {
+            Assert.Fail("the resumed client did not stage 0-RTT");
+            return;
+        }
+
+        bool deliveredHandshake = false;
+        for (int round = 0; round < 8 && !deliveredHandshake; round++)
+        {
+            Deliver(server, client, buffer);
+            while (true)
+            {
+                int count = client.PollTransmit(Now, buffer, out PathInfo path);
+                if (count <= 0)
+                {
+                    break;
+                }
+
+                if ((buffer[0] & 0x80) != 0 && LongHeaderType(buffer[0]) == QuicPacketKind.ZeroRtt)
+                {
+                    continue;
+                }
+
+                if ((buffer[0] & 0x80) != 0 && LongHeaderType(buffer[0]) == QuicPacketKind.Handshake)
+                {
+                    var coalesced = new byte[savedZero.Length + count];
+                    savedZero.CopyTo(coalesced, 0);
+                    buffer.AsSpan(0, count).CopyTo(coalesced.AsSpan(savedZero.Length));
+                    server.HandleDatagram(Now, coalesced, path);
+                    deliveredHandshake = true;
+                    break;
+                }
+
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+        }
+
+        Assert.IsTrue(deliveredHandshake, "the client Handshake was not coalesced behind rejected 0-RTT");
+        Pump(client, server);
+
+        Assert.IsFalse(server.IsClosed, "server closed " + server.CloseError);
+        Assert.IsTrue(server.HandshakeComplete);
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsFalse(server.EarlyDataAccepted);
+        Assert.AreEqual((byte)0x11, server.ReceivedStreamByte);
+    }
+
+    private static QuicPacketKind LongHeaderType(byte first) => (QuicPacketKind)((first >> 4) & 0x03);
+
+    private static void Deliver(QuicConnectionCore from, QuicConnectionCore to, byte[] buffer)
+    {
+        while (from.PollTransmit(Now, buffer, out PathInfo path) is int count && count > 0)
+        {
+            to.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+    }
+
     private static (QuicConnectionCore Client, QuicConnectionCore Server) Handshake(QuicEarlyDataSession session, X509Certificate2 certificate, byte[]? clientPayload, bool serverAccepts)
     {
         var client = new QuicConnectionCore();

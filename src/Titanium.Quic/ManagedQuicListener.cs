@@ -36,6 +36,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
+    // How many live connections use each destination connection ID length. A short header omits the length, so the
+    // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
+    private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
@@ -621,7 +625,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
         }
 
-        // A short-header datagram was matched to its connection by the scan in TryDestination, so it needs no key. A long-header
+        // A short-header datagram was matched to its connection by the lookup in TryDestination, so it needs no key. A long-header
         // datagram is looked up by its hex ID built in a stack buffer and used as a span key, so no string is allocated per datagram.
         Tracked? tracked = known;
         bool created = false;
@@ -635,6 +639,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     tracked = StartServer(id.ToArray(), remote);
                     _connections.Add(Convert.ToHexString(id), tracked);
+                    NoteIdLength(id.Length, 1);
                     created = true;
                 }
             }
@@ -1032,19 +1037,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     // The part of a datagram's work that waits for the end of a batch: send what the core staged, wake the readers once, and check the
-    // handshake deadline.
-    private async Task CompleteAsync(Tracked tracked)
+    // handshake deadline. The send is queued, not awaited: this runs on the receive loop, and a flush that waits cannot read the
+    // acknowledgement that would free the socket.
+    private Task CompleteAsync(Tracked tracked)
     {
         tracked.Session.ReleaseAcknowledgement();
-        await tracked.Session.FlushAsync().ConfigureAwait(false);
+        tracked.Session.ScheduleFlush();
         tracked.Session.NotifyStreams();
         if (Expire(tracked))
         {
-            await tracked.Session.FlushAsync().ConfigureAwait(false);
-            return;
+            tracked.Session.ScheduleFlush();
+            return Task.CompletedTask;
         }
 
         Publish(tracked);
+        return Task.CompletedTask;
     }
 
     private Tracked StartServer(byte[] localId, IPEndPoint remote)
@@ -1072,7 +1079,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             tracked.Session.Close(0);
-            await tracked.Session.FlushAsync().ConfigureAwait(false);
+            tracked.Session.ScheduleFlush();
             Fail(tracked, new QuicException(QuicError.CallbackError, null, exception.Message));
             return;
         }
@@ -1112,7 +1119,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task OnTimeoutAsync(DateTimeOffset now)
+    // The receive loop calls this on its own thread. Awaiting the flush here deadlocks: the send cannot finish until this
+    // loop reads the acknowledgement that frees the socket, and it cannot read while it is waiting. ScheduleFlush only queues.
+    private Task OnTimeoutAsync(DateTimeOffset now)
     {
         Tracked[] tracked;
         lock (_gate)
@@ -1130,17 +1139,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
 
             tracked[i].Session.Timeout(now);
-            await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+            tracked[i].Session.ScheduleFlush();
             tracked[i].Session.NotifyStreams();
             if (Expire(tracked[i]))
             {
-                await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+                tracked[i].Session.ScheduleFlush();
             }
             else
             {
                 Publish(tracked[i]);
             }
         }
+
+        return Task.CompletedTask;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1151,6 +1162,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
                 _connections.Remove(key);
+                NoteIdLength(tracked.LocalId.Length, -1);
             }
         }
     }
@@ -1281,21 +1293,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if ((datagram[0] & 0x80) == 0)
         {
-            Tracked? match = null;
-            lock (_gate)
-            {
-                foreach (Tracked tracked in _connections.Values)
-                {
-                    if (datagram.Length > 1 + tracked.LocalId.Length
-                        && datagram.Slice(1, tracked.LocalId.Length).SequenceEqual(tracked.LocalId)
-                        && (match is null || tracked.LocalId.Length > match.LocalId.Length))
-                    {
-                        match = tracked;
-                    }
-                }
-            }
-
-            if (match is null)
+            if (!TryMatchShort(datagram, out Tracked? match) || match is null)
             {
                 return false;
             }
@@ -1314,6 +1312,53 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         id = packet.DestinationConnectionId;
         initial = packet.Kind == QuicPacketKind.Initial;
         return true;
+    }
+
+    // The caller does not hold _gate. A short header has no length, so each live length is looked up, longest first.
+    // One byte must remain after the identifier for the packet number, matching the previous scan.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+    {
+        known = null;
+        int max = Math.Min(datagram.Length - 2, QuicDatagramReader.MaxConnectionIdLength);
+        if (max < 1)
+        {
+            return false;
+        }
+
+        Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
+        lock (_gate)
+        {
+            Dictionary<string, Tracked>.AlternateLookup<ReadOnlySpan<char>> lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+            for (int length = max; length >= 1; length--)
+            {
+                if (_idLengthCounts[length] == 0)
+                {
+                    continue;
+                }
+
+                Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
+                if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+                {
+                    known = tracked;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // The caller holds _gate.
+    private void NoteIdLength(int length, int delta)
+    {
+        if ((uint)length - 1u >= (uint)QuicDatagramReader.MaxConnectionIdLength)
+        {
+            return;
+        }
+
+        int updated = _idLengthCounts[length] + delta;
+        _idLengthCounts[length] = updated < 0 ? 0 : updated;
     }
 
     private sealed class Tracked
