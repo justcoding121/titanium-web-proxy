@@ -142,55 +142,89 @@ public class Http2CopyOriginBenignRstFatGapTests
     }
 
     /// <summary>
-    ///     Reads frames for <paramref name="streamId" /> until its response half ends, collecting the
-    ///     body and every RST_STREAM error code the proxy sent for it.
+    ///     Owns the only read loop on a raw connection, so a test can wait for a frame with a deadline
+    ///     without abandoning a read: <c>SslStream</c> refuses a second read while one is pending, and
+    ///     <see cref="Task.WaitAsync(TimeSpan)" /> leaves the abandoned read in place.
     /// </summary>
-    private static async Task<(string Body, List<Http2ErrorCode> Resets)> ReadResponseAsync(
-        Http2RawClient raw, int streamId, TimeSpan timeout)
+    private sealed class FramePump : IDisposable
     {
-        var body = new StringBuilder();
-        var resets = new List<Http2ErrorCode>();
-        var deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline)
+        private readonly System.Threading.Channels.Channel<Http2RawFrame.Frame> frames =
+            System.Threading.Channels.Channel.CreateUnbounded<Http2RawFrame.Frame>(
+                new System.Threading.Channels.UnboundedChannelOptions
+                {
+                    SingleReader = true,
+                    SingleWriter = true
+                });
+
+        private readonly CancellationTokenSource stop = new();
+        private readonly Task loop;
+
+        public FramePump(Http2RawFrame.Connection connection)
         {
-            Http2RawFrame.Frame frame;
-            try
+            loop = Task.Run(async () =>
             {
-                frame = await raw.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
-            }
-            catch (TimeoutException)
-            {
-                break;
-            }
-
-            if (frame.StreamId != streamId)
-                continue;
-
-            if (frame.Type == Http2FrameType.RstStream)
-            {
-                resets.Add((Http2ErrorCode)BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
-                return (body.ToString(), resets);
-            }
-
-            if (frame.Type == Http2FrameType.Data)
-                body.Append(Encoding.UTF8.GetString(frame.Payload));
-
-            if (frame.Type is Http2FrameType.Data or Http2FrameType.Headers &&
-                (frame.Flags & Http2FrameFlag.EndStream) != 0)
-                return (body.ToString(), resets);
+                try
+                {
+                    while (!stop.IsCancellationRequested)
+                    {
+                        var frame = await connection.ReadFrameAsync().ConfigureAwait(false);
+                        await frames.Writer.WriteAsync(frame, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception)
+                {
+                    // The connection ended (or the test disposed it); the channel completes below.
+                }
+                finally
+                {
+                    frames.Writer.TryComplete();
+                }
+            });
         }
 
-        Assert.Fail($"Timed out waiting for the response half of stream {streamId} to end.");
-        return default;
+        /// <summary>
+        ///     Reads the next frame, or returns <see langword="null" /> when none arrives within
+        ///     <paramref name="wait" /> or the connection ends. The read loop is never abandoned.
+        /// </summary>
+        public async Task<Http2RawFrame.Frame?> NextAsync(TimeSpan wait)
+        {
+            using var timeout = new CancellationTokenSource(wait);
+            try
+            {
+                if (!await frames.Reader.WaitToReadAsync(timeout.Token).ConfigureAwait(false))
+                    return null;
+
+                return frames.Reader.TryRead(out var frame) ? frame : null;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+        }
+
+        public void Dispose()
+        {
+            stop.Cancel();
+            stop.Dispose();
+            frames.Writer.TryComplete();
+            try
+            {
+                loop.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception)
+            {
+                // The loop already ended; nothing to observe.
+            }
+        }
     }
 
     /// <summary>
-    ///     Reads frames for <paramref name="streamId" /> until the stream has been quiet for
+    ///     Reads frames for <paramref name="streamId" /> until it has been quiet for
     ///     <paramref name="quietFor" />, so a reset the proxy sends in reaction to a *later* client frame
     ///     is still observed. Returns the response body and every RST_STREAM code seen for the stream.
     /// </summary>
     private static async Task<(string Body, List<Http2ErrorCode> Resets)> DrainUntilQuietAsync(
-        Http2RawClient raw, int streamId, TimeSpan quietFor, TimeSpan overall)
+        FramePump pump, int streamId, TimeSpan quietFor, TimeSpan overall)
     {
         var body = new StringBuilder();
         var resets = new List<Http2ErrorCode>();
@@ -201,24 +235,24 @@ public class Http2CopyOriginBenignRstFatGapTests
             if (budget > deadline)
                 budget = deadline;
 
-            Http2RawFrame.Frame frame;
-            try
+            var frame = await pump.NextAsync(budget - DateTime.UtcNow);
+            if (frame is not { } next)
             {
-                frame = await raw.Connection.ReadFrameAsync().WaitAsync(budget - DateTime.UtcNow);
-            }
-            catch (TimeoutException)
-            {
-                // Quiet for the whole grace window: nothing more is coming for this stream.
+                // Quiet for the whole grace window (or the peer closed): nothing more for this stream.
                 break;
             }
 
-            if (frame.StreamId != streamId)
+            if (next.StreamId != streamId)
                 continue;
 
-            if (frame.Type == Http2FrameType.RstStream)
-                resets.Add((Http2ErrorCode)BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
-            else if (frame.Type == Http2FrameType.Data)
-                body.Append(Encoding.UTF8.GetString(frame.Payload));
+            if (next.Type == Http2FrameType.RstStream)
+            {
+                resets.Add((Http2ErrorCode)BinaryPrimitives.ReadInt32BigEndian(next.Payload.AsSpan(0, 4)));
+                continue;
+            }
+
+            if (next.Type == Http2FrameType.Data)
+                body.Append(Encoding.UTF8.GetString(next.Payload));
         }
 
         return (body.ToString(), resets);
@@ -319,6 +353,7 @@ public class Http2CopyOriginBenignRstFatGapTests
 
         var uri = new Uri(origin.Url);
         using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+        using var pump = new FramePump(raw.Connection);
 
         var block = raw.Connection.EncodeHeaders(
             [(":method", "POST"), (":scheme", "https"),
@@ -340,7 +375,7 @@ public class Http2CopyOriginBenignRstFatGapTests
         // Only now does the client half-close. This is the single close the stream gets.
         await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, Http2FrameFlag.EndStream, new byte[4]);
 
-        var (body, resets) = await DrainUntilQuietAsync(raw, 1,
+        var (body, resets) = await DrainUntilQuietAsync(pump, 1,
             quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
         CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), resets,
             $"A benign origin reset after an early answer must not reach the client " +
@@ -354,7 +389,7 @@ public class Http2CopyOriginBenignRstFatGapTests
              (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/after")],
             []);
         await raw.Connection.WriteHeaderBlockAsync(3, followUp, endStream: true);
-        var (followUpBody, followUpResets) = await DrainUntilQuietAsync(raw, 3,
+        var (followUpBody, followUpResets) = await DrainUntilQuietAsync(pump, 3,
             quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
         CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), followUpResets);
         Assert.AreEqual(replyBody, followUpBody);
@@ -388,6 +423,7 @@ public class Http2CopyOriginBenignRstFatGapTests
 
         var uri = new Uri(origin.Url);
         using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+        using var pump = new FramePump(raw.Connection);
 
         // A bodiless GET closes both halves as soon as the origin answers.
         var block = raw.Connection.EncodeHeaders(
@@ -395,21 +431,39 @@ public class Http2CopyOriginBenignRstFatGapTests
              (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/closed")],
             []);
         await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: true);
-        _ = await ReadResponseAsync(raw, 1, TimeSpan.FromSeconds(8));
+
+        // Wait for the response half to end, which closes the stream once the origin's END_STREAM lands.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        var responseEnded = false;
+        while (!responseEnded && DateTime.UtcNow < deadline)
+        {
+            var frame = await pump.NextAsync(deadline - DateTime.UtcNow);
+            if (frame is not { } next)
+                break;
+
+            responseEnded = next.StreamId == 1
+                && next.Type is Http2FrameType.Headers or Http2FrameType.Data
+                && (next.Flags & Http2FrameFlag.EndStream) != 0;
+        }
+
+        Assert.IsTrue(responseEnded, "The 204 response must close the stream before the late DATA is sent.");
 
         await raw.Connection.WriteFrameAsync(
             Http2FrameType.Data, 1, Http2FrameFlag.EndStream, Encoding.ASCII.GetBytes("late"));
 
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(8);
+        deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
         while (DateTime.UtcNow < deadline)
         {
-            var frame = await raw.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
-            if (frame.Type == Http2FrameType.GoAway)
+            var frame = await pump.NextAsync(deadline - DateTime.UtcNow);
+            if (frame is not { } next)
+                break;
+
+            if (next.Type == Http2FrameType.GoAway)
                 Assert.Fail("DATA on a closed stream must be a stream error, not a connection error.");
-            if (frame.Type == Http2FrameType.RstStream && frame.StreamId == 1)
+            if (next.Type == Http2FrameType.RstStream && next.StreamId == 1)
             {
                 Assert.AreEqual((int)Http2ErrorCode.StreamClosed,
-                    BinaryPrimitives.ReadInt32BigEndian(frame.Payload.AsSpan(0, 4)));
+                    BinaryPrimitives.ReadInt32BigEndian(next.Payload.AsSpan(0, 4)));
                 return;
             }
         }
@@ -474,6 +528,7 @@ public class Http2CopyOriginBenignRstFatGapTests
 
         var uri = new Uri(origin.Url);
         using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+        using var pump = new FramePump(raw.Connection);
 
         var block = raw.Connection.EncodeHeaders(
             [(":method", "POST"), (":scheme", "https"),
@@ -492,7 +547,7 @@ public class Http2CopyOriginBenignRstFatGapTests
         var trailers = raw.Connection.EncodeHeaders([], [("x-trailer", "done")]);
         await raw.Connection.WriteHeaderBlockAsync(1, trailers, endStream: true);
 
-        var (body, resets) = await DrainUntilQuietAsync(raw, 1,
+        var (body, resets) = await DrainUntilQuietAsync(pump, 1,
             quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
         CollectionAssert.AreEqual(Array.Empty<Http2ErrorCode>(), resets,
             "A trailer-terminated abandoned upload must not be reset.");
