@@ -209,6 +209,216 @@ public sealed class Commit9JH3ZeroAllocTests
         await AssertOriginReply(Encoding.ASCII.GetString(raw), "large", "BODY-MARK");
     }
 
+    /// <summary>
+    ///     Bug class: the request-body pump published client completion — FIN plus a dispose that
+    ///     retires the pooled wrapper — as soon as the upload ended, even while the response relay was
+    ///     still writing the origin body to that same stream. The relay then faulted with
+    ///     <see cref="ObjectDisposedException" />, which sets <c>_closeOrigin</c>, so the tail of the
+    ///     response was lost and the warm origin connection was discarded. The stream must outlive the
+    ///     relay and the origin body must be terminated before the connection is pooled.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingPostKeepsTheClientStreamAliveUntilTheResponseRelayFinishes()
+    {
+        const int responseBytes = 32 * 1024;
+        const int piece = 8 * 1024;
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var accepted = 0;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var server = await listener.AcceptTcpClientAsync();
+                Interlocked.Increment(ref accepted);
+                await using var stream = server.GetStream();
+                var scratch = new byte[8192];
+
+                // Exchange 1: a known-length body larger than the 8 KiB inline cap, so it is relayed
+                // as it arrives rather than coalesced into the response HEADERS.
+                var pending = new System.IO.MemoryStream();
+                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                           .Contains("hello-stream"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                }
+
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 200 OK\r\nContent-Length: {responseBytes}\r\n\r\n"));
+                await stream.WriteAsync(Marked(piece, "HEAD"));
+                await stream.FlushAsync();
+                release.TrySetResult();
+
+                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                           .Contains("0\r\n\r\n"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                }
+
+                var seenByOrigin = Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length);
+                StringAssert.Contains(seenByOrigin, "tail-stream");
+                StringAssert.Contains(seenByOrigin, "0\r\n\r\n");
+
+                // The upload is done and the pump has published completion by now; the response body
+                // keeps streaming on the same request stream.
+                await Task.Delay(120);
+                for (var offset = piece; offset < responseBytes; offset += piece)
+                {
+                    await stream.WriteAsync(Marked(Math.Min(piece, responseBytes - offset), "TAIL"));
+                    await stream.FlushAsync();
+                    await Task.Delay(40);
+                }
+
+                // Exchange 2 on the same socket: only reachable when exchange 1 kept it alive.
+                var followUp = new System.IO.MemoryStream();
+                while (!Encoding.ASCII.GetString(followUp.GetBuffer(), 0, (int)followUp.Length)
+                           .Contains("0\r\n\r\n"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    followUp.Write(scratch, 0, n);
+                }
+
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"u8.ToArray());
+                await stream.FlushAsync();
+                secondDone.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                release.TrySetResult();
+                secondDone.TrySetException(ex);
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var sink = new System.IO.MemoryStream();
+            await WriteHeaders(sink, "POST", port);
+            await sink.WriteAsync(Frame(0x0, Encoding.UTF8.GetBytes("hello-stream")));
+            var gate = new GatedRequestStream(sink.ToArray(),
+                Frame(0x0, Encoding.UTF8.GetBytes("tail-stream")), release.Task);
+            var client = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
+            gate.Wrapper = client;
+
+            var before = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(client, cts.Token);
+            await connection.DrainBackgroundForTest();
+            await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.AreEqual(before + 1, H3FlatRequestRunner.Completions,
+                "the streaming POST settles exactly once");
+            Assert.IsFalse(gate.ReadAfterDispose,
+                "the exchange read a request stream after it was already released");
+            Assert.IsFalse(gate.WroteAfterDispose,
+                "the response relay wrote to a request stream the upload pump had already released");
+            Assert.IsTrue(client.IsDisposedForTest,
+                "settling the runner releases the request stream");
+            StringAssert.Contains(gate.Written, "TAIL");
+
+            var followUp = new System.IO.MemoryStream();
+            await WriteHeaders(followUp, "POST", port);
+            await followUp.WriteAsync(Frame(0x0, Encoding.UTF8.GetBytes("tail-stream")));
+            followUp.Position = 0;
+            connection.DispatchForTest(
+                new Http3QuicStream(followUp, requiresExplicitFlush: false, atReadEnd: true), cts.Token);
+            await connection.DrainBackgroundForTest();
+
+            StringAssert.Contains(Encoding.ASCII.GetString(followUp.ToArray()), "next");
+            Assert.AreEqual(1, Volatile.Read(ref accepted),
+                "the follow-up request must reuse the warm origin connection");
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            release.TrySetResult();
+            secondDone.TrySetResult();
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     Bug class: the failure path used to dispose the request stream itself, and the success path
+    ///     disposed it from inside the body pump. Either way the wrapper could be retired before the
+    ///     runner stopped touching it, leaving the exchange to fault and the origin to be force-closed.
+    ///     A failed exchange must still release the stream exactly once and leave no active stream.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingPostReleasesTheClientStreamWhenTheOriginFails()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var server = await listener.AcceptTcpClientAsync();
+                await using var stream = server.GetStream();
+                var scratch = new byte[8192];
+                var pending = new System.IO.MemoryStream();
+                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                           .Contains("hello-stream"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                }
+            }
+            catch
+            {
+                // The closed origin is the point of the test.
+            }
+            finally
+            {
+                // Origin closes before answering anything: the pump's remaining upload writes fail.
+                release.TrySetResult();
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var sink = new System.IO.MemoryStream();
+            await WriteHeaders(sink, "POST", port);
+            await sink.WriteAsync(Frame(0x0, Encoding.UTF8.GetBytes("hello-stream")));
+            var gate = new GatedRequestStream(sink.ToArray(),
+                Frame(0x0, Marked(64 * 1024, "BULK")), release.Task);
+            var client = new Http3QuicStream(gate, requiresExplicitFlush: false, atReadEnd: false);
+            gate.Wrapper = client;
+
+            connection.DispatchForTest(client, cts.Token);
+            await connection.DrainBackgroundForTest();
+
+            Assert.IsTrue(client.IsDisposedForTest,
+                "a failed exchange must still release the request stream");
+            Assert.IsFalse(gate.ReadAfterDispose,
+                "the recovery drain read a request stream that had already been released");
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            release.TrySetResult();
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
     [TestMethod]
     public async Task StreamingPostCoalescesBufferedFramesAndALargeFrame()
     {
@@ -1016,6 +1226,15 @@ public sealed class Commit9JH3ZeroAllocTests
             _release = release;
         }
 
+        /// <summary>The wrapper that owns this sink, so reads can mimic a released QUIC stream.</summary>
+        public Http3QuicStream? Wrapper { get; set; }
+
+        /// <summary>Set when a read arrived after the owning wrapper was disposed.</summary>
+        public bool ReadAfterDispose { get; private set; }
+
+        /// <summary>Set when a write arrived after the owning wrapper was disposed.</summary>
+        public bool WroteAfterDispose { get; private set; }
+
         public string Written => Encoding.ASCII.GetString(_written.ToArray());
 
         public override bool CanRead => true;
@@ -1031,6 +1250,14 @@ public sealed class Commit9JH3ZeroAllocTests
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            // A released pooled QUIC stream fails its pending reads, which is what turned the pump's
+            // failure-recovery drain into an ObjectDisposedException.
+            if (Wrapper is { IsDisposedForTest: true })
+            {
+                ReadAfterDispose = true;
+                throw new ObjectDisposedException(nameof(GatedRequestStream));
+            }
+
             if (_openingPos < _opening.Length)
             {
                 var n = Math.Min(buffer.Length, _opening.Length - _openingPos);
@@ -1058,6 +1285,8 @@ public sealed class Commit9JH3ZeroAllocTests
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (Wrapper is { IsDisposedForTest: true })
+                WroteAfterDispose = true;
             _written.Write(buffer.Span);
             return default;
         }

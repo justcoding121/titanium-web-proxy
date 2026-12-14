@@ -1508,12 +1508,23 @@ internal static partial class Http3OriginBridge
             // (matches H2→H1 / ForwardOverTcpFastAsync and compare-bodies GET size).
             var eagerBodyThreshold = Math.Min(64 * 1024,
                 Math.Max(0, sessionArgs.MaxBufferedBodyBytes ?? server.MaxBufferedBodyBytes));
+            // Eager buffering is half-duplex by construction: it awaits the whole upload and reads
+            // the body before the client sees a single header byte. That is fine once the upload has
+            // already finished (the common case — the client body is smaller than the origin's
+            // think time), but an origin that answers after the first request chunk would then stall
+            // on a full response socket while this bridge still waits for the client to finish
+            // uploading (the early-response / duplex arms). Keep buffering only when no upload is in
+            // flight; otherwise fall through to the duplex stream writer below, which copies the
+            // response concurrently with the remaining request bytes.
             if (response.HasBody && !response.IsBodyRead
                 && !response.IsChunked
                 && response.ContentLength >= 0
-                && response.ContentLength <= eagerBodyThreshold)
+                && response.ContentLength <= eagerBodyThreshold
+                && (uploadTask is null || uploadTask.IsCompleted))
             {
-                // Finish upload before draining a buffered response body (same socket).
+                // The upload has already finished (or failed), so draining the response on this
+                // socket cannot stall. Await it to keep the previous failure semantics: a faulted
+                // upload surfaces before any response byte reaches the client.
                 if (uploadTask != null)
                     await uploadTask;
 

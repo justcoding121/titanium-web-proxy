@@ -653,6 +653,80 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
             responseBody.ToArray(), extraHeaders: extraHeaders, dataFrameCount: responseDataFrames);
     }
 
+    /// <summary>
+    ///     POST with an explicit <c>content-length</c>. Writes <paramref name="pauseAfter" /> bytes, then
+    ///     waits for the response HEADERS <em>before</em> sending the rest of the body, and only then
+    ///     finishes the upload. A bridge that drains the request before it reads the response can never
+    ///     produce headers here: it stalls until the write timeout, so the exchange proves duplex.
+    /// </summary>
+    public async Task<QuicHttp3Response> SendContentLengthEarlyPostAsync(
+        string authority,
+        string path,
+        byte[] body,
+        int pauseAfter,
+        CancellationToken cancellationToken = default)
+    {
+        await using var stream = await connection.OpenOutboundStreamAsync(
+            QuicStreamType.Bidirectional, cancellationToken);
+        var headers = new List<(string, string)>
+        {
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", authority),
+            (":path", path),
+            ("content-length", body.Length.ToString()),
+        };
+        await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), cancellationToken);
+        var first = Math.Min(pauseAfter, body.Length);
+        if (first > 0)
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Data, body.AsMemory(0, first), cancellationToken);
+
+        var headersFrame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, cancellationToken);
+        if (headersFrame is null || headersFrame.Type != Http3FrameType.Headers)
+            throw new InvalidOperationException("Expected an early response HEADERS frame.");
+
+        for (var offset = first; offset < body.Length; offset += 8192)
+        {
+            var len = Math.Min(8192, body.Length - offset);
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Data, body.AsMemory(offset, len), cancellationToken);
+        }
+
+        stream.CompleteWrites();
+        var decoded = QpackDecoder.Decode(headersFrame.Payload.Span);
+        headersFrame.ReturnPayload();
+        var status = 0;
+        var extraHeaders = new List<(string, string)>();
+        foreach (var (name, value) in decoded)
+        {
+            if (name == ":status" && int.TryParse(value, out var code))
+                status = code;
+            else if (name != ":status")
+                extraHeaders.Add((name, value));
+        }
+
+        var responseBody = new List<byte>();
+        var responseDataFrames = 0;
+        while (true)
+        {
+            var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 0, cancellationToken);
+            if (frame is null)
+                break;
+            if (frame.Type == Http3FrameType.Data)
+            {
+                responseDataFrames++;
+                responseBody.AddRange(frame.Payload.ToArray());
+            }
+            else if (frame.Type == Http3FrameType.Headers)
+            {
+                frame.ReturnPayload();
+                break;
+            }
+        }
+
+        return new QuicHttp3Response(status, Encoding.UTF8.GetString(responseBody.ToArray()),
+            responseBody.ToArray(), extraHeaders: extraHeaders, dataFrameCount: responseDataFrames);
+    }
+
     /// <summary>Sends a raw QPACK field section on a new request stream (negative decode tests).</summary>
     public async Task<int?> SendRawRequestHeadersAsync(
         byte[] qpackPayload, CancellationToken cancellationToken = default)

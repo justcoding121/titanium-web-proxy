@@ -188,6 +188,12 @@ internal sealed class Http3QuicStream : Stream
     internal bool IsAtReadEnd =>
         _unreadCount == 0 && (_sink is not null ? _sinkAtEnd : _managed is not null && _managed.IsAtReadEnd());
 
+    /// <summary>
+    ///     Test hook: true once <see cref="Dispose()" /> ran. Disposing a pooled wrapper also returns it
+    ///     for reuse, so the order of this flag against the origin exchange pins stream ownership.
+    /// </summary>
+    internal bool IsDisposedForTest => Volatile.Read(ref _disposed) != 0;
+
     /// <summary>Platform QUIC still needs an explicit flush after a FIN write. The managed stack sends from the write.</summary>
     internal bool RequiresExplicitFlush => _sink is not null ? _sinkFlush : _platform is not null;
 
