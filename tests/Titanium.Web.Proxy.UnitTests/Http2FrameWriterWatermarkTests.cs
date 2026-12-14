@@ -39,6 +39,79 @@ public class Http2FrameWriterWatermarkTests
         await writer.DisposeAsync();
     }
 
+    [TestMethod]
+    public async Task SubmitAsync_AnEmptyBatchWritesNothing()
+    {
+        await using var output = new RecordingStream();
+        await using var writer = new Http2FrameWriter(output);
+
+        await writer.SubmitAsync(ReadOnlyMemory<byte>.Empty, flush: true, CancellationToken.None);
+
+        // Nothing was framed, so the socket must not see a write or a flush for it.
+        Assert.AreEqual(0, output.WriteCount);
+        Assert.AreEqual(0, output.FlushCount);
+    }
+
+    [TestMethod]
+    public async Task SubmitAsync_IdleWriterWritesStraightToTheSocketAndFlushes()
+    {
+        await using var output = new RecordingStream();
+        await using var writer = new Http2FrameWriter(output);
+        byte[] framed = [1, 2, 3, 4];
+
+        await writer.SubmitAsync(framed, flush: true, CancellationToken.None);
+
+        CollectionAssert.AreEqual(framed, output.Written);
+        Assert.AreEqual(1, output.WriteCount);
+        Assert.AreEqual(1, output.FlushCount);
+
+        // The no-flush shape writes the batch and leaves flushing to the caller.
+        await writer.SubmitAsync(framed, flush: false, CancellationToken.None);
+        Assert.AreEqual(2, output.WriteCount);
+        Assert.AreEqual(1, output.FlushCount);
+    }
+
+    private sealed class RecordingStream : Stream
+    {
+        private readonly MemoryStream written = new();
+
+        public int WriteCount { get; private set; }
+
+        public int FlushCount { get; private set; }
+
+        public byte[] Written => written.ToArray();
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => written.Length;
+        public override long Position
+        {
+            get => written.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => FlushCount++;
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            FlushCount++;
+            return Task.CompletedTask;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => written.Write(buffer, offset, count);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteCount++;
+            written.Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class StallStream : Stream
     {
         private readonly TaskCompletionSource<bool> gate =

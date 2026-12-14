@@ -169,14 +169,6 @@ internal static partial class H1FlatWireRelay
         if (head.IsHttp10 && !head.ConnectionKeepAlive)
             head.CloseAfter = true;
 
-        // A Connection: upgrade token only reaches this path together with Upgrade: websocket; the
-        // loop then relays the 101 and the tunnelled frames raw. Anything else needs the session path.
-        if (head.HasUpgrade && !head.UpgradeWebSocket)
-        {
-            head.Kind = H1FlatHeadKind.Fallback;
-            return head;
-        }
-
         head.Kind = H1FlatHeadKind.Ready;
         return head;
     }

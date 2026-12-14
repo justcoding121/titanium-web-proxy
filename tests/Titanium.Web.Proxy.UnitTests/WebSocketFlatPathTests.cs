@@ -84,6 +84,26 @@ public sealed class WebSocketFlatPathTests
     }
 
     [TestMethod]
+    public async Task CopyToNoTap_ClampsTheBufferSizeToTheSupportedRange()
+    {
+        byte[] payload = new byte[300];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)i;
+
+        // A zero or negative request still copies everything: the window is clamped up to one byte.
+        await using var zeroSource = new MemoryStream(payload);
+        await using var zeroDestination = new MemoryStream();
+        await zeroSource.CopyToNoTapAsync(zeroDestination, CancellationToken.None, bufferBytes: 0);
+        CollectionAssert.AreEqual(payload, zeroDestination.ToArray());
+
+        // A request above the cap is clamped down to 64 KiB rather than rented as asked.
+        await using var hugeSource = new MemoryStream(payload);
+        await using var hugeDestination = new MemoryStream();
+        await hugeSource.CopyToNoTapAsync(hugeDestination, CancellationToken.None, bufferBytes: 1_000_000);
+        CollectionAssert.AreEqual(payload, hugeDestination.ToArray());
+    }
+
+    [TestMethod]
     public async Task SendRaw_ZeroTapCopiesBothDirections()
     {
         byte[] outbound = Encoding.ASCII.GetBytes("client-frame");
