@@ -372,8 +372,10 @@ public class Http2CopyOriginBenignRstFatGapTests
         // The tail: still no END_STREAM, so the stream must stay open and drain without a reset.
         await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, (Http2FrameFlag)0, new byte[uploadBytes]);
 
-        // Only now does the client half-close. This is the single close the stream gets.
-        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, Http2FrameFlag.EndStream, new byte[4]);
+        // Only now does the client half-close. This is the single close the stream gets. The declared
+        // content-length is already satisfied, so the terminator carries no body bytes.
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, Http2FrameFlag.EndStream,
+            Array.Empty<byte>());
 
         var (body, resets) = await DrainUntilQuietAsync(pump, 1,
             quietFor: TimeSpan.FromSeconds(2), overall: TimeSpan.FromSeconds(15));
@@ -533,7 +535,7 @@ public class Http2CopyOriginBenignRstFatGapTests
         var block = raw.Connection.EncodeHeaders(
             [(":method", "POST"), (":scheme", "https"),
              (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/early-trailers"),
-             ("content-length", "32768")],
+             ("content-length", "24576")],
             []);
         await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: false);
 
