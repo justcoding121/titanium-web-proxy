@@ -299,6 +299,33 @@ public sealed class QuicReceiveLoopTests
         }
     }
 
+    [TestMethod]
+    public async Task APostedFlushAfterTheSocketClosesDoesNotEscapeThePool()
+    {
+        var transport = new UdpSocketTransport(new IPEndPoint(IPAddress.Loopback, 0));
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        try
+        {
+            byte[] localId = QuicConnectionSession.NewConnectionId();
+            byte[] remoteId = QuicConnectionSession.NewConnectionId();
+            core.StartClient(
+                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
+                localId,
+                remoteId,
+                QuicConnectionSession.Parameters(client: true, localId));
+            transport.Dispose();
+            session.RequestFlush();
+            await Task.Delay(200);
+            Assert.IsFalse(session.Handshake.IsCompletedSuccessfully);
+        }
+        finally
+        {
+            session.Dispose();
+        }
+    }
+
     private static async Task DeliverClientAsync(QuicConnectionCore client, ManagedQuicListener listener, IPEndPoint remote, CancellationToken cancellationToken)
     {
         var buffer = new byte[16384];

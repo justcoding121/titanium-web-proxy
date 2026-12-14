@@ -500,16 +500,30 @@ public class Http2BodyWriterAndOriginSettingsTests
     }
 
     [TestMethod]
-    public void PlanDataBatch_PacksFourFramesInsideOneTlsWrite()
+    public void PlanDataBatch_PacksFullFramesAndKeepsTheDefaultWindowTail()
     {
         var full = Http2Helper.PlanDataBatch(16384, 256 * 1024, 1024 * 1024);
-        Assert.AreEqual(65412, full.Payload);
-        Assert.AreEqual(65448, full.Wire);
+        Assert.AreEqual(49152, full.Payload);
+        Assert.AreEqual(49179, full.Wire);
+        Assert.AreEqual(0, full.Payload % 16384);
         Assert.IsTrue(full.Wire <= 65536);
 
+        // 20,000 leaves a 3,616-byte scrap under the floor. That scrap stays unsent so the peer is
+        // not trained onto it; the next update covers a full frame.
         var credit = Http2Helper.PlanDataBatch(16384, 256 * 1024, 20000);
-        Assert.AreEqual(20000, credit.Payload);
-        Assert.AreEqual(20018, credit.Wire);
+        Assert.AreEqual(16384, credit.Payload);
+        Assert.AreEqual(16393, credit.Wire);
+
+        // The default 65,535 window: three full frames fit this rent, and the 16,383-byte tail is
+        // itself at least the floor, so the next plan sends it whole. Cutting the third frame to
+        // fill the rent would leave 123 bytes that this plan refuses and the peer never replenishes.
+        var window = Http2Helper.PlanDataBatch(16384, 256 * 1024, 65535);
+        Assert.AreEqual(49152, window.Payload);
+        var leftover = 65535 - window.Payload;
+        Assert.IsTrue(leftover >= Http2FlowController.PartialDataFrameFloor);
+        var windowTail = Http2Helper.PlanDataBatch(16384, 256 * 1024 - window.Payload, leftover);
+        Assert.AreEqual(leftover, windowTail.Payload);
+        Assert.AreEqual(9 + leftover, windowTail.Wire);
 
         var tail = Http2Helper.PlanDataBatch(16384, 100, 65535);
         Assert.AreEqual(100, tail.Payload);
@@ -520,16 +534,27 @@ public class Http2BodyWriterAndOriginSettingsTests
     }
 
     [TestMethod]
-    public async Task CopyFromAsync_BatchesA256KiBBodyIntoFiveWrites()
+    public async Task CopyFromAsync_BatchesA256KiBBodyIntoFullFrames()
     {
         const int length = 256 * 1024;
         var (wire, writes) = await CopyOriginBodyAsync(length, window: 8 * 1024 * 1024);
-        Assert.AreEqual(5, writes.Count);
-        Assert.AreEqual(65448, writes[0]);
-        Assert.AreEqual(65448, writes[1]);
-        Assert.AreEqual(65448, writes[2]);
-        Assert.AreEqual(65448, writes[3]);
-        Assert.IsTrue(writes[4] < 1024);
+        Assert.AreEqual(6, writes.Count);
+        for (var i = 0; i < 5; i++)
+            Assert.AreEqual(49179, writes[i]);
+        Assert.AreEqual(16393, writes[5]);
+        Assert.AreEqual(length, PayloadOf(wire));
+        AssertEndStreamOnlyOnLast(wire);
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
+    public async Task CopyFromAsync_DefaultConnectionWindowEmitsThe16383Tail()
+    {
+        const int length = 65535;
+        var (wire, writes) = await CopyOriginBodyAsync(length, window: length);
+        Assert.AreEqual(2, writes.Count);
+        Assert.AreEqual(49179, writes[0]);
+        Assert.AreEqual(9 + 16383, writes[1]);
         Assert.AreEqual(length, PayloadOf(wire));
         AssertEndStreamOnlyOnLast(wire);
     }

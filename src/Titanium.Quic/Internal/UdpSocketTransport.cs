@@ -180,11 +180,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _syncReceive = UdpOffloadBatch.WindowsFastPathEnabled;
         }
 
-        // The cut send is per family: each one runs its own probe on its own loopback, so an IPv6 socket only takes it when the IPv6
-        // round trip came back as the datagrams it was cut into. A family whose probe refused it, or a stack without the option, keeps
-        // one send per datagram.
-        if ((_family == AddressFamily.InterNetwork || _family == AddressFamily.InterNetworkV6)
-            && UdpOffloadBatch.WindowsSendEnabled(_family))
+        // The probe may accept UDP_SEND_MSG_SIZE on IPv6, but that cut send stalled a busy IPv6 path, so this socket
+        // stays IPv4-only. A family that does not take it keeps one send per datagram.
+        if (_family == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled(_family))
         {
             _windowsSend = true;
         }

@@ -1675,7 +1675,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     private void PostedFlush()
     {
         Interlocked.Exchange(ref _flushPosted, 0);
-        ScheduleFlush();
+        try
+        {
+            ScheduleFlush();
+        }
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+        {
+            // The receive loop queued this send and does not await it. Shutdown cancels or closes the
+            // socket; an exception that leaves this pool item takes the process down.
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

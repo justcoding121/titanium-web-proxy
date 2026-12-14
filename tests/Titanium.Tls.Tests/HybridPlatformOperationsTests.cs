@@ -179,10 +179,12 @@ public sealed class HybridPlatformOperationsTests
     ///     The platform path imports a native key handle per operation. Every one has to be released:
     ///     a leaked handle holds a file descriptor and native memory for the life of the process,
     ///     which is exactly the creep that made managed key generation the default. Repeated round
-    ///     trips must therefore leave the descriptor count flat.
+    ///     trips must therefore leave the descriptor count flat. The count is process-wide, so this
+    ///     test does not run beside another test that opens a descriptor of its own.
     /// </summary>
     [TestMethod]
     [Timeout(180000)]
+    [DoNotParallelize]
     public void RepeatedPlatformOperationsReleaseEveryNativeHandle()
     {
         if (!MLKem.IsSupported || !Directory.Exists("/proc/self/fd"))

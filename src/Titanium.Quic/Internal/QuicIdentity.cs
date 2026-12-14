@@ -57,6 +57,12 @@ internal sealed class QuicIdentity
         }
     }
 
+    /// <summary>
+    /// The destination connection ID to send to. A spare ID is not the one the path is already
+    /// routing, so the target stays on the lowest live sequence until <c>retire_prior_to</c> moves it.
+    /// Sending on the highest sequence before that uses an ID the peer has not armed, and the peer
+    /// answers with a stateless reset.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal byte[]? ActivePeer()
     {
@@ -68,7 +74,7 @@ internal sealed class QuicIdentity
                 continue;
             }
 
-            if (chosen is null || peer.Sequence >= chosen.Value.Sequence)
+            if (chosen is null || peer.Sequence < chosen.Value.Sequence)
             {
                 chosen = peer;
             }

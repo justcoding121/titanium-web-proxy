@@ -662,7 +662,7 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
-    public async Task StreamingContentLengthResponse_BatchesFourDataFramesIntoOneWrite()
+    public async Task StreamingContentLengthResponse_BatchesFullDataFrames()
     {
         const int bodyBytes = 256 * 1024;
         var body = new string('B', bodyBytes);
@@ -680,11 +680,11 @@ public class H2H1FastPathTests
         var batched = 0;
         foreach (var n in lengths)
         {
-            if (n >= 65448 && n <= 65536)
+            if (n == 49179)
                 batched++;
         }
 
-        Assert.AreEqual(4, batched, "a 256 KiB body is four TLS-sized DATA batches, got [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual(5, batched, "a 256 KiB body is five three-frame DATA batches, got [" + string.Join(',', lengths) + "]");
 
         var payloads = new List<int>();
         var wire = capture.ToArray();
@@ -703,9 +703,9 @@ public class H2H1FastPathTests
         foreach (var n in payloads)
             payloadTotal += n;
         Assert.AreEqual(bodyBytes, payloadTotal);
-        Assert.AreEqual(16384, payloads[0]);
-        Assert.AreEqual(16260, payloads[3], "the fourth frame is shortened so four frames fit one 65,448-byte write");
-        Assert.AreEqual(496, payloads[^1]);
+        Assert.AreEqual(16, payloads.Count);
+        foreach (var n in payloads)
+            Assert.AreEqual(16384, n);
         var lastStart = offset - (9 + payloads[^1]);
         Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[lastStart + 4] & (byte)Http2FrameFlag.EndStream));
     }

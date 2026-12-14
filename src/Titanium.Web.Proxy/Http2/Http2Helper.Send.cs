@@ -889,9 +889,11 @@ namespace Titanium.Web.Proxy.Http2
         }
 
         /// <summary>
-        ///     Largest HTTP/2 payload that still seals as four TLS records in one send and fits a 64 KiB rent.
-        ///     Four full 16,384-byte DATA frames plus their 9-byte headers are 65,572 bytes, which spills into
-        ///     the large-object heap, so the fourth frame is shortened to keep the wire image at 65,448 bytes.
+        ///     Largest wire image of one DATA batch. Four full 16,384-byte frames plus their 9-byte headers
+        ///     are 65,572 bytes and would rent past the 64 KiB pool bucket, so a batch stops at the last full
+        ///     frame that fits. Shortening that frame to fill the budget leaves a window scrap below
+        ///     <see cref="Http2FlowController.PartialDataFrameFloor"/>, and a peer that replenishes only once
+        ///     it has seen the whole 65,535-byte window never sends the update the sender is waiting on.
         /// </summary>
         internal const int DataBatchWireBytes = 65448;
 
@@ -902,7 +904,10 @@ namespace Titanium.Web.Proxy.Http2
         /// <summary>
         ///     How many origin bytes to frame into one client write. Returns an empty plan when send credit
         ///     is below <see cref="Http2FlowController.PartialDataFrameFloor"/> so the caller waits for a
-        ///     window update instead of emitting a tiny frame. Otherwise packs up to four DATA frames.
+        ///     window update instead of emitting a tiny frame. Packs full frames only. A frame is shorter
+        ///     than <paramref name="maxFrameSize"/> only when that is the rest of the body, or the rest of
+        ///     the send window and it is still at least the floor. A full frame that does not fit the rent
+        ///     waits for the next write.
         /// </summary>
         internal static DataBatchPlan PlanDataBatch(int maxFrameSize, long remaining, int availableCredit)
         {
@@ -920,12 +925,24 @@ namespace Titanium.Web.Proxy.Http2
                 if (room <= 0)
                     break;
 
-                var takeLong = budget - payload;
-                var take = takeLong < room ? (int)takeLong : room;
-                if (take > maxFrameSize)
+                var left = budget - payload;
+                int take;
+                if (left >= maxFrameSize)
+                {
+                    if (room < maxFrameSize)
+                        break;
                     take = maxFrameSize;
-                if (take <= 0)
+                }
+                else if (left < Http2FlowController.PartialDataFrameFloor && left < remaining - payload)
+                {
                     break;
+                }
+                else
+                {
+                    if (left > room)
+                        break;
+                    take = (int)left;
+                }
 
                 payload += take;
                 wire += 9 + take;
@@ -959,9 +976,10 @@ namespace Titanium.Web.Proxy.Http2
                 return;
             }
 
-            // One run is every frame that still fits a single TLS batch (65,448 wire bytes).
-            // Four full 16,384-byte frames are 65,572 and would rent a 128 KiB buffer, so the
-            // last frame of a full run is shortened instead of starting a second write.
+            // One run is every full frame that still fits a single TLS batch (65,448 wire bytes).
+            // Four full 16,384-byte frames are 65,572 and would rent a 128 KiB buffer. The run stops
+            // rather than shortening a frame: a short frame leaves a window scrap the peer does not
+            // replenish. The body's own tail is the only frame shorter than the max.
             var pos = 0;
             while (pos < data.Length)
             {
@@ -974,11 +992,19 @@ namespace Titanium.Web.Proxy.Http2
                         break;
 
                     var left = data.Length - pos - runLength;
-                    var take = left < maxFrameSize ? left : maxFrameSize;
-                    if (take > room)
-                        take = room;
-                    if (take <= 0)
-                        break;
+                    int take;
+                    if (left >= maxFrameSize)
+                    {
+                        if (room < maxFrameSize)
+                            break;
+                        take = maxFrameSize;
+                    }
+                    else
+                    {
+                        if (left > room)
+                            break;
+                        take = left;
+                    }
 
                     runLength += take;
                     runWire += 9 + take;
