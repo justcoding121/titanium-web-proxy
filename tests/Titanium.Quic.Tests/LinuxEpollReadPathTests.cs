@@ -37,13 +37,61 @@ public sealed class LinuxEpollReadPathTests
     }
 
     [TestMethod]
-    public void SelectShard_PrefersTheClientReactorAndHashesOtherwise()
+    public void SelectShard_PrefersTheClientReactorAndRotatesOtherwise()
     {
-        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(7, preferredShard: -1, shardCount: 1));
-        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(5, preferredShard: 0, shardCount: 4));
-        Assert.AreEqual(3, LinuxEpollEngine.SelectShard(99, preferredShard: 3, shardCount: 4));
-        Assert.AreEqual(5 % 4, LinuxEpollEngine.SelectShard(5, preferredShard: -1, shardCount: 4));
-        Assert.AreEqual(5 % 4, LinuxEpollEngine.SelectShard(5, preferredShard: 9, shardCount: 4));
+        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(preferredShard: -1, rotation: 7, shardCount: 1));
+        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(preferredShard: 0, rotation: 5, shardCount: 4));
+        Assert.AreEqual(3, LinuxEpollEngine.SelectShard(preferredShard: 3, rotation: 99, shardCount: 4));
+
+        // An out-of-range preference falls through to the rotation, and a negative rotation still lands
+        // in range rather than throwing on the array index.
+        Assert.AreEqual(1, LinuxEpollEngine.SelectShard(preferredShard: 9, rotation: 5, shardCount: 4));
+        Assert.AreEqual(3, LinuxEpollEngine.SelectShard(preferredShard: -1, rotation: -1, shardCount: 4));
+        Assert.AreEqual(1, LinuxEpollEngine.SelectShard(preferredShard: -1, rotation: -3, shardCount: 4));
+    }
+
+    [TestMethod]
+    public void SelectShard_SpreadsSequentialEvenDescriptorsEvenly()
+    {
+        // Linux numbers descriptors in ascending order, and a reverse proxy opens a client socket and
+        // then an upstream socket per connection, so client descriptors step by two. Hashing the
+        // descriptor put every one of them on reactor 0; the rotation must split them evenly.
+        foreach (int shardCount in new[] { 2, 4 })
+        {
+            var counts = new int[shardCount];
+            for (var rotation = 1; rotation <= 64; rotation++)
+            {
+                counts[LinuxEpollEngine.SelectShard(preferredShard: -1, rotation, shardCount)]++;
+            }
+
+            foreach (int count in counts)
+            {
+                Assert.AreEqual(64 / shardCount, count, $"{shardCount} reactors, counts: {string.Join(',', counts)}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The shape that actually regressed: 64 clients accepted back to back, each with its upstream
+    /// socket pinned to the client's reactor. Every client plus its upstream must be on one reactor,
+    /// and the pairs must be split across both.
+    /// </summary>
+    [TestMethod]
+    public void SelectShard_PinsEachUpstreamToItsClientAndBalancesThePairs()
+    {
+        const int clients = 64;
+        const int shardCount = 2;
+        var perShard = new int[shardCount];
+
+        for (var i = 0; i < clients; i++)
+        {
+            int clientShard = LinuxEpollEngine.SelectShard(preferredShard: -1, rotation: i + 1, shardCount);
+            int upstreamShard = LinuxEpollEngine.SelectShard(clientShard, rotation: i + 1, shardCount);
+            Assert.AreEqual(clientShard, upstreamShard, "the upstream socket must share the client's reactor.");
+            perShard[clientShard]++;
+        }
+
+        CollectionAssert.AreEqual(new[] { clients / shardCount, clients / shardCount }, perShard);
     }
 
     [TestMethod]
@@ -70,12 +118,10 @@ public sealed class LinuxEpollReadPathTests
             }
         }
 
-        Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, preferredShard: 99, out LinuxEpollEngine.Registration? hashed));
-        using (hashed)
+        Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, preferredShard: -1, out LinuxEpollEngine.Registration? rotated));
+        using (rotated)
         {
-            Assert.AreEqual(
-                LinuxEpollEngine.SelectShard(hashed!.Descriptor, 99, LinuxEpollEngine.ReactorCount),
-                hashed.ShardIndex);
+            Assert.IsTrue(rotated!.ShardIndex >= 0 && rotated.ShardIndex < LinuxEpollEngine.ReactorCount);
         }
     }
 

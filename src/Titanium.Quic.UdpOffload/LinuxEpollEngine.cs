@@ -39,6 +39,9 @@ internal static partial class LinuxEpollEngine
 
     private static long _modifyCount;
 
+    /// <summary>Monotonic counter that spreads unpinned sockets across reactors.</summary>
+    private static int _shardRotation;
+
     internal static int ReactorCount => ShardCount;
 
     /// <summary>
@@ -49,10 +52,19 @@ internal static partial class LinuxEpollEngine
         Math.Clamp(processorCount / 2, 2, 6);
 
     /// <summary>
-    /// Shard index for a descriptor. A preferred index in range wins so a newly dialed upstream
-    /// socket can share the client socket's reactor. Anything else hashes the descriptor.
+    /// Reactor index for a socket. A preferred index in range wins, so a newly dialed upstream socket
+    /// shares the client socket's reactor. Everything else takes the next slot from
+    /// <paramref name="rotation"/>.
+    /// <para>
+    /// The unpinned case used to hash the descriptor. That looks fair but is not: Linux hands out
+    /// descriptors in ascending order, and a reverse proxy opens a client socket and then an upstream
+    /// socket per connection, so the client descriptors step by two — 20, 22, 24, … With two reactors
+    /// every one of them is even, so <c>descriptor % 2</c> put every client on reactor 0, and pinning
+    /// then put every upstream socket there too. One reactor took the whole load and the other idled.
+    /// A monotonic counter gives a true even split regardless of how the kernel numbers descriptors.
+    /// </para>
     /// </summary>
-    internal static int SelectShard(int descriptor, int preferredShard, int shardCount)
+    internal static int SelectShard(int preferredShard, int rotation, int shardCount)
     {
         if (shardCount <= 1)
             return 0;
@@ -60,8 +72,8 @@ internal static partial class LinuxEpollEngine
         if ((uint)preferredShard < (uint)shardCount)
             return preferredShard;
 
-        int index = descriptor % shardCount;
-        return index < 0 ? -index : index;
+        int index = rotation % shardCount;
+        return index < 0 ? index + shardCount : index;
     }
 
     internal static bool IsEnvDisabled() =>
@@ -130,7 +142,7 @@ internal static partial class LinuxEpollEngine
                 return false;
             }
 
-            Shard? shard = ShardFor((int)raw, preferredShard);
+            Shard? shard = ShardFor(preferredShard);
             if (shard == null || !shard.TryAdd((int)raw, handle, out registration))
             {
                 handle.DangerousRelease();
@@ -152,14 +164,20 @@ internal static partial class LinuxEpollEngine
         }
     }
 
-    private static Shard? ShardFor(int descriptor, int preferredShard)
+    private static Shard? ShardFor(int preferredShard)
     {
         if (!EnsureStarted())
         {
             return null;
         }
 
-        return Shards[SelectShard(descriptor, preferredShard, ShardCount)];
+        // A monotonic rotation, not the descriptor: see SelectShard for why hashing the descriptor
+        // starved every reactor but one on a reverse-proxy workload. The counter only advances for a
+        // socket that is not pinned to a valid reactor, because a pinned upstream registration would
+        // otherwise consume a rotation slot and push every client socket onto the same reactor.
+        bool pinned = (uint)preferredShard < (uint)ShardCount;
+        int rotation = pinned ? 0 : Interlocked.Increment(ref _shardRotation);
+        return Shards[SelectShard(preferredShard, rotation, ShardCount)];
     }
 
     private static bool EnsureStarted()
