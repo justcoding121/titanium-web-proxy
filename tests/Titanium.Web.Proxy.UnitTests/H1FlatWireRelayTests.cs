@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.IO;
@@ -14,6 +15,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Clusters;
@@ -440,7 +442,7 @@ public class H1FlatWireRelayTests
 
     [TestMethod]
     [Timeout(30_000)]
-    public async Task Transparent_Exact64KiB_StaysFlat_AndOneExtraByteHandsOff()
+    public async Task Transparent_KnownLengthAbove64KiB_StaysFlat()
     {
         await using var origin = await Origin.Start();
         using var proxy = StartTransparent(origin.Port);
@@ -459,7 +461,26 @@ public class H1FlatWireRelayTests
         var biggerResponse = await RoundTrip(proxy.Port, BuildPost("/bigger", bigger));
         Assert.AreEqual(200, biggerResponse.Status);
         Assert.AreEqual(bigger.Length, biggerResponse.Body.Length);
-        Assert.IsTrue(H1FlatWireRelay.Handoffs > handoffsAfterExact);
+        CollectionAssert.AreEqual(bigger, biggerResponse.Body);
+        Assert.AreEqual(handoffsAfterExact, H1FlatWireRelay.Handoffs);
+    }
+
+    [TestMethod]
+    public void StreamChunk_MatchesFourTls13RecordsAndStaysOffTheLargeObjectHeap()
+    {
+        Assert.AreEqual(TlsStream.Tls13BatchPlaintext, H1FlatWireRelay.StreamChunkBytes);
+        Assert.IsTrue(H1FlatWireRelay.StreamChunkBytes <= 65536);
+        Assert.IsTrue(H1FlatWireRelay.StreamChunkBytes < 85000);
+        var rented = ArrayPool<byte>.Shared.Rent(H1FlatWireRelay.StreamChunkBytes);
+        try
+        {
+            Assert.AreEqual(65536, rented.Length);
+            Assert.IsTrue(rented.Length < 85000);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     [TestMethod]
@@ -849,9 +870,14 @@ public class H1FlatWireRelayTests
         Assert.AreEqual(200, chunked.Status);
         Assert.AreEqual("hello-chunk", Encoding.ASCII.GetString(chunked.Body));
 
+        H1FlatWireRelay.ResetCounters();
         var large = await RoundTrip(proxy.Port, "GET /large HTTP/1.1\r\nHost: h\r\n\r\n");
         Assert.AreEqual(200, large.Status);
         Assert.AreEqual(70 * 1024, large.Body.Length);
+        Assert.AreEqual((byte)'Z', large.Body[0]);
+        Assert.AreEqual((byte)'Z', large.Body[^1]);
+        Assert.AreEqual(0, H1FlatWireRelay.Handoffs);
+        Assert.IsTrue(H1FlatWireRelay.Exchanges >= 1);
 
         var chunkBig = await RoundTrip(proxy.Port, "GET /chunkbig HTTP/1.1\r\nHost: h\r\n\r\n");
         Assert.AreEqual(200, chunkBig.Status);

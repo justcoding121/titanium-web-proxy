@@ -11,9 +11,15 @@ public sealed class TlsBufferBudgetTests
     [TestMethod]
     public void BatchCapacity_StaysInTheSixtyFourKibibytePoolBucket()
     {
-        Assert.AreEqual(3, TlsStream.RecordsPerTransportWrite);
-        Assert.AreEqual(3 * TlsRecordProtector.Tls12MaxRecordLength, TlsStream.BatchCapacity);
-        Assert.AreEqual(49239, TlsStream.BatchCapacity);
+        Assert.AreEqual(4, TlsStream.RecordsPerTransportWrite);
+        Assert.AreEqual(22, TlsStream.Tls13RecordOverhead);
+        Assert.AreEqual(29, TlsStream.Tls12RecordOverhead);
+        Assert.AreEqual(16362, TlsStream.Tls13BatchedPlaintext);
+        Assert.AreEqual(16355, TlsStream.Tls12BatchedPlaintext);
+        Assert.AreEqual(65448, TlsStream.Tls13BatchPlaintext);
+        Assert.AreEqual(65536, TlsStream.BatchCapacity);
+        Assert.AreEqual(65536, TlsStream.RecordsPerTransportWrite * (TlsStream.Tls13BatchedPlaintext + TlsStream.Tls13RecordOverhead));
+        Assert.AreEqual(65536, TlsStream.RecordsPerTransportWrite * (TlsStream.Tls12BatchedPlaintext + TlsStream.Tls12RecordOverhead));
         Assert.IsTrue(TlsStream.BatchCapacity <= 65536);
         var rented = ArrayPool<byte>.Shared.Rent(TlsStream.BatchCapacity);
         try
@@ -30,6 +36,32 @@ public sealed class TlsBufferBudgetTests
             TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext,
             InboundBufferPool.BufferLength);
         Assert.AreEqual(64, InboundBufferPool.MaxPooled);
+    }
+
+    [TestMethod]
+    public void BatchedRecordOverheadMatchesTheProtector()
+    {
+        var key = new byte[16];
+        var iv = new byte[12];
+        for (var i = 0; i < key.Length; i++)
+            key[i] = (byte)(i + 3);
+        using var tls13 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var plain = new byte[TlsStream.Tls13BatchedPlaintext];
+        plain[0] = 1;
+        plain[^1] = 2;
+        var record = new byte[plain.Length + 64];
+        var written = tls13.Protect(23, plain, record);
+        Assert.AreEqual(plain.Length + TlsStream.Tls13RecordOverhead, written);
+        Assert.AreEqual(TlsStream.BatchCapacity / TlsStream.RecordsPerTransportWrite, written);
+
+        var iv12 = new byte[4];
+        using var tls12 = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv12);
+        var plain12 = new byte[TlsStream.Tls12BatchedPlaintext];
+        var written12 = tls12.Protect(23, plain12, record);
+        Assert.AreEqual(plain12.Length + TlsStream.Tls12RecordOverhead, written12);
+        Assert.AreEqual(TlsStream.BatchCapacity / TlsStream.RecordsPerTransportWrite, written12);
+        Assert.IsTrue(TlsStream.RecordsPerTransportWrite * written <= 65536);
+        Assert.IsTrue(TlsStream.RecordsPerTransportWrite * written12 <= 65536);
     }
 
     [TestMethod]

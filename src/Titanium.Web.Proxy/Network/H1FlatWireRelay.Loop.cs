@@ -662,8 +662,15 @@ internal static partial class H1FlatWireRelay
                     return H1FlatLoopResult.Closed;
                 }
 
-                if (head.TargetLength == 1 && client.UnreadSpan[head.TargetOffset] == (byte)'*'
-                    || head.ContentLength > MaxFlatBodyBytes)
+                if (head.TargetLength == 1 && client.UnreadSpan[head.TargetOffset] == (byte)'*')
+                {
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
+                // A known length past 2 GiB cannot be addressed as one flat prefix. Everything else,
+                // including bodies above <see cref="MaxFlatBodyBytes"/>, stays here and streams.
+                if (head.ContentLength > int.MaxValue - head.HeadLength)
                 {
                     NoteHandoff();
                     return H1FlatLoopResult.Handoff;
@@ -671,7 +678,9 @@ internal static partial class H1FlatWireRelay
 
                 var bodyLength = head.ContentLength < 0 ? 0 : (int)head.ContentLength;
                 var total = head.HeadLength + bodyLength;
-                var streaming = head.IsChunked || (bodyLength > 0 && client.UnreadCount < total);
+                var streaming = head.IsChunked
+                    || head.ContentLength > MaxFlatBodyBytes
+                    || (bodyLength > 0 && client.UnreadCount < total);
                 byte[]? tail = null;
                 byte[]? rented = null;
                 var tailLength = 0;
@@ -2041,14 +2050,14 @@ internal static partial class H1FlatWireRelay
 
         private async Task PumpFixedAsync(HttpStream source, Stream destination, CancellationToken cancellationToken)
         {
-            var batch = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            var batch = ArrayPool<byte>.Shared.Rent(StreamChunkBytes);
             try
             {
                 while (!Done && _remain > 0)
                 {
                     // The duplex start already consumed every byte that was buffered with the headers,
                     // so the remainder is read straight from the transport.
-                    var want = (int)Math.Min(_remain, batch.Length);
+                    var want = (int)Math.Min(_remain, StreamChunkBytes);
                     var n = await ReadTransportIntoAsync(source, batch.AsMemory(0, want), cancellationToken).ConfigureAwait(false);
                     if (n <= 0)
                     {
@@ -2410,26 +2419,39 @@ internal static partial class H1FlatWireRelay
     private static async Task<bool> CopyExactLargeAsync(
         HttpStream source, Stream destination, long count, CancellationToken cancellationToken)
     {
-        var batch = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        // One chunk is four TLS 1.3 records, so a socket stream seals them into a single send.
+        var chunk = StreamChunkBytes;
+        var batch = ArrayPool<byte>.Shared.Rent(chunk);
         try
         {
             while (count > 0)
             {
+                var want = (int)Math.Min(count, chunk);
+                var filled = 0;
                 if (source.UnreadCount > 0)
                 {
-                    var take = (int)Math.Min(count, source.UnreadCount);
-                    await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
+                    var take = Math.Min(want, source.UnreadCount);
+                    source.UnreadSpan.Slice(0, take).CopyTo(batch);
                     source.ConsumeUnread(take);
-                    count -= take;
-                    continue;
+                    filled = take;
                 }
 
-                var want = (int)Math.Min(count, batch.Length);
-                var n = await ReadTransportIntoAsync(source, batch.AsMemory(0, want), cancellationToken).ConfigureAwait(false);
-                if (n <= 0)
+                while (filled < want)
+                {
+                    var n = await ReadTransportIntoAsync(source, batch.AsMemory(filled, want - filled), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (n <= 0)
+                        break;
+                    filled += n;
+                }
+
+                if (filled == 0)
                     return false;
-                await destination.WriteAsync(batch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
-                count -= n;
+
+                await destination.WriteAsync(batch.AsMemory(0, filled), cancellationToken).ConfigureAwait(false);
+                count -= filled;
+                if (filled < want)
+                    return false;
             }
 
             return true;
@@ -2500,7 +2522,7 @@ internal static partial class H1FlatWireRelay
 
     /// <summary>
     /// Reads straight from the transport into <paramref name="destination"/> once the stream buffer is empty.
-    /// A 64 KiB streaming body is no longer capped at the 8 KiB stream buffer, so one read can fill one TLS write.
+    /// A streaming body is read straight into the TLS batch chunk, not the 8 KiB stream buffer.
     /// </summary>
     private static async ValueTask<int> ReadTransportIntoAsync(
         HttpStream stream, Memory<byte> destination, CancellationToken cancellationToken)

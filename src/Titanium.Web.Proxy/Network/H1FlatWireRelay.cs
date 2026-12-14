@@ -107,6 +107,12 @@ internal static partial class H1FlatWireRelay
 {
     internal const int MaxFlatBodyBytes = 65536;
 
+    /// <summary>
+    /// Bytes copied in one streaming write. Four TLS 1.3 records of 16,362 bytes
+    /// (plaintext plus the 22-byte record) are 65,448 bytes and seal into one 65,536-byte send.
+    /// </summary>
+    internal const int StreamChunkBytes = 65448;
+
     private static ReadOnlySpan<byte> HeaderTerminator => "\r\n\r\n"u8;
 
     internal static H1FlatRequestHead TryScanRequestHead(ReadOnlySpan<byte> data)

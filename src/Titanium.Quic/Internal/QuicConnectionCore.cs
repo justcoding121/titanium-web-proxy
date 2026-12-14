@@ -253,7 +253,9 @@ internal sealed partial class QuicConnectionCore
     // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
     private int _prepared = -1;
 
-    private const int FlightCapacity = 128 * 1024;
+    // One flight of ciphertext per connection. 64 KiB stays on the small-object heap;
+    // the previous 128 KiB rent landed on the large-object heap for every bulk connection.
+    internal const int FlightCapacity = 64 * 1024;
 
     // A 1-RTT payload at least this long is sealed into the flight buffer. The reserve is the short header (1 + destination id + a 2-byte
     // packet number) plus the payload plus the 16-byte tag, and a failed seal rewinds that offset, so the threshold does not change how much

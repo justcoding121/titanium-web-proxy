@@ -310,14 +310,21 @@ public sealed class TlsStreamTests
     [TestMethod]
     public async Task ThreeFullRecordsAreOneTransportWrite()
     {
-        // Three maximum records fit the 49,239-byte batch, which ArrayPool keeps in the 64 KiB bucket.
         await AssertTransportWrites(3 * 16384, 1);
+    }
+
+    [TestMethod]
+    public async Task FourBatchedRecordsAreOneTransportWrite()
+    {
+        await AssertTransportWrites(TlsStream.Tls13BatchPlaintext, 1);
+        await AssertTransportWrites(TlsStream.Tls13BatchPlaintext + 1, 2);
     }
 
     [TestMethod]
     public async Task SixtyFourKiBPlaintextStaysOffTheLargeObjectHeap()
     {
-        // 64 KiB is four records. A fourth record in the same batch would rent 131,072 bytes.
+        // 65,536 bytes of plaintext is four full batched records plus a short tail: two sends,
+        // and the batch rent stays in the 65,536-byte pool bucket.
         await AssertTransportWrites(65536, 2);
     }
 
