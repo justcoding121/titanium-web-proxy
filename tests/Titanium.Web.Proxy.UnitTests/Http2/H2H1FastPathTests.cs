@@ -373,6 +373,8 @@ public class H2H1FastPathTests
         Assert.IsFalse(state.IsClosed, "an abandoned upload must not read as a fully closed stream");
 
         state.RequestClosed = true;
+        Assert.IsFalse(state.IsClosed, "the response half is still open here");
+        state.ResponseClosed = true;
         Assert.IsTrue(state.IsClosed);
         Assert.IsTrue(Http2Helper.RequestHalfIsDead(state));
 
