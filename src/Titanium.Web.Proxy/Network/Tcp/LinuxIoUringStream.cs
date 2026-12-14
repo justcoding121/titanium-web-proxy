@@ -57,18 +57,12 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport, IPendingBy
 
     public bool HasPendingBytes()
     {
-        try
-        {
-            return _socket.Available > 0;
-        }
-        catch (ObjectDisposedException)
+        if (Volatile.Read(ref _mode) == 3)
         {
             return false;
         }
-        catch (SocketException)
-        {
-            return false;
-        }
+
+        return _socket.Available > 0;
     }
 
     public override bool CanRead => Volatile.Read(ref _mode) != 3;

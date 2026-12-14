@@ -122,6 +122,39 @@ public sealed class TlsFastPathTests
     }
 
     [TestMethod]
+    public async Task BulkReadStopsWhenTheTransportCannotReportQueuedBytes()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var clientInner = new MemoryDuplex();
+        using var serverInner = new MemoryDuplex { MaxRead = 4096 };
+        clientInner.Peer = serverInner;
+        serverInner.Peer = clientInner;
+        await using var client = new TlsStream(clientInner);
+        await using var server = new TlsStream(serverInner);
+        Task serverAuth = server.AuthenticateAsServerAsync(ServerOptions(certificate));
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await serverAuth;
+
+        byte[] first = Random(12000);
+        byte[] second = Random(12000);
+        await client.WriteAsync(first);
+        await client.WriteAsync(second);
+        var got = new byte[first.Length + second.Length];
+        int read = await server.ReadAsync(got);
+        Assert.IsTrue(read > 0 && read < got.Length, "a transport that cannot report queued bytes stops before the next record, got " + read);
+        int total = read;
+        while (total < got.Length)
+        {
+            int n = await server.ReadAsync(got.AsMemory(total));
+            Assert.AreNotEqual(0, n);
+            total += n;
+        }
+
+        Assert.IsTrue(got.AsSpan(0, first.Length).SequenceEqual(first));
+        Assert.IsTrue(got.AsSpan(first.Length, second.Length).SequenceEqual(second));
+    }
+
+    [TestMethod]
     public async Task TwoRecordsInOneSocketReadBothArrive()
     {
         using X509Certificate2 certificate = Certificate();
@@ -715,6 +748,8 @@ public sealed class TlsFastPathTests
 
         internal MemoryDuplex? Peer { get; set; }
 
+        internal int MaxRead { get; set; } = int.MaxValue;
+
         public override bool CanRead => true;
 
         public override bool CanSeek => false;
@@ -802,7 +837,7 @@ public sealed class TlsFastPathTests
 
         private int Take(Span<byte> buffer)
         {
-            int n = Math.Min(buffer.Length, _count);
+            int n = Math.Min(buffer.Length, Math.Min(_count, MaxRead));
             _pending.AsSpan(0, n).CopyTo(buffer);
             _pending.AsSpan(n, _count - n).CopyTo(_pending);
             _count -= n;

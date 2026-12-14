@@ -1,7 +1,11 @@
 using System;
 using System.IO;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
@@ -200,6 +204,50 @@ public sealed class LinuxEpollStreamTests
         Assert.IsTrue(probe.HasPendingBytes());
         await stream.DisposeAsync();
         Assert.IsFalse(probe.HasPendingBytes());
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task EpollTlsBulkReadDecryptsEveryQueuedRecord()
+    {
+        RequireLinux();
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var clientTcp = new TcpClient();
+        await clientTcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+        using TcpClient serverTcp = await listener.AcceptTcpClientAsync();
+        listener.Stop();
+        await using var clientInner = new LinuxEpollStream(clientTcp.Client, ownsSocket: true);
+        await using var serverInner = new LinuxEpollStream(serverTcp.Client, ownsSocket: true);
+        await using var client = new TlsStream(clientInner, leaveInnerStreamOpen: true);
+        await using var server = new TlsStream(serverInner, leaveInnerStreamOpen: true);
+        Task serverAuth = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificate = certificate,
+            EnabledSslProtocols = SslProtocols.Tls13,
+        });
+        await client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            EnabledSslProtocols = SslProtocols.Tls13,
+            RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+        });
+        await serverAuth;
+
+        byte[] first = new byte[12000];
+        byte[] second = new byte[12000];
+        first[0] = 1;
+        second[0] = 2;
+        await client.WriteAsync(first);
+        await client.WriteAsync(second);
+        var got = new byte[first.Length + second.Length];
+        int read = await server.ReadAsync(got);
+        Assert.AreEqual(got.Length, read, "both records should arrive in one read");
+        Assert.AreEqual(1, got[0]);
+        Assert.AreEqual(2, got[first.Length]);
     }
 
     [TestMethod]

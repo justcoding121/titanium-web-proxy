@@ -1567,25 +1567,14 @@ public sealed class TlsStream : Stream
 
     private bool HasPendingTransportBytes()
     {
-        try
+        if (_inner is NetworkStream network)
         {
-            if (_inner is NetworkStream network)
-            {
-                return network.Socket.Available > 0;
-            }
+            return network.Socket.Available > 0;
+        }
 
-            if (_inner is IPendingByteSource pending)
-            {
-                return pending.HasPendingBytes();
-            }
-        }
-        catch (ObjectDisposedException)
+        if (_inner is IPendingByteSource pending)
         {
-            return false;
-        }
-        catch (SocketException)
-        {
-            return false;
+            return pending.HasPendingBytes();
         }
 
         return false;
@@ -2405,15 +2394,7 @@ public sealed class TlsStream : Stream
 
                         if (stream._engine!.PlaintextAvailable > 0)
                         {
-                            Finish(_filled + stream._engine.ReadPlaintext(_buffer.Span));
-                            return;
-                        }
-
-                        // A control record can sit between application records. Return bytes already
-                        // decrypted instead of blocking for another socket read.
-                        if (_filled > 0 && !stream.HasBufferedPlaintext())
-                        {
-                            Finish(_filled);
+                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
                             return;
                         }
 
