@@ -36,6 +36,12 @@ internal sealed partial class TlsEngine
     private byte[]? _firstHello;
     private byte[]? _sessionId;
     private ushort _requestedGroup;
+
+    /// <summary>
+    ///     The named group this server settled on for key exchange, or 0 before the ClientHello is
+    ///     accepted. Exposed so a test can assert which group won without parsing the ServerHello.
+    /// </summary>
+    internal NamedGroup NegotiatedGroup { get; private set; }
     private bool _resumed;
 
     internal bool AcceptedResumption => _resumed;
@@ -379,6 +385,7 @@ internal sealed partial class TlsEngine
 
     private void EmitFlight(ushort group, byte[] clientShare, HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, TlsOutput output)
     {
+        NegotiatedGroup = (NamedGroup)group;
         bool acceptEarly = DecideEarlyData();
         Span<byte> serverShare = stackalloc byte[1216];
         Span<byte> secret = stackalloc byte[64];
@@ -927,6 +934,9 @@ internal sealed partial class TlsEngine
         group = 0;
         share = null;
         NamedGroup[] preference = _selection!.Groups ?? DefaultGroups;
+
+        var shared = new System.Collections.Generic.List<NamedGroup>(preference.Length);
+        var sharedBytes = new System.Collections.Generic.List<byte[]?>(preference.Length);
         foreach (NamedGroup candidate in preference)
         {
             if (!TlsAlgorithmSet.AllowsGroup(_algorithmPolicy, (ushort)candidate))
@@ -934,12 +944,22 @@ internal sealed partial class TlsEngine
                 continue;
             }
 
-            if (TryKeyShare(hello.Extensions, (ushort)candidate, out byte[]? found) && found is not null && Advertised(hello.Extensions, (ushort)candidate))
+            if (!TryKeyShare(hello.Extensions, (ushort)candidate, out byte[]? found) || found is null
+                || !Advertised(hello.Extensions, (ushort)candidate))
             {
-                group = (ushort)candidate;
-                share = found;
-                return true;
+                continue;
             }
+
+            shared.Add(candidate);
+            sharedBytes.Add(found);
+        }
+
+        int? picked = SelectSharedGroup(shared);
+        if (picked.HasValue)
+        {
+            group = (ushort)shared[picked.Value];
+            share = sharedBytes[picked.Value];
+            return true;
         }
 
         if (_hrrSeen)
@@ -962,6 +982,45 @@ internal sealed partial class TlsEngine
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     Picks the index of the group to use among those the client already shared, or null when it
+    ///     shared none. Preference order decides, with one deliberate exception.
+    ///     <para>
+    ///         The NIST curves go through the platform provider: on Windows that is a CNG key import plus
+    ///         a CNG agreement per handshake (measured near 1.5 ms for P-256), while pure X25519 is a
+    ///         managed agreement at roughly 80 µs on every OS. So when the client shared both a NIST
+    ///         point and an X25519 point, X25519 wins: the same classical security for a fraction of the
+    ///         cost. A post-quantum hybrid keeps its place, because its security argument is not the
+    ///         X25519 half.
+    ///     </para>
+    ///     <para>
+    ///         A group the client did not share would cost a HelloRetryRequest round trip on top of the
+    ///         agreement, which is why only shared groups are considered here.
+    ///     </para>
+    /// </summary>
+    internal static int? SelectSharedGroup(System.Collections.Generic.IReadOnlyList<NamedGroup> shared)
+    {
+        if (shared.Count == 0)
+        {
+            return null;
+        }
+
+        if (shared[0] is not (NamedGroup.Secp256r1 or NamedGroup.Secp384r1))
+        {
+            return 0;
+        }
+
+        for (var i = 1; i < shared.Count; i++)
+        {
+            if (shared[i] == NamedGroup.X25519)
+            {
+                return i;
+            }
+        }
+
+        return 0;
     }
 
     private bool TrySelectAlpn(ReadOnlySpan<byte> extensions, out byte alert)

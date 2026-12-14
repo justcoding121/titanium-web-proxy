@@ -163,6 +163,85 @@ public sealed class ServerHandshakeTests
     }
 
     [TestMethod]
+    public void SelectSharedGroup_KeepsPreferenceOrderWhenNoNistCurveIsFirst()
+    {
+        Assert.IsNull(TlsEngine.SelectSharedGroup([]));
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup([NamedGroup.X25519, NamedGroup.Secp256r1]));
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup([NamedGroup.X25519]));
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup(
+            [NamedGroup.X25519MlKem768, NamedGroup.X25519, NamedGroup.Secp256r1]));
+    }
+
+    [TestMethod]
+    public void SelectSharedGroup_PrefersX25519OverNistBecauseNistGoesThroughCng()
+    {
+        // P-256 first, X25519 later: a CNG key import plus a CNG agreement per handshake is replaced by
+        // a managed agreement for the same classical security.
+        Assert.AreEqual(1, TlsEngine.SelectSharedGroup([NamedGroup.Secp256r1, NamedGroup.X25519]));
+        Assert.AreEqual(1, TlsEngine.SelectSharedGroup([NamedGroup.Secp384r1, NamedGroup.X25519]));
+        Assert.AreEqual(2, TlsEngine.SelectSharedGroup(
+            [NamedGroup.Secp256r1, NamedGroup.Secp384r1, NamedGroup.X25519]));
+    }
+
+    [TestMethod]
+    public void SelectSharedGroup_KeepsANistCurveWhenNoX25519WasShared()
+    {
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup([NamedGroup.Secp256r1]));
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup([NamedGroup.Secp384r1, NamedGroup.Secp256r1]));
+    }
+
+    [TestMethod]
+    public void SelectSharedGroup_KeepsAPostQuantumHybridAheadOfX25519()
+    {
+        // The hybrid's security argument is not the X25519 half, so it is never displaced.
+        Assert.AreEqual(0, TlsEngine.SelectSharedGroup(
+            [NamedGroup.X25519MlKem768, NamedGroup.Secp256r1, NamedGroup.X25519]));
+    }
+
+    [TestMethod]
+    public void ServerPreferringNistStillFinishesWithTheClientsX25519Share()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        client.FingerprintProfile = new ChromeFingerprintProfile(new SystemEntropy(), TlsFingerprintFidelity.Full);
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+
+        // A server that would prefer the CNG-backed P-256 must still use the X25519 share this client
+        // sent instead of spending a HelloRetryRequest asking for a group it does not need.
+        server.Resume(_ => new TlsServerSelection
+        {
+            Certificate = certificate,
+            Groups = [NamedGroup.Secp256r1, NamedGroup.X25519],
+        }, output);
+
+        Assert.AreEqual(NamedGroup.X25519, server.NegotiatedGroup);
+        Assert.AreNotEqual(0xCF, output.Bytes[11], "A HelloRetryRequest was sent for a group the client already shared.");
+        Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+    }
+
+    [TestMethod]
+    public void ServerWithOnlyNistConfiguredNegotiatesThatCurve()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection
+        {
+            Certificate = certificate,
+            Groups = [NamedGroup.Secp256r1],
+        }, output);
+
+        // The default client shares only X25519, so P-256 needs the retry the earlier test relies on.
+        Assert.AreEqual(0xCF, output.Bytes[11]);
+    }
+
+    [TestMethod]
     public void HelloRetryThenFinishes()
     {
         using X509Certificate2 certificate = Certificate();
