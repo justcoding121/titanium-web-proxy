@@ -1,0 +1,93 @@
+using System;
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Web.Proxy;
+
+/// <summary>
+///     Inline H1 reactor wiring: admission, descriptor handoff, and lifetime.
+///     <para>
+///         The reactor only ever runs for a listener where the session path would do nothing but relay, so the
+///         handoff is the same <see cref="HandleClient(Socket, ProxyEndPoint, Task{int})" /> entry the accept loop
+///         uses. A handed-off descriptor has had nothing consumed from it.
+///     </para>
+/// </summary>
+public partial class ProxyServer
+{
+    private readonly ConcurrentQueue<(H1InlineEndpoint EndPoint, int Descriptor, H1InlineHandoffReason Reason)>
+        inlineHandOffs = new();
+
+    private Network.H1InlineReactor? inlineReactor;
+
+    /// <summary>
+    ///     True when a feature the inline reactor cannot serve is configured, so the listener must keep the session
+    ///     path. Checked once when a listener starts, never per request.
+    /// </summary>
+    internal bool HasInlineBlockingFeature =>
+        BeforeRequest != null
+        || BeforeResponse != null
+        || AfterResponse != null
+        || OnRequestBodyWrite != null
+        || OnResponseBodyWrite != null
+        || Enable100ContinueBehaviour
+        || EnableWinAuth
+        || GetCustomUpStreamProxyFunc != null
+        || CompressionPolicy != null
+        || RequestDecompressionPolicy != null
+        || ResponseHeaderContributor != null
+        || EnableHttpInterception
+        || EnableDecryptFailureBypass
+        || TracingEnabled
+        || RequestIdHeader != null
+        || ProxyAuthenticationRequired
+        || LiteAccessLogSink != null
+        || UpStreamHttpProxy != null
+        || UpStreamHttpsProxy != null;
+
+    /// <summary>Header-count gate shared with the async relay, so the inline path enforces the same limit.</summary>
+    internal bool InlineHeaderCountExceeded(int headerCount)
+    {
+        var mode = PolicyModes[Options.PolicyFamily.HeaderLimits];
+        var limit = ResourceLimits.MaxHeaderCount;
+        return mode == Options.PolicyMode.Enforce && (uint)headerCount > (uint)limit;
+    }
+
+    internal bool TryAdmitInlineClient(ProxyEndPoint endPoint) => TryAdmitClientConnection(endPoint);
+
+    internal void ReleaseInlineClient(ProxyEndPoint endPoint) => ReleaseClientConnection(endPoint);
+
+    /// <summary>
+    ///     Takes ownership of a descriptor the inline reactor declined. The connection is dispatched on the same
+    ///     path an accept would use, and nothing was read from the socket, so the session relay sees every byte.
+    /// </summary>
+    internal void QueueInlineHandOff(ProxyEndPoint endPoint, int descriptor, H1InlineHandoffReason reason)
+    {
+        // Admission was already taken by the reactor, so hand straight to the client handler.
+        var socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
+        _ = Task.Run(() => HandleAcceptedClientAsync(socket, endPoint, Task.FromResult(0)));
+    }
+
+    /// <summary>Starts the inline reactor for one listener when it is eligible. Returns true when it owns the port.</summary>
+    internal bool TryStartInlineReactor(ProxyEndPoint endPoint)
+    {
+        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port))
+        {
+            return false;
+        }
+
+        var endpoint = new Network.H1InlineEndpoint(
+            (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port);
+        inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint, Environment.ProcessorCount);
+        return inlineReactor != null;
+    }
+
+    internal void StopInlineReactor()
+    {
+        var reactor = Interlocked.Exchange(ref inlineReactor, null);
+        reactor?.Stop();
+    }
+}

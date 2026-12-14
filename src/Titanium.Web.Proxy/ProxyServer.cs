@@ -2225,6 +2225,14 @@ public partial class ProxyServer : IDisposable
     /// <param name="endPoint">The end point to listen.</param>
     private void Listen(ProxyEndPoint endPoint)
     {
+        // The inline reactor owns the port outright when the listener is a simple cleartext reverse relay:
+        // it binds the same address with one SO_REUSEPORT listener per shard and relays keep-alive exchanges
+        // on the shard thread. When it cannot start, the asynchronous listener below keeps the port unchanged.
+        if (TryStartInlineReactor(endPoint))
+        {
+            return;
+        }
+
         endPoint.Listener = new TcpListener(endPoint.IpAddress, endPoint.Port);
 
         try

@@ -473,6 +473,10 @@ public partial class ProxyServer : IDisposable
 
         if (cancelSessions) CancelActiveSessions();
 
+        // Join the inline H1 shard threads before the endpoints go away so every descriptor it owns is closed
+        // while the server is still coherent.
+        StopInlineReactor();
+
         foreach (var endPoint in ProxyEndPoints)
         {
             if (IsUdpOnlyQuicEndPoint(endPoint))

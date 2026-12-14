@@ -3079,7 +3079,7 @@ internal static partial class H1FlatWireRelay
         return AuthorityParser.TryParse(text, 80, out host, out port) && host.Length > 0;
     }
 
-    private static H1FlatRewrite BaseRewrite(ProxyServer server, H1FlatRequestHead head, H1FlatModeKind mode)
+    internal static H1FlatRewrite BaseRewrite(ProxyServer server, H1FlatRequestHead head, H1FlatModeKind mode)
     {
         var rewrite = new H1FlatRewrite();
         if (mode == H1FlatModeKind.Transparent)
