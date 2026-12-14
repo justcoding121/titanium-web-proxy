@@ -418,9 +418,11 @@ internal static partial class H1FlatWireRelay
             }
             else if (NameIs(name, "upgrade"u8))
             {
-                // A WebSocket upgrade is relayed raw on this path; any other protocol switch (h2c is
-                // the notable one) needs the session path, which owns the 101 handshake object graph.
-                if (!ContainsToken(value, "websocket"u8))
+                // A WebSocket upgrade is relayed raw on this path, but only when websocket is the whole
+                // of the Upgrade field. Any other protocol named alongside it (h2c is the notable one)
+                // is a switch this relay does not carry, because the session path owns that handshake
+                // object graph.
+                if (!IsOnlyToken(value, "websocket"u8))
                     return false;
                 head.UpgradeWebSocket = true;
             }
@@ -775,6 +777,31 @@ internal static partial class H1FlatWireRelay
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     True when <paramref name="value"/> names <paramref name="token"/> and nothing else. A protocol
+    ///     switch is only this relay's to carry when it is the single item in the field: an Upgrade naming
+    ///     h2c as well needs the session path, even if websocket is present too.
+    /// </summary>
+    private static bool IsOnlyToken(ReadOnlySpan<byte> value, ReadOnlySpan<byte> token)
+    {
+        var seen = false;
+        var start = 0;
+        for (var i = 0; i <= value.Length; i++)
+        {
+            if (i != value.Length && value[i] != (byte)',')
+                continue;
+            var candidate = TrimOws(value.Slice(start, i - start));
+            start = i + 1;
+            if (candidate.IsEmpty)
+                continue;
+            if (!NameIs(candidate, token))
+                return false;
+            seen = true;
+        }
+
+        return seen;
     }
 
     private static bool IsToken(byte value)

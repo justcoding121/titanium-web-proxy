@@ -325,7 +325,7 @@ public sealed class ManagedStackFlagTests
     }
 
     [TestMethod]
-    public async Task TheTicketProtectorIsReleasedWithTheProxy()
+    public void TheTicketProtectorIsReleasedWithTheProxy()
     {
         var proxy = new ProxyServer(false, false, false);
         Titanium.Tls.ITicketProtector tickets = proxy.ManagedTlsOptions()!.Tickets!;
@@ -333,7 +333,8 @@ public sealed class ManagedStackFlagTests
         byte[] plain = new byte[16];
         Assert.IsTrue(tickets.TryUnprotect(token, plain, out _), "A live protector must accept its own ticket.");
 
-        await proxy.StopAsync();
+        // Dispose is the release path for a proxy that was never started; StopAsync only applies to a
+        // running proxy and throws by design otherwise, which is covered by its own guard.
         proxy.Dispose();
 
         // Neither key survived, so a ticket issued by this proxy can never validate again.
