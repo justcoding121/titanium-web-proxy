@@ -1384,7 +1384,8 @@ def main() -> int:
         "--mode",
         choices=("practical", "managed-vs-platform"),
         default="practical",
-        help="practical keeps the existing product charts; managed-vs-platform draws TLS and QUIC stacks",
+        help="practical writes both the benchmark and practical product charts; "
+        "managed-vs-platform draws TLS and QUIC stacks",
     )
     ap.add_argument("--managed-csv", type=Path, help="Managed Default probe CSV")
     ap.add_argument("--platform-csv", type=Path, help="Platform Stack probe CSV")

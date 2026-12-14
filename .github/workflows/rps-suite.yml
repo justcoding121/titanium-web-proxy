@@ -185,27 +185,28 @@ jobs:
               $windowsKeys = $groupKeys
             }
 
+            # The macOS leg always measures with the managed client TLS stack unless the caller
+            # pins something else: the platform Network.framework backend cannot run the TCP-TLS
+            # rows (dotnet/runtime#138774), and those rows are most of the published chart. The
+            # matrix and the leg must use the same stack, or the leg ramps rows the matrix never
+            # dispatched and the status artifacts never line up.
+            $macClientTls = if ([string]::IsNullOrWhiteSpace($env:CLIENT_TLS)) { 'managed' } else { $env:CLIENT_TLS }
+
             if ($mode -eq 'compare-managed-vs-platform') {
               # The managed-versus-platform floor contract is per OS (Linux and Windows only); macOS
               # is scored against native peers instead, so this mode dispatches no macOS leg.
               $macosKeys = @()
               Write-Host 'macOS: managed-vs-platform has no macOS floor; the mode runs Linux and Windows only.'
             }
-            elseif ($env:ALLOW_MACOS_TLS13 -eq 'true' -or $env:CLIENT_TLS -eq 'managed') {
-              # Maintainer re-test after the upstream fix, or the managed client TLS stack,
-              # which does not use the blocked Network.framework backend.
-              $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' | Select-Object -ExpandProperty Key) }
+            elseif ($env:ALLOW_MACOS_TLS13 -eq 'true') {
+              # Maintainer re-test after the upstream fix: every row, on the same stack the leg runs.
+              $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' $macClientTls | Select-Object -ExpandProperty Key) }
                 else { $groupKeys }
             }
             else {
-              # The macOS leg measures with the managed client TLS stack by default. Without it the
-              # probe drops every TCP-TLS row on macOS (dotnet/runtime#138774), which left the whole
-              # practical chart empty on macOS: the body/POST/H2 rows are all TCP-TLS wires. The
-              # managed client stack never touches the blocked Network.framework backend, so those
-              # rows measure normally and the chart is populated on all three operating systems.
-              $macosKeys = @(Get-Groups 'macos' 'managed' | Select-Object -ExpandProperty Key)
+              $macosKeys = @(Get-Groups 'macos' $macClientTls | Select-Object -ExpandProperty Key)
               $skipped = $groupKeys.Count - $macosKeys.Count
-              Write-Host ("macOS: {0} of {1} group(s) run on the managed client TLS stack; {2} skipped." -f $macosKeys.Count, $groupKeys.Count, $skipped)
+              Write-Host ("macOS: {0} of {1} group(s) run on client TLS '{2}'; {3} skipped." -f $macosKeys.Count, $groupKeys.Count, $macClientTls, $skipped)
             }
             # Longest rows first so the slowest work starts in the first matrix wave.
             $armsByKey = @{}
