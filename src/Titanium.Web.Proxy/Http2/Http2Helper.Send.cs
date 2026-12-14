@@ -906,9 +906,8 @@ namespace Titanium.Web.Proxy.Http2
         /// </summary>
         internal static int TlsAlignedDataFrame(int connectionMaxFrame)
         {
+            // Tls13BatchedPlaintext is 16,362 at compile time, so the aligned payload is always positive.
             var aligned = TlsStream.Tls13BatchedPlaintext - 9;
-            if (aligned < 1)
-                aligned = 1;
             if (connectionMaxFrame <= 0)
                 connectionMaxFrame = 16384;
             return aligned < connectionMaxFrame ? aligned : connectionMaxFrame;
