@@ -229,12 +229,28 @@ internal sealed partial class QuicConnectionCore
 {
     private readonly List<PathState> _paths = [];
 
-    private readonly List<Staged> _staged = [];
+    // Every buffer the send path holds: the sealed datagram of each staged packet, the retransmission copy of each 1-RTT
+    // payload, and the joined acknowledgement-plus-payload buffer. One slab per connection, touched only under the connection
+    // gate, so the send path never rents from the shared array pool and never allocates once a slot exists.
+    private readonly QuicBufferCache _buffers = new();
 
-    // Dead prefix of _staged. Removing the front packet advances this instead of shifting the tail, which was quadratic over a flight.
+    internal QuicBufferCache Buffers => _buffers;
+
+    // Power-of-two ring. Steady state (one packet queued, or any depth up to the buffer length) only
+    // advances the head. The buffer grows when it is full and returns to the initial size only after
+    // the queue drains from a burst larger than StagedRingShrinkAbove, so a busy connection does not
+    // reallocate or copy on the send path and does not keep a large-object array.
+    private Staged[] _staged = new Staged[StagedRingInitial];
+
     private int _stagedHead;
 
-    // Running O(1) summaries over _staged[_stagedHead.._staged.Count] so SelectStaged, StagedCountedBytes, and FlightInStaged
+    private int _stagedCount;
+
+    private const int StagedRingInitial = 128;
+
+    private const int StagedRingShrinkAbove = 256;
+
+    // Running O(1) summaries over the live ring so SelectStaged, StagedCountedBytes, and FlightInStaged
     // never degrade to O(N^2) scans when a large burst sits behind a closed congestion window.
     private int _stagedExemptCount;
 
@@ -437,7 +453,7 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        byte[] rented = ArrayPool<byte>.Shared.Rent(datagram.Length);
+        byte[] rented = _buffers.Rent(datagram.Length);
         datagram.CopyTo(rented);
         AddStaged(new Staged
         {
@@ -528,19 +544,20 @@ internal sealed partial class QuicConnectionCore
     /// <summary>Returns every staged, unsent packet's buffers to the pool.</summary>
     private void ReleaseStaged()
     {
-        for (int i = _stagedHead; i < _staged.Count; i++)
+        for (int i = 0; i < _stagedCount; i++)
         {
-            Staged staged = _staged[i];
+            Staged staged = _staged[StagedSlot(i)];
             if (!staged.Shared && staged.Buffer is not null)
             {
-                ArrayPool<byte>.Shared.Return(staged.Buffer);
+                _buffers.Return(staged.Buffer);
             }
 
-            QuicPayloadCopies.Release(staged.Payload, staged.PayloadLength, staged.PayloadPooled);
+            QuicPayloadCopies.Release(_buffers, staged.Payload, staged.PayloadLength, staged.PayloadPooled);
         }
 
-        _staged.Clear();
+        _staged = new Staged[StagedRingInitial];
         _stagedHead = 0;
+        _stagedCount = 0;
         _stagedExemptCount = 0;
         _stagedSharedCount = 0;
         _stagedCountedBytes = 0;
@@ -610,7 +627,7 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HasPendingTransmit()
     {
-        return _stagedHead < _staged.Count || _flow.HasReady() || _controlLength > 0 || _applicationAckQueued;
+        return _stagedCount > 0 || _flow.HasReady() || _controlLength > 0 || _applicationAckQueued;
     }
 
     /// <summary>One clock reading and one pass over ready stream bytes for a whole drain.</summary>
@@ -680,7 +697,7 @@ internal sealed partial class QuicConnectionCore
         aliased = false;
         int chosen = _prepared;
         _prepared = -1;
-        if (chosen < _stagedHead || chosen >= _staged.Count)
+        if (!StagedContains(chosen))
         {
             return 0;
         }
@@ -701,7 +718,7 @@ internal sealed partial class QuicConnectionCore
         return staged.Length;
     }
 
-    private static bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
+    private bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
     {
         if (allowAlias && staged.Shared)
         {
@@ -718,7 +735,7 @@ internal sealed partial class QuicConnectionCore
         staged.Buffer.AsSpan(staged.Offset, staged.Length).CopyTo(copyDest);
         if (!staged.Shared)
         {
-            ArrayPool<byte>.Shared.Return(staged.Buffer);
+            _buffers.Return(staged.Buffer);
         }
 
         return true;
@@ -823,12 +840,13 @@ internal sealed partial class QuicConnectionCore
             return -1;
         }
 
-        for (int i = _stagedHead; i < _staged.Count; i++)
+        for (int i = 0; i < _stagedCount; i++)
         {
-            int decision = InspectStaged(_staged[i], destinationLength, data);
+            int physical = StagedSlot(i);
+            int decision = InspectStaged(_staged[physical], destinationLength, data);
             if (decision != 0)
             {
-                return decision < 0 ? -1 : i;
+                return decision < 0 ? -1 : physical;
             }
         }
 
@@ -887,9 +905,9 @@ internal sealed partial class QuicConnectionCore
     /// </summary>
     private bool ExemptOutrunsStagedData(ulong number)
     {
-        for (int i = _stagedHead; i < _staged.Count; i++)
+        for (int i = 0; i < _stagedCount; i++)
         {
-            Staged staged = _staged[i];
+            Staged staged = _staged[StagedSlot(i)];
             if (staged.Buffer is null || !staged.Track || staged.Probe || staged.Exempt)
             {
                 continue;
@@ -977,16 +995,30 @@ internal sealed partial class QuicConnectionCore
         return -1;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int StagedSlot(int logical) => (_stagedHead + logical) & (_staged.Length - 1);
+
+    private bool StagedContains(int physical)
+    {
+        if ((uint)physical >= (uint)_staged.Length || _stagedCount == 0)
+        {
+            return false;
+        }
+
+        int logical = (physical - _stagedHead) & (_staged.Length - 1);
+        return logical < _stagedCount;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AddStaged(Staged staged)
     {
-        if (_stagedHead > 0 && _stagedHead == _staged.Count)
+        if (_stagedCount == _staged.Length)
         {
-            _staged.Clear();
-            _stagedHead = 0;
+            GrowStaged();
         }
 
-        _staged.Add(staged);
+        _staged[StagedSlot(_stagedCount)] = staged;
+        _stagedCount++;
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (!counts)
         {
@@ -1001,6 +1033,18 @@ internal sealed partial class QuicConnectionCore
         {
             _stagedSharedCount++;
         }
+    }
+
+    private void GrowStaged()
+    {
+        var grown = new Staged[_staged.Length << 1];
+        for (int i = 0; i < _stagedCount; i++)
+        {
+            grown[i] = _staged[StagedSlot(i)];
+        }
+
+        _staged = grown;
+        _stagedHead = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1022,21 +1066,65 @@ internal sealed partial class QuicConnectionCore
             _stagedSharedCount--;
         }
 
-        if (chosen == _stagedHead)
+        int logical = (chosen - _stagedHead) & (_staged.Length - 1);
+        if (logical == 0)
         {
-            _staged[chosen] = default;
-            _stagedHead++;
-            if (_stagedHead == _staged.Count)
+            _staged[_stagedHead] = default;
+            _stagedHead = (_stagedHead + 1) & (_staged.Length - 1);
+        }
+        else
+        {
+            for (int i = logical; i < _stagedCount - 1; i++)
             {
-                _staged.Clear();
-                _stagedHead = 0;
+                _staged[StagedSlot(i)] = _staged[StagedSlot(i + 1)];
             }
 
-            return;
+            _staged[StagedSlot(_stagedCount - 1)] = default;
         }
 
-        _staged.RemoveAt(chosen);
+        _stagedCount--;
+        if (_stagedCount == 0)
+        {
+            _stagedHead = 0;
+            if (_staged.Length > StagedRingShrinkAbove)
+            {
+                _staged = new Staged[StagedRingInitial];
+            }
+        }
     }
+
+    private static readonly byte[] StagedMarkerForTest = new byte[1];
+
+    internal int StagedSlotCapacityForTest => _staged.Length;
+
+    internal int StagedLiveForTest => _stagedCount;
+
+    internal ulong StagedFrontNumberForTest => _staged[_stagedHead].Number;
+
+    internal ulong StagedLogicalNumberForTest(int logical) => _staged[StagedSlot(logical)].Number;
+
+    internal void EnqueueStagedMarkerForTest(ulong number)
+    {
+        AddStaged(new Staged
+        {
+            Buffer = StagedMarkerForTest,
+            Length = 1,
+            Track = true,
+            Shared = true,
+            Kind = QuicPacketKind.OneRtt,
+            Number = number,
+        });
+    }
+
+    internal void RetireStagedFrontForTest()
+    {
+        if (_stagedCount > 0)
+        {
+            RetireStaged(_stagedHead);
+        }
+    }
+
+    internal void RetireStagedLogicalForTest(int logical) => RetireStaged(StagedSlot(logical));
 
     private struct PathState
     {

@@ -528,7 +528,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
     // macOS keeps the socket blocking so the posted receive still waits. One datagram is a MSG_DONTWAIT
-    // sendto on this thread. A full buffer, or a host without that call, uses the portable send.
+    // sendto on this thread. A send that finds the send buffer full leaves for the portable send, which parks
+    // the thread and lets the kernel and the peer drain the queue.
+    //
+    // This used to retry in place for a bounded 100 us window first, on the reasoning that a loopback queue
+    // drains inside it and that the portable path pays one kqueue completion per datagram. A bulk profile put
+    // about a quarter of the process inside Socket.SendToAsync, but re-measuring the in-place retry on a
+    // three-core macOS runner showed the cost: a spinning sender holds the core the receive pump, the load
+    // generator, and the kernel's own drain work all need, so the queue it is waiting on drains later, not
+    // sooner. The datagram-body cells lost a third of their throughput and doubled CPU per request. Yielding
+    // costs one parked thread per full-buffer datagram and keeps the other three cores free.
     private ValueTask<int> SendMacNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         ThrowIfClosed();
@@ -542,6 +551,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return new ValueTask<int>(nativeSent);
         }
 
+        // A would-block and any other native refusal share the portable send: it waits for writability rather
+        // than burning this thread on a buffer only another thread can drain.
         return SendPortableAsync(datagram, destination, cancellationToken);
     }
 
@@ -775,11 +786,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 return new ValueTask<int>(linuxBytes);
             }
 
-            return SendPortableRangeAsync(datagrams, linuxSent, linuxBytes, destination, cancellationToken);
+            // The rest keeps this connection's synchronous send. SendPortableRangeAsync posted each remaining datagram
+            // to the completion engine, which turned one short sendmmsg into a thread-pool hop per datagram.
+            return SendRangeAsync(datagrams, linuxSent, linuxBytes, destination, cancellationToken);
         }
 
         // A batch that the offload refused is still one send per datagram, on this connection's own end point.
-        return SendPortableRangeAsync(datagrams, 0, 0, destination, cancellationToken);
+        return SendRangeAsync(datagrams, 0, 0, destination, cancellationToken);
     }
 
     private ValueTask<int> SendBatchMac(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
@@ -796,10 +809,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 return new ValueTask<int>(macBytes);
             }
 
-            // A full queue continues on the portable send. macSent is zero when the first datagram would block.
+            // A full send queue is a burst the kernel has not drained yet, not a reason to leave this thread. The
+            // remainder goes out on the same connection's sendto path, which is a synchronous MSG_DONTWAIT call.
+            // SendPortableRangeAsync used to take it, and that posted one kqueue completion per datagram: a bulk
+            // transfer's allocation and CPU profile put about a quarter of the process inside Socket.SendToAsync.
             if (wouldBlock || macSent > 0)
             {
-                return SendPortableRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
+                return SendRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
             }
         }
 
@@ -849,33 +865,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         for (int i = index + 1; i < datagrams.Length; i++)
         {
             sent += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
-        }
-
-        return sent;
-    }
-
-    private ValueTask<int> SendPortableRangeAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
-    {
-        for (int i = index; i < datagrams.Length; i++)
-        {
-            ValueTask<int> one = SendPortableAsync(datagrams.Span[i], destination, cancellationToken);
-            if (!one.IsCompletedSuccessfully)
-            {
-                return SendPortableRangeTailAsync(datagrams, i, sent, one, destination, cancellationToken);
-            }
-
-            sent += one.GetAwaiter().GetResult();
-        }
-
-        return new ValueTask<int>(sent);
-    }
-
-    private async ValueTask<int> SendPortableRangeTailAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, ValueTask<int> pending, IPEndPoint destination, CancellationToken cancellationToken)
-    {
-        sent += await pending.ConfigureAwait(false);
-        for (int i = index + 1; i < datagrams.Length; i++)
-        {
-            sent += await SendPortableAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
         }
 
         return sent;

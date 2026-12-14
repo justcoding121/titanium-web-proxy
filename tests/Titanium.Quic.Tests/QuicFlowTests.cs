@@ -17,6 +17,80 @@ public sealed class QuicFlowTests
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
 
     [TestMethod]
+    public void StagedQueueKeepsALivePacketWithoutALargeObjectArray()
+    {
+        using var core = new QuicConnectionCore();
+        core.EnqueueStagedMarkerForTest(1);
+        for (var i = 0; i < 4000; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 2));
+            core.RetireStagedFrontForTest();
+        }
+
+        Assert.AreEqual(1, core.StagedLiveForTest);
+        Assert.AreEqual(4001UL, core.StagedFrontNumberForTest);
+        // Depth 1 never grows the ring, so four thousand retires do not reallocate.
+        Assert.AreEqual(128, core.StagedSlotCapacityForTest);
+        Assert.IsTrue(core.StagedSlotCapacityForTest * 88 < 85_000);
+    }
+
+    [TestMethod]
+    public void StagedQueueGrowsOnlyWhenFullAndShrinksAfterTheBurstDrains()
+    {
+        using var core = new QuicConnectionCore();
+        for (var i = 0; i < 200; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 1));
+        }
+
+        Assert.AreEqual(200, core.StagedLiveForTest);
+        Assert.AreEqual(256, core.StagedSlotCapacityForTest);
+        Assert.AreEqual(1UL, core.StagedFrontNumberForTest);
+        Assert.AreEqual(200UL, core.StagedLogicalNumberForTest(199));
+        for (var i = 0; i < 200; i++)
+        {
+            core.RetireStagedFrontForTest();
+        }
+
+        // 256 is the steady size after a burst that fit in one doubling. Shrink waits for a larger ring.
+        Assert.AreEqual(0, core.StagedLiveForTest);
+        Assert.AreEqual(256, core.StagedSlotCapacityForTest);
+
+        for (var i = 0; i < 300; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 1));
+        }
+
+        Assert.AreEqual(512, core.StagedSlotCapacityForTest);
+        Assert.IsTrue(core.StagedSlotCapacityForTest * 88 < 85_000);
+        core.RetireStagedLogicalForTest(1);
+        Assert.AreEqual(299, core.StagedLiveForTest);
+        Assert.AreEqual(1UL, core.StagedFrontNumberForTest);
+        Assert.AreEqual(3UL, core.StagedLogicalNumberForTest(1));
+        while (core.StagedLiveForTest > 0)
+        {
+            core.RetireStagedFrontForTest();
+        }
+
+        Assert.AreEqual(128, core.StagedSlotCapacityForTest);
+    }
+
+    [TestMethod]
+    public void StagedQueueRetiresTheFrontAndKeepsTheTail()
+    {
+        using var core = new QuicConnectionCore();
+        core.EnqueueStagedMarkerForTest(10);
+        core.EnqueueStagedMarkerForTest(11);
+        core.EnqueueStagedMarkerForTest(12);
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(2, core.StagedLiveForTest);
+        Assert.AreEqual(11UL, core.StagedFrontNumberForTest);
+        core.RetireStagedFrontForTest();
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(0, core.StagedLiveForTest);
+    }
+
+    [TestMethod]
     public void AStreamBlocksAtTheCreditAndResumes()
     {
         using X509Certificate2 certificate = Certificate();

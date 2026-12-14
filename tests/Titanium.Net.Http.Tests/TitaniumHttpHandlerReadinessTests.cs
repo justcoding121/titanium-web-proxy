@@ -269,13 +269,14 @@ public sealed class TitaniumHttpHandlerReadinessTests
     private static async Task AssertHttp3UsesTheProxyAsync(HttpVersionPolicy policy)
     {
         int connections = 0;
-        await using MiniServer server = await MiniServer.StartAsync(
-            static app => app.MapGet("/hello", () => Results.Text("proxied")),
+        await using OriginWithUdpProbe origin = await StartOriginWithUdpProbeAsync(
             () => Interlocked.Increment(ref connections));
+        MiniServer server = origin.Server;
+        Socket udp = origin.Udp;
+        // A refused attempt may have started an origin before it gave up, so count from this one.
+        Volatile.Write(ref connections, 0);
         using TcpListener proxy = new(IPAddress.Loopback, 0);
         proxy.Start();
-        using Socket udp = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        udp.Bind(new IPEndPoint(IPAddress.Loopback, server.Port));
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         using TitaniumHttpHandler handler = Handler(allowFips: true);
         handler.UseProxy = true;
@@ -302,6 +303,65 @@ public sealed class TitaniumHttpHandlerReadinessTests
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException)
         {
+        }
+    }
+
+    /// <summary>
+    ///     Starts a loopback HTTPS origin and binds a UDP probe to the same port number, retrying while
+    ///     Windows refuses it.
+    /// </summary>
+    /// <remarks>
+    ///     Kestrel picks an ephemeral TCP port, and the probe then binds the same number over UDP. On
+    ///     Windows an ephemeral port can land in the reserved excluded-port range, and binding it over
+    ///     UDP fails with WSAEACCES (10013) even though the TCP listener owns it. That is an environment
+    ///     refusal, not a result: start a fresh origin and try again, the same way the H3 tunnel tests
+    ///     handle a paired TCP+UDP bind.
+    /// </remarks>
+    private static async Task<OriginWithUdpProbe> StartOriginWithUdpProbeAsync(Action onConnection, int maxAttempts = 20)
+    {
+        Exception? last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            MiniServer server = await MiniServer.StartAsync(
+                static app => app.MapGet("/hello", () => Results.Text("proxied")),
+                onConnection);
+            var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try
+            {
+                udp.Bind(new IPEndPoint(IPAddress.Loopback, server.Port));
+                return new OriginWithUdpProbe(server, udp);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied
+                || ex.NativeErrorCode is 10013 or 13)
+            {
+                last = ex;
+                udp.Dispose();
+                await server.DisposeAsync();
+            }
+            catch
+            {
+                udp.Dispose();
+                await server.DisposeAsync();
+                throw;
+            }
+        }
+
+        throw new AssertFailedException(
+            $"Could not bind a UDP probe on the origin's loopback port after {maxAttempts} attempts." +
+            (last is null ? string.Empty : $" Last error: {last.GetType().Name}: {last.Message}"));
+    }
+
+    /// <summary>An HTTPS origin and the UDP probe bound to its port number, owned together.</summary>
+    private sealed class OriginWithUdpProbe(MiniServer server, Socket udp) : IAsyncDisposable
+    {
+        public MiniServer Server { get; } = server;
+
+        public Socket Udp { get; } = udp;
+
+        public async ValueTask DisposeAsync()
+        {
+            Udp.Dispose();
+            await Server.DisposeAsync();
         }
     }
 

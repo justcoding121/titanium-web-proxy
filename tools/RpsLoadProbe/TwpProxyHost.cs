@@ -1046,8 +1046,14 @@ internal sealed class TwpProxyHost : IDisposable
     /// <summary>
     /// Pin a leaf + warm <see cref="System.Net.Security.SslStreamCertificateContext"/> so the first
     /// handshake does not pay cert creation / chain build on the critical path.
-    /// Prefer the shared loopback RSA leaf (same material YARP/Kestrel UseHttps uses) so
-    /// compare-tls-cost new-connection is not an ECDSA-vs-RSA Schannel bake-off.
+    /// <para>
+    /// The leaf is the shared loopback RSA-2048 certificate, the same material YARP's <c>UseHttps</c> and
+    /// the native peers serve, so the new-connection rows compare one key type instead of turning into an
+    /// ECDSA-vs-RSA handshake bake-off. This holds on both stacks: the managed one, and the platform
+    /// <c>SslStream</c> backend that <c>TWP_RPS_MANAGED_STACK=0</c> selects. The CLI twin pins the same
+    /// algorithm on its listener (see <c>TitaniumCliHost.AppendPeerLeafKeyAlgorithm</c>), because
+    /// <c>ApplyFastColdStartLeafSettings</c> would otherwise mint ECDSA leaves for that row only.
+    /// </para>
     /// </summary>
     private static void WarmTlsTerminateCertificate(ProxyServer proxy, TransparentProxyEndPoint endPoint,
         string certName)

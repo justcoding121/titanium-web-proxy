@@ -208,26 +208,40 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
             total += length;
         }
 
-        // One scratch buffer per thread holds the copy of the datagrams for the length of this call. The send does not wait, so
-        // nothing else uses it meanwhile, and a send allocates nothing after the buffer has grown to the size it needs.
-        byte[] storage = SendScratch;
-        if (storage.Length < total)
+        // A batch the session drained sits back to back in one buffer, and that buffer is used in place. Copying it would
+        // run one memmove of the whole batch per send, which a bulk allocation profile showed as the largest managed cost
+        // on the way out. Anything else is copied into the thread's scratch, which the send does not wait on, so the copy
+        // stays valid for the call.
+        byte[] storage;
+        int storageOffset;
+        if (TryGetContiguous(items, out byte[]? shared, out int sharedOffset))
         {
-            storage = GC.AllocateUninitializedArray<byte>(Math.Max(total, storage.Length * 2), pinned: true);
-            SendScratch = storage;
+            storage = shared;
+            storageOffset = sharedOffset;
         }
-
-        int offset = 0;
-        for (int i = 0; i < count; i++)
+        else
         {
-            items[i].Span.CopyTo(storage.AsSpan(offset));
-            offset += items[i].Length;
+            storage = SendScratch;
+            if (storage.Length < total)
+            {
+                storage = GC.AllocateUninitializedArray<byte>(Math.Max(total, storage.Length * 2), pinned: true);
+                SendScratch = storage;
+            }
+
+            storageOffset = 0;
+            int at = 0;
+            for (int i = 0; i < count; i++)
+            {
+                items[i].Span.CopyTo(storage.AsSpan(at));
+                at += items[i].Length;
+            }
         }
 
         fixed (byte* raw = storage)
         {
+            byte* start = raw + storageOffset;
             SockAddr name = address;
-            var send = new DatagramSend(descriptor, raw, &name, nameLength);
+            var send = new DatagramSend(descriptor, start, &name, nameLength);
             if (segment && count > 1 && BatchHasRun(items) && TrySendRuns(in send, items, count, out datagramsSent, out bytes))
             {
                 return true;
@@ -235,6 +249,37 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
             return SendManyMessages(in send, items, count, out datagramsSent, out bytes);
         }
+    }
+
+    /// <summary>
+    /// True when every datagram of <paramref name="items"/> is a slice of one array, in order and back to back. The drain of a
+    /// connection writes its sealed datagrams that way, so the batch can go to the kernel in place instead of through a copy.
+    /// </summary>
+    internal static bool TryGetContiguous(ReadOnlySpan<ReadOnlyMemory<byte>> items, out byte[] shared, out int offset)
+    {
+        shared = Array.Empty<byte>();
+        offset = 0;
+        if (items.IsEmpty || !MemoryMarshal.TryGetArray(items[0], out ArraySegment<byte> first) || first.Array is null)
+        {
+            return false;
+        }
+
+        int end = first.Offset + first.Count;
+        for (int i = 1; i < items.Length; i++)
+        {
+            if (!MemoryMarshal.TryGetArray(items[i], out ArraySegment<byte> part)
+                || !ReferenceEquals(part.Array, first.Array)
+                || part.Offset != end)
+            {
+                return false;
+            }
+
+            end += part.Count;
+        }
+
+        shared = first.Array;
+        offset = first.Offset;
+        return true;
     }
 
     private readonly unsafe struct DatagramSend
