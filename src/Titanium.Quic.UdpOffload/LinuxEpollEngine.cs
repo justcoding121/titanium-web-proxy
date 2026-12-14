@@ -1185,28 +1185,15 @@ internal static partial class LinuxEpollEngine
             Volatile.Write(ref _slots, next);
         }
 
-        private void Loop()
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "epoll_wait writes into a fixed event array owned by this shard.")]
+        private unsafe void Loop() // NOSONAR S6640 -- epoll_wait writes into this shard's event array.
         {
             int stride = LinuxEpollNative.EventStride;
             // fixed pins this array for the whole wait loop, and the local keeps it GC-reachable. epoll_wait
             // holds only a raw pointer, which the collector cannot see.
             byte[] eventBuffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
+            // The shard thread lives until the process exits, so the reactor flag stays set.
             ReactorResume.Enter();
-            try
-            {
-                Pump(eventBuffer, stride);
-            }
-            finally
-            {
-                ReactorResume.Leave();
-            }
-
-            GC.KeepAlive(eventBuffer);
-        }
-
-        [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "epoll_wait writes into a fixed event array owned by this shard.")]
-        private unsafe void Pump(byte[] eventBuffer, int stride) // NOSONAR S6640 -- epoll_wait writes into this shard's event array.
-        {
             fixed (byte* pointer = eventBuffer)
             while (Volatile.Read(ref _stop) == 0)
             {
@@ -1234,6 +1221,8 @@ internal static partial class LinuxEpollEngine
                         _ = ex;
                     }
                 }
+
+                GC.KeepAlive(eventBuffer);
             }
         }
 
