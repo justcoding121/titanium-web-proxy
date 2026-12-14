@@ -75,16 +75,36 @@ function Get-RpsFloor([string] $gateOs, [string] $transport, [string] $kind, [bo
 }
 
 function Get-BestByConcurrency($rows) {
+    # Every repeat of an arm at one concurrency, kept so the gate can score medians. A gate that
+    # compared the single repeat that happened to peak took the p99 of the *fastest* sample on
+    # each side, so two statistically identical stacks differed by one repeat's tail noise.
     $byArm = @{}
     foreach ($row in @($rows)) {
         $arm = [string]$row.arm
         if (-not $byArm.ContainsKey($arm)) { $byArm[$arm] = @{} }
         $concurrency = [string]$row.concurrency
-        if (-not $byArm[$arm].ContainsKey($concurrency) -or ([double]$row.rps) -gt ([double]$byArm[$arm][$concurrency].rps)) {
-            $byArm[$arm][$concurrency] = $row
+        if (-not $byArm[$arm].ContainsKey($concurrency)) {
+            $byArm[$arm][$concurrency] = [System.Collections.Generic.List[object]]::new()
         }
+        $byArm[$arm][$concurrency].Add($row)
     }
     return $byArm
+}
+
+function Get-RowMedian($repeats, [string] $field) {
+    $values = @()
+    foreach ($row in @($repeats)) {
+        $text = [string]$row.$field
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $values += [double]$text
+    }
+    if ($values.Count -eq 0) { return $null }
+    $sorted = @($values | Sort-Object)
+    $mid = [int][math]::Floor(($sorted.Count - 1) / 2)
+    if ($sorted.Count % 2 -eq 0 -and $sorted.Count -ge 2) {
+        return ($sorted[$mid] + $sorted[$mid + 1]) / 2
+    }
+    return $sorted[$mid]
 }
 
 function Get-SharedPeak($leftByArm, $rightByArm, [string] $arm) {
@@ -92,16 +112,55 @@ function Get-SharedPeak($leftByArm, $rightByArm, [string] $arm) {
     $best = $null
     foreach ($concurrency in @($leftByArm[$arm].Keys)) {
         if (-not $rightByArm[$arm].ContainsKey($concurrency)) { continue }
-        $left = $leftByArm[$arm][$concurrency]
-        if ($null -eq $best -or ([double]$left.rps) -gt ([double]$best.Left.rps)) {
+        # Peak is the median RPS of the repeats on this side, at a concurrency both sides ran.
+        $rps = Get-RowMedian $leftByArm[$arm][$concurrency] 'rps'
+        if ($null -eq $rps) { continue }
+        if ($null -eq $best -or $rps -gt [double]$best.Rps) {
             $best = [pscustomobject]@{
                 Concurrency = $concurrency
-                Left        = $left
-                Right       = $rightByArm[$arm][$concurrency]
+                Rps         = $rps
+                Left        = Get-MedianSample $leftByArm[$arm][$concurrency]
+                Right       = Get-MedianSample $rightByArm[$arm][$concurrency]
             }
         }
     }
     return $best
+}
+
+function Get-RowExtreme($repeats, [string] $field, [string] $kind) {
+    # Worst-valued sample for this field, so a gate on "zero errors" cannot be satisfied by a median
+    # that hides one bad repeat.
+    $values = @()
+    foreach ($row in @($repeats)) {
+        $text = [string]$row.$field
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $values += [double]$text
+    }
+    if ($values.Count -eq 0) { return $null }
+    if ($kind -eq 'max') { return ($values | Measure-Object -Maximum).Maximum }
+    return ($values | Measure-Object -Minimum).Minimum
+}
+
+function Get-MedianSample($repeats) {
+    # A synthetic row carrying the per-repeat medians for throughput and latency, so quality is
+    # scored median-vs-median; error columns take the worst repeat, so one failing repeat fails.
+    $rps = Get-RowMedian $repeats 'rps'
+    $p99 = Get-RowMedian $repeats 'p99_ms'
+    $rss = Get-RowMedian $repeats 'proxy_rss_peak_bytes'
+    $errors = Get-RowExtreme $repeats 'errors' 'max'
+    $rate = Get-RowExtreme $repeats 'error_rate_pct' 'max'
+    $bytes = Get-RowMedian $repeats 'response_bytes'
+    $first = @($repeats)[0]
+    return [pscustomobject]@{
+        arm                  = [string]$first.arm
+        concurrency          = [string]$first.concurrency
+        rps                  = if ($null -eq $rps) { '' } else { $rps }
+        p99_ms               = if ($null -eq $p99) { '' } else { $p99 }
+        proxy_rss_peak_bytes = if ($null -eq $rss) { '' } else { $rss }
+        errors               = if ($null -eq $errors) { '' } else { $errors }
+        error_rate_pct       = if ($null -eq $rate) { '' } else { $rate }
+        response_bytes       = if ($null -eq $bytes) { '' } else { $bytes }
+    }
 }
 
 function Get-QualityNote($left, $right) {

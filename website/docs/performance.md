@@ -6,39 +6,41 @@ Titanium targets low-overhead reverse proxying and HTTPS interception: connectio
 
 The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default and the numbers these charts plot, on Windows, Linux, and macOS. Future RPS runs use that default. A platform spotcheck (`SslStream` and MsQuic) is `--platform-stack` on the load probe, with the same pool caps, and is reported as a **Platform/Managed** ratio (platform sustain divided by managed sustain) in the wiki tables. The charts themselves stay on the managed TWP bars. HTTP/2 and HTTP/3 origin pools adapt from 1 connection under low concurrency up to 4. The load generator uses one handler per client connection. Interception mode uses a single origin HTTP/2 connection per authority.
 
-## Practical reverse RPS (tiny requests)
+## Benchmark reverse RPS (tiny requests)
 
-Common reverse wires with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS. Every bar is a measured sustain at c=64: headline `core` rows are a median of three repeats, and the long-tail `exotic` rows are one repeat (those rows are marked **◇** in the wiki tables). Absolute RPS moves with runner heat between suite runs, so prefer the peer-to-peer ratios. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
-
-### Windows
-
-![Practical reverse RPS on Windows (tiny requests)](../../wiki/images/rps-practical-windows.png)
-
-### Linux
-
-![Practical reverse RPS on Linux (tiny requests)](../../wiki/images/rps-practical-linux.png)
-
-### macOS
-
-TCP TLS 1.3 wires are temporarily not measured on `macos-15` (.NET 11) pending [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774); HTTP/3 bars remain measured.
-
-![Practical reverse RPS on macOS (tiny requests)](../../wiki/images/rps-practical-macos.png)
-
-## Practical reverse RPS (64 KB)
-
-Typical reverse wires with **64 KB GET/POST** (plus 256 KB H1 terminate) — body work separate from the tiny-GET chart above.
+Six reverse protocol shapes with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS, eight clusters. Every cluster is a `core`-tier row, so a normal suite run measures the whole chart on one commit with a median of three repeats. Absolute RPS moves with runner heat between suite runs, so prefer the peer-to-peer ratios. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
 
 ### Windows
 
-![Practical reverse RPS on Windows (64 KB)](../../wiki/images/rps-practical-heavier-windows.png)
+![Benchmark reverse RPS on Windows](../../wiki/images/rps-benchmark-windows.png)
 
 ### Linux
 
-![Practical reverse RPS on Linux (64 KB)](../../wiki/images/rps-practical-heavier-linux.png)
+![Benchmark reverse RPS on Linux](../../wiki/images/rps-benchmark-linux.png)
 
 ### macOS
 
-![Practical reverse RPS on macOS (64 KB)](../../wiki/images/rps-practical-heavier-macos.png)
+macOS runs with the **managed client TLS stack** (`--client-tls managed`), so the TCP TLS wires measure normally. The platform `Network.framework` backend cannot sustain the TCP TLS 1.3 handshakes ([dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774)), which is why the suite selects the managed stack on that runner.
+
+![Benchmark reverse RPS on macOS](../../wiki/images/rps-benchmark-macos.png)
+
+## Practical reverse RPS (64 KB / 256 KB)
+
+The body sizes a reverse proxy actually carries: 64 KB and 256 KB GET plus 64 KB POST across the H1, H2 and H3 wires — seven clusters, same `core` evidence as the benchmark chart above.
+
+### Windows
+
+![Practical reverse RPS on Windows](../../wiki/images/rps-practical-windows.png)
+
+### Linux
+
+![Practical reverse RPS on Linux](../../wiki/images/rps-practical-linux.png)
+
+### macOS
+
+![Practical reverse RPS on macOS](../../wiki/images/rps-practical-macos.png)
+
+RPS is requests per second (gRPC bars are RPC/s), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
 
 ## Heavier reverse workloads
 

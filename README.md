@@ -110,13 +110,13 @@ Full catalog: [Features](https://titaniumproxy.com/docs/features). What is suppo
 
 ## Performance
 
-Tiny keep-alive GET (~56 B) on common reverse wires, plus WebSocket and unary gRPC:
+Protocol benchmark: tiny keep-alive GET (~56 B) on six reverse wires, plus WebSocket and unary gRPC:
 
-![Practical reverse proxy throughput on Linux (tiny requests)](wiki/images/rps-practical-linux.png)
+![Benchmark reverse proxy throughput on Linux](wiki/images/rps-benchmark-linux.png)
 
-Heavier reverse load (64 KB GET/POST on typical wires):
+Practical load: the 64 KB / 256 KB GET and POST shapes behind a typical reverse proxy:
 
-![Practical reverse proxy throughput on Linux (64 KB)](wiki/images/rps-practical-heavier-linux.png)
+![Practical reverse proxy throughput on Linux](wiki/images/rps-practical-linux.png)
 
 RPS is requests per second (gRPC bars are RPC/s), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
 

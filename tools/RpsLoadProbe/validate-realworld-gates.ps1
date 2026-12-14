@@ -52,6 +52,13 @@ function Get-ArmSustain([string] $arm) {
     return @{ Value = (Get-Median $any); Band = 'peak-any' }
 }
 
+# True when the arm produced at least one row in this shard's CSV. An absent arm means the row was
+# not dispatched to this shard (group sharding keeps a whole row on one VM), which is a skip; an arm
+# that is present but never sustained is a real failure.
+function Test-ArmPresent([string] $arm) {
+    return @($rows | Where-Object { [string]$_.arm -eq $arm }).Count -gt 0
+}
+
 # Wire rows: TWP arm beside the peer that shares its suffix.
 function New-ReversePairs([string[]] $pairs) {
     $list = [System.Collections.Generic.List[hashtable]]::new()
@@ -183,7 +190,17 @@ foreach ($p in $pairs) {
     }
 
     if ($null -eq $twp -or $twp.Value -le 0) {
-        Write-Host "FAIL $($p.Label) : TWP sustain/peak <= 0 ($($p.Twp))" -ForegroundColor Red
+        # Two different defects share this branch, and they need different fixes: an arm absent from
+        # the CSV while its own wire's peer is present is a name/sharding mismatch (the row's arms
+        # were split or renamed apart); an arm present but never SLO-passing is a real throughput
+        # failure. Reporting them identically once sent a rename bug looking like a perf regression.
+        if (-not (Test-ArmPresent $p.Twp)) {
+            Write-Host ("FAIL {0} : peer of this row ran but TWP arm {1} is absent from the CSV " +
+                '(row/arm wiring mismatch)' -f $p.Label, $p.Twp) -ForegroundColor Red
+        }
+        else {
+            Write-Host "FAIL $($p.Label) : TWP sustain/peak <= 0 ($($p.Twp))" -ForegroundColor Red
+        }
         $failed = $true
         continue
     }
