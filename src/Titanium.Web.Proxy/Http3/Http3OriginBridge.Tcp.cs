@@ -1610,9 +1610,18 @@ internal static partial class Http3OriginBridge
                     // Each branch consumes its own ValueTask once. The no-upload path awaits
                     // directly so it does not allocate the Task that WhenAll needs.
                     if (pendingUpload != null)
+                    {
+                        // The response HEADERS are on the client stream but not yet sent. This writer
+                        // may block for as long as the client keeps uploading, so flush now or an
+                        // origin that answers early would still wait for the full request body —
+                        // exactly the half-duplex stall this branch exists to avoid.
+                        await clientBodyStream.FlushAsync(ct);
                         await Task.WhenAll(pendingUpload, CopyResponseAsync().AsTask());
+                    }
                     else
+                    {
                         await CopyResponseAsync();
+                    }
                 };
             }
             else if (uploadTask != null)
