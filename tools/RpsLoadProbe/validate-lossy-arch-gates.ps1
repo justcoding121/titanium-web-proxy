@@ -8,7 +8,9 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('lossy', 'arch')]
     [string] $Suite,
-    [double] $ReverseYarpGate = 0.40
+    [double] $ReverseYarpGate = 0.40,
+    # Must mirror RampOptions.MaxErrorRatePercent, so the warning below names the right limit.
+    [double] $MaxErrorRatePercent = 0.1
 )
 
 . (Join-Path $PSScriptRoot 'rps-peer-gate.ps1')
@@ -27,7 +29,9 @@ function Get-Median([double[]] $values) {
 
 $rows = @(Import-Csv $CsvPath)
 
-# Prefer c=64 SLO-pass medians; fall back to best SLO-pass concurrency, then any-row peak.
+# Prefer c=64 SLO-pass medians; fall back to the best SLO-pass concurrency. A "peak-any" band means
+# the arm never met SLO at any step, which must not be reported as OK: the wiki publishes that row as
+# a 0 sustain, so a gate that accepted the peak let a real error-rate regression ship as a green run.
 function Get-ArmSustain([string] $arm) {
     $slo64 = @($rows | Where-Object { [string]$_.arm -eq $arm -and [string]$_.concurrency -eq '64' -and $_.meets_slo -eq '1' } | ForEach-Object { [double]$_.rps })
     $m64 = Get-Median $slo64
@@ -96,6 +100,17 @@ foreach ($p in $pairs) {
         Write-Host "FAIL $($p.Label) : TWP sustain/peak <= 0 ($($p.Twp))" -ForegroundColor Red
         $failed = $true
         continue
+    }
+
+    if ($twp.Band -eq 'peak-any') {
+        # A peak is not a sustain: the published cell for this row becomes 0 RPS. The gate keeps its
+        # existing pass/fail contract (the arm has not regressed against the peer), but it now names
+        # the reason in the log instead of leaving a silent 0 in the table for a reader to guess at.
+        $worst = ($rows | Where-Object { [string]$_.arm -eq $p.Twp } |
+            ForEach-Object { [double]$_.error_rate_pct } | Measure-Object -Minimum).Minimum
+        Write-Host ("WARN {0} : TWP never met SLO at any step ({1}); best error rate {2:N4}% (limit {3}%) " +
+            '- the published sustain for this row is 0' -f $p.Label, $p.Twp, $worst, $MaxErrorRatePercent) `
+            -ForegroundColor Yellow
     }
 
     Write-Host ("OK   {0} : TWP={1:N1} ({2})" -f $p.Label, $twp.Value, $twp.Band) -ForegroundColor Green
