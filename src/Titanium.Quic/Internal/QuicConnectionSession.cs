@@ -229,6 +229,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal int QueuedFlushes { get; private set; }
 
+    // 1 while a receive-loop flush is waiting for a pool thread. The receive thread must not send:
+    // a full socket buffer blocks until the peer's acknowledgement is read, and only this loop can read it.
+    private int _flushPosted;
+
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
     internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
 
@@ -1652,6 +1656,26 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         ObserveFlush(flush);
+    }
+
+    /// <summary>
+    /// Wakes a send without doing it on the caller. The receive loop uses this so a full socket buffer
+    /// cannot stall the thread that has to read the acknowledgement.
+    /// </summary>
+    internal void RequestFlush()
+    {
+        if (Interlocked.Exchange(ref _flushPosted, 1) != 0)
+        {
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state => ((QuicConnectionSession)state!).PostedFlush(), this, preferLocal: false);
+    }
+
+    private void PostedFlush()
+    {
+        Interlocked.Exchange(ref _flushPosted, 0);
+        ScheduleFlush();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

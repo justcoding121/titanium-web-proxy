@@ -1042,11 +1042,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private Task CompleteAsync(Tracked tracked)
     {
         tracked.Session.ReleaseAcknowledgement();
-        tracked.Session.ScheduleFlush();
+        tracked.Session.RequestFlush();
         tracked.Session.NotifyStreams();
         if (Expire(tracked))
         {
-            tracked.Session.ScheduleFlush();
+            tracked.Session.RequestFlush();
             return Task.CompletedTask;
         }
 
@@ -1079,7 +1079,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             tracked.Session.Close(0);
-            tracked.Session.ScheduleFlush();
+            tracked.Session.RequestFlush();
             Fail(tracked, new QuicException(QuicError.CallbackError, null, exception.Message));
             return;
         }
@@ -1119,8 +1119,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    // The receive loop calls this on its own thread. Awaiting the flush here deadlocks: the send cannot finish until this
-    // loop reads the acknowledgement that frees the socket, and it cannot read while it is waiting. ScheduleFlush only queues.
+    // The receive loop calls this on its own thread. A send here deadlocks when the socket buffer is full: the
+    // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
         Tracked[] tracked;
@@ -1139,11 +1139,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
 
             tracked[i].Session.Timeout(now);
-            tracked[i].Session.ScheduleFlush();
+            tracked[i].Session.RequestFlush();
             tracked[i].Session.NotifyStreams();
             if (Expire(tracked[i]))
             {
-                tracked[i].Session.ScheduleFlush();
+                tracked[i].Session.RequestFlush();
             }
             else
             {

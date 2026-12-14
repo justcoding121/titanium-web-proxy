@@ -59,18 +59,38 @@ public sealed class QuicReceiveLoopTests
         // An ack-eliciting packet left in flight arms the loss timer. The peer never sees it.
         ManagedQuicStream outbound = await server.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cancel.Token);
         await outbound.WriteAsync(new byte[] { 0x7E }, cancel.Token);
+        var sent = Stopwatch.StartNew();
+        while (sent.ElapsedMilliseconds < 500)
+        {
+            lock (inbox)
+            {
+                if (inbox.Count > 0)
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(1, cancel.Token);
+        }
+
+        lock (inbox)
+        {
+            Assert.IsTrue(inbox.Count > 0, "the stream packet was not sent before the socket was blocked");
+            inbox.Clear();
+        }
+
+        int sentBeforeBlock = Volatile.Read(ref blockedSends);
         Volatile.Write(ref hold, 1);
 
         var started = Stopwatch.StartNew();
         bool probed = false;
         while (started.Elapsed < TimeSpan.FromSeconds(3))
         {
-            int before = Volatile.Read(ref blockedSends);
             Task drive = listener.DriveAsync(cancel.Token).AsTask();
             Task finished = await Task.WhenAny(drive, Task.Delay(TimeSpan.FromMilliseconds(400), cancel.Token));
             Assert.AreSame(drive, finished, "the timeout flush waited on the blocked send");
             await drive;
-            if (Volatile.Read(ref blockedSends) > before)
+            if (Volatile.Read(ref blockedSends) > sentBeforeBlock)
             {
                 probed = true;
                 break;
@@ -169,6 +189,7 @@ public sealed class QuicReceiveLoopTests
                 await listener.HandleDatagramAsync(copy, remote, cancellationToken);
             }
 
+            await WaitForReplyAsync(inbox, cancellationToken);
             byte[][] ready;
             lock (inbox)
             {
@@ -203,6 +224,7 @@ public sealed class QuicReceiveLoopTests
             cancellationToken.ThrowIfCancellationRequested();
             await OfferAsync(longClient, listener, longRemote, buffer, cancellationToken);
             await OfferAsync(shortClient, listener, shortRemote, buffer, cancellationToken);
+            await WaitForReplyAsync(inbox, cancellationToken);
             List<(int Port, byte[] Datagram)> taken;
             lock (inbox)
             {
@@ -223,6 +245,41 @@ public sealed class QuicReceiveLoopTests
             }
 
             trailing = longClient.HandshakeComplete && shortClient.HandshakeComplete ? trailing + 1 : 0;
+        }
+    }
+
+    // The receive loop posts the send to the pool, so a reply is not in the inbox when handle returns.
+    private static async Task WaitForReplyAsync(Queue<byte[]> inbox, CancellationToken cancellationToken)
+    {
+        var start = Stopwatch.StartNew();
+        while (start.ElapsedMilliseconds < 50)
+        {
+            lock (inbox)
+            {
+                if (inbox.Count > 0)
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(1, cancellationToken);
+        }
+    }
+
+    private static async Task WaitForReplyAsync(List<(int Port, byte[] Datagram)> inbox, CancellationToken cancellationToken)
+    {
+        var start = Stopwatch.StartNew();
+        while (start.ElapsedMilliseconds < 50)
+        {
+            lock (inbox)
+            {
+                if (inbox.Count > 0)
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(1, cancellationToken);
         }
     }
 
