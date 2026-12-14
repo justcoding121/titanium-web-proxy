@@ -15,13 +15,13 @@ internal readonly struct QuicRetransmit
 }
 
 /// <summary>
-/// Retransmission copies of 1-RTT payloads. A copy is rented from the shared pool when the packet is staged and goes back
-/// (cleared over the used prefix, because it holds plaintext) when the packet is acknowledged or never sent.
+/// Retransmission copies of 1-RTT payloads. A copy comes from the connection's own buffer slab when the packet is staged and goes
+/// back (cleared over the used prefix, because it holds plaintext) when the packet is acknowledged or never sent.
 /// A copy that a lost packet or a probe hands to the retransmit list is not returned; the garbage collector takes it.
 /// </summary>
 internal static class QuicPayloadCopies
 {
-    internal static byte[] Copy(ReadOnlySpan<byte> payload, bool pool, out bool pooled)
+    internal static byte[] Copy(QuicBufferCache buffers, ReadOnlySpan<byte> payload, bool pool, out bool pooled)
     {
         if (!pool || payload.IsEmpty)
         {
@@ -29,13 +29,13 @@ internal static class QuicPayloadCopies
             return payload.ToArray();
         }
 
-        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(payload.Length);
+        byte[] rented = buffers.Rent(payload.Length);
         payload.CopyTo(rented);
         pooled = true;
         return rented;
     }
 
-    internal static void Release(byte[]? copy, int length, bool pooled)
+    internal static void Release(QuicBufferCache buffers, byte[]? copy, int length, bool pooled)
     {
         if (!pooled || copy is null)
         {
@@ -43,7 +43,7 @@ internal static class QuicPayloadCopies
         }
 
         System.Security.Cryptography.CryptographicOperations.ZeroMemory(copy.AsSpan(0, length));
-        System.Buffers.ArrayPool<byte>.Shared.Return(copy);
+        buffers.Return(copy);
     }
 }
 
@@ -59,6 +59,9 @@ internal sealed class QuicLossRecovery
     internal static readonly TimeSpan MaxAckDelay = TimeSpan.FromMilliseconds(25);
 
     private readonly ICongestionController _controller;
+
+    // The connection's buffer slab. A released payload copy goes back here rather than to the shared pool.
+    private readonly QuicBufferCache _buffers;
 
     private readonly QuicNumberRanges[] _sent = [new(), new(), new(), new()];
 
@@ -94,9 +97,16 @@ internal sealed class QuicLossRecovery
 
     private int _ptoCount;
 
-    internal QuicLossRecovery(ICongestionController controller)
+    internal QuicLossRecovery(ICongestionController controller, QuicBufferCache buffers)
     {
         _controller = controller;
+        _buffers = buffers;
+    }
+
+    /// <summary>A loss detector with a slab of its own, for a test that drives it without a connection.</summary>
+    internal QuicLossRecovery(ICongestionController controller)
+        : this(controller, new QuicBufferCache())
+    {
     }
 
     internal ICongestionController Controller => _controller;
@@ -205,7 +215,7 @@ internal sealed class QuicLossRecovery
         int length = payloadLength < 0 ? payload.Length : payloadLength;
         if (bytes == 0)
         {
-            QuicPayloadCopies.Release(payload, length, pooled);
+            QuicPayloadCopies.Release(_buffers, payload, length, pooled);
             return;
         }
 
@@ -347,7 +357,7 @@ internal sealed class QuicLossRecovery
             }
         }
 
-        QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, pooled: true);
+        QuicPayloadCopies.Release(_buffers, packet.Payload, packet.PayloadLength, pooled: true);
     }
 
     internal bool DatagramProbePending { get; set; }
@@ -528,7 +538,7 @@ internal sealed class QuicLossRecovery
             if (packet.Unreliable)
             {
                 // RFC 9221 section 5: the loss still counts, and the DATAGRAM frame is not sent again.
-                QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, packet.Pooled);
+                QuicPayloadCopies.Release(_buffers, packet.Payload, packet.PayloadLength, packet.Pooled);
             }
             else
             {

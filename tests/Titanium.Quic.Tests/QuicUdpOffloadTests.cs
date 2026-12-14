@@ -1424,6 +1424,87 @@ public sealed class QuicUdpOffloadTests
         Assert.IsTrue(IPAddress.IPv6Loopback.Equals(bound.Address), bound.Address.ToString());
     }
 
+    [TestMethod]
+    public void AContiguousBatchIsSentInPlaceWithoutACopy()
+    {
+        // A connection's drain writes its sealed datagrams back to back in one buffer, so the batch can go to the kernel
+        // in place. A copy of the whole batch per send was the largest managed cost on the Linux send path.
+        byte[] storage = new byte[64];
+        storage[0] = 1;
+        storage[4] = 2;
+        storage[8] = 3;
+        ReadOnlyMemory<byte>[] contiguous =
+        [
+            new ReadOnlyMemory<byte>(storage, 0, 4),
+            new ReadOnlyMemory<byte>(storage, 4, 4),
+            new ReadOnlyMemory<byte>(storage, 8, 4),
+        ];
+
+        Assert.IsTrue(LinuxUdp.TryGetContiguous(contiguous, out byte[] shared, out int offset));
+        Assert.AreSame(storage, shared);
+        Assert.AreEqual(0, offset);
+    }
+
+    [TestMethod]
+    public void AContiguousBatchKeepsItsOffsetIntoTheSharedArray()
+    {
+        byte[] storage = new byte[64];
+        ReadOnlyMemory<byte>[] contiguous =
+        [
+            new ReadOnlyMemory<byte>(storage, 16, 8),
+            new ReadOnlyMemory<byte>(storage, 24, 8),
+        ];
+
+        Assert.IsTrue(LinuxUdp.TryGetContiguous(contiguous, out _, out int offset));
+        Assert.AreEqual(16, offset);
+    }
+
+    [TestMethod]
+    public void ASingleDatagramBatchIsContiguousOnItsOwn()
+    {
+        byte[] one = new byte[8];
+        ReadOnlyMemory<byte>[] batch = [new ReadOnlyMemory<byte>(one, 0, 8)];
+        Assert.IsTrue(LinuxUdp.TryGetContiguous(batch, out byte[] shared, out int offset));
+        Assert.AreSame(one, shared);
+        Assert.AreEqual(0, offset);
+    }
+
+    [TestMethod]
+    public void ABatchFromSeparateArraysIsNotContiguous()
+    {
+        ReadOnlyMemory<byte>[] separate =
+        [
+            new byte[] { 1, 2 },
+            new byte[] { 3, 4 },
+        ];
+        Assert.IsFalse(LinuxUdp.TryGetContiguous(separate, out _, out _));
+    }
+
+    [TestMethod]
+    public void ABatchWithAGapBetweenItsSlicesIsNotContiguous()
+    {
+        // Two slices of one array that are not back to back would send the gap as part of a datagram.
+        byte[] storage = new byte[64];
+        ReadOnlyMemory<byte>[] gapped =
+        [
+            new ReadOnlyMemory<byte>(storage, 0, 4),
+            new ReadOnlyMemory<byte>(storage, 16, 4),
+        ];
+        Assert.IsFalse(LinuxUdp.TryGetContiguous(gapped, out _, out _));
+    }
+
+    [TestMethod]
+    public void ABatchOutOfOrderWithinOneArrayIsNotContiguous()
+    {
+        byte[] storage = new byte[64];
+        ReadOnlyMemory<byte>[] backwards =
+        [
+            new ReadOnlyMemory<byte>(storage, 8, 4),
+            new ReadOnlyMemory<byte>(storage, 0, 4),
+        ];
+        Assert.IsFalse(LinuxUdp.TryGetContiguous(backwards, out _, out _));
+    }
+
     private static int Offset<T>(string field) where T : struct =>
         (int)Marshal.OffsetOf<T>(field);
 

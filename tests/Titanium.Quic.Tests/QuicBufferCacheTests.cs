@@ -1,0 +1,188 @@
+using System;
+using System.Linq;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Titanium.Quic.Tests;
+
+[TestClass]
+public sealed class QuicBufferCacheTests
+{
+    [TestMethod]
+    public void EverySlabSlotStaysOnTheSmallObjectHeap()
+    {
+        // The bulk bodies that filled server GC Gen0 were the per-packet buffers. A slab slot above the large-object
+        // threshold would move the same traffic to the large-object heap and reintroduce the footprint.
+        Assert.IsTrue(QuicBufferCache.SmallBytes < 85_000);
+        Assert.IsTrue(QuicBufferCache.LargeBytes < 85_000);
+        Assert.IsTrue(QuicBufferCache.SmallBytes <= QuicBufferCache.LargeBytes);
+    }
+
+    [TestMethod]
+    public void ASmallRentIsReusedAfterItIsReturned()
+    {
+        var cache = new QuicBufferCache();
+        byte[] first = cache.Rent(1200);
+        Assert.AreEqual(QuicBufferCache.SmallBytes, first.Length);
+        Assert.AreEqual(0, cache.CountForTest);
+
+        cache.Return(first);
+        Assert.AreEqual(1, cache.CountForTest);
+
+        byte[] second = cache.Rent(1200);
+        Assert.AreSame(first, second, "a returned slot is handed straight back");
+        Assert.AreEqual(0, cache.CountForTest);
+    }
+
+    [TestMethod]
+    public void ASlabSizeRequestIsServedWithoutAllocatingAgain()
+    {
+        var cache = new QuicBufferCache();
+        byte[][] rented = new byte[QuicBufferCache.SmallSlots][];
+        for (int i = 0; i < rented.Length; i++)
+        {
+            rented[i] = cache.Rent(QuicBufferCache.SmallBytes);
+        }
+
+        for (int i = 0; i < rented.Length; i++)
+        {
+            cache.Return(rented[i]);
+        }
+
+        Assert.AreEqual(QuicBufferCache.SmallSlots, cache.CountForTest);
+
+        // Every one of those slots comes back before the slab allocates, so a second pass over the same depth allocates nothing.
+        for (int i = 0; i < rented.Length; i++)
+        {
+            byte[] again = cache.Rent(QuicBufferCache.SmallBytes);
+            Assert.IsTrue(rented.Contains(again), "rent " + i + " came from the slab");
+        }
+    }
+
+    [TestMethod]
+    public void ALargeRentUsesItsOwnSlotAndNotTheSmallOne()
+    {
+        var cache = new QuicBufferCache();
+        byte[] large = cache.Rent(QuicBufferCache.SmallBytes + 1);
+        Assert.AreEqual(QuicBufferCache.LargeBytes, large.Length);
+
+        cache.Return(large);
+        Assert.AreEqual(1, cache.CountForTest);
+
+        byte[] small = cache.Rent(64);
+        Assert.AreEqual(QuicBufferCache.SmallBytes, small.Length, "a small request never takes the large slot");
+        Assert.AreNotSame(large, small);
+    }
+
+    [TestMethod]
+    public void ARentAboveTheLargestSlotFallsBackToTheSharedPool()
+    {
+        var cache = new QuicBufferCache();
+        byte[] huge = cache.Rent(QuicBufferCache.LargeBytes + 1);
+        Assert.IsTrue(huge.Length >= QuicBufferCache.LargeBytes + 1);
+        Assert.AreEqual(0, cache.CountForTest, "the shared pool does not fill the slab");
+
+        cache.Return(huge);
+        Assert.AreEqual(0, cache.CountForTest, "a foreign array is not kept as a slab slot");
+    }
+
+    [TestMethod]
+    public void AForeignArrayOfASlabSizeIsAccepted()
+    {
+        var cache = new QuicBufferCache();
+        cache.Return(new byte[QuicBufferCache.SmallBytes]);
+        Assert.AreEqual(1, cache.CountForTest);
+
+        byte[] reused = cache.Rent(1);
+        Assert.AreEqual(QuicBufferCache.SmallBytes, reused.Length);
+    }
+
+    [TestMethod]
+    public void AReturnedBufferIsClearedOverItsUsedPrefix()
+    {
+        var cache = new QuicBufferCache();
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 1, 2, 3, 4 }, pool: true, out bool pooled);
+        Assert.IsTrue(pooled);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, copy.AsSpan(0, 4).ToArray());
+
+        QuicPayloadCopies.Release(cache, copy, 4, pooled);
+        byte[] reused = cache.Rent(4);
+        Assert.AreSame(copy, reused);
+        CollectionAssert.AreEqual(new byte[] { 0, 0, 0, 0 }, reused.AsSpan(0, 4).ToArray(), "plaintext is cleared before reuse");
+    }
+
+    [TestMethod]
+    public void AnUnpooledCopyIsAnExactArrayAndIsNotReturned()
+    {
+        var cache = new QuicBufferCache();
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 9, 9 }, pool: false, out bool pooled);
+        Assert.IsFalse(pooled);
+        Assert.AreEqual(2, copy.Length);
+
+        QuicPayloadCopies.Release(cache, copy, 2, pooled);
+        Assert.AreEqual(0, cache.CountForTest);
+    }
+
+    [TestMethod]
+    public void TrimKeepsTheRetainedFloorAndReturnsTheRest()
+    {
+        var cache = new QuicBufferCache();
+        byte[][] slots = new byte[QuicBufferCache.SmallSlots][];
+        for (int i = 0; i < slots.Length; i++)
+        {
+            slots[i] = cache.Rent(QuicBufferCache.SmallBytes);
+        }
+
+        for (int i = 0; i < slots.Length; i++)
+        {
+            cache.Return(slots[i]);
+        }
+
+        cache.Return(cache.Rent(QuicBufferCache.LargeBytes));
+        Assert.IsTrue(cache.CountForTest > 16);
+
+        cache.Trim();
+        Assert.IsTrue(cache.CountForTest <= 16, "a closed connection keeps only the floor");
+
+        // The floor still serves the next rent without allocating.
+        byte[] afterTrim = cache.Rent(QuicBufferCache.SmallBytes);
+        Assert.AreEqual(QuicBufferCache.SmallBytes, afterTrim.Length);
+    }
+
+    [TestMethod]
+    public void ANullReturnIsIgnored()
+    {
+        var cache = new QuicBufferCache();
+        cache.Return(null);
+        Assert.AreEqual(0, cache.CountForTest);
+    }
+
+    [TestMethod]
+    public void StagingADatagramTakesItsBufferFromTheConnectionSlab()
+    {
+        var path = new PathInfo([10, 0, 0, 1], 443, [10, 0, 0, 2], 50000);
+        using var core = new QuicConnectionCore();
+        Assert.AreEqual(0, core.Buffers.CountForTest, "a fresh connection's slab is empty");
+
+        Assert.IsTrue(core.TryStageTransmit(path, new byte[1180]));
+        Assert.AreEqual(0, core.Buffers.CountForTest, "the staged buffer is held, not free");
+
+        // Closing returns every staged buffer to the slab, which then trims to its floor. Neither the staged buffer nor
+        // the release went through the shared pool, which is what took the send path off the allocator.
+        core.Dispose();
+        Assert.IsTrue(core.Buffers.CountForTest >= 1, "the closed connection kept the slot it released");
+        Assert.IsTrue(core.Buffers.CountForTest <= 16, "and trimmed the rest");
+    }
+
+    [TestMethod]
+    public void ASealedPacketBufferAndItsPayloadCopyBothComeFromTheSlab()
+    {
+        var cache = new QuicBufferCache();
+        byte[] packet = cache.Rent(1400);
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[1000], pool: true, out bool pooled);
+        Assert.IsTrue(pooled);
+
+        cache.Return(packet);
+        QuicPayloadCopies.Release(cache, copy, 1000, pooled);
+        Assert.AreEqual(2, cache.CountForTest, "both slots are back in the slab, so neither reached the shared pool");
+    }
+}
