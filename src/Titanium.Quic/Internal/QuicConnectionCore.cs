@@ -229,6 +229,13 @@ internal sealed partial class QuicConnectionCore
 {
     private readonly List<PathState> _paths = [];
 
+    // Every buffer the send path holds: the sealed datagram of each staged packet, the retransmission copy of each 1-RTT
+    // payload, and the joined acknowledgement-plus-payload buffer. One slab per connection, touched only under the connection
+    // gate, so the send path never rents from the shared array pool and never allocates once a slot exists.
+    private readonly QuicBufferCache _buffers = new();
+
+    internal QuicBufferCache Buffers => _buffers;
+
     // Power-of-two ring. Steady state (one packet queued, or any depth up to the buffer length) only
     // advances the head. The buffer grows when it is full and returns to the initial size only after
     // the queue drains from a burst larger than StagedRingShrinkAbove, so a busy connection does not
@@ -446,7 +453,7 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        byte[] rented = ArrayPool<byte>.Shared.Rent(datagram.Length);
+        byte[] rented = _buffers.Rent(datagram.Length);
         datagram.CopyTo(rented);
         AddStaged(new Staged
         {
@@ -542,10 +549,10 @@ internal sealed partial class QuicConnectionCore
             Staged staged = _staged[StagedSlot(i)];
             if (!staged.Shared && staged.Buffer is not null)
             {
-                ArrayPool<byte>.Shared.Return(staged.Buffer);
+                _buffers.Return(staged.Buffer);
             }
 
-            QuicPayloadCopies.Release(staged.Payload, staged.PayloadLength, staged.PayloadPooled);
+            QuicPayloadCopies.Release(_buffers, staged.Payload, staged.PayloadLength, staged.PayloadPooled);
         }
 
         _staged = new Staged[StagedRingInitial];
@@ -711,7 +718,7 @@ internal sealed partial class QuicConnectionCore
         return staged.Length;
     }
 
-    private static bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
+    private bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
     {
         if (allowAlias && staged.Shared)
         {
@@ -728,7 +735,7 @@ internal sealed partial class QuicConnectionCore
         staged.Buffer.AsSpan(staged.Offset, staged.Length).CopyTo(copyDest);
         if (!staged.Shared)
         {
-            ArrayPool<byte>.Shared.Return(staged.Buffer);
+            _buffers.Return(staged.Buffer);
         }
 
         return true;

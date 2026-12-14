@@ -35,7 +35,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal QuicConnectionCore(ICongestionController controller)
     {
         ArgumentNullException.ThrowIfNull(controller);
-        _loss = new QuicLossRecovery(controller);
+        _loss = new QuicLossRecovery(controller, _buffers);
     }
 
     private DateTimeOffset _now;
@@ -849,9 +849,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (_stageScratch is not null)
         {
             CryptographicOperations.ZeroMemory(_stageScratch);
-            ArrayPool<byte>.Shared.Return(_stageScratch);
+            _buffers.Return(_stageScratch);
             _stageScratch = null;
         }
+
+        // The slab does not outlive the connection: surplus slots go back to the shared pool and only the retained
+        // floor stays, which is what an immediate reconnect on the same object would need.
+        _buffers.Trim();
         for (int i = 0; i < _heldApplication.Count; i++)
         {
             CryptographicOperations.ZeroMemory(_heldApplication[i].Payload);
@@ -2083,7 +2087,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             // The flight buffer is the connection's, shared by every direct packet, and is not returned here.
             if (!buffer.Shared && buffer.Packet is not null)
             {
-                ArrayPool<byte>.Shared.Return(buffer.Packet);
+                _buffers.Return(buffer.Packet);
             }
         }
     }
@@ -2135,12 +2139,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         int total = ackLength + payload.Length;
-        byte[] rented = ArrayPool<byte>.Shared.Rent(total);
+        byte[] joined = _buffers.Rent(total);
         try
         {
-            ack[..ackLength].CopyTo(rented);
-            payload.CopyTo(rented.AsSpan(ackLength));
-            int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(extras.Probe, extras.Path, false, extras.CountCongestion, true, extras.Unreliable));
+            ack[..ackLength].CopyTo(joined);
+            payload.CopyTo(joined.AsSpan(ackLength));
+            int ridden = SealAndStage(kind, protector, joined.AsSpan(0, total), minimumDatagram, new SealExtras(extras.Probe, extras.Path, false, extras.CountCongestion, true, extras.Unreliable));
             if (ridden > 0)
             {
                 AcknowledgementSent(QuicPacketKind.OneRtt);
@@ -2150,8 +2154,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(rented.AsSpan(0, total));
-            ArrayPool<byte>.Shared.Return(rented);
+            CryptographicOperations.ZeroMemory(joined.AsSpan(0, total));
+            _buffers.Return(joined);
         }
 
         if (IsClosed)
@@ -2170,7 +2174,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return new SealBuffer(flight, true, flightAt);
         }
 
-        byte[] packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payloadLength) + 128 + _initialToken.Length);
+        byte[] packet = _buffers.Rent(Math.Max(minimumDatagram, payloadLength) + 128 + _initialToken.Length);
         return new SealBuffer(packet, false, 0);
     }
 
@@ -2296,8 +2300,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ref SealBuffer buffer,
         int written)
     {
-        // Application packets keep their retransmission copy in a pooled buffer. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
-        byte[] copy = QuicPayloadCopies.Copy(payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
+        // Application packets keep their retransmission copy in the connection's slab. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
+        byte[] copy = QuicPayloadCopies.Copy(_buffers, payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
         var staged = new QuicConnectionCore.SealedPacket
         {
             Kind = kind,
@@ -2315,7 +2319,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte[] packet = buffer.Packet!;
         if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
         {
-            QuicPayloadCopies.Release(copy, payload.Length, copyPooled);
+            QuicPayloadCopies.Release(_buffers, copy, payload.Length, copyPooled);
             RewindShared(buffer);
             return false;
         }
@@ -3365,12 +3369,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         if (Interlocked.CompareExchange(ref _stageScratchBusy, 1, 0) == 0)
         {
-            byte[] buf = _stageScratch ?? ArrayPool<byte>.Shared.Rent(Math.Max(frameRoom, 2048));
+            byte[] buf = _stageScratch ?? _buffers.Rent(Math.Max(frameRoom, QuicBufferCache.SmallBytes));
             if (buf.Length < frameRoom)
             {
                 CryptographicOperations.ZeroMemory(buf);
-                ArrayPool<byte>.Shared.Return(buf);
-                buf = ArrayPool<byte>.Shared.Rent(frameRoom);
+                _buffers.Return(buf);
+                buf = _buffers.Rent(frameRoom);
             }
 
             _stageScratch = buf;
@@ -3379,7 +3383,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         shared = false;
-        return ArrayPool<byte>.Shared.Rent(frameRoom);
+        return _buffers.Rent(frameRoom);
     }
 
     private void ReturnStageScratch(byte[] frame, bool shared, int dirty)
@@ -3395,7 +3399,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CryptographicOperations.ZeroMemory(frame.AsSpan(0, Math.Min(dirty, frame.Length)));
         }
 
-        ArrayPool<byte>.Shared.Return(frame);
+        _buffers.Return(frame);
     }
 
     private ref struct StageCursor

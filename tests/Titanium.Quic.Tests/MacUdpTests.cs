@@ -820,24 +820,9 @@ public sealed class MacUdpTests
             Assert.AreEqual(8, sent);
             Assert.AreEqual(2, calls);
 
-            calls = 0;
-            MacUdp.SendProbe = (out int error) =>
-            {
-                calls++;
-                if (calls == 1)
-                {
-                    error = 0;
-                    return 4;
-                }
-
-                error = MacUdp.Again;
-                return -1;
-            };
-
-            sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
-            Assert.AreEqual(8, sent);
-            Assert.AreEqual(2, calls);
-
+            // The batch call finds the queue full on its first datagram. The remainder keeps this connection's own
+            // sendto path, which is the probe here, instead of leaving for an async kqueue send per datagram: the
+            // whole batch finishes on the caller's thread with no completion-engine hop.
             calls = 0;
             MacUdp.SendProbe = (out int error) =>
             {
@@ -851,9 +836,11 @@ public sealed class MacUdpTests
                 error = 0;
                 return 4;
             };
-            sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
-            Assert.AreEqual(8, sent);
-            Assert.AreEqual(1, calls);
+
+            ValueTask<int> remainder = transport.SendBatchAsync(batch, destination, CancellationToken.None);
+            Assert.IsTrue(remainder.IsCompletedSuccessfully, "a full queue is retried on this thread, not posted");
+            Assert.AreEqual(8, remainder.Result);
+            Assert.AreEqual(3, calls);
         }
         finally
         {
