@@ -886,7 +886,8 @@ internal static partial class H2H1SessionlessFastPath
     {
         var sent = 0;
         var maxFrame = MaxFrame(connectionState);
-        var readCap = Http2Helper.PlanDataBatch(maxFrame, long.MaxValue, int.MaxValue).Payload;
+        var aligned = Http2Helper.TlsAlignedDataFrame(maxFrame);
+        var readCap = Http2Helper.PlanDataBatch(aligned, long.MaxValue, int.MaxValue).Payload;
         if (readCap <= 0)
             readCap = 16 * 1024;
         if (headers.IsChunked || headers.ContentLength < 0)
@@ -906,10 +907,10 @@ internal static partial class H2H1SessionlessFastPath
                     if (n == 0)
                     {
                         if (filled > 0)
-                            sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), true, cancellationToken)
+                            sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), true, cancellationToken, flushImmediately: true)
                                 .ConfigureAwait(false);
                         else
-                            sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken)
+                            sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken, flushImmediately: true)
                                 .ConfigureAwait(false);
                         break;
                     }
@@ -917,7 +918,7 @@ internal static partial class H2H1SessionlessFastPath
                     filled += n;
                     if (filled == readCap)
                     {
-                        sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken)
+                        sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken, flushImmediately: true)
                             .ConfigureAwait(false);
                         filled = 0;
                     }
@@ -932,33 +933,88 @@ internal static partial class H2H1SessionlessFastPath
             return sent;
         }
 
-        var remaining = headers.ContentLength;
-        var chunk = ArrayPool<byte>.Shared.Rent(readCap);
+        var plan = Http2Helper.PlanDataBatch(aligned, long.MaxValue, int.MaxValue);
+        var wire = plan.Wire > 0 && plan.Wire <= 65536 ? plan.Wire : readCap;
+        var framed = ArrayPool<byte>.Shared.Rent(wire);
         try
         {
-            while (remaining > 0)
-            {
-                if (ResponseAborted(state))
-                    return sent;
-                var toRead = (int)Math.Min(readCap, remaining);
-                var filled = 0;
-                while (filled < toRead)
-                {
-                    var n = await origin.Stream.ReadAsync(chunk.AsMemory(filled, toRead - filled), cancellationToken)
-                        .ConfigureAwait(false);
-                    if (n == 0)
-                        throw new IOException("HTTP/1 origin response body ended early.");
-                    filled += n;
-                }
-
-                remaining -= filled;
-                sent += await EmitDataAsync(connectionState, streamId, state, chunk.AsMemory(0, filled), remaining == 0, cancellationToken)
-                    .ConfigureAwait(false);
-            }
+            sent += await WriteLengthBodyAsync(origin, connectionState, streamId, state, headers.ContentLength, aligned, plan.Payload, framed, cancellationToken)
+                .ConfigureAwait(false);
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(chunk);
+            ArrayPool<byte>.Shared.Return(framed);
+        }
+
+        return sent;
+    }
+
+    /// <summary>
+    /// Reads the origin body into the gaps of an already-headed DATA batch and writes that batch.
+    /// The batch matches one TLS record group, so the frame bytes are not copied again on the idle path.
+    /// </summary>
+    private static async Task<int> WriteLengthBodyAsync(
+        TcpServerConnection origin,
+        Http2ConnectionState connectionState,
+        int streamId,
+        Http2StreamState state,
+        long contentLength,
+        int framePayload,
+        int batchPayload,
+        byte[] framed,
+        CancellationToken cancellationToken)
+    {
+        if (framePayload <= 0)
+            framePayload = 16384;
+        if (batchPayload <= 0)
+            batchPayload = framePayload;
+
+        var sent = 0;
+        var remaining = contentLength;
+        var flow = connectionState.ClientSendFlow;
+        var writer = Writer(connectionState);
+        while (remaining > 0)
+        {
+            if (ResponseAborted(state))
+                return sent;
+
+            var want = (int)Math.Min(batchPayload, remaining);
+            var reserved = flow.TryReservePartial(streamId, want);
+            if (reserved == 0)
+            {
+                var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
+                if (waitFor <= 0)
+                    waitFor = 1;
+                await flow.ReserveAsync(streamId, waitFor, cancellationToken).ConfigureAwait(false);
+                reserved = waitFor;
+            }
+
+            var cursor = 0;
+            var produced = 0;
+            while (produced < reserved)
+            {
+                var take = Math.Min(framePayload, reserved - produced);
+                var end = remaining - produced == take;
+                var flags = end ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
+                Http2FrameHeader.Write(framed.AsSpan(cursor), take, Http2FrameType.Data, flags, streamId);
+                cursor += 9;
+                var got = 0;
+                while (got < take)
+                {
+                    var n = await origin.Stream.ReadAsync(framed.AsMemory(cursor + got, take - got), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (n == 0)
+                        throw new IOException("HTTP/1 origin response body ended early.");
+                    got += n;
+                }
+
+                cursor += take;
+                produced += take;
+            }
+
+            await writer.SubmitAsync(framed.AsMemory(0, cursor), flush: true, cancellationToken).ConfigureAwait(false);
+            remaining -= produced;
+            sent += produced;
         }
 
         return sent;
@@ -1633,7 +1689,8 @@ internal static partial class H2H1SessionlessFastPath
         Http2StreamState state,
         ReadOnlyMemory<byte> body,
         bool endStream,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool flushImmediately = false)
     {
         if (ResponseAborted(state))
             return 0;
@@ -1666,7 +1723,7 @@ internal static partial class H2H1SessionlessFastPath
             }
 
             var last = endStream && offset + reserved >= body.Length;
-            Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, body.Slice(offset, reserved), last, max);
+            Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, body.Slice(offset, reserved), last, max, flushImmediately);
             offset += reserved;
         }
 

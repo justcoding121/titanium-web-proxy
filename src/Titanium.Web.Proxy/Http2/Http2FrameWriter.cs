@@ -39,6 +39,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private readonly ArraySegment<byte>[] coalesceFrames = new ArraySegment<byte>[CoalesceMaxFrames];
     private int disposed;
     private int pendingFrames;
+    private int _socketOwner;
     private int highWaterMark;
     private int watermarkTierCrossed; // bit0=soft, bit1=warn, bit2=critical (per writer lifetime)
 
@@ -124,6 +125,72 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         EnqueueRented(rented, length, flushImmediately);
     }
 
+    /// <summary>
+    /// Writes an already-framed batch straight to the socket when the drain is idle.
+    /// A busy writer copies the batch onto the channel so frame order stays the enqueue order.
+    /// Callers must not hold this writer's socket lock.
+    /// </summary>
+    internal async ValueTask SubmitAsync(ReadOnlyMemory<byte> framed, bool flush, CancellationToken cancellationToken)
+    {
+        if (framed.Length == 0)
+            return;
+
+        if (TryOwnSocket())
+        {
+            try
+            {
+                await WriteLockedAsync(framed, cancellationToken).ConfigureAwait(false);
+                if (flush)
+                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            finally
+            {
+                ReleaseSocket();
+            }
+        }
+
+        EnqueueCopy(framed, flush);
+    }
+
+    private void EnqueueCopy(ReadOnlyMemory<byte> framed, bool flush)
+    {
+        var copy = ArrayPool<byte>.Shared.Rent(framed.Length);
+        framed.Span.CopyTo(copy);
+        EnqueueRented(copy, framed.Length, flushImmediately: flush);
+    }
+
+    private bool TryOwnSocket()
+    {
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+            return false;
+
+        if (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
+            return false;
+
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+        {
+            Volatile.Write(ref _socketOwner, 0);
+            return false;
+        }
+
+        return true;
+    }
+
+    private async ValueTask OwnSocketAsync()
+    {
+        var spin = new SpinWait();
+        while (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
+        {
+            if (spin.NextSpinWillYield)
+                await Task.Yield();
+            else
+                spin.SpinOnce();
+        }
+    }
+
+    private void ReleaseSocket() => Volatile.Write(ref _socketOwner, 0);
+
     private void ObserveWatermarkCrossing(int depth)
     {
         // Sparse: only the first crossing of each tier per writer lifetime.
@@ -155,6 +222,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         {
             while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
+                await OwnSocketAsync().ConfigureAwait(false);
+                try
+                {
                 // With one shared origin connection the writeLock serializes EnqueueRented then Release,
                 // so the drain often wakes after a single HEADERS. A brief spin lets the next producer
                 // enqueue so coalescing can batch the TLS write. A pre-coalesced response skips that spin.
@@ -239,6 +309,11 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                             ArrayPool<byte>.Shared.Return(first.Array);
                         throw;
                     }
+                }
+                }
+                finally
+                {
+                    ReleaseSocket();
                 }
             }
         }

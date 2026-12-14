@@ -17,21 +17,27 @@ public sealed class CertificateKeysTests
     public void AnExportableEcdsaKeySignsAndTheCertificateVerifies(bool exportable)
     {
         using X509Certificate2 certificate = CreateEcdsa(exportable);
-        ECDsa key = CertificateKeys.Ecdsa(certificate)!;
+        ECDsa key = CertificateKeys.BorrowEcdsa(certificate)!;
         Assert.IsNotNull(key);
+        Assert.IsTrue(CertificateKeys.HasEcdsa(certificate));
+        Assert.AreEqual(0x0403, CertificateKeys.EcdsaScheme(certificate));
         byte[] signature = key.SignData(Content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        CertificateKeys.ReturnEcdsa(certificate, key);
         using ECDsa verify = certificate.GetECDsaPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
-        Assert.AreSame(key, CertificateKeys.Ecdsa(certificate));
+        ECDsa again = CertificateKeys.BorrowEcdsa(certificate)!;
+        Assert.AreSame(key, again);
+        CertificateKeys.ReturnEcdsa(certificate, again);
     }
 
     [TestMethod]
     public void AP384EcdsaKeyKeepsItsCurve()
     {
         using X509Certificate2 certificate = CreateEcdsa(exportable: true, ECCurve.NamedCurves.nistP384);
-        ECDsa key = CertificateKeys.Ecdsa(certificate)!;
-        Assert.AreEqual("1.3.132.0.34", key.ExportParameters(false).Curve.Oid.Value);
+        ECDsa key = CertificateKeys.BorrowEcdsa(certificate)!;
+        Assert.AreEqual(0x0503, CertificateKeys.EcdsaScheme(certificate));
         byte[] signature = key.SignData(Content, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
+        CertificateKeys.ReturnEcdsa(certificate, key);
         using ECDsa verify = certificate.GetECDsaPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence));
     }
@@ -68,7 +74,7 @@ public sealed class CertificateKeysTests
         }
 
         using X509Certificate2 certificate = CreateEcdsa(exportable: true);
-        ECDsa key = CertificateKeys.Ecdsa(certificate)!;
+        ECDsa key = CertificateKeys.BorrowEcdsa(certificate)!;
         for (int i = 0; i < 20; i++)
         {
             key.SignData(Content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);

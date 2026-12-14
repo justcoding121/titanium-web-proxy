@@ -20,6 +20,12 @@ public sealed class TlsStream : Stream
     private const string ShutdownWrite = "Write operations are not allowed after the channel was shutdown.";
 
     private readonly Stream _inner;
+
+    /// <summary>The transport this stream seals records onto.</summary>
+    internal Stream Inner => _inner;
+
+    private byte[]? _ciphertextBatch;
+    private int _ciphertextSlabRents;
     private readonly bool _batchWrites;
     private readonly bool _leaveInnerOpen;
     private readonly TlsStreamOptions _options;
@@ -48,6 +54,9 @@ public sealed class TlsStream : Stream
 
     /// <summary>Plaintext that seals into one transport write on TLS 1.3.</summary>
     internal const int Tls13BatchPlaintext = RecordsPerTransportWrite * Tls13BatchedPlaintext;
+
+    /// <summary>Times the connection-lifetime ciphertext slab was rented. Stays 1 across bulk writes.</summary>
+    internal int CiphertextSlabRents => _ciphertextSlabRents;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;
     private TlsEngine? _engine;
@@ -766,37 +775,59 @@ public sealed class TlsStream : Stream
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        byte[] batch = CiphertextBatch();
         int used = 0;
-        try
+        int plainCap = BatchedPlaintext();
+        int overhead = BatchedOverhead();
+        ReadOnlyMemory<byte> rest = buffer;
+        while (rest.Length > 0)
         {
-            int plainCap = BatchedPlaintext();
-            int overhead = BatchedOverhead();
-            ReadOnlyMemory<byte> rest = buffer;
-            while (rest.Length > 0)
+            if (KeyUpdatePending())
             {
-                if (KeyUpdatePending())
-                {
-                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
-                    await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                int count = rest.Length < plainCap ? rest.Length : plainCap;
-                if (used > 0 && used + count + overhead > BatchCapacity)
-                {
-                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
-                }
-
-                used += _engine!.ProtectApplication(rest.Span[..count], batch.AsSpan(used));
-                rest = rest[count..];
+                used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+                await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+            int count = rest.Length < plainCap ? rest.Length : plainCap;
+            if (used > 0 && used + count + overhead > BatchCapacity)
+            {
+                used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+            }
+
+            used += _engine!.ProtectApplication(rest.Span[..count], batch.AsSpan(used));
+            rest = rest[count..];
         }
-        finally
+
+        await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One 64 KiB ciphertext buffer for the life of a connection that actually bulk-writes.
+    /// Tiny handshakes never rent it. Dispose clears and returns it.
+    /// </summary>
+    private byte[] CiphertextBatch()
+    {
+        byte[]? existing = _ciphertextBatch;
+        if (existing != null)
+            return existing;
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        byte[]? prior = Interlocked.CompareExchange(ref _ciphertextBatch, rented, null);
+        if (prior != null)
         {
-            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
+            ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            return prior;
         }
+
+        _ciphertextSlabRents++;
+        return rented;
+    }
+
+    private void ReleaseCiphertextBatch()
+    {
+        byte[]? batch = Interlocked.Exchange(ref _ciphertextBatch, null);
+        if (batch != null)
+            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -854,6 +885,7 @@ public sealed class TlsStream : Stream
             _engine?.Dispose();
             ReleaseInbound();
             ReturnEncrypt();
+            ReleaseCiphertextBatch();
             _writeGate.Exit();
             _readGate.Exit();
         }
@@ -877,6 +909,7 @@ public sealed class TlsStream : Stream
             _engine?.Dispose();
             ReleaseInbound();
             ReturnEncrypt();
+            ReleaseCiphertextBatch();
             _writeGate.Exit();
             _readGate.Exit();
         }
@@ -1739,37 +1772,30 @@ public sealed class TlsStream : Stream
     /// </summary>
     private void WriteBatchedLocked(ReadOnlySpan<byte> buffer)
     {
-        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        byte[] batch = CiphertextBatch();
         int used = 0;
-        try
+        int plainCap = BatchedPlaintext();
+        int overhead = BatchedOverhead();
+        ReadOnlySpan<byte> rest = buffer;
+        while (rest.Length > 0)
         {
-            int plainCap = BatchedPlaintext();
-            int overhead = BatchedOverhead();
-            ReadOnlySpan<byte> rest = buffer;
-            while (rest.Length > 0)
+            if (KeyUpdatePending())
             {
-                if (KeyUpdatePending())
-                {
-                    FlushBatchSync(batch, ref used);
-                    SendPendingKeyUpdateSync();
-                }
-
-                int count = rest.Length < plainCap ? rest.Length : plainCap;
-                if (used > 0 && used + count + overhead > BatchCapacity)
-                {
-                    FlushBatchSync(batch, ref used);
-                }
-
-                used += _engine!.ProtectApplication(rest[..count], batch.AsSpan(used));
-                rest = rest[count..];
+                FlushBatchSync(batch, ref used);
+                SendPendingKeyUpdateSync();
             }
 
-            FlushBatchSync(batch, ref used);
+            int count = rest.Length < plainCap ? rest.Length : plainCap;
+            if (used > 0 && used + count + overhead > BatchCapacity)
+            {
+                FlushBatchSync(batch, ref used);
+            }
+
+            used += _engine!.ProtectApplication(rest[..count], batch.AsSpan(used));
+            rest = rest[count..];
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
-        }
+
+        FlushBatchSync(batch, ref used);
     }
 
     private void FlushBatchSync(byte[] batch, ref int used)

@@ -18,8 +18,9 @@ namespace Titanium.Quic.UdpOffload;
 /// </summary>
 internal static partial class LinuxEpollEngine
 {
-    // 6 reactors on a 12-core host, 2 on a 2–4 core host. A fixed pair serialized every socket.
-    private static readonly int ShardCount = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+    // One reactor per core on a host of four cores or fewer, so a 4-vCPU runner gets four shards.
+    // Larger hosts keep half the cores, capped at six.
+    private static readonly int ShardCount = ResolveShardCount(Environment.ProcessorCount);
 
     private const string EpollStreamName = "LinuxEpollStream";
 
@@ -38,6 +39,34 @@ internal static partial class LinuxEpollEngine
     private static long _modifyCount;
 
     internal static int ReactorCount => ShardCount;
+
+    /// <summary>
+    /// Reactor count for <paramref name="processorCount"/>. Four cores or fewer get one shard each.
+    /// Larger hosts get half their cores, at least two and at most six.
+    /// </summary>
+    internal static int ResolveShardCount(int processorCount)
+    {
+        if (processorCount <= 4)
+            return processorCount < 1 ? 1 : processorCount;
+
+        return Math.Clamp(processorCount / 2, 2, 6);
+    }
+
+    /// <summary>
+    /// Shard index for a descriptor. A preferred index in range wins so a newly dialed upstream
+    /// socket can share the client socket's reactor. Anything else hashes the descriptor.
+    /// </summary>
+    internal static int SelectShard(int descriptor, int preferredShard, int shardCount)
+    {
+        if (shardCount <= 1)
+            return 0;
+
+        if ((uint)preferredShard < (uint)shardCount)
+            return preferredShard;
+
+        int index = descriptor % shardCount;
+        return index < 0 ? -index : index;
+    }
 
     internal static bool IsEnvDisabled() =>
         string.Equals(Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL"), "0", StringComparison.Ordinal);
@@ -67,7 +96,10 @@ internal static partial class LinuxEpollEngine
         }
     }
 
-    internal static bool TryRegister(Socket socket, out Registration? registration)
+    internal static bool TryRegister(Socket socket, out Registration? registration) =>
+        TryRegister(socket, preferredShard: -1, out registration);
+
+    internal static bool TryRegister(Socket socket, int preferredShard, out Registration? registration)
     {
         registration = null;
         if (!OperatingSystem.IsLinux())
@@ -102,7 +134,7 @@ internal static partial class LinuxEpollEngine
                 return false;
             }
 
-            Shard? shard = ShardFor((int)raw);
+            Shard? shard = ShardFor((int)raw, preferredShard);
             if (shard == null || !shard.TryAdd((int)raw, handle, out registration))
             {
                 handle.DangerousRelease();
@@ -124,14 +156,14 @@ internal static partial class LinuxEpollEngine
         }
     }
 
-    private static Shard? ShardFor(int descriptor)
+    private static Shard? ShardFor(int descriptor, int preferredShard)
     {
         if (!EnsureStarted())
         {
             return null;
         }
 
-        return Shards[descriptor % ShardCount];
+        return Shards[SelectShard(descriptor, preferredShard, ShardCount)];
     }
 
     private static bool EnsureStarted()
@@ -182,6 +214,7 @@ internal static partial class LinuxEpollEngine
         private readonly ManualResetEventSlim _idle = new(initialState: true);
         private int _generation;
         private readonly int _slot;
+        private readonly int _shardIndex;
         private int _disposed;
         private int _inFlight;
         private bool _eof;
@@ -206,6 +239,7 @@ internal static partial class LinuxEpollEngine
         {
             _shard = shard;
             _slot = slot;
+            _shardIndex = shard.Index;
             _generation = generation;
             _fd = descriptor;
             _handle = handle;
@@ -227,6 +261,7 @@ internal static partial class LinuxEpollEngine
             _shard = null!;
             _handle = null!;
             _fd = -1;
+            _shardIndex = -1;
             _readable = false;
             _writable = true;
             _rearm = static () => { };
@@ -245,6 +280,9 @@ internal static partial class LinuxEpollEngine
         internal int Slot => _slot;
 
         internal int Descriptor => _fd;
+
+        /// <summary>Reactor that owns this fd. Removal and re-arm always use this shard, not a fresh hash.</summary>
+        internal int ShardIndex => _shardIndex;
 
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
@@ -963,6 +1001,7 @@ internal static partial class LinuxEpollEngine
     {
         private readonly int _epoll;
         private readonly int _wake;
+        private readonly int _index;
         private readonly System.Threading.Lock _tableGate = new();
         private readonly Stack<int> _free = new();
         private Registration?[] _slots = [];
@@ -971,10 +1010,13 @@ internal static partial class LinuxEpollEngine
 
         private Thread? _thread;
 
-        private Shard(int epoll, int wake)
+        internal int Index => _index;
+
+        private Shard(int epoll, int wake, int index)
         {
             _epoll = epoll;
             _wake = wake;
+            _index = index;
         }
 
         internal static Shard? TryCreate(int index)
@@ -1000,7 +1042,7 @@ internal static partial class LinuxEpollEngine
                 return null;
             }
 
-            var shard = new Shard(epoll, wake);
+            var shard = new Shard(epoll, wake, index);
             var thread = new Thread(shard.Loop)
             {
                 IsBackground = true,

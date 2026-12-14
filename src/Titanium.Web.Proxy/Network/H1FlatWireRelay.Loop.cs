@@ -1690,6 +1690,7 @@ internal static partial class H1FlatWireRelay
                 await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
                     .ConfigureAwait(false);
                 origin.ConsumeUnread(head.HeadLength);
+                origin.ReleaseIdleParseBuffer();
                 return new OriginOutcome { Kind = OriginReadKind.Ready, Head = head, CloseClient = true };
             }
 

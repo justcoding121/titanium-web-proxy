@@ -25,7 +25,8 @@ namespace Titanium.Web.Proxy.Helpers;
 internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader, IPeekStream, ITransportCapableStream
 {
     private readonly bool leaveOpen;
-    private readonly byte[] streamBuffer;
+    private byte[] streamBuffer;
+    private int _parseBufferReleased;
 
     private static Encoding Encoding => HttpHeader.Encoding;
 
@@ -736,7 +737,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             {
                 if (!leaveOpen) BaseStream.Dispose();
 
-                if (ownsStreamBuffer)
+                if (ownsStreamBuffer && Interlocked.Exchange(ref _parseBufferReleased, 1) == 0 && streamBuffer.Length > 0)
                     bufferPool.ReturnBuffer(streamBuffer);
                 if (pendingStartLine != null)
                 {

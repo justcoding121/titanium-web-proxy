@@ -113,8 +113,8 @@ internal sealed class ManagedAesGcm : IDisposable
     private static bool EightBlockEligible => X86Aes.IsSupported;
 
     /// <summary>
-    /// True when a new protector may use this class. The default is per platform: managed on Linux and on macOS, the platform <see cref="AesGcm"/> on
-    /// Windows. <c>TITANIUM_MANAGED_AESGCM</c> overrides the default in both directions: 1, true, on or yes forces the managed cipher, 0, false, off or
+    /// True when a new protector may use this class. The default is managed on Linux, macOS, and Windows
+    /// when AES-NI and PCLMULQDQ are present. <c>TITANIUM_MANAGED_AESGCM</c> overrides the default in both directions: 1, true, on or yes forces the managed cipher, 0, false, off or
     /// no forces the platform one, and unset, empty or any other value keeps the platform default. FIPS mode and the missing instructions are hard
     /// gates the switch and the default cannot override. FIPS is checked first.
     /// </summary>
@@ -131,8 +131,21 @@ internal sealed class ManagedAesGcm : IDisposable
         }
     }
 
-    /// <summary>The per-platform default, computed in this one place: managed on Linux and macOS. Windows defaults to the platform cipher.</summary>
-    internal static bool ManagedByDefault => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+    /// <summary>
+    /// Managed on Linux and macOS. On Windows, managed when AES-NI and PCLMULQDQ are present so a
+    /// handshake does not import a CNG <see cref="AesGcm"/> key. FIPS still forces the platform cipher
+    /// via <see cref="PolicyAllows"/>. Bulk records of 4 KiB and up keep the lazy platform dispatch.
+    /// </summary>
+    internal static bool ManagedByDefault => PlatformPrefersManaged(
+        OperatingSystem.IsLinux(),
+        OperatingSystem.IsMacOS(),
+        OperatingSystem.IsWindows(),
+        X86Aes.IsSupported,
+        X86Pclmulqdq.IsSupported);
+
+    /// <summary>The platform default with the CPU flags supplied, so a test can cover every branch.</summary>
+    internal static bool PlatformPrefersManaged(bool linux, bool macOs, bool windows, bool aesNi, bool pclmulqdq) =>
+        linux || macOs || (windows && aesNi && pclmulqdq);
 
     /// <summary>
     /// The decision, on its own, so a test can ask it about a switch value, a FIPS state and a platform default without changing the machine.

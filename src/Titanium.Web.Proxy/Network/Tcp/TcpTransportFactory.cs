@@ -20,7 +20,8 @@ internal static class TcpTransportFactory
         bool ownsSocket,
         LinuxTransportMode mode = LinuxTransportMode.Auto,
         int ioUringShards = 0,
-        int ioUringBuffers = 0)
+        int ioUringBuffers = 0,
+        int preferredEpollShard = -1)
     {
         ArgumentNullException.ThrowIfNull(socket);
         if (!OperatingSystem.IsLinux())
@@ -28,7 +29,7 @@ internal static class TcpTransportFactory
             return new NetworkStream(socket, ownsSocket);
         }
 
-        return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers);
+        return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers, preferredEpollShard);
     }
 
     /// <summary>
@@ -79,13 +80,13 @@ internal static class TcpTransportFactory
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers)
+    private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers, int preferredEpollShard)
     {
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
         bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
         bool start = ShouldStartIoUring(mode, Environment.ProcessorCount, disabled, probe);
         bool reactorStarted = start && LinuxIoUringEngine.EnsureStarted(shards, buffers);
-        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
+        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, reactorStarted, LinuxEpollEngine.IsEnabled, preferredEpollShard);
     }
 
     /// <summary>
@@ -101,7 +102,8 @@ internal static class TcpTransportFactory
         bool ioUringDisabled,
         bool probeReady,
         bool reactorStarted,
-        bool epollEnabled)
+        bool epollEnabled,
+        int preferredEpollShard = -1)
     {
         if (mode == LinuxTransportMode.Auto)
         {
@@ -116,7 +118,7 @@ internal static class TcpTransportFactory
         {
             LinuxTransportMode.NetworkStream => new NetworkStream(socket, ownsSocket),
             LinuxTransportMode.IoUring => new LinuxIoUringStream(socket, ownsSocket, shards, buffers),
-            _ => new LinuxEpollStream(socket, ownsSocket),
+            _ => new LinuxEpollStream(socket, ownsSocket, preferredEpollShard),
         };
     }
 }

@@ -1252,7 +1252,7 @@ public partial class ProxyServer
         else
         {
             await TcpHelper.SendRaw(clientStream, tunnelStream, BufferPool, args.OnDataSent, args.OnDataReceived,
-                cancellationTokenSource, logger);
+                cancellationTokenSource, logger, TcpHelper.WebSocketEchoBytes);
         }
     }
 

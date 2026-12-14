@@ -100,7 +100,7 @@ public partial class ProxyServer
             await TcpHelper.SendRaw(clientStream, serverConnection.Stream, BufferPool,
                 args.HasDataSentHandler ? args.OnDataSent : null,
                 args.HasDataReceivedHandler ? args.OnDataReceived : null,
-                cancellationTokenSource, logger);
+                cancellationTokenSource, logger, TcpHelper.WebSocketEchoBytes);
         }
     }
 }

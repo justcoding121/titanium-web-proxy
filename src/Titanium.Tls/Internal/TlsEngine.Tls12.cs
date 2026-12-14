@@ -716,8 +716,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        ECDsa? ecdsa = CertificateKeys.Ecdsa(leaf);
-        if (!TryChooseTls12Server(hello, leaf, ecdsa, output, out Tls12ServerChoice choice))
+        if (!TryChooseTls12Server(hello, leaf, CertificateKeys.HasEcdsa(leaf), output, out Tls12ServerChoice choice))
         {
             return;
         }
@@ -755,17 +754,17 @@ internal sealed partial class TlsEngine
         internal NamedGroup Group { get; init; }
     }
 
-    private bool TryChooseTls12Server(ClientHelloView hello, X509Certificate2 leaf, ECDsa? ecdsa, TlsOutput output, out Tls12ServerChoice choice)
+    private bool TryChooseTls12Server(ClientHelloView hello, X509Certificate2 leaf, bool hasEcdsa, TlsOutput output, out Tls12ServerChoice choice)
     {
         choice = default;
-        RSA? rsa = ecdsa is null ? CertificateKeys.Rsa(leaf) : null;
-        if (ecdsa is null && (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize)))
+        RSA? rsa = hasEcdsa ? null : CertificateKeys.Rsa(leaf);
+        if (!hasEcdsa && (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize)))
         {
             Fail(output, AlertHandshakeFailure);
             return false;
         }
 
-        if (!TrySelectTls12Cipher(hello.CipherSuites, ecdsa is not null, out ushort cipher))
+        if (!TrySelectTls12Cipher(hello.CipherSuites, hasEcdsa, out ushort cipher))
         {
             Fail(output, AlertHandshakeFailure);
             return false;
@@ -778,7 +777,7 @@ internal sealed partial class TlsEngine
         }
 
         if (!Tls12KeySchedule.TryGetSuiteInfo(cipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength, out int ivLength, out bool suiteEcdsa)
-            || suiteEcdsa != (ecdsa is not null))
+            || suiteEcdsa != hasEcdsa)
         {
             Fail(output, AlertHandshakeFailure);
             return false;
@@ -1096,28 +1095,27 @@ internal sealed partial class TlsEngine
         serverRandom.CopyTo(content.Slice(32, 32));
         parameters.CopyTo(content.Slice(64, parameters.Length));
         ReadOnlySpan<byte> signedContent = content[..(64 + parameters.Length)];
-        ECDsa? ecdsa = CertificateKeys.Ecdsa(leaf);
+        ECDsa? ecdsa = CertificateKeys.BorrowEcdsa(leaf);
         if (ecdsa is not null)
         {
-            return TrySignTls12Ecdsa(ecdsa, offered, signedContent, out scheme, out signature, out alert);
+            try
+            {
+                return TrySignTls12Ecdsa(ecdsa, CertificateKeys.EcdsaScheme(leaf), offered, signedContent, out scheme, out signature, out alert);
+            }
+            finally
+            {
+                CertificateKeys.ReturnEcdsa(leaf, ecdsa);
+            }
         }
 
         return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), offered, signedContent, out scheme, out signature, out alert);
     }
 
-    private bool TrySignTls12Ecdsa(ECDsa ecdsa, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySignTls12Ecdsa(ECDsa ecdsa, ushort cachedScheme, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
     {
-        scheme = 0;
+        scheme = cachedScheme;
         signature = [];
         alert = AlertHandshakeFailure;
-        string? oid = ecdsa.ExportParameters(false).Curve.Oid.Value;
-        scheme = oid switch
-        {
-            "1.2.840.10045.3.1.7" => 0x0403,
-            "1.3.132.0.34" => 0x0503,
-            "1.3.132.0.35" => 0x0603,
-            _ => (ushort)0,
-        };
         if (scheme == 0 || !Contains(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
         {
             alert = AlertHandshakeFailure;

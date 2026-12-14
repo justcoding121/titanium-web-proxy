@@ -51,6 +51,32 @@ public sealed class TlsFastPathTests
     }
 
     [TestMethod]
+    public async Task BulkWritesShareOneCiphertextSlab()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, serverChunk: 0);
+        await using TlsStream client = pair.Client;
+        await using TlsStream server = pair.Server;
+        Assert.AreEqual(0, client.CiphertextSlabRents);
+
+        byte[] tiny = new byte[8];
+        await client.WriteAsync(tiny);
+        Assert.AreEqual(0, client.CiphertextSlabRents);
+        CollectionAssert.AreEqual(tiny, await ReadExact(server, tiny.Length));
+
+        byte[] bulk = Random(80 * 1024);
+        Task<byte[]> reading = ReadExact(server, bulk.Length);
+        await client.WriteAsync(bulk);
+        CollectionAssert.AreEqual(bulk, await reading);
+        Assert.AreEqual(1, client.CiphertextSlabRents);
+
+        reading = ReadExact(server, bulk.Length);
+        await client.WriteAsync(bulk);
+        CollectionAssert.AreEqual(bulk, await reading);
+        Assert.AreEqual(1, client.CiphertextSlabRents);
+    }
+
+    [TestMethod]
     public async Task FragmentedRecordsStillDeliverThePayload()
     {
         byte[] payload = Random(4096);

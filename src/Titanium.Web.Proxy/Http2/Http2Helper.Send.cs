@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
@@ -899,6 +900,20 @@ namespace Titanium.Web.Proxy.Http2
 
         internal const int DataBatchMaxFrames = 4;
 
+        /// <summary>
+        /// DATA payload that seals as one TLS 1.3 record: one batched plaintext minus the 9-byte frame header.
+        /// Four of those frames are <see cref="DataBatchWireBytes"/> and one transport write.
+        /// </summary>
+        internal static int TlsAlignedDataFrame(int connectionMaxFrame)
+        {
+            var aligned = TlsStream.Tls13BatchedPlaintext - 9;
+            if (aligned < 1)
+                aligned = 1;
+            if (connectionMaxFrame <= 0)
+                connectionMaxFrame = 16384;
+            return aligned < connectionMaxFrame ? aligned : connectionMaxFrame;
+        }
+
         internal readonly record struct DataBatchPlan(int Payload, int Wire);
 
         /// <summary>
@@ -965,7 +980,7 @@ namespace Titanium.Web.Proxy.Http2
         ///     large-object heap on every response).
         /// </remarks>
         internal static void EnqueueDataFrames(Http2FrameWriter writer, int streamId, ReadOnlyMemory<byte> data,
-            bool endStream, int maxFrameSize)
+            bool endStream, int maxFrameSize, bool flushImmediately = false)
         {
             if (maxFrameSize <= 0) maxFrameSize = 16384;
 
@@ -1029,7 +1044,7 @@ namespace Titanium.Web.Proxy.Http2
                     cursor += frameLength;
                 }
 
-                writer.EnqueueRented(rented, offset);
+                writer.EnqueueRented(rented, offset, flushImmediately);
                 pos += runLength;
             }
         }

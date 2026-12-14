@@ -106,6 +106,9 @@ internal class TcpClientConnection : IDisposable
     /// </summary>
     internal Socket? ClientSocket => tcpClientSocket;
 
+    /// <summary>The socket stream already built for this connection, or null before the first <see cref="GetStream"/>.</summary>
+    internal Stream? CachedTransport => _transport;
+
     public EndPoint RemoteEndPoint => ForwardedRemoteEndPoint
                                       ?? RemoteEndPointOverride
                                       ?? tcpClientSocket?.RemoteEndPoint

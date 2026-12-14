@@ -1516,7 +1516,8 @@ internal partial class TcpConnectionFactory : IDisposable
             await proxyServer.InvokeServerConnectionCreateEvent(tcpServerSocket);
 
             var networkStream = TcpTransportFactory.CreateTcpTransport(
-                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers());
+                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers(),
+                LinuxEpollStream.ShardOf(sessionArgs?.ClientConnection.CachedTransport));
 
             // When the upstream hop itself is TLS, the handshake completes here — before any
             // Proxy-Authorization, CONNECT, or plain HTTP request is written — so proxy credentials and
@@ -2750,7 +2751,8 @@ internal partial class TcpConnectionFactory : IDisposable
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
             var stream = new HttpServerStream(
                 proxyServer, TcpTransportFactory.CreateTcpTransport(
-                    socket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers()), proxyServer.BufferPool, cancellationToken);
+                    socket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers(),
+                    LinuxEpollStream.ShardOf(sessionArgs?.ClientConnection.CachedTransport)), proxyServer.BufferPool, cancellationToken);
             return new TcpServerConnection(
                 proxyServer, socket, stream, remoteHostName, remotePort, false, default, httpVersion, null, null, cacheKey)
             {

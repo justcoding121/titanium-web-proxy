@@ -37,6 +37,35 @@ public sealed class WebSocketFlatPathTests
         await using var destination = new MemoryStream();
         await http.CopyToNoTapAsync(destination, CancellationToken.None);
         CollectionAssert.AreEqual(payload, destination.ToArray());
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
+        Assert.IsFalse(http.TryPrepareFill(out _));
+    }
+
+    [TestMethod]
+    public async Task CopyToNoTap_SmallEchoBufferStillCarriesALargerPayload()
+    {
+        byte[] payload = new byte[20 * 1024];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)i;
+        await using var source = new MemoryStream(payload);
+        await using var destination = new MemoryStream();
+        await source.CopyToNoTapAsync(destination, CancellationToken.None, TcpHelper.WebSocketEchoBytes);
+        CollectionAssert.AreEqual(payload, destination.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ReleaseIdleParseBuffer_KeepsUnreadBytesAndReturnsOnce()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        await using var transport = new MemoryStream(new byte[] { 1, 2, 3, 4 });
+        await using var http = new HttpStream(proxy, transport, proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(http.TryPrepareFill(out Memory<byte> window));
+        int filled = await transport.ReadAsync(window);
+        http.CommitDirectFill(filled);
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
+        http.ConsumeUnread(http.UnreadCount);
+        Assert.IsTrue(http.ReleaseIdleParseBuffer());
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
     }
 
     [TestMethod]

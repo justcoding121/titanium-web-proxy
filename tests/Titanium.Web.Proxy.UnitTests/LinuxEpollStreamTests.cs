@@ -813,9 +813,9 @@ public sealed class LinuxEpollStreamTests
     [TestMethod]
     public void ReactorCount_ScalesWithCoresAndStaysInRange()
     {
-        int expected = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+        int expected = LinuxEpollEngine.ResolveShardCount(Environment.ProcessorCount);
         Assert.AreEqual(expected, LinuxEpollEngine.ReactorCount);
-        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 2 and <= 6);
+        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 1 and <= 6);
     }
 
     [TestMethod]

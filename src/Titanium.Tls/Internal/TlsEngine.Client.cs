@@ -928,9 +928,16 @@ internal sealed partial class TlsEngine
         hash.CopyTo(content[(64 + 33 + 1)..]);
         if (_certificateAllowsP256 && CanSignP256(LocalCertificate!))
         {
-            ECDsa key = CertificateKeys.Ecdsa(LocalCertificate!)!;
-            byte[] signature = key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-            return CertificateVerifyMessage(0x0403, signature);
+            ECDsa key = CertificateKeys.BorrowEcdsa(LocalCertificate!)!;
+            try
+            {
+                byte[] signature = key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+                return CertificateVerifyMessage(0x0403, signature);
+            }
+            finally
+            {
+                CertificateKeys.ReturnEcdsa(LocalCertificate!, key);
+            }
         }
 
         RSA rsa = CertificateKeys.Rsa(LocalCertificate!)!;
@@ -940,8 +947,7 @@ internal sealed partial class TlsEngine
 
     private static bool CanSignP256(X509Certificate2 certificate)
     {
-        ECDsa? key = CertificateKeys.Ecdsa(certificate);
-        return key is not null && key.ExportParameters(false).Curve.Oid.Value == "1.2.840.10045.3.1.7";
+        return CertificateKeys.HasEcdsa(certificate) && CertificateKeys.EcdsaScheme(certificate) == 0x0403;
     }
 
     private static readonly byte[] H2ApplicationSettings =

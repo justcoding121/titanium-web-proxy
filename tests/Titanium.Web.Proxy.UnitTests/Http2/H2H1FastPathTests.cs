@@ -680,11 +680,11 @@ public class H2H1FastPathTests
         var batched = 0;
         foreach (var n in lengths)
         {
-            if (n == 49179)
+            if (n == Http2Helper.DataBatchWireBytes)
                 batched++;
         }
 
-        Assert.AreEqual(5, batched, "a 256 KiB body is five three-frame DATA batches, got [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual(4, batched, "a 256 KiB body is four TLS-aligned DATA batches, got [" + string.Join(',', lengths) + "]");
 
         var payloads = new List<int>();
         var wire = capture.ToArray();
@@ -703,9 +703,11 @@ public class H2H1FastPathTests
         foreach (var n in payloads)
             payloadTotal += n;
         Assert.AreEqual(bodyBytes, payloadTotal);
-        Assert.AreEqual(16, payloads.Count);
-        foreach (var n in payloads)
-            Assert.AreEqual(16384, n);
+        int frame = Http2Helper.TlsAlignedDataFrame(16384);
+        Assert.AreEqual(17, payloads.Count);
+        for (var i = 0; i < payloads.Count - 1; i++)
+            Assert.AreEqual(frame, payloads[i]);
+        Assert.AreEqual(bodyBytes - (frame * (payloads.Count - 1)), payloads[^1]);
         var lastStart = offset - (9 + payloads[^1]);
         Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[lastStart + 4] & (byte)Http2FrameFlag.EndStream));
     }

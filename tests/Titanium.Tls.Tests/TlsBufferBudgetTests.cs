@@ -98,3 +98,50 @@ public sealed class TlsBufferBudgetTests
         InboundBufferPool.Return(again);
     }
 }
+
+[TestClass]
+public sealed class SignerSlotPoolTests
+{
+    private sealed class Token : IDisposable
+    {
+        public bool Disposed { get; private set; }
+
+        public void Dispose() => Disposed = true;
+    }
+
+    [TestMethod]
+    public void Normalize_IsAtLeastOne()
+    {
+        Assert.AreEqual(1, SlotPool<Token>.Normalize(0));
+        Assert.AreEqual(1, SlotPool<Token>.Normalize(-3));
+        Assert.AreEqual(4, SlotPool<Token>.Normalize(4));
+        Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Pooled, CertificateKeys.ChooseEcdsaLease(windows: true, macOs: false));
+        Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.PerThread, CertificateKeys.ChooseEcdsaLease(windows: false, macOs: true));
+        Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Shared, CertificateKeys.ChooseEcdsaLease(windows: false, macOs: false));
+        Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Pooled, CertificateKeys.ChooseEcdsaLease(windows: true, macOs: true));
+    }
+
+    [TestMethod]
+    public void TryBorrow_ReusesASlotAndRefusesAThirdWhileBothAreHeld()
+    {
+        var created = 0;
+        var pool = new SlotPool<Token>(() =>
+        {
+            created++;
+            return new Token();
+        }, 2);
+
+        Assert.IsTrue(pool.TryBorrow(out Token? first));
+        Assert.IsTrue(pool.TryBorrow(out Token? second));
+        Assert.IsFalse(pool.TryBorrow(out Token? blocked));
+        Assert.IsNull(blocked);
+        Assert.AreEqual(2, created);
+
+        pool.Return(first!);
+        Assert.IsTrue(pool.TryBorrow(out Token? again));
+        Assert.AreSame(first, again);
+        Assert.AreEqual(2, created);
+        pool.Return(second!);
+        pool.Return(again!);
+    }
+}

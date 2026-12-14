@@ -311,13 +311,17 @@ internal static class TcpHelper
     ///     as prefix
     ///     Useful for websocket requests
     /// </summary>
+    /// <summary>Echo buffer for a WebSocket upgrade tunnel. Bulk CONNECT relays keep 16 KiB.</summary>
+    internal const int WebSocketEchoBytes = 4 * 1024;
+
     internal static Task SendRaw(Stream clientStream, Stream serverStream, IBufferPool bufferPool,
         Action<byte[], int, int>? onDataSend, Action<byte[], int, int>? onDataReceive,
         CancellationTokenSource cancellationTokenSource,
-        ILogger logger)
+        ILogger logger,
+        int copyBufferBytes = 16 * 1024)
     {
         if (onDataSend is null && onDataReceive is null)
-            return SendRawNoTap(clientStream, serverStream, cancellationTokenSource);
+            return SendRawNoTap(clientStream, serverStream, cancellationTokenSource, copyBufferBytes);
 
         // Preserve the legacy APM callback path for callers that still use Begin/End methods.
         return SendRawTap(clientStream, serverStream, bufferPool, onDataSend, onDataReceive,
@@ -325,10 +329,10 @@ internal static class TcpHelper
     }
 
     private static async Task SendRawNoTap(Stream clientStream, Stream serverStream,
-        CancellationTokenSource cancellationTokenSource)
+        CancellationTokenSource cancellationTokenSource, int copyBufferBytes)
     {
-        var sendRelay = clientStream.CopyToNoTapAsync(serverStream, cancellationTokenSource.Token).AsTask();
-        var receiveRelay = serverStream.CopyToNoTapAsync(clientStream, cancellationTokenSource.Token).AsTask();
+        var sendRelay = clientStream.CopyToNoTapAsync(serverStream, cancellationTokenSource.Token, copyBufferBytes).AsTask();
+        var receiveRelay = serverStream.CopyToNoTapAsync(clientStream, cancellationTokenSource.Token, copyBufferBytes).AsTask();
         await Task.WhenAny(sendRelay, receiveRelay).ConfigureAwait(false);
         await cancellationTokenSource.CancelAsync().ConfigureAwait(false);
         await Task.WhenAll(sendRelay, receiveRelay).ConfigureAwait(false);

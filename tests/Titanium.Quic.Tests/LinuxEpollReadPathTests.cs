@@ -16,9 +16,65 @@ public sealed class LinuxEpollReadPathTests
     [TestMethod]
     public void ReactorCount_ScalesWithCoresAndStaysInRange()
     {
-        int expected = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+        int expected = LinuxEpollEngine.ResolveShardCount(Environment.ProcessorCount);
         Assert.AreEqual(expected, LinuxEpollEngine.ReactorCount);
-        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 2 and <= 6);
+        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 1 and <= 6);
+    }
+
+    [TestMethod]
+    public void ResolveShardCount_GivesFourCoresTheirOwnReactors()
+    {
+        Assert.AreEqual(1, LinuxEpollEngine.ResolveShardCount(0));
+        Assert.AreEqual(1, LinuxEpollEngine.ResolveShardCount(1));
+        Assert.AreEqual(2, LinuxEpollEngine.ResolveShardCount(2));
+        Assert.AreEqual(4, LinuxEpollEngine.ResolveShardCount(4));
+        Assert.AreEqual(3, LinuxEpollEngine.ResolveShardCount(6));
+        Assert.AreEqual(4, LinuxEpollEngine.ResolveShardCount(8));
+        Assert.AreEqual(6, LinuxEpollEngine.ResolveShardCount(12));
+        Assert.AreEqual(6, LinuxEpollEngine.ResolveShardCount(32));
+    }
+
+    [TestMethod]
+    public void SelectShard_PrefersTheClientReactorAndHashesOtherwise()
+    {
+        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(7, preferredShard: -1, shardCount: 1));
+        Assert.AreEqual(0, LinuxEpollEngine.SelectShard(5, preferredShard: 0, shardCount: 4));
+        Assert.AreEqual(3, LinuxEpollEngine.SelectShard(99, preferredShard: 3, shardCount: 4));
+        Assert.AreEqual(5 % 4, LinuxEpollEngine.SelectShard(5, preferredShard: -1, shardCount: 4));
+        Assert.AreEqual(5 % 4, LinuxEpollEngine.SelectShard(5, preferredShard: 9, shardCount: 4));
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void PreferredShard_PinsBothSocketsAndRemovalStaysOnThatShard()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("epoll registration runs on Linux.");
+            return;
+        }
+
+        using Paired pair = Pair();
+        Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, preferredShard: 0, out LinuxEpollEngine.Registration? first));
+        Assert.IsNotNull(first);
+        using (first)
+        {
+            Assert.AreEqual(0, first!.ShardIndex);
+            Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Client, first.ShardIndex, out LinuxEpollEngine.Registration? second));
+            Assert.IsNotNull(second);
+            using (second)
+            {
+                Assert.AreEqual(first.ShardIndex, second!.ShardIndex);
+            }
+        }
+
+        Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, preferredShard: 99, out LinuxEpollEngine.Registration? hashed));
+        using (hashed)
+        {
+            Assert.AreEqual(
+                LinuxEpollEngine.SelectShard(hashed!.Descriptor, 99, LinuxEpollEngine.ReactorCount),
+                hashed.ShardIndex);
+        }
     }
 
     [TestMethod]
