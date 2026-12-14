@@ -18,8 +18,9 @@ namespace Titanium.Quic.UdpOffload;
 /// </summary>
 internal static partial class LinuxEpollEngine
 {
-    // One reactor per core on a host of four cores or fewer, so a 4-vCPU runner gets four shards.
-    // Larger hosts keep half the cores, capped at six.
+    // Six reactors on a 12-core host, two on a 2-4 core host. A 4-vCPU benchmark runner shares its
+    // cores with the load generator and the origin, so one reactor per core left the proxy threads
+    // contending for the same CPU and cost more than the extra parallelism bought.
     private static readonly int ShardCount = ResolveShardCount(Environment.ProcessorCount);
 
     private const string EpollStreamName = "LinuxEpollStream";
@@ -41,16 +42,11 @@ internal static partial class LinuxEpollEngine
     internal static int ReactorCount => ShardCount;
 
     /// <summary>
-    /// Reactor count for <paramref name="processorCount"/>. Four cores or fewer get one shard each.
-    /// Larger hosts get half their cores, at least two and at most six.
+    /// Reactor count for <paramref name="processorCount"/>: half the cores, at least two and at most six.
+    /// A four-core host therefore runs two reactors, leaving cores for the load generator and origin.
     /// </summary>
-    internal static int ResolveShardCount(int processorCount)
-    {
-        if (processorCount <= 4)
-            return processorCount < 1 ? 1 : processorCount;
-
-        return Math.Clamp(processorCount / 2, 2, 6);
-    }
+    internal static int ResolveShardCount(int processorCount) =>
+        Math.Clamp(processorCount / 2, 2, 6);
 
     /// <summary>
     /// Shard index for a descriptor. A preferred index in range wins so a newly dialed upstream
@@ -893,7 +889,7 @@ internal static partial class LinuxEpollEngine
         Park,
     }
 
-    internal sealed class WaitOp : IValueTaskSource<bool>
+    internal sealed class WaitOp : IValueTaskSource<bool>, ReactorResume.IPending
     {
         private static readonly ConcurrentStack<WaitOp> Pool = new();
 
@@ -912,6 +908,10 @@ internal static partial class LinuxEpollEngine
         private int _capturedVersion;
 
         private bool _read;
+
+        private bool _result;
+
+        private Exception? _error;
 
         internal static WaitOp Rent()
         {
@@ -944,7 +944,9 @@ internal static partial class LinuxEpollEngine
                 _state = 1;
             }
 
-            ReactorResume.Publish(ref _core, true, null);
+            _result = true;
+            _error = null;
+            Defer(true);
         }
 
         internal void Fail(Exception error)
@@ -960,7 +962,30 @@ internal static partial class LinuxEpollEngine
                 _state = 2;
             }
 
-            ReactorResume.Publish(ref _core, false, error);
+            _result = false;
+            _error = error;
+            Defer(false);
+        }
+
+        /// <summary>
+        /// Queues the completion for the reactor drain, or publishes straight off the reactor. The
+        /// consumer resumes before this op can be recycled, so the queued entry is always the live wait.
+        /// </summary>
+        private void Defer(bool result)
+        {
+            if (!ReactorResume.TryDefer(this))
+            {
+                ReactorResume.Publish(ref _core, result, _error);
+                _error = null;
+            }
+        }
+
+        /// <summary>Runs from the reactor trampoline, so the continuation resumes on the shard thread.</summary>
+        void ReactorResume.IPending.CompleteDeferred()
+        {
+            Exception? error = _error;
+            _error = null;
+            ReactorResume.PublishDeferred(ref _core, _result, error);
         }
 
         internal void Cancel()
@@ -975,6 +1000,8 @@ internal static partial class LinuxEpollEngine
         {
             _owner = null;
             _token = default;
+            _result = false;
+            _error = null;
             lock (_gate)
             {
                 _core.Reset();
@@ -1234,8 +1261,11 @@ internal static partial class LinuxEpollEngine
             // fixed pins this array for the whole wait loop, and the local keeps it GC-reachable. epoll_wait
             // holds only a raw pointer, which the collector cannot see.
             byte[] eventBuffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
-            // The shard thread lives until the process exits, so the reactor flag stays set.
-            ReactorResume.Enter();
+            // The shard thread lives until the process exits, so the reactor flag stays set. The
+            // trampoline is this thread's own FIFO: completions raised while dispatching park here
+            // and run on this reactor once the batch has unwound.
+            var trampoline = new ReactorResume.Trampoline();
+            ReactorResume.Enter(trampoline);
             fixed (byte* pointer = eventBuffer)
             while (Volatile.Read(ref _stop) == 0)
             {
@@ -1264,8 +1294,18 @@ internal static partial class LinuxEpollEngine
                     }
                 }
 
+                // Run the deferred completions here, on this reactor, before parking again. A
+                // continuation that parks resumes inline in the park attempt instead of recursing
+                // through another dispatch, because the dispatch stack has already unwound.
+                ReactorResume.Drain();
+
                 GC.KeepAlive(eventBuffer);
             }
+
+            // Stop() can land between a deferred completion and its drain. Running the queue once more
+            // before the thread exits means no parked read or write is left waiting on a reactor that
+            // will never dispatch again.
+            ReactorResume.Drain();
         }
 
         private void Dispatch(ulong token, uint events)
@@ -1335,60 +1375,179 @@ internal static partial class LinuxEpollEngine
 
     /// <summary>
     /// Resumes a parked read or write on the epoll reactor instead of the thread pool.
-    /// Depth is capped so a completion cannot recurse through another completion without bound.
-    /// Off the reactor, completions stay asynchronous so a synchronous <c>Block</c> cannot run on the shard.
+    /// <para>
+    /// A completion raised while dispatching an edge does not call <c>SetResult</c> on the spot: the
+    /// dispatch stack is still live, and running the continuation there would recurse through the next
+    /// park/dispatch pair without bound. Instead the op is appended to the reactor's own FIFO
+    /// trampoline, and the reactor drains that FIFO after the current wait batch has unwound, before
+    /// it parks in <c>epoll_wait</c> again. The continuation therefore still runs on this one reactor
+    /// thread — a pinned client/upstream pair never hops to the thread pool — with a bounded stack.
+    /// </para>
+    /// <para>
+    /// Off the reactor the completion stays asynchronous, so a synchronous <c>Block</c> cannot run on
+    /// the shard.
+    /// </para>
     /// </summary>
     internal static class ReactorResume
     {
-        internal const int MaxDepth = 2;
-
-        [ThreadStatic]
-        private static int Depth;
+        /// <summary>An op whose deferred completion can be replayed from the trampoline.</summary>
+        internal interface IPending
+        {
+            /// <summary>Publishes the captured result. Continuations run inline on the caller's thread.</summary>
+            void CompleteDeferred();
+        }
 
         [ThreadStatic]
         private static int Reactor;
 
+        [ThreadStatic]
+        private static Trampoline? Local;
+
+        [ThreadStatic]
+        private static bool Draining;
+
         internal static bool OnReactor => Reactor != 0;
 
-        internal static void Enter() => Reactor = 1;
-
-        internal static void Leave() => Reactor = 0;
-
-        internal static bool Begin(out int previous)
+        /// <summary>Trampoline owned by one reactor thread. Single-producer, single-consumer, no locks.</summary>
+        internal sealed class Trampoline
         {
-            previous = Depth;
-            if (Reactor == 0 || previous >= MaxDepth)
+            private IPending?[] _items = new IPending?[64];
+            private int _head;
+            private int _tail;
+
+            internal int Count => _tail - _head;
+
+            internal void Enqueue(IPending pending)
+            {
+                if (_tail == _items.Length)
+                {
+                    if (_head > 0)
+                    {
+                        Array.Copy(_items, _head, _items, 0, _tail - _head);
+                        _tail -= _head;
+                        _head = 0;
+                    }
+
+                    if (_tail == _items.Length)
+                    {
+                        Array.Resize(ref _items, _items.Length * 2);
+                    }
+                }
+
+                _items[_tail++] = pending;
+            }
+
+            internal IPending? Dequeue()
+            {
+                if (_head == _tail)
+                {
+                    return null;
+                }
+
+                IPending? pending = _items[_head];
+                _items[_head++] = null;
+                return pending;
+            }
+
+            internal void Clear()
+            {
+                Array.Clear(_items, 0, _items.Length);
+                _head = 0;
+                _tail = 0;
+            }
+        }
+
+        internal static void Enter(Trampoline trampoline)
+        {
+            Reactor = 1;
+            Local = trampoline;
+        }
+
+        internal static void Leave()
+        {
+            Reactor = 0;
+            Local = null;
+        }
+
+        /// <summary>
+        /// Queues <paramref name="pending"/> on the reactor trampoline when called on the reactor, so
+        /// the caller must leave it uncompleted. Returns <see langword="false" /> off the reactor, where
+        /// the caller completes asynchronously exactly as before.
+        /// </summary>
+        internal static bool TryDefer(IPending pending)
+        {
+            Trampoline? trampoline = Local;
+            if (trampoline is null)
             {
                 return false;
             }
 
-            Depth = previous + 1;
+            trampoline.Enqueue(pending);
             return true;
         }
 
-        internal static void End(int previous) => Depth = previous;
-
-        internal static void Publish<T>(ref ManualResetValueTaskSourceCore<T> core, T result, Exception? error)
+        /// <summary>
+        /// Runs every deferred completion on this reactor thread. A completion may enqueue more work,
+        /// so the drain loops rather than recursing; <see cref="Draining" /> keeps a nested call from
+        /// re-entering the loop.
+        /// </summary>
+        internal static void Drain()
         {
-            bool inline = Begin(out int previous);
-            core.RunContinuationsAsynchronously = !inline;
+            Trampoline? trampoline = Local;
+            if (trampoline is null || Draining)
+            {
+                return;
+            }
+
+            Draining = true;
             try
             {
-                if (error != null)
+                while (true)
                 {
-                    core.SetException(error);
-                }
-                else
-                {
-                    core.SetResult(result);
+                    IPending? pending = trampoline.Dequeue();
+                    if (pending is null)
+                    {
+                        return;
+                    }
+
+                    pending.CompleteDeferred();
                 }
             }
             finally
             {
-                if (inline)
-                {
-                    End(previous);
-                }
+                Draining = false;
+            }
+        }
+
+        /// <summary>
+        /// Publishes a completion raised by the trampoline drain. The dispatch stack has already
+        /// unwound, so the continuation runs inline on this reactor thread — that is the whole point
+        /// of the queue: a pinned client/upstream pair never hops to the thread pool.
+        /// </summary>
+        internal static void PublishDeferred<T>(ref ManualResetValueTaskSourceCore<T> core, T result, Exception? error)
+        {
+            core.RunContinuationsAsynchronously = false;
+            if (error != null)
+            {
+                core.SetException(error);
+            }
+            else
+            {
+                core.SetResult(result);
+            }
+        }
+
+        /// <summary>Off-reactor publish: asynchronous continuations, so the caller never blocks a shard.</summary>
+        internal static void Publish<T>(ref ManualResetValueTaskSourceCore<T> core, T result, Exception? error)
+        {
+            core.RunContinuationsAsynchronously = true;
+            if (error != null)
+            {
+                core.SetException(error);
+            }
+            else
+            {
+                core.SetResult(result);
             }
         }
     }

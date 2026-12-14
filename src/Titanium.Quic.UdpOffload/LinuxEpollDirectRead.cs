@@ -14,7 +14,7 @@ internal static partial class LinuxEpollEngine
     /// Edge-triggered read decisions and the parked-read completion source.
     /// The struct is stored inline on a registration, so a parked read does not allocate.
     /// </summary>
-    internal sealed class EpollDirectRead : IValueTaskSource<int>
+    internal sealed class EpollDirectRead : IValueTaskSource<int>, ReactorResume.IPending
     {
         private ManualResetValueTaskSourceCore<int> _core;
         private Memory<byte> _pending;
@@ -22,6 +22,8 @@ internal static partial class LinuxEpollEngine
         private CancellationTokenRegistration _registration;
         private int _gate;
         private bool _direct;
+        private int _deferredCount;
+        private Exception? _deferredError;
 
         internal bool IsDirect => _direct;
 
@@ -377,7 +379,7 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            ReactorResume.Publish(ref _core, 0, error);
+            PublishOrDefer(0, error);
         }
 
         internal void Cancel(Lock gate)
@@ -399,7 +401,31 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            ReactorResume.Publish(ref _core, 0, new OperationCanceledException(_token));
+            PublishOrDefer(0, new OperationCanceledException(_token));
+        }
+
+        /// <summary>
+        /// On the reactor, queue for the trampoline drain so the continuation resumes on this shard
+        /// thread. Off it, publish immediately with asynchronous continuations. The <c>_gate</c> exchange
+        /// makes exactly one of these paths win, so no completion can be published twice.
+        /// </summary>
+        private void PublishOrDefer(int count, Exception? error)
+        {
+            _deferredCount = count;
+            _deferredError = error;
+            if (!ReactorResume.TryDefer(this))
+            {
+                ReactorResume.Publish(ref _core, count, error);
+                _deferredError = null;
+            }
+        }
+
+        /// <summary>Runs from the reactor trampoline, so the continuation resumes on this shard thread.</summary>
+        void ReactorResume.IPending.CompleteDeferred()
+        {
+            Exception? error = _deferredError;
+            _deferredError = null;
+            ReactorResume.PublishDeferred(ref _core, _deferredCount, error);
         }
 
         public int GetResult(short token) => _core.GetResult(token);
@@ -419,7 +445,7 @@ internal static partial class LinuxEpollEngine
                 return;
             }
 
-            ReactorResume.Publish(ref _core, count, null);
+            PublishOrDefer(count, null);
         }
 
         private bool TryInstall(

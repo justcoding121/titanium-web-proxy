@@ -22,12 +22,14 @@ public sealed class LinuxEpollReadPathTests
     }
 
     [TestMethod]
-    public void ResolveShardCount_GivesFourCoresTheirOwnReactors()
+    public void ResolveShardCount_HalvesTheCoresAndStaysInRange()
     {
-        Assert.AreEqual(1, LinuxEpollEngine.ResolveShardCount(0));
-        Assert.AreEqual(1, LinuxEpollEngine.ResolveShardCount(1));
+        // Two reactors on a 4-vCPU benchmark runner: the load generator and origin share those cores,
+        // so one reactor per core measurably cost more than the extra parallelism bought.
+        Assert.AreEqual(2, LinuxEpollEngine.ResolveShardCount(0));
+        Assert.AreEqual(2, LinuxEpollEngine.ResolveShardCount(1));
         Assert.AreEqual(2, LinuxEpollEngine.ResolveShardCount(2));
-        Assert.AreEqual(4, LinuxEpollEngine.ResolveShardCount(4));
+        Assert.AreEqual(2, LinuxEpollEngine.ResolveShardCount(4));
         Assert.AreEqual(3, LinuxEpollEngine.ResolveShardCount(6));
         Assert.AreEqual(4, LinuxEpollEngine.ResolveShardCount(8));
         Assert.AreEqual(6, LinuxEpollEngine.ResolveShardCount(12));
