@@ -5,7 +5,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
-using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -17,59 +16,16 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
 {
     private readonly Socket _socket;
     private readonly bool _ownsSocket;
-    private readonly int _preferredShard;
     private readonly System.Threading.Lock _gate = new();
     private LinuxEpollEngine.Registration? _registration;
     private Stream? _fallback;
     private int _mode;
 
-    internal LinuxEpollStream(Socket socket, bool ownsSocket, int preferredShard = -1)
+    internal LinuxEpollStream(Socket socket, bool ownsSocket)
     {
         ArgumentNullException.ThrowIfNull(socket);
         _socket = socket;
         _ownsSocket = ownsSocket;
-        _preferredShard = preferredShard;
-    }
-
-    /// <summary>Reactor this socket is pinned to, or -1 before the fd is registered.</summary>
-    internal int ShardIndex
-    {
-        get
-        {
-            LinuxEpollEngine.Registration? registration = _registration;
-            if (registration != null)
-                return registration.ShardIndex;
-
-            return _preferredShard;
-        }
-    }
-
-    /// <summary>
-    /// Walks an HTTP or TLS wrapper down to the epoll stream and returns its reactor, or -1.
-    /// </summary>
-    internal static int ShardOf(Stream? stream)
-    {
-        for (var depth = 0; depth < 4 && stream != null; depth++)
-        {
-            if (stream is LinuxEpollStream epoll)
-                return epoll.ShardIndex;
-
-            if (stream is HttpStream http)
-            {
-                stream = http.Transport;
-                continue;
-            }
-
-            if (stream is TlsStream tls)
-            {
-                stream = tls.Inner;
-                continue;
-            }
-
-            break;
-        }
-
-        return -1;
     }
 
     public bool HasPendingBytes()
@@ -334,7 +290,7 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
                 return true;
             }
 
-            if (LinuxEpollEngine.TryRegister(_socket, _preferredShard, out LinuxEpollEngine.Registration? created) && created != null)
+            if (LinuxEpollEngine.TryRegister(_socket, out LinuxEpollEngine.Registration? created) && created != null)
             {
                 _registration = created;
                 Volatile.Write(ref _mode, 2);

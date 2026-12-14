@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -298,20 +297,23 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
-    public void ReactorResume_DefersOnTheReactorAndRefusesOffIt()
+    public void ReactorResume_CapsInlineDepthAndStaysOffTheCallerThread()
     {
         Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
-        Assert.IsFalse(LinuxEpollEngine.ReactorResume.TryDefer(new RecordingPending()));
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
 
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
+        LinuxEpollEngine.ReactorResume.Enter();
         try
         {
             Assert.IsTrue(LinuxEpollEngine.ReactorResume.OnReactor);
-            var first = new RecordingPending();
-            Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(first));
-            Assert.AreEqual(1, trampoline.Count);
-            Assert.IsNull(first.Thread);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int first));
+            Assert.AreEqual(0, first);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int second));
+            Assert.AreEqual(1, second);
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out int blocked));
+            Assert.AreEqual(LinuxEpollEngine.ReactorResume.MaxDepth, blocked);
+            LinuxEpollEngine.ReactorResume.End(1);
+            LinuxEpollEngine.ReactorResume.End(0);
         }
         finally
         {
@@ -319,171 +321,23 @@ public sealed class LinuxEpollStreamTests
         }
 
         Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
-        Assert.IsFalse(LinuxEpollEngine.ReactorResume.TryDefer(new RecordingPending()));
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
     }
 
     [TestMethod]
-    public void ReactorResume_DrainRunsDeferredCompletionsInOrderOnTheReactor()
+    public void ReactorResume_PublishSetsResultAndExceptionOnAndOffTheReactor()
     {
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        var order = new List<int>();
-        var first = new RecordingPending(order, 1);
-        var second = new RecordingPending(order, 2);
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
+        PublishAndCheck(11, null, onReactor: false);
+        PublishAndCheck(0, new InvalidOperationException("off-reactor"), onReactor: false);
+
+        LinuxEpollEngine.ReactorResume.Enter();
         try
         {
-            Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(first));
-            Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(second));
-            LinuxEpollEngine.ReactorResume.Drain();
-
-            CollectionAssert.AreEqual(new[] { 1, 2 }, order);
-            Assert.AreEqual(0, trampoline.Count);
-            Assert.IsTrue(first.SawReactor);
-            Assert.IsTrue(second.SawReactor);
-        }
-        finally
-        {
-            LinuxEpollEngine.ReactorResume.Leave();
-        }
-    }
-
-    [TestMethod]
-    public void ReactorResume_DrainRunsWorkEnqueuedFromACompletionWithoutRecursing()
-    {
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        var order = new List<int>();
-        var nested = new RecordingPending(order, 3);
-        var outer = new RecordingPending(order, 1) { OnComplete = () => LinuxEpollEngine.ReactorResume.TryDefer(nested) };
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
-        try
-        {
-            Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(outer));
-            LinuxEpollEngine.ReactorResume.Drain();
-            CollectionAssert.AreEqual(new[] { 1, 3 }, order);
-            Assert.AreEqual(0, trampoline.Count);
-        }
-        finally
-        {
-            LinuxEpollEngine.ReactorResume.Leave();
-        }
-    }
-
-    [TestMethod]
-    public void ReactorResume_TrampolineCompactsAndGrowsWithoutLosingOrder()
-    {
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        var order = new List<int>();
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
-        try
-        {
-            // Head advance past the tail forces a compaction, then the tail refills to capacity.
-            for (int i = 0; i < 40; i++)
-            {
-                Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(new RecordingPending(order, i)));
-            }
-
-            for (int i = 0; i < 20; i++)
-            {
-                LinuxEpollEngine.ReactorResume.Drain();
-                Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(new RecordingPending(order, 100 + i)));
-            }
-
-            LinuxEpollEngine.ReactorResume.Drain();
-            Assert.AreEqual(60, order.Count);
-            for (int i = 0; i < 40; i++)
-            {
-                Assert.AreEqual(i, order[i]);
-            }
-
-            for (int i = 0; i < 20; i++)
-            {
-                Assert.AreEqual(100 + i, order[40 + i]);
-            }
-
-            Assert.AreEqual(0, trampoline.Count);
-        }
-        finally
-        {
-            LinuxEpollEngine.ReactorResume.Leave();
-        }
-    }
-
-    [TestMethod]
-    public void ReactorResume_TrampolineClearDropsQueuedWork()
-    {
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        var order = new List<int>();
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
-        try
-        {
-            Assert.IsTrue(LinuxEpollEngine.ReactorResume.TryDefer(new RecordingPending(order, 7)));
-            trampoline.Clear();
-            Assert.AreEqual(0, trampoline.Count);
-            LinuxEpollEngine.ReactorResume.Drain();
-            Assert.AreEqual(0, order.Count);
-        }
-        finally
-        {
-            LinuxEpollEngine.ReactorResume.Leave();
-        }
-    }
-
-    [TestMethod]
-    public void ReactorResume_DrainOffTheReactorDoesNothing()
-    {
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        var order = new List<int>();
-        trampoline.Enqueue(new RecordingPending(order, 1));
-        LinuxEpollEngine.ReactorResume.Drain();
-        Assert.AreEqual(0, order.Count);
-        Assert.AreEqual(1, trampoline.Count);
-    }
-
-    private sealed class RecordingPending : LinuxEpollEngine.ReactorResume.IPending
-    {
-        private readonly List<int>? _order;
-        private readonly int _id;
-
-        internal RecordingPending()
-        {
-        }
-
-        internal RecordingPending(List<int> order, int id)
-        {
-            _order = order;
-            _id = id;
-        }
-
-        internal Thread? Thread { get; private set; }
-
-        internal bool SawReactor { get; private set; }
-
-        internal Action? OnComplete { get; init; }
-
-        public void CompleteDeferred()
-        {
-            Thread = System.Threading.Thread.CurrentThread;
-            SawReactor = LinuxEpollEngine.ReactorResume.OnReactor;
-            _order?.Add(_id);
-            OnComplete?.Invoke();
-        }
-    }
-
-    [TestMethod]
-    public void ReactorResume_PublishStaysAsynchronousSoAShardNeverRunsCallerWork()
-    {
-        PublishAndCheck(11, null);
-        PublishAndCheck(0, new InvalidOperationException("off-reactor"));
-
-        var trampoline = new LinuxEpollEngine.ReactorResume.Trampoline();
-        LinuxEpollEngine.ReactorResume.Enter(trampoline);
-        try
-        {
-            // Even on the reactor, Publish is the fallback for work that was not deferred, so it must
-            // hand the continuation off rather than run it on the shard inside the caller's frame.
-            PublishAndCheck(13, null);
-            PublishAndCheck(0, new InvalidOperationException("on-reactor"));
-            Assert.AreEqual(0, trampoline.Count);
+            PublishAndCheck(13, null, onReactor: true);
+            PublishAndCheck(0, new InvalidOperationException("on-reactor"), onReactor: true);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int depth));
+            Assert.AreEqual(0, depth);
+            LinuxEpollEngine.ReactorResume.End(depth);
         }
         finally
         {
@@ -493,7 +347,7 @@ public sealed class LinuxEpollStreamTests
         Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
     }
 
-    private static void PublishAndCheck(int result, Exception? error)
+    private static void PublishAndCheck(int result, Exception? error, bool onReactor)
     {
         var core = new ManualResetValueTaskSourceCore<int> { RunContinuationsAsynchronously = true };
         var box = new PublishBox();
@@ -510,6 +364,15 @@ public sealed class LinuxEpollStreamTests
             ValueTaskSourceOnCompletedFlags.None);
 
         LinuxEpollEngine.ReactorResume.Publish(ref core, result, error);
+        if (onReactor)
+        {
+            Assert.IsTrue(box.Ran);
+            Assert.IsTrue(box.SawReactor);
+        }
+        else
+        {
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        }
 
         if (error == null)
         {
@@ -950,9 +813,9 @@ public sealed class LinuxEpollStreamTests
     [TestMethod]
     public void ReactorCount_ScalesWithCoresAndStaysInRange()
     {
-        int expected = LinuxEpollEngine.ResolveShardCount(Environment.ProcessorCount);
+        int expected = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
         Assert.AreEqual(expected, LinuxEpollEngine.ReactorCount);
-        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 1 and <= 6);
+        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 2 and <= 6);
     }
 
     [TestMethod]
