@@ -159,8 +159,9 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(24000L, grown.CongestionWindow);
         Assert.IsTrue(credit.Allows(16384, QuicPacketKind.Handshake));
         Assert.IsFalse(credit.Allows(16385, QuicPacketKind.Handshake));
-        Assert.IsTrue(credit.Allows(24000));
-        Assert.IsFalse(credit.Allows(24001));
+        long room = Math.Min(grown.CongestionWindow, QuicFlow.OneRttFlightCap);
+        Assert.IsTrue(credit.Allows(room));
+        Assert.IsFalse(credit.Allows(room + 1));
 
         var wideWindow = new QuicNewReno();
         var capped = new QuicLossRecovery(wideWindow);
@@ -174,8 +175,9 @@ public sealed class QuicLossEdgeTests
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
         Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.IsTrue(capped.Allows(96000), "a congestion window under the cap governs bytes in flight");
-        Assert.IsFalse(capped.Allows(96001));
+        long governed = Math.Min(wideWindow.CongestionWindow, QuicFlow.OneRttFlightCap);
+        Assert.IsTrue(capped.Allows(governed), "bytes in flight stay inside the smaller of the window and the flight cap");
+        Assert.IsFalse(capped.Allows(governed + 1));
         foreach (int burst in new[] { 96000, 192000 })
         {
             capped.OnPacketSent(QuicPacketKind.OneRtt, sent, burst, Now, Payload);
@@ -183,9 +185,9 @@ public sealed class QuicLossEdgeTests
             sent++;
         }
 
-        Assert.IsTrue(wideWindow.CongestionWindow > QuicFlow.ApplicationFlightCap);
-        Assert.IsTrue(capped.Allows(QuicFlow.ApplicationFlightCap));
-        Assert.IsFalse(capped.Allows(QuicFlow.ApplicationFlightCap + 1), "the cap clamps a congestion window above 256 KiB");
+        Assert.IsTrue(wideWindow.CongestionWindow > QuicFlow.OneRttFlightCap);
+        Assert.IsTrue(capped.Allows(QuicFlow.OneRttFlightCap));
+        Assert.IsFalse(capped.Allows(QuicFlow.OneRttFlightCap + 1), "the cap clamps a congestion window above the flight cap");
         Assert.IsTrue(capped.Allows(QuicFlow.ReassemblyCap, QuicPacketKind.Initial));
         Assert.IsFalse(capped.Allows(QuicFlow.ReassemblyCap + 1, QuicPacketKind.Initial));
     }

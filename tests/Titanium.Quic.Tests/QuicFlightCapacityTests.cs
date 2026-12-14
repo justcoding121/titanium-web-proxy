@@ -1,3 +1,4 @@
+using System;
 using System.Buffers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic;
@@ -36,5 +37,14 @@ public sealed class QuicFlightCapacityTests
         Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 512 * 1024);
         Assert.IsTrue(QuicConnectionCore.FlightCapacity < 85000);
+    }
+
+    [TestMethod]
+    public void DarwinFlightCap_KeepsThirtyTwoConnectionsInsideASharedReceiveBuffer()
+    {
+        Assert.AreEqual(16 * 1024, QuicFlow.FlightCap(darwinSharedReceiveBuffer: true));
+        Assert.AreEqual(QuicFlow.ApplicationFlightCap, QuicFlow.FlightCap(darwinSharedReceiveBuffer: false));
+        Assert.IsTrue(QuicFlow.DarwinFlightCap * 32 < 786 * 1024);
+        Assert.AreEqual(QuicFlow.FlightCap(OperatingSystem.IsMacOS()), QuicFlow.OneRttFlightCap);
     }
 }

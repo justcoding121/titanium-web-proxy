@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
@@ -237,6 +238,72 @@ public sealed class LinuxEpollStreamTests
 
         Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
         Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
+    }
+
+    [TestMethod]
+    public void ReactorResume_PublishSetsResultAndExceptionOnAndOffTheReactor()
+    {
+        PublishAndCheck(11, null, onReactor: false);
+        PublishAndCheck(0, new InvalidOperationException("off-reactor"), onReactor: false);
+
+        LinuxEpollEngine.ReactorResume.Enter();
+        try
+        {
+            PublishAndCheck(13, null, onReactor: true);
+            PublishAndCheck(0, new InvalidOperationException("on-reactor"), onReactor: true);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int depth));
+            Assert.AreEqual(0, depth);
+            LinuxEpollEngine.ReactorResume.End(depth);
+        }
+        finally
+        {
+            LinuxEpollEngine.ReactorResume.Leave();
+        }
+
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+    }
+
+    private static void PublishAndCheck(int result, Exception? error, bool onReactor)
+    {
+        var core = new ManualResetValueTaskSourceCore<int> { RunContinuationsAsynchronously = true };
+        var box = new PublishBox();
+        short version = core.Version;
+        core.OnCompleted(
+            static state =>
+            {
+                var captured = (PublishBox)state!;
+                captured.SawReactor = LinuxEpollEngine.ReactorResume.OnReactor;
+                captured.Ran = true;
+            },
+            box,
+            version,
+            ValueTaskSourceOnCompletedFlags.None);
+
+        LinuxEpollEngine.ReactorResume.Publish(ref core, result, error);
+        if (onReactor)
+        {
+            Assert.IsTrue(box.Ran);
+            Assert.IsTrue(box.SawReactor);
+        }
+        else
+        {
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        }
+
+        if (error == null)
+        {
+            Assert.AreEqual(result, core.GetResult(version));
+            return;
+        }
+
+        InvalidOperationException thrown = Assert.ThrowsExactly<InvalidOperationException>(() => core.GetResult(version));
+        Assert.AreEqual(error.Message, thrown.Message);
+    }
+
+    private sealed class PublishBox
+    {
+        internal bool SawReactor;
+        internal bool Ran;
     }
 
     [TestMethod]
