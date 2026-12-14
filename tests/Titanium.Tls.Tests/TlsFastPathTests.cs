@@ -51,13 +51,14 @@ public sealed class TlsFastPathTests
     }
 
     [TestMethod]
-    public async Task BulkWritesShareOneCiphertextSlab()
+    public async Task BulkWritesRentAndReturnOneCiphertextBatchPerWrite()
     {
         using X509Certificate2 certificate = Certificate();
         (TlsStream Client, TlsStream Server) pair = await Pair(certificate, serverChunk: 0);
         await using TlsStream client = pair.Client;
         await using TlsStream server = pair.Server;
         Assert.AreEqual(0, client.CiphertextSlabRents);
+        Assert.IsFalse(client.CiphertextBatchOutstanding);
 
         byte[] tiny = new byte[8];
         await client.WriteAsync(tiny);
@@ -70,10 +71,42 @@ public sealed class TlsFastPathTests
         CollectionAssert.AreEqual(bulk, await reading);
         Assert.AreEqual(1, client.CiphertextSlabRents);
 
+        // The slab goes back to the pool with the write that rented it, so an idle connection holds no
+        // 64 KiB buffer between writes — the difference that kept 64 connections on `early64k` from
+        // pinning 4 MiB of ciphertext slabs.
+        Assert.IsFalse(client.CiphertextBatchOutstanding);
+
         reading = ReadExact(server, bulk.Length);
         await client.WriteAsync(bulk);
         CollectionAssert.AreEqual(bulk, await reading);
+        Assert.AreEqual(2, client.CiphertextSlabRents);
+        Assert.IsFalse(client.CiphertextBatchOutstanding);
+    }
+
+    [TestMethod]
+    public async Task AFailedBulkWriteStillReturnsItsCiphertextBatch()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, serverChunk: 0);
+        await using TlsStream client = pair.Client;
+        await using TlsStream server = pair.Server;
+
+        await client.WriteAsync(new byte[1]);
+        CollectionAssert.AreEqual(new byte[1], await ReadExact(server, 1));
+        await server.DisposeAsync();
+
+        byte[] bulk = Random(80 * 1024);
+        try
+        {
+            // The peer is gone, so the transport write faults inside the batch.
+            await client.WriteAsync(bulk);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
+        {
+        }
+
         Assert.AreEqual(1, client.CiphertextSlabRents);
+        Assert.IsFalse(client.CiphertextBatchOutstanding);
     }
 
     [TestMethod]

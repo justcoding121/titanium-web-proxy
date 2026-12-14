@@ -91,7 +91,6 @@ public class H1FlatWireRelayTests
         AssertFallback("GET / HTTP/1.1\r\nHost: h\r\n Fold: x\r\n\r\n");
         AssertFallback("GET / HTTP/1.1\r\nHost : h\r\n\r\n");
         AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n");
-        AssertFallback("GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
         AssertFallback("CONNECT h:443 HTTP/1.1\r\nHost: h\r\n\r\n");
         AssertFallback("GET / HTTP/2.0\r\nHost: h\r\n\r\n");
 
@@ -105,6 +104,74 @@ public class H1FlatWireRelayTests
 
         var partial = Scan("GET / HTTP/1.1\r\nHost: h\r\n");
         Assert.AreEqual(H1FlatHeadKind.NeedMore, partial.Kind);
+    }
+
+    [TestMethod]
+    public void Scanner_AcceptsAWebSocketUpgradeAndRejectsOtherProtocolSwitches()
+    {
+        var head = Scan("GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        Assert.AreEqual(H1FlatHeadKind.Ready, head.Kind);
+        Assert.IsTrue(head.HasUpgrade);
+        Assert.IsTrue(head.UpgradeWebSocket);
+        Assert.IsTrue(head.IsWebSocketUpgrade);
+        Assert.IsTrue(head.IsIdempotent);
+
+        // A Connection: upgrade token alone is not a switch this relay carries.
+        AssertFallback("GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\n\r\n");
+
+        // h2c and any other protocol switch need the session path's handshake object graph.
+        AssertFallback("GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\n\r\n");
+        AssertFallback("GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\n\r\n");
+
+        // The mixed-case the field arrives in must not matter.
+        var lower = Scan("GET /ws HTTP/1.1\r\nHost: h\r\nupgrade: WebSocket\r\nconnection: upgrade\r\n\r\n");
+        Assert.AreEqual(H1FlatHeadKind.Ready, lower.Kind);
+        Assert.IsTrue(lower.IsWebSocketUpgrade);
+
+        var plain = Scan("GET /ws HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.IsFalse(plain.HasUpgrade);
+        Assert.IsFalse(plain.IsWebSocketUpgrade);
+    }
+
+    [TestMethod]
+    public void Rewrite_KeepsTheWebSocketHandshakeFieldsIntact()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        proxy.OriginHttpVersionPolicy = OriginHttpVersionPolicy.NormalizeToHttp11;
+
+        var head = Scan("GET /ws HTTP/1.1\r\nHost: client\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        Assert.IsTrue(head.IsWebSocketUpgrade);
+
+        // A transparent relay must not strip the Connection field or the hop-by-hop Upgrade token: doing
+        // so would turn the handshake into an ordinary GET.
+        var rewrite = H1FlatWireRelay.BaseRewrite(proxy, head, H1FlatModeKind.Transparent);
+        Assert.IsFalse(rewrite.StripConnection);
+        Assert.IsFalse(rewrite.StripHopByHop);
+        Assert.IsFalse(H1FlatWireRelay.NeedsRequestRewrite(head, rewrite));
+
+        var ordinary = Scan("GET /x HTTP/1.1\r\nHost: client\r\nConnection: keep-alive, x-hop\r\nX-Hop: 1\r\n\r\n");
+        Assert.IsFalse(ordinary.IsWebSocketUpgrade);
+        Assert.IsTrue(H1FlatWireRelay.BaseRewrite(proxy, ordinary, H1FlatModeKind.Transparent).StripConnection);
+    }
+
+    [TestMethod]
+    public void Rewrite_NormalizesAnHttp10ClientWithoutTouchingAnUpgrade()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        proxy.OriginHttpVersionPolicy = OriginHttpVersionPolicy.NormalizeToHttp11;
+
+        // The HTTP/1.0 close-after-response shape this whole policy exists for: the origin declaration
+        // becomes HTTP/1.1 so the origin connection stays persistent and poolable.
+        var close = Scan("GET / HTTP/1.0\r\nHost: h\r\nConnection: close\r\n\r\n");
+        Assert.IsTrue(close.IsHttp10);
+        Assert.IsTrue(close.CloseAfter);
+        var rewrite = H1FlatWireRelay.BaseRewrite(proxy, close, H1FlatModeKind.Transparent);
+        Assert.IsTrue(rewrite.ForceHttp11);
+        Assert.IsTrue(H1FlatWireRelay.NeedsRequestRewrite(close, rewrite));
+
+        // Client authority is kept when the policy is the library default.
+        proxy.OriginHttpVersionPolicy = OriginHttpVersionPolicy.PreserveClientVersion;
+        Assert.IsFalse(H1FlatWireRelay.BaseRewrite(proxy, close, H1FlatModeKind.Transparent).ForceHttp11);
     }
 
     [TestMethod]
@@ -1737,6 +1804,115 @@ public class H1FlatWireRelayTests
         var forwarded = await RoundTrip(transparent.Port, "GET / HTTP/1.1\r\nHost: h\r\n\r\n");
         Assert.AreEqual(502, forwarded.Status);
         Assert.IsFalse(string.IsNullOrWhiteSpace(Encoding.ASCII.GetString(forwarded.Body)));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_WebSocketUpgrade_RelaysThe101AndBothDirectionsRaw()
+    {
+        // The origin answers the handshake and then echoes every frame it receives, which is what a
+        // raw 101 tunnel has to carry without the session path ever materialising.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string? seenRequest = null;
+        Task originTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var stream = accepted.GetStream();
+                var pending = new MemoryStream();
+                var scratch = new byte[4096];
+                byte[]? head = await ReadHeadersAsync(stream, pending, scratch);
+                if (head is null)
+                    return;
+
+                seenRequest = Encoding.ASCII.GetString(head);
+                const string response = "HTTP/1.1 101 Switching Protocols\r\n" +
+                                        "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(response));
+
+                byte[] frameScratch = new byte[4096];
+                while (true)
+                {
+                    int read = await stream.ReadAsync(frameScratch);
+                    if (read == 0)
+                        break;
+                    await stream.WriteAsync(frameScratch.AsMemory(0, read));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = StartTransparent(port);
+            await using var client = await Connect(proxy.Port);
+            byte[] request = Encoding.ASCII.GetBytes(
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n" +
+                "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+            await client.WriteAsync(request);
+
+            var pending = new MemoryStream();
+            var headScratch = new byte[4096];
+            byte[]? responseHead = await ReadHeadersAsync(client, pending, headScratch);
+            Assert.IsNotNull(responseHead, "The proxy closed before answering the upgrade.");
+            StringAssert.StartsWith(Encoding.ASCII.GetString(responseHead), "HTTP/1.1 101");
+
+            Assert.IsNotNull(seenRequest, "The origin never saw the handshake.");
+            StringAssert.Contains(seenRequest, "Upgrade: websocket");
+
+            // A frame written by the client must reach the origin and come back unmodified.
+            byte[] frame = { 0x81, 0x03, (byte)'a', (byte)'b', (byte)'c' };
+            await client.WriteAsync(frame);
+            byte[] echoed = new byte[frame.Length];
+            int filled = 0;
+            while (filled < echoed.Length)
+            {
+                int read = await pending.ReadAsync(echoed.AsMemory(filled));
+                if (read == 0)
+                {
+                    read = await client.ReadAsync(echoed.AsMemory(filled));
+                    if (read == 0)
+                        break;
+                }
+
+                filled += read;
+            }
+
+            CollectionAssert.AreEqual(frame, echoed);
+        }
+        finally
+        {
+            listener.Stop();
+            await originTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private static async Task<byte[]?> ReadHeadersAsync(NetworkStream stream, MemoryStream pending, byte[] scratch)
+    {
+        while (true)
+        {
+            int end = IndexOf(pending.GetBuffer(), (int)pending.Length, "\r\n\r\n"u8);
+            if (end >= 0)
+            {
+                int headLength = end + 4;
+                byte[] head = pending.GetBuffer().AsSpan(0, headLength).ToArray();
+                var rest = pending.GetBuffer().AsSpan(headLength, (int)pending.Length - headLength).ToArray();
+                pending.SetLength(0);
+                pending.Write(rest);
+                return head;
+            }
+
+            int read = await stream.ReadAsync(scratch);
+            if (read == 0)
+                return null;
+            pending.Write(scratch, 0, read);
+        }
     }
 
     private static int RefusedPort()
