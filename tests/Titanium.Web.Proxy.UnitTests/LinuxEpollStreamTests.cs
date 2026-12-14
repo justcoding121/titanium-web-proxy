@@ -212,6 +212,132 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
+    public void ReactorResume_CapsInlineDepthAndStaysOffTheCallerThread()
+    {
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
+
+        LinuxEpollEngine.ReactorResume.Enter();
+        try
+        {
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.OnReactor);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int first));
+            Assert.AreEqual(0, first);
+            Assert.IsTrue(LinuxEpollEngine.ReactorResume.Begin(out int second));
+            Assert.AreEqual(1, second);
+            Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out int blocked));
+            Assert.AreEqual(LinuxEpollEngine.ReactorResume.MaxDepth, blocked);
+            LinuxEpollEngine.ReactorResume.End(1);
+            LinuxEpollEngine.ReactorResume.End(0);
+        }
+        finally
+        {
+            LinuxEpollEngine.ReactorResume.Leave();
+        }
+
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.OnReactor);
+        Assert.IsFalse(LinuxEpollEngine.ReactorResume.Begin(out _));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ParkedReadResumesOnTheEpollReactor()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        byte[] buffer = new byte[8];
+        Task<int> pending = pair.Client.ReadAsync(buffer).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted, "The read completed before the peer wrote.");
+
+        string? resumed = null;
+        Task observed = pending.ContinueWith(
+            task => resumed = Thread.CurrentThread.Name,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        await pair.Server.WriteAsync(new byte[] { 4, 5 });
+        await observed;
+
+        Assert.AreEqual(2, pending.Result);
+        Assert.IsNotNull(resumed);
+        StringAssert.StartsWith(resumed, "titanium-epoll-");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ParkedWriteResumesOnTheEpollReactor()
+    {
+        RequireLinux();
+        (Socket client, Socket server) = Pair();
+        client.SendBufferSize = 4 * 1024;
+        await using var clientStream = EpollOf(client);
+        await using var serverStream = EpollOf(server);
+        byte[] blob = new byte[512 * 1024];
+        Task write = clientStream.WriteAsync(blob).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(write.IsCompleted, "The send buffer absorbed the whole write.");
+
+        string? resumed = null;
+        Task observed = write.ContinueWith(
+            _ => resumed = Thread.CurrentThread.Name,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        byte[] sink = new byte[64 * 1024];
+        while (!write.IsCompleted)
+        {
+            int n = await serverStream.ReadAsync(sink);
+            if (n == 0)
+            {
+                break;
+            }
+        }
+
+        await write;
+        await observed;
+        Assert.IsNotNull(resumed);
+        StringAssert.StartsWith(resumed, "titanium-epoll-");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task SyncReadOnTheReactorFailsInsteadOfDeadlocking()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        byte[] buffer = new byte[4];
+        Task<int> pending = pair.Client.ReadAsync(buffer).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted);
+
+        Exception? caught = null;
+        Task observed = pending.ContinueWith(
+            task =>
+            {
+                try
+                {
+                    Assert.AreEqual(1, task.Result);
+                    int read = pair.Client.Read(new byte[4]);
+                    throw new AssertFailedException("Synchronous read returned " + read + " on the reactor.");
+                }
+                catch (Exception ex)
+                {
+                    caught = ex;
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        await pair.Server.WriteAsync(new byte[] { 9 });
+        await observed;
+
+        Assert.IsInstanceOfType(caught, typeof(InvalidOperationException));
+        StringAssert.Contains(caught!.Message, "reactor thread");
+    }
+
+    [TestMethod]
     [Timeout(20000)]
     public async Task KeepAliveRequestResponse()
     {

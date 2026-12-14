@@ -317,7 +317,8 @@ internal static partial class LinuxEpollEngine
                 }
             }
 
-            // Completing here posts the waiter continuation. RunContinuationsAsynchronously keeps TLS and HTTP off this thread.
+            // Completing here resumes the waiter on this reactor, up to ReactorResume.MaxDepth.
+            // A parked read or write then continues TLS and HTTP without a thread-pool hop.
             readOp?.Succeed();
             _reads.FinishIf(direct, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe);
             writeOp?.Succeed();
@@ -698,6 +699,13 @@ internal static partial class LinuxEpollEngine
 
         private void Block(bool read, int epoch, int timeoutMilliseconds)
         {
+            // The reactor is the thread that would have to observe the edge this wait needs.
+            // Waiting here deadlocks the shard, so synchronous I/O from an inline continuation fails fast.
+            if (ReactorResume.OnReactor)
+            {
+                throw new InvalidOperationException("Synchronous epoll I/O cannot run on the reactor thread.");
+            }
+
             if (timeoutMilliseconds == 0)
             {
                 throw TimeoutIo(read ? "read data from" : WriteDataTo);
@@ -898,7 +906,7 @@ internal static partial class LinuxEpollEngine
                 _state = 1;
             }
 
-            _core.SetResult(true);
+            ReactorResume.Publish(ref _core, true, null);
         }
 
         internal void Fail(Exception error)
@@ -914,7 +922,7 @@ internal static partial class LinuxEpollEngine
                 _state = 2;
             }
 
-            _core.SetException(error);
+            ReactorResume.Publish(ref _core, false, error);
         }
 
         internal void Cancel()
@@ -1177,13 +1185,28 @@ internal static partial class LinuxEpollEngine
             Volatile.Write(ref _slots, next);
         }
 
-        [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "epoll_wait writes into a fixed event array owned by this shard.")]
-        private unsafe void Loop() // NOSONAR S6640 -- epoll_wait writes into this shard's event array.
+        private void Loop()
         {
             int stride = LinuxEpollNative.EventStride;
             // fixed pins this array for the whole wait loop, and the local keeps it GC-reachable. epoll_wait
             // holds only a raw pointer, which the collector cannot see.
             byte[] eventBuffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
+            ReactorResume.Enter();
+            try
+            {
+                Pump(eventBuffer, stride);
+            }
+            finally
+            {
+                ReactorResume.Leave();
+            }
+
+            GC.KeepAlive(eventBuffer);
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "epoll_wait writes into a fixed event array owned by this shard.")]
+        private unsafe void Pump(byte[] eventBuffer, int stride) // NOSONAR S6640 -- epoll_wait writes into this shard's event array.
+        {
             fixed (byte* pointer = eventBuffer)
             while (Volatile.Read(ref _stop) == 0)
             {
@@ -1212,8 +1235,6 @@ internal static partial class LinuxEpollEngine
                     }
                 }
             }
-
-            GC.KeepAlive(eventBuffer);
         }
 
         private void Dispatch(ulong token, uint events)
@@ -1278,6 +1299,66 @@ internal static partial class LinuxEpollEngine
         {
             long value = 1;
             LinuxEpollNative.Write(_wake, (byte*)&value, 8);
+        }
+    }
+
+    /// <summary>
+    /// Resumes a parked read or write on the epoll reactor instead of the thread pool.
+    /// Depth is capped so a completion cannot recurse through another completion without bound.
+    /// Off the reactor, completions stay asynchronous so a synchronous <c>Block</c> cannot run on the shard.
+    /// </summary>
+    internal static class ReactorResume
+    {
+        internal const int MaxDepth = 2;
+
+        [ThreadStatic]
+        private static int Depth;
+
+        [ThreadStatic]
+        private static int Reactor;
+
+        internal static bool OnReactor => Reactor != 0;
+
+        internal static void Enter() => Reactor = 1;
+
+        internal static void Leave() => Reactor = 0;
+
+        internal static bool Begin(out int previous)
+        {
+            previous = Depth;
+            if (Reactor == 0 || previous >= MaxDepth)
+            {
+                return false;
+            }
+
+            Depth = previous + 1;
+            return true;
+        }
+
+        internal static void End(int previous) => Depth = previous;
+
+        internal static void Publish<T>(ref ManualResetValueTaskSourceCore<T> core, T result, Exception? error)
+        {
+            bool inline = Begin(out int previous);
+            core.RunContinuationsAsynchronously = !inline;
+            try
+            {
+                if (error != null)
+                {
+                    core.SetException(error);
+                }
+                else
+                {
+                    core.SetResult(result);
+                }
+            }
+            finally
+            {
+                if (inline)
+                {
+                    End(previous);
+                }
+            }
         }
     }
 
