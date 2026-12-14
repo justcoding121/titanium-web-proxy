@@ -143,7 +143,7 @@ public partial class DocsStructureTests
         StringAssert.Contains(text, "/download#stable-cli");
         StringAssert.Contains(text, "/docs/editions");
         StringAssert.Contains(text, "## Performance");
-        StringAssert.Contains(text, "rps-practical-linux.png");
+        StringAssert.Contains(text, "rps-benchmark-linux.png");
         StringAssert.Contains(text, ChartCaption);
         StringAssert.Contains(text, "[Performance](/docs/performance)");
         StringAssert.Contains(text, "<HomeQuickStart />");
@@ -263,6 +263,66 @@ public partial class DocsStructureTests
         Assert.AreEqual(0, hits.Count, "Peer product names: " + string.Join(", ", hits));
     }
 
+    [TestMethod]
+    public void PerformanceCharts_EveryReferencedImageExistsOnDisk()
+    {
+        // The charts are replaced as a pair when the layout changes, so a rename that misses one
+        // markdown reference ships a broken image on the README, the home page, or the site.
+        var pages = new[]
+        {
+            Path.Combine(DocsRepository.Root, "README.md"),
+            Path.Combine(DocsRepository.Root, "website", "index.md"),
+            Path.Combine(DocsRepository.Root, "website", "docs", "performance.md"),
+        };
+
+        var failures = new List<string>();
+        foreach (var page in pages)
+        {
+            var text = File.ReadAllText(page);
+            var pageDir = Path.GetDirectoryName(page)!;
+            foreach (Match match in MarkdownImageRegex().Matches(text))
+            {
+                var target = match.Groups["path"].Value;
+                if (target.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var resolved = Path.GetFullPath(Path.Combine(pageDir, target));
+                if (!File.Exists(resolved))
+                {
+                    failures.Add($"{Path.GetRelativePath(DocsRepository.Root, page)}: {target} does not exist.");
+                }
+            }
+        }
+
+        Assert.AreEqual(0, failures.Count, string.Join("\n", failures));
+    }
+
+    [TestMethod]
+    public void PerformanceCharts_UseTheBenchmarkAndPracticalFamilies()
+    {
+        // Both charts exist per OS and both are referenced, so a reader can tell the protocol
+        // benchmark apart from the practical body-size chart.
+        foreach (var os in new[] { "linux", "windows", "macos" })
+        {
+            foreach (var family in new[] { "rps-benchmark", "rps-practical" })
+            {
+                var image = Path.Combine(DocsRepository.Root, "wiki", "images", $"{family}-{os}.png");
+                Assert.IsTrue(File.Exists(image), $"{family}-{os}.png is missing.");
+            }
+        }
+
+        var performance = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", "docs", "performance.md"));
+        StringAssert.Contains(performance, "rps-benchmark-windows.png");
+        StringAssert.Contains(performance, "rps-benchmark-linux.png");
+        StringAssert.Contains(performance, "rps-benchmark-macos.png");
+        Assert.IsFalse(
+            performance.Contains("rps-practical-heavier-", StringComparison.Ordinal),
+            "website/docs/performance.md still references the retired heavier chart family.");
+    }
+
     private static string Body(string text)
     {
         _ = FrontMatter(text);
@@ -293,6 +353,10 @@ public partial class DocsStructureTests
 
     [GeneratedRegex(@"href=""(/docs/[^""]+)"">Learn more")]
     private static partial Regex PillarLinkRegex();
+
+    /// <summary>Markdown image form: <c>![alt](path)</c>.</summary>
+    [GeneratedRegex(@"!\[[^\]]*\]\((?<path>[^)\s]+)")]
+    private static partial Regex MarkdownImageRegex();
 
     /// <summary>Markdown form of a pinned point: <c>**38,559** requests per second</c>.</summary>
     [GeneratedRegex(@"\*\*(\d{1,3}(?:,\d{3})+)\*\* requests per second")]

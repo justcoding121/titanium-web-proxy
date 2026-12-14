@@ -147,10 +147,10 @@ jobs:
           # owns that classification (ComparisonGroup.KeyUsesTcpTls); do not re-derive it here.
           # --for-os windows|macos on compare-editions additionally keeps only the cross-OS
           # CLI rows, so both legs come from the same single source of truth.
-          function Get-Groups([string] $ForOs) {
+          function Get-Groups([string] $ForOs, [string] $ClientTls = $env:CLIENT_TLS) {
             $extra = @('--tier', $tier)
             if ($ForOs) { $extra += @('--for-os', $ForOs) }
-            if ($env:CLIENT_TLS -eq 'managed') { $extra += @('--client-tls', 'managed') }
+            if ($ClientTls -eq 'managed') { $extra += @('--client-tls', 'managed') }
             $lines = & dotnet run --project tools/RpsLoadProbe/RpsLoadProbe.csproj --no-build -c Release -- `
               --ramp --mode $mode --print-groups @extra 2>$null
             return @($lines | Where-Object { $_ -match '^\S+\t\d+$' } | ForEach-Object {
@@ -198,9 +198,14 @@ jobs:
                 else { $groupKeys }
             }
             else {
-              $macosKeys = @(Get-Groups 'macos' | Select-Object -ExpandProperty Key)
+              # The macOS leg measures with the managed client TLS stack by default. Without it the
+              # probe drops every TCP-TLS row on macOS (dotnet/runtime#138774), which left the whole
+              # practical chart empty on macOS: the body/POST/H2 rows are all TCP-TLS wires. The
+              # managed client stack never touches the blocked Network.framework backend, so those
+              # rows measure normally and the chart is populated on all three operating systems.
+              $macosKeys = @(Get-Groups 'macos' 'managed' | Select-Object -ExpandProperty Key)
               $skipped = $groupKeys.Count - $macosKeys.Count
-              Write-Host ("macOS: {0} of {1} group(s) run; {2} skipped on TCP TLS 1.3 (dotnet/runtime#138774)." -f $macosKeys.Count, $groupKeys.Count, $skipped)
+              Write-Host ("macOS: {0} of {1} group(s) run on the managed client TLS stack; {2} skipped." -f $macosKeys.Count, $groupKeys.Count, $skipped)
             }
             # Longest rows first so the slowest work starts in the first matrix wave.
             $armsByKey = @{}
@@ -350,7 +355,9 @@ jobs:
       arm_shard: ${{ matrix.key }}
       repeats: ${{ needs.prep.outputs.repeats }}
       concurrency: ${{ needs.prep.outputs.concurrency }}
-      client_tls: ${{ inputs.client_tls }}
+      # The macOS leg defaults to the managed client TLS stack: the platform backend cannot run the
+      # TCP-TLS rows at all (dotnet/runtime#138774), and those rows are the practical chart.
+      client_tls: ${{ inputs.client_tls || 'managed' }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
       allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
@@ -429,10 +436,10 @@ jobs:
           }
           elseif ($macSkipped -gt 0 -and $env:SUITE_MODE -ne 'compare-saturation') {
             $summary += ""
-            $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
-              "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +
-              "Cleartext TCP rows still run. Cleartext HTTP/3 rows (h3-h1c, h3-h2c, h3-h3) run on macOS; " +
-              "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) are skipped. Re-enable with allow_macos_tls13=true.")
+            $summary += ("macOS skipped $macSkipped row(s). The macOS leg runs the managed client TLS " +
+              "stack, so it measures the TCP TLS wires; rows it still skips are the ones that need " +
+              "the platform `Network.framework` backend ([dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774)), " +
+              "cleartext HTTP/3 with a TCP-TLS origin (h3-h1tls, h3-h2tls), and any peer that has no macOS build.")
           }
           if ($missing) {
             $summary += ""

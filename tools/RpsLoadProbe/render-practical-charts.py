@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Render practical reverse-proxy RPS grouped bar charts (TWP / YARP / nginx / HAProxy / Envoy).
+"""Render the benchmark and practical reverse-proxy RPS grouped bar charts (TWP / YARP / nginx / HAProxy / Envoy).
 
-Two PNGs per OS:
-  - Tiny: eight industry reverse wires (tiny keep-alive GET ~56 B) plus WebSocket / gRPC
-    (10 clusters). Filename rps-practical-{os}.png.
-  - Heavier (64 KB): typical reverse body/POST clusters. Filename
-    rps-practical-heavier-{os}.png. Skipped when every cluster is empty (e.g. macOS wiki).
+Two PNGs per OS, at most eight and seven clusters so neither chart is congested:
+  - Benchmark: six core reverse wires (tiny keep-alive GET ~56 B) plus WebSocket and
+    unary gRPC (8 clusters). Filename rps-benchmark-{os}.png.
+  - Practical: the 64 KiB / 256 KiB GET and POST shapes a reverse proxy actually carries
+    (7 clusters). Filename rps-practical-{os}.png. Skipped when every cluster is empty.
+
+Both charts plot only `tier=core` rows, so every bar comes from the same commit.
 
 Example (CSV):
   python3 tools/RpsLoadProbe/render-practical-charts.py \\
@@ -36,10 +38,11 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-# Practical industry reverse wires (short labels → CSV arm names).
-# Order: typical TLS-in→H1-out, H2 same-protocol, H3 terminate, then H3→h2c.
+# Benchmark chart wires (short labels → CSV arm names): the six protocol shapes that the
+# reverse-proxy tables are read on, in client-protocol order. The h2c-origin and H1-TLS-origin
+# variants stay in the wiki tables but are not plotted, so the chart stays readable.
 # nginx H2/H3 origin stays None (stock nginx has no H2/H3 upstream).
-PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
+BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
     # label, twp, yarp, nginx, haproxy, envoy (None = product-impossible)
     (
         "H1 TLS→H1c",
@@ -66,22 +69,6 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "envoy-reverse-http2",
     ),
     (
-        "H2 TLS→H1 TLS",
-        "twp-reverse-http2-to-https-http1",
-        "yarp-reverse-http2-to-https-http1",
-        "nginx-reverse-http2-to-https-http1",
-        "haproxy-reverse-http2-to-https-http1",
-        "envoy-reverse-http2-to-https-http1",
-    ),
-    (
-        "H2 TLS→h2c",
-        "twp-reverse-http2-to-h2c",
-        "yarp-reverse-http2-to-h2c",
-        None,
-        "haproxy-reverse-http2-to-h2c",
-        "envoy-reverse-http2-to-h2c",
-    ),
-    (
         "H2 TLS→H2 TLS",
         "twp-reverse-http2",
         "yarp-reverse-http2-to-https",
@@ -98,12 +85,12 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "envoy-reverse-http3-cleartext",
     ),
     (
-        "H3→h2c",
-        "twp-reverse-http3-to-h2c",
-        "yarp-reverse-http3-to-h2c",
+        "H3→H2 TLS",
+        "twp-reverse-http3-to-http2",
+        "yarp-reverse-http3-to-http2",
         None,
-        "haproxy-reverse-http3-to-h2c",
-        "envoy-reverse-http3-to-h2c",
+        "haproxy-reverse-http3-to-http2",
+        "envoy-reverse-http3-to-http2",
     ),
 ]
 
@@ -141,12 +128,12 @@ INDUSTRY_WORKLOADS: List[Tuple[str, Dict[str, Optional[str]]]] = [
     ),
 ]
 
-# Heavier practical chart: 64 KB GET/POST on typical reverse wires (+ 256 KB H1).
-# X-axis order: H1 family → H2 → H3 (client protocol). Y-axis headroom clears the legend.
+# Practical chart: the 64 KB / 256 KB GET and POST shapes a reverse proxy actually carries.
+# X-axis order: H1 family (64 KB GET, 64 KB POST, 256 KB GET) → H2 → H3.
 # label, twp, yarp, nginx, haproxy, envoy (None = product-impossible).
-PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
+PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
     (
-        "GET 64 KB · H1 TLS→H1c",
+        "GET 64 KiB · H1 TLS→H1c",
         "twp-reverse-http1-tls-body64k",
         "yarp-reverse-http1-tls-body64k",
         "nginx-reverse-http1-tls-body64k",
@@ -154,7 +141,7 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
         "envoy-reverse-http1-tls-body64k",
     ),
     (
-        "POST 64 KB · H1 TLS→H1c",
+        "POST 64 KiB · H1 TLS→H1c",
         "twp-reverse-http1-tls-post64k",
         "yarp-reverse-http1-tls-post64k",
         "nginx-reverse-http1-tls-post64k",
@@ -162,7 +149,7 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
         "envoy-reverse-http1-tls-post64k",
     ),
     (
-        "GET 256 KB · H1 TLS→H1c",
+        "GET 256 KiB · H1 TLS→H1c",
         "twp-reverse-http1-tls-body256k",
         "yarp-reverse-http1-tls-body256k",
         "nginx-reverse-http1-tls-body256k",
@@ -170,7 +157,7 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
         "envoy-reverse-http1-tls-body256k",
     ),
     (
-        "GET 64 KB · H2 TLS→H1c",
+        "GET 64 KiB · H2 TLS→H1c",
         "twp-reverse-http2-cleartext-body64k",
         "yarp-reverse-http2-body64k",
         "nginx-reverse-http2-body64k",
@@ -178,7 +165,15 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
         "envoy-reverse-http2-body64k",
     ),
     (
-        "GET 64 KB · H2 TLS→H2 TLS",
+        "GET 256 KiB · H2 TLS→H1c",
+        "twp-reverse-http2-cleartext-body256k",
+        "yarp-reverse-http2-body256k",
+        "nginx-reverse-http2-body256k",
+        "haproxy-reverse-http2-body256k",
+        "envoy-reverse-http2-body256k",
+    ),
+    (
+        "GET 64 KiB · H2 TLS→H2 TLS",
         "twp-reverse-http2-to-https-body64k",
         "yarp-reverse-http2-to-https-body64k",
         None,
@@ -186,7 +181,7 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
         "envoy-reverse-http2-to-https-body64k",
     ),
     (
-        "GET 64 KB · H3→H1c",
+        "GET 64 KiB · H3→H1c",
         "twp-reverse-http3-cleartext-body64k",
         "yarp-reverse-http3-cleartext-body64k",
         "nginx-reverse-http3-cleartext-body64k",
@@ -195,8 +190,8 @@ PRACTICAL_HEAVIER_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], 
     ),
 ]
 
-WIRE_COUNT = len(PRACTICAL_ARMS)
-HEAVIER_COUNT = len(PRACTICAL_HEAVIER_ARMS)
+WIRE_COUNT = len(BENCHMARK_ARMS)
+PRACTICAL_COUNT = len(PRACTICAL_ARMS)
 
 OS_SPECS = (
     ("linux", "Linux", ("ubuntu-26.04", "ubuntu-latest"), "4-core / 16 GiB"),
@@ -204,13 +199,12 @@ OS_SPECS = (
     ("macos", "macOS", ("macos-15",), "Apple Silicon 3-core / 7 GB"),
 )
 
-TINY_FOOTER_PREFIX = (
+BENCHMARK_FOOTER_PREFIX = (
     "Wires: tiny keep-alive GET (~56 B) · Workloads: WebSocket / gRPC (RPC/s)"
 )
 
-HEAVIER_FOOTER_PREFIX = (
-    "64 KB GET/POST on typical reverse wires (H1/H2/H3 terminate, H2 origin, "
-    "256 KB H1)"
+PRACTICAL_FOOTER_PREFIX = (
+    "Practical 64 KiB / 256 KiB GET and POST on the wires a reverse proxy carries"
 )
 
 
@@ -221,33 +215,33 @@ def os_runner_spec(os_key: str) -> str:
     return "4-core / 16 GiB"
 
 
-def tiny_footer(os_key: str) -> str:
-    return f"{TINY_FOOTER_PREFIX} · GitHub Actions {os_runner_spec(os_key)}"
+def benchmark_footer(os_key: str) -> str:
+    return f"{BENCHMARK_FOOTER_PREFIX} · GitHub Actions {os_runner_spec(os_key)}"
 
 
-def heavier_footer(os_key: str) -> str:
-    return f"{HEAVIER_FOOTER_PREFIX} · GitHub Actions {os_runner_spec(os_key)}"
+def practical_footer(os_key: str) -> str:
+    return f"{PRACTICAL_FOOTER_PREFIX} · GitHub Actions {os_runner_spec(os_key)}"
 
-# Practical wire label → (client, origin) cells in wiki Performance.md reverse tables.
+
+# Benchmark wire label → (client, origin) cells in wiki Performance.md reverse tables.
 WIKI_WIRE_CELLS: Dict[str, Tuple[str, str]] = {
     "H1 TLS→H1c": ("HTTP/1 · TLS", "HTTP/1 · plain"),
     "H1 TLS→H1 TLS": ("HTTP/1 · TLS", "HTTP/1 · TLS"),
     "H2 TLS→H1c": ("HTTP/2 · TLS", "HTTP/1 · plain"),
-    "H2 TLS→H1 TLS": ("HTTP/2 · TLS", "HTTP/1 · TLS"),
-    "H2 TLS→h2c": ("HTTP/2 · TLS", "HTTP/2 · plain"),
     "H2 TLS→H2 TLS": ("HTTP/2 · TLS", "HTTP/2 · TLS"),
     "H3→H1c": ("HTTP/3 · QUIC", "HTTP/1 · plain"),
-    "H3→h2c": ("HTTP/3 · QUIC", "HTTP/2 · plain"),
+    "H3→H2 TLS": ("HTTP/3 · QUIC", "HTTP/2 · TLS"),
 }
 
-# Heavier chart wiki cells: (body_or_None_for_post, client, origin) → cluster index.
-WIKI_HEAVIER_CELLS: Dict[Tuple[Optional[str], str, str], int] = {
+# Practical chart wiki cells: (body_or_None_for_post, client, origin) → cluster index.
+WIKI_PRACTICAL_CELLS: Dict[Tuple[Optional[str], str, str], int] = {
     ("64 KiB", "HTTP/1 · TLS", "HTTP/1 · plain"): 0,
     (None, "HTTP/1 · TLS", "HTTP/1 · plain"): 1,  # POST table (no Body col)
     ("256 KiB", "HTTP/1 · TLS", "HTTP/1 · plain"): 2,
     ("64 KiB", "HTTP/2 · TLS", "HTTP/1 · plain"): 3,
-    ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS"): 4,
-    ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain"): 5,
+    ("256 KiB", "HTTP/2 · TLS", "HTTP/1 · plain"): 4,
+    ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS"): 5,
+    ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain"): 6,
 }
 
 HEADING_TO_OS = {
@@ -334,8 +328,8 @@ def _product_row_from_cols(cols: Sequence[str], *, offset: int = 0) -> Dict[str,
     }
 
 
-def parse_wiki_practical(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
-    """Build per-OS product series aligned with PRACTICAL_ARMS + INDUSTRY_WORKLOADS."""
+def parse_wiki_benchmark(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
+    """Build per-OS product series aligned with BENCHMARK_ARMS + INDUSTRY_WORKLOADS."""
     empty = {p: [None] * (WIRE_COUNT + len(INDUSTRY_WORKLOADS)) for p in PRODUCTS}
     out: Dict[str, Dict[str, List[Optional[float]]]] = {
         "windows": {p: list(empty[p]) for p in PRODUCTS},
@@ -343,11 +337,11 @@ def parse_wiki_practical(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]
         "macos": {p: list(empty[p]) for p in PRODUCTS},
     }
 
-    wire_index = {label: i for i, (label, *_rest) in enumerate(PRACTICAL_ARMS)}
+    wire_index = {label: i for i, (label, *_rest) in enumerate(BENCHMARK_ARMS)}
     ws_idx = WIRE_COUNT + 0
     grpc_idx = WIRE_COUNT + 1
 
-    # --- reverse 5×5 → practical wires ---
+    # --- reverse 5×5 → benchmark wires ---
     current_os: Optional[str] = None
     in_reverse = False
     in_table = False
@@ -490,9 +484,9 @@ def parse_wiki_practical(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]
     return out
 
 
-def parse_wiki_heavier(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
-    """Build per-OS product series aligned with PRACTICAL_HEAVIER_ARMS from wiki tables."""
-    empty = {p: [None] * HEAVIER_COUNT for p in PRODUCTS}
+def parse_wiki_practical(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
+    """Build per-OS product series aligned with PRACTICAL_ARMS from wiki tables."""
+    empty = {p: [None] * PRACTICAL_COUNT for p in PRODUCTS}
     out: Dict[str, Dict[str, List[Optional[float]]]] = {
         "windows": {p: list(empty[p]) for p in PRODUCTS},
         "linux": {p: list(empty[p]) for p in PRODUCTS},
@@ -537,7 +531,7 @@ def parse_wiki_heavier(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
             if len(cols) < 5:
                 continue
             key = (strip_tier_marks(cols[0]), strip_tier_marks(cols[1]), strip_tier_marks(cols[2]))
-            idx = WIKI_HEAVIER_CELLS.get(key)
+            idx = WIKI_PRACTICAL_CELLS.get(key)
             if idx is None:
                 continue
             vals = (
@@ -589,7 +583,7 @@ def parse_wiki_heavier(md: str) -> Dict[str, Dict[str, List[Optional[float]]]]:
             if len(cols) < 4:
                 continue
             key = (None, strip_tier_marks(cols[0]), strip_tier_marks(cols[1]))
-            idx = WIKI_HEAVIER_CELLS.get(key)
+            idx = WIKI_PRACTICAL_CELLS.get(key)
             if idx is None:
                 continue
             vals = (
@@ -958,28 +952,31 @@ def arm_sustain_union(csv_paths: Sequence[Path], arm: Optional[str]) -> Optional
 
 
 def grpc_arm_union(csv_paths: Sequence[Path], prefix: str, fallback: Optional[str]) -> Optional[str]:
-    """Resolve a *-grpc-* arm; prefer <prefix>-grpc-http2 when present.
+    """Resolve the *unary* gRPC arm for a product; never a streaming shape.
 
-    Shard CSVs are separate files. The preferred unary arm has to win across the
-    whole set; the first shard alphabetically is often a bidi or server stream.
+    Shard CSVs are separate files, so the same product's unary and streaming arms can land in
+    different files. Only the unary names are acceptable here: a first-match-wins scan over
+    ``<prefix>-*grpc*`` picks ``<prefix>-grpc-bidi-stream-h2c`` (alphabetically first) and would
+    plot a streaming number in the unary cluster, comparing TWP unary against a peer's bidi RPC
+    rate. The candidate list is therefore the exact unary set.
     """
-    preferred = fallback or f"{prefix}-grpc-http2"
-    fallback_arm: Optional[str] = None
+    unary = fallback or f"{prefix}-grpc-http2"
+    candidates = [unary]
+    h2c = f"{prefix}-grpc-h2c"
+    if h2c not in candidates:
+        candidates.append(h2c)
     for path in csv_paths:
         arms = {r.get("arm") for r in csv.DictReader(path.open(newline="")) if r.get("arm")}
-        if preferred in arms:
-            return preferred
-        if fallback_arm is None:
-            matches = sorted(a for a in arms if a.startswith(f"{prefix}-") and "-grpc-" in a)
-            if matches:
-                fallback_arm = matches[0]
-    return fallback_arm or fallback
+        for candidate in candidates:
+            if candidate in arms:
+                return candidate
+    return None
 
 
-def collect_series(csv_paths: Sequence[Path]) -> Dict[str, List[Optional[float]]]:
-    """Return product → list of RPS aligned with PRACTICAL_ARMS (None = missing)."""
+def collect_benchmark_series(csv_paths: Sequence[Path]) -> Dict[str, List[Optional[float]]]:
+    """Return product → list of RPS aligned with BENCHMARK_ARMS (None = missing)."""
     out: Dict[str, List[Optional[float]]] = {p: [] for p in PRODUCTS}
-    for _label, twp, yarp, nginx, haproxy, envoy in PRACTICAL_ARMS:
+    for _label, twp, yarp, nginx, haproxy, envoy in BENCHMARK_ARMS:
         out["Titanium"].append(arm_sustain_union(csv_paths, twp))
         out["YARP"].append(arm_sustain_union(csv_paths, yarp))
         for product, arm in (("nginx", nginx), ("HAProxy", haproxy), ("Envoy", envoy)):
@@ -990,7 +987,7 @@ def collect_series(csv_paths: Sequence[Path]) -> Dict[str, List[Optional[float]]
     return out
 
 
-def collect_industry_series(
+def collect_workload_series(
     arch_csvs: Sequence[Path],
     grpc_csvs: Sequence[Path],
 ) -> Dict[str, List[Optional[float]]]:
@@ -1017,13 +1014,13 @@ def collect_industry_series(
     return out
 
 
-def collect_heavier_series(
+def collect_practical_series(
     bodies_csvs: Sequence[Path],
     post_csvs: Sequence[Path],
 ) -> Dict[str, List[Optional[float]]]:
-    """Return product → list of RPS aligned with PRACTICAL_HEAVIER_ARMS."""
+    """Return product → list of RPS aligned with PRACTICAL_ARMS."""
     out: Dict[str, List[Optional[float]]] = {p: [] for p in PRODUCTS}
-    for label, twp, yarp, nginx, haproxy, envoy in PRACTICAL_HEAVIER_ARMS:
+    for label, twp, yarp, nginx, haproxy, envoy in PRACTICAL_ARMS:
         csv_paths = post_csvs if "POST" in label else bodies_csvs
         out["Titanium"].append(arm_sustain_union(csv_paths, twp))
         out["YARP"].append(arm_sustain_union(csv_paths, yarp))
@@ -1061,7 +1058,7 @@ def render_chart(
     labels = list(labels) if labels is not None else [a[0] for a in PRACTICAL_ARMS]
     x = np.arange(len(labels), dtype=float)
 
-    # Same width for tiny and heavier so README / website scale the legend the same.
+    # One figure size for both charts so README / website scale the legend identically.
     fig, ax = plt.subplots(figsize=(14.5, 5.8), dpi=140)
     ymax = plot_packed_product_bars(ax, series, x)
 
@@ -1462,52 +1459,53 @@ def main() -> int:
 
     suffix = args.title_suffix.strip()
     written: List[Path] = []
-    tiny_labels = [a[0] for a in PRACTICAL_ARMS] + [w[0] for w in INDUSTRY_WORKLOADS]
-    heavier_labels = [a[0] for a in PRACTICAL_HEAVIER_ARMS]
-    heavier_title = "Reverse proxy RPS — {os} 64 KB"
+    benchmark_labels = [a[0] for a in BENCHMARK_ARMS] + [w[0] for w in INDUSTRY_WORKLOADS]
+    practical_labels = [a[0] for a in PRACTICAL_ARMS]
+    benchmark_title = "Benchmark reverse proxy RPS — {os}"
+    practical_title = "Practical reverse proxy RPS — {os}"
 
     if args.from_wiki:
         md = args.from_wiki.read_text(encoding="utf-8")
-        by_os = parse_wiki_practical(md)
-        by_os_heavier = parse_wiki_heavier(md)
+        by_os = parse_wiki_benchmark(md)
+        by_os_practical = parse_wiki_practical(md)
         wanted = set(args.os) if args.os else {"linux", "windows", "macos"}
         for key, title, _folder_keys, _spec in OS_SPECS:
             if key not in wanted:
                 continue
             series = by_os[key]
-            out = args.out_dir / f"rps-practical-{key}.png"
+            out = args.out_dir / f"rps-benchmark-{key}.png"
             render_chart(
                 series,
                 title,
                 out,
                 suffix,
-                labels=tiny_labels,
-                footer=tiny_footer(key),
+                labels=benchmark_labels,
+                footer=benchmark_footer(key),
                 workload_start=WIRE_COUNT,
+                title_template=benchmark_title,
             )
             written.append(out)
-            print(f"{title} (tiny) <- wiki {args.from_wiki}")
-            _print_series(tiny_labels, series)
+            print(f"{title} (benchmark) <- wiki {args.from_wiki}")
+            _print_series(benchmark_labels, series)
             print(f"  wrote {out}")
 
-            heavier = by_os_heavier[key]
-            if not series_has_any(heavier):
-                print(f"{title} (64 KB) <- wiki: skip (no data)")
-                continue
-            out_h = args.out_dir / f"rps-practical-heavier-{key}.png"
+            practical = by_os_practical[key]
+            if not series_has_any(practical):
+                print(f"{title} (practical) <- wiki: no measured cluster in this table set")
+            out_p = args.out_dir / f"rps-practical-{key}.png"
             render_chart(
-                heavier,
+                practical,
                 title,
-                out_h,
+                out_p,
                 suffix,
-                labels=heavier_labels,
-                footer=heavier_footer(key),
-                title_template=heavier_title,
+                labels=practical_labels,
+                footer=practical_footer(key),
+                title_template=practical_title,
             )
-            written.append(out_h)
-            print(f"{title} (64 KB) <- wiki {args.from_wiki}")
-            _print_series(heavier_labels, heavier)
-            print(f"  wrote {out_h}")
+            written.append(out_p)
+            print(f"{title} (practical) <- wiki {args.from_wiki}")
+            _print_series(practical_labels, practical)
+            print(f"  wrote {out_p}")
         if not written:
             print("No charts written.", file=__import__("sys").stderr)
             return 2
@@ -1550,46 +1548,47 @@ def main() -> int:
         post_csvs = find_csvs(post_roots, folder_keys)
         arch_csvs = find_csvs(arch_roots, folder_keys)
         grpc_csvs = find_csvs(grpc_roots, folder_keys)
-        wire = collect_series(paths)
-        workload = collect_industry_series(arch_csvs, grpc_csvs)
+        wire = collect_benchmark_series(paths)
+        workload = collect_workload_series(arch_csvs, grpc_csvs)
         series = merge_series(wire, workload)
-        out = args.out_dir / f"rps-practical-{key}.png"
+        out = args.out_dir / f"rps-benchmark-{key}.png"
         render_chart(
             series,
             title,
             out,
             suffix,
-            labels=tiny_labels,
-            footer=tiny_footer(key),
+            labels=benchmark_labels,
+            footer=benchmark_footer(key),
             workload_start=WIRE_COUNT,
+            title_template=benchmark_title,
         )
         written.append(out)
         src = ", ".join(str(p) for p in paths)
-        print(f"{title} (tiny) <- product: {src}")
+        print(f"{title} (benchmark) <- product: {src}")
         print(f"  workloads <- arch={len(arch_csvs)} grpc={len(grpc_csvs)} CSV(s)")
-        _print_series(tiny_labels, series)
+        _print_series(benchmark_labels, series)
         print(f"  wrote {out}")
 
-        heavier = collect_heavier_series(bodies_csvs, post_csvs)
-        if not series_has_any(heavier):
-            print(f"{title} (64 KB) <- skip (no bodies/post data)")
+        practical = collect_practical_series(bodies_csvs, post_csvs)
+        if not series_has_any(practical):
+            print(f"{title} (practical) <- skip (no bodies/post data)")
             continue
-        out_h = args.out_dir / f"rps-practical-heavier-{key}.png"
+        out_p = args.out_dir / f"rps-practical-{key}.png"
         render_chart(
-            heavier,
+            practical,
             title,
-            out_h,
+            out_p,
             suffix,
-            labels=heavier_labels,
-            footer=heavier_footer(key),
-            title_template=heavier_title,
+            labels=practical_labels,
+            footer=practical_footer(key),
+            title_template=practical_title,
         )
-        written.append(out_h)
+        written.append(out_p)
         print(
-            f"{title} (64 KB) <- bodies={len(bodies_csvs)} post={len(post_csvs)} CSV(s)"
+            f"{title} (practical) <- bodies={len(bodies_csvs)} post={len(post_csvs)} CSV(s)"
         )
-        _print_series(heavier_labels, heavier)
-        print(f"  wrote {out_h}")
+        _print_series(practical_labels, practical)
+        print(f"  wrote {out_p}")
 
     if not written:
         print("No charts written (no matching CSVs).", file=__import__("sys").stderr)

@@ -94,6 +94,16 @@ try {
     & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $sseCsv -Suite sse
     if ($LASTEXITCODE -ne 0) { throw "sse real-world smoke failed (exit $LASTEXITCODE)" }
 
+    # A row whose peer ran but whose TWP arm never appears in the CSV is a wiring defect (renamed
+    # or mis-sharded arm), not a throughput number, and must fail rather than silently skip.
+    $bulkAbsentTwp = Join-Path $tmp 'bulk-absent-twp.csv'
+    Write-Fixture $bulkAbsentTwp @(
+        (New-Row 'yarp-reverse-http2-bulk4m' 64 1000)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $bulkAbsentTwp -Suite bulk -Concurrency 64 *>&1 |
+        ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -eq 0) { throw 'bulk gate must fail when the peer ran but the TWP arm is absent from the CSV' }
+
     $tunnelCsv = Join-Path $tmp 'tunnels.csv'
     Write-Fixture $tunnelCsv @(
         (New-Row 'twp-connect-tunnel' 64 4000),
@@ -198,6 +208,38 @@ try {
     Write-Fixture $p99Platform @((New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000))
     & pwsh -NoProfile -File $ratioScript -ManagedCsv $p99Managed -PlatformCsv $p99Platform -Os linux -LinuxTransport Epoll
     if ($LASTEXITCODE -eq 0) { throw 'p99 +5% should fail the +3% gate' }
+
+    # With repeats, the gate scores medians. One noisy repeat must not decide the verdict: the
+    # median p99 here is +0%, and a gate that scored the single fastest repeat per side would take
+    # the managed +9% outlier instead and fail a stack that is statistically identical.
+    $p99MedManaged = Join-Path $tmp 'p99-med-managed.csv'
+    $p99MedPlatform = Join-Path $tmp 'p99-med-platform.csv'
+    Write-Fixture $p99MedManaged @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.00 1000),
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.18 1000),
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.00 1000)
+    )
+    Write-Fixture $p99MedPlatform @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000),
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000),
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000)
+    )
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $p99MedManaged -PlatformCsv $p99MedPlatform -Os linux -LinuxTransport Epoll
+    if ($LASTEXITCODE -ne 0) { throw 'median p99 +0% across repeats must pass the +3% gate' }
+
+    # Errors are not a median: one failing repeat out of three must still fail the zero-error gate.
+    $errManaged = Join-Path $tmp 'err-managed.csv'
+    $errPlatform = Join-Path $tmp 'err-platform.csv'
+    Write-Fixture $errManaged @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.00 1000),
+        "$([DateTime]::UtcNow.ToString('o')),twp-reverse-http1-tls,dotnet-httpclient,64,8.0,100,7,1090,6.4000,1.0,2.0,2.0,1,,,,,2.0,,GET,64,0,0,0.00,1,1000,,",
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.00 1000)
+    )
+    Write-Fixture $errPlatform @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000)
+    )
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $errManaged -PlatformCsv $errPlatform -Os linux -LinuxTransport Epoll
+    if ($LASTEXITCODE -eq 0) { throw 'one repeat with errors must fail the zero-error gate (errors are not a median)' }
 
     Write-Host '=== smoke: validate-cli-parity ===' -ForegroundColor Cyan
     $cliScript = Join-Path $root 'validate-cli-parity.ps1'

@@ -85,7 +85,7 @@ hero:
 
 <div class="rps-preview">
 
-![Practical reverse proxy throughput on Linux (tiny requests)](../wiki/images/rps-practical-linux.png)
+![Benchmark reverse proxy throughput on Linux](../wiki/images/rps-benchmark-linux.png)
 
 </div>
 
