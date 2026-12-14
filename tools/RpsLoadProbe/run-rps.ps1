@@ -137,8 +137,10 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw 'RpsLoadProbe build failed' }
 
     # Modes whose arm set contains a shipped-CLI twin. TitaniumCliHost locates titanium.dll, so the
-    # CLI must be built first or every twp-cli-* arm fails to start.
-    $needsCli = $Mode -match '^(compare-editions|compare-cli|compare-bulk|compare-tunnels|compare-scale|twp-cli-)'
+    # CLI must be built first or every twp-cli-* arm fails to start. compare-tls-cost carries the
+    # shipped-CLI resumption row (twp-cli-reverse-http1-tls-nc-resume); omitting it here made that
+    # row exit early with "Could not locate titanium.dll" and leave the shard with no rows.
+    $needsCli = $Mode -match '^(compare-editions|compare-cli|compare-bulk|compare-tunnels|compare-scale|compare-tls-cost|twp-cli-)'
     if ($needsCli) {
         $cliProj = Join-Path $repoRoot 'src/Titanium.Cli/Titanium.Cli.csproj'
         Write-Host 'Building Titanium.Cli Release...' -ForegroundColor Cyan

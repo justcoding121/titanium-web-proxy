@@ -87,6 +87,44 @@ internal static class ServerConfigApplier
     }
 
     /// <summary>
+    ///     Applies the origin HTTP-version default for a standalone reverse proxy. A reverse listener
+    ///     forwards every client to one origin, so an HTTP/1.0 client must not force a fresh origin
+    ///     connection per request: <see cref="OriginHttpVersionPolicy.NormalizeToHttp11" /> declares
+    ///     HTTP/1.1 upstream (persistent by default, so the origin connection is pooled) while the
+    ///     client still sees its own version and its own close semantics. This matches how the other
+    ///     reverse proxies shipped as standalone servers behave.
+    ///     <para>
+    ///         An explicit <c>server.originHttpVersionPolicy</c> always wins, and the embedded library
+    ///         default (<see cref="ProxyServer.OriginHttpVersionPolicy" />) is untouched — a proxy with
+    ///         only explicit/MITM listeners keeps <c>PreserveClientVersion</c>, because there the client
+    ///         is the authority on what it sends upstream.
+    ///     </para>
+    /// </summary>
+    public static void ApplyOriginHttpVersionDefault(ProxyServer proxy, TwpConfig? config)
+    {
+        if (config is null || !string.IsNullOrWhiteSpace(config.Server?.OriginHttpVersionPolicy))
+        {
+            return;
+        }
+
+        if (IsStandaloneReverseProxy(config))
+        {
+            proxy.OriginHttpVersionPolicy = OriginHttpVersionPolicy.NormalizeToHttp11;
+        }
+    }
+
+    /// <summary>
+    ///     True when the config forwards traffic to a fixed origin rather than proxying arbitrary
+    ///     client-chosen destinations: a listener with <c>forwardHost</c>, or a passthrough listener
+    ///     naming a cluster.
+    /// </summary>
+    internal static bool IsStandaloneReverseProxy(TwpConfig config) =>
+        config.Listeners.Any(static listener =>
+            !string.IsNullOrEmpty(listener.ForwardHost)
+            || listener.SniRoutes is { Count: > 0 }
+            || !string.IsNullOrEmpty(listener.SniDefaultClusterId));
+
+    /// <summary>
     ///     After listeners exist: honor config, else default ignore-upstream-cert for explicit MITM.
     ///     macOS denies CurrentUser\Root writes (Keychain UI); without this, decryptSsl cannot
     ///     complete HTTPS to loopback/self-signed origins.

@@ -594,4 +594,99 @@ public class ServerConfigApplierTests
         Assert.AreEqual(8, proxy.IoUringShards);
         Assert.AreEqual(512, proxy.IoUringBuffers);
     }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_IsForwardingToAFixedOrigin_ForAReverseListener()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8080, ForwardHost = "127.0.0.1", ForwardPort = 9000 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.NormalizeToHttp11, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_PassthroughClusterListener_IsAlsoAReverseProxy()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8443, DecryptSsl = true, SniDefaultClusterId = "origin" }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.NormalizeToHttp11, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_ExplicitOnlyListener_KeepsTheClientAuthority()
+    {
+        // No ForwardHost and no cluster routing: the client names its own destination, so it is also the
+        // authority on the version it sends upstream. This is the embedded-proxy shape.
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8080 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_ExplicitPolicyWins()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Server = new ServerConfig { OriginHttpVersionPolicy = "PreserveClientVersion" },
+            Listeners = [new ListenerConfig { Port = 8080, ForwardHost = "127.0.0.1", ForwardPort = 9000 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_NoConfig_LeavesTheLibraryDefault()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, null);
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+
+        using var noListeners = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(noListeners, new TwpConfig());
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, noListeners.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void IsStandaloneReverseProxy_RequiresAForwardTargetOrClusterRoute()
+    {
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { ForwardHost = "origin.internal" }],
+        }));
+
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { SniDefaultClusterId = "origin" }],
+        }));
+
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners =
+            [
+                new ListenerConfig { Port = 8000 },
+                new ListenerConfig { Port = 8080, ForwardHost = "origin.internal" },
+            ],
+        }));
+
+        Assert.IsFalse(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8000 }],
+        }));
+
+        Assert.IsFalse(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig()));
+    }
 }
