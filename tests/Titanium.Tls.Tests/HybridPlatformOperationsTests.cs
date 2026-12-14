@@ -208,7 +208,11 @@ public sealed class HybridPlatformOperationsTests
             Assert.IsTrue(client.TryComputeSharedSecret(serverShare, serverSecret, out _));
         }
 
-        // The provider's own one-time setup is not a leak, so take the baseline after it.
+        // /proc/self/fd is process-wide, so two one-time runtime costs can land inside the measured
+        // window and read as a leak: the console self-pipe pair, created lazily on the first console
+        // interaction, and the provider's own setup. Warm the console, and take the baseline after the
+        // provider setup, so neither is counted as a descriptor these round trips hold.
+        WarmConsole();
         for (int i = 0; i < 25; i++)
         {
             RoundTrip();
@@ -224,5 +228,15 @@ public sealed class HybridPlatformOperationsTests
         int descriptorsAfter = Directory.GetFiles("/proc/self/fd").Length;
         Assert.AreEqual(descriptorsBefore, descriptorsAfter,
             $"{iterations} platform round trips must not hold a single extra descriptor");
+    }
+
+    /// <summary>Creates the runtime console self-pipe pair before a descriptor count is taken as a baseline.</summary>
+    private static void WarmConsole()
+    {
+        Console.Out.Flush();
+        Console.Error.Flush();
+        _ = Console.Out;
+        _ = Console.Error;
+        _ = Console.IsOutputRedirected;
     }
 }
