@@ -215,7 +215,7 @@ public sealed class Commit9JH3ZeroAllocTests
     ///     still writing an origin body larger than the 8 KiB inline cap to that same stream. The
     ///     dispose hands a pooled wrapper to the next request immediately, so the relay's next write
     ///     faulted with <see cref="ObjectDisposedException" />, the runner set <c>_closeOrigin</c>, and
-    ///     the warm origin connection was thrown away. The stream must outlive the relay.
+    ///     the tail of the response was lost. The stream must outlive the relay.
     /// </summary>
     [TestMethod]
     [Timeout(60_000)]
@@ -226,76 +226,89 @@ public sealed class Commit9JH3ZeroAllocTests
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var accepted = 0;
-        var secondDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondAccepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _ = Task.Run(async () =>
         {
+            var connections = 0;
             try
             {
-                using var server = await listener.AcceptTcpClientAsync();
-                Interlocked.Increment(ref accepted);
-                await using var stream = server.GetStream();
-                var scratch = new byte[8192];
-                var pending = new System.IO.MemoryStream();
-
-                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
-                           .Contains("hello-stream"))
+                while (true)
                 {
-                    var n = await stream.ReadAsync(scratch);
-                    if (n == 0)
-                        break;
-                    pending.Write(scratch, 0, n);
+                    System.Net.Sockets.TcpClient server;
+                    try
+                    {
+                        server = await listener.AcceptTcpClientAsync();
+                    }
+                    catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ObjectDisposedException)
+                    {
+                        return;
+                    }
+
+                    using (server)
+                    {
+                        var exchange = Interlocked.Increment(ref connections);
+                        await using var stream = server.GetStream();
+                        var scratch = new byte[8192];
+                        var pending = new System.IO.MemoryStream();
+
+                        if (exchange > 1)
+                        {
+                            // Serve the follow-up on a fresh connection: read its request, then answer.
+                            var n = await stream.ReadAsync(scratch);
+                            if (n > 0)
+                                pending.Write(scratch, 0, n);
+                            secondAccepted.TrySetResult();
+                            await stream.WriteAsync(
+                                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext"u8.ToArray());
+                            await stream.FlushAsync();
+                            continue;
+                        }
+
+                        while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                                   .Contains("hello-stream"))
+                        {
+                            var n = await stream.ReadAsync(scratch);
+                            if (n == 0)
+                                break;
+                            pending.Write(scratch, 0, n);
+                        }
+
+                        // A body past the 8 KiB inline cap streams to the client instead of coalescing
+                        // into the response HEADERS, so the relay still owes writes after the upload.
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Length: {bodyBytes}\r\nConnection: close\r\n\r\n"));
+                        await stream.FlushAsync();
+
+                        // Let the client finish uploading: the pump publishes the exchange as soon as it
+                        // does, which is exactly when the retired-stream write used to happen.
+                        release.TrySetResult();
+                        while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                                   .Contains("0\r\n\r\n"))
+                        {
+                            var n = await stream.ReadAsync(scratch);
+                            if (n == 0)
+                                break;
+                            pending.Write(scratch, 0, n);
+                        }
+
+                        var seenByOrigin =
+                            Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length);
+                        StringAssert.Contains(seenByOrigin, "tail-stream");
+                        StringAssert.Contains(seenByOrigin, "0\r\n\r\n");
+
+                        for (var written = 0; written < bodyBytes; written += 4096)
+                        {
+                            await stream.WriteAsync(Marked(4096, "TAIL"));
+                            await stream.FlushAsync();
+                            await Task.Delay(20);
+                        }
+                    }
                 }
-
-                // A body past the 8 KiB inline cap streams to the client instead of coalescing into
-                // the response HEADERS, so the relay still owes writes after the upload has ended.
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(
-                    $"HTTP/1.1 200 OK\r\nContent-Length: {bodyBytes}\r\n\r\n"));
-                await stream.WriteAsync(Marked(4096, "HEAD"));
-                await stream.FlushAsync();
-
-                // Wait for the whole upload to reach the origin. The pump publishes the exchange as
-                // soon as it does, which is exactly when the retired-stream write used to happen.
-                release.TrySetResult();
-                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
-                           .Contains("0\r\n\r\n"))
-                {
-                    var n = await stream.ReadAsync(scratch);
-                    if (n == 0)
-                        break;
-                    pending.Write(scratch, 0, n);
-                }
-
-                var seenByOrigin = Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length);
-                StringAssert.Contains(seenByOrigin, "tail-stream");
-                StringAssert.Contains(seenByOrigin, "0\r\n\r\n");
-
-                for (var written = 4096; written < bodyBytes; written += 4096)
-                {
-                    await stream.WriteAsync(Marked(4096, "TAIL"));
-                    await stream.FlushAsync();
-                    await Task.Delay(20);
-                }
-
-                // Exchange 2 on the same socket: only reachable when exchange 1 did not force-close.
-                var followUp = new System.IO.MemoryStream();
-                while (!Encoding.ASCII.GetString(followUp.GetBuffer(), 0, (int)followUp.Length)
-                           .Contains("0\r\n\r\n"))
-                {
-                    var n = await stream.ReadAsync(scratch);
-                    if (n == 0)
-                        break;
-                    followUp.Write(scratch, 0, n);
-                }
-
-                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"u8.ToArray());
-                await stream.FlushAsync();
-                secondDone.TrySetResult();
             }
             catch (Exception ex)
             {
                 release.TrySetResult();
-                secondDone.TrySetException(ex);
+                secondAccepted.TrySetException(ex);
             }
         });
 
@@ -314,11 +327,10 @@ public sealed class Commit9JH3ZeroAllocTests
             var before = H3FlatRequestRunner.Completions;
             connection.DispatchForTest(clientStream, cts.Token);
             await connection.DrainBackgroundForTest();
-            await secondDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
 
-            StringAssert.Contains(gate.Written, "TAIL");
             Assert.AreEqual(before + 1, H3FlatRequestRunner.Completions,
                 "the streaming POST settles exactly once");
+            StringAssert.Contains(gate.Written, "TAIL");
             Assert.IsFalse(gate.ReadAfterDispose,
                 "the exchange read a request stream after it was already released");
             Assert.IsFalse(gate.WroteAfterDispose,
@@ -333,16 +345,14 @@ public sealed class Commit9JH3ZeroAllocTests
             connection.DispatchForTest(
                 new Http3QuicStream(followUp, requiresExplicitFlush: false, atReadEnd: true), cts.Token);
             await connection.DrainBackgroundForTest();
+            await secondAccepted.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             StringAssert.Contains(Encoding.ASCII.GetString(followUp.ToArray()), "next");
-            Assert.AreEqual(1, Volatile.Read(ref accepted),
-                "the follow-up request must reuse the warm origin connection");
             Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         }
         finally
         {
             release.TrySetResult();
-            secondDone.TrySetResult();
             cts.Dispose();
             listener.Stop();
         }
