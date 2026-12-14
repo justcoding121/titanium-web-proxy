@@ -29,9 +29,50 @@ public sealed class QuicFlowTests
 
         Assert.AreEqual(1, core.StagedLiveForTest);
         Assert.AreEqual(4001UL, core.StagedFrontNumberForTest);
-        // 512 slots of the staged record are still under the 85,000-byte large-object threshold.
-        Assert.IsTrue(core.StagedSlotCapacityForTest <= 512, $"capacity {core.StagedSlotCapacityForTest}");
+        // Depth 1 never grows the ring, so four thousand retires do not reallocate.
+        Assert.AreEqual(128, core.StagedSlotCapacityForTest);
         Assert.IsTrue(core.StagedSlotCapacityForTest * 88 < 85_000);
+    }
+
+    [TestMethod]
+    public void StagedQueueGrowsOnlyWhenFullAndShrinksAfterTheBurstDrains()
+    {
+        using var core = new QuicConnectionCore();
+        for (var i = 0; i < 200; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 1));
+        }
+
+        Assert.AreEqual(200, core.StagedLiveForTest);
+        Assert.AreEqual(256, core.StagedSlotCapacityForTest);
+        Assert.AreEqual(1UL, core.StagedFrontNumberForTest);
+        Assert.AreEqual(200UL, core.StagedLogicalNumberForTest(199));
+        for (var i = 0; i < 200; i++)
+        {
+            core.RetireStagedFrontForTest();
+        }
+
+        // 256 is the steady size after a burst that fit in one doubling. Shrink waits for a larger ring.
+        Assert.AreEqual(0, core.StagedLiveForTest);
+        Assert.AreEqual(256, core.StagedSlotCapacityForTest);
+
+        for (var i = 0; i < 300; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 1));
+        }
+
+        Assert.AreEqual(512, core.StagedSlotCapacityForTest);
+        Assert.IsTrue(core.StagedSlotCapacityForTest * 88 < 85_000);
+        core.RetireStagedLogicalForTest(1);
+        Assert.AreEqual(299, core.StagedLiveForTest);
+        Assert.AreEqual(1UL, core.StagedFrontNumberForTest);
+        Assert.AreEqual(3UL, core.StagedLogicalNumberForTest(1));
+        while (core.StagedLiveForTest > 0)
+        {
+            core.RetireStagedFrontForTest();
+        }
+
+        Assert.AreEqual(128, core.StagedSlotCapacityForTest);
     }
 
     [TestMethod]
