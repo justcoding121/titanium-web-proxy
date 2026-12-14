@@ -17,6 +17,39 @@ public sealed class QuicFlowTests
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
 
     [TestMethod]
+    public void StagedQueueKeepsALivePacketWithoutALargeObjectArray()
+    {
+        using var core = new QuicConnectionCore();
+        core.EnqueueStagedMarkerForTest(1);
+        for (var i = 0; i < 4000; i++)
+        {
+            core.EnqueueStagedMarkerForTest((ulong)(i + 2));
+            core.RetireStagedFrontForTest();
+        }
+
+        Assert.AreEqual(1, core.StagedLiveForTest);
+        Assert.AreEqual(4001UL, core.StagedFrontNumberForTest);
+        // 512 slots of the staged record are still under the 85,000-byte large-object threshold.
+        Assert.IsTrue(core.StagedSlotCapacityForTest <= 512, $"capacity {core.StagedSlotCapacityForTest}");
+        Assert.IsTrue(core.StagedSlotCapacityForTest * 88 < 85_000);
+    }
+
+    [TestMethod]
+    public void StagedQueueRetiresTheFrontAndKeepsTheTail()
+    {
+        using var core = new QuicConnectionCore();
+        core.EnqueueStagedMarkerForTest(10);
+        core.EnqueueStagedMarkerForTest(11);
+        core.EnqueueStagedMarkerForTest(12);
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(2, core.StagedLiveForTest);
+        Assert.AreEqual(11UL, core.StagedFrontNumberForTest);
+        core.RetireStagedFrontForTest();
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(0, core.StagedLiveForTest);
+    }
+
+    [TestMethod]
     public void AStreamBlocksAtTheCreditAndResumes()
     {
         using X509Certificate2 certificate = Certificate();

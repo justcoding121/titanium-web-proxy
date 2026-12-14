@@ -232,7 +232,15 @@ internal sealed partial class QuicConnectionCore
     private readonly List<Staged> _staged = [];
 
     // Dead prefix of _staged. Removing the front packet advances this instead of shifting the tail, which was quadratic over a flight.
+    // The prefix is folded back once it reaches StagedCompactHead. A connection that always has one packet
+    // queued would otherwise keep every packet it ever staged, and the backing array doubles onto the large-object heap.
     private int _stagedHead;
+
+    // Fold the dead prefix at this depth. 64 slots stay a small-object array even after the list doubles.
+    private const int StagedCompactHead = 64;
+
+    // Trim a backing store larger than this after a fold, so a burst does not pin a large-object array for the connection's life.
+    private const int StagedCapacityCeiling = 128;
 
     // Running O(1) summaries over _staged[_stagedHead.._staged.Count] so SelectStaged, StagedCountedBytes, and FlightInStaged
     // never degrade to O(N^2) scans when a large burst sits behind a closed congestion window.
@@ -1030,12 +1038,68 @@ internal sealed partial class QuicConnectionCore
             {
                 _staged.Clear();
                 _stagedHead = 0;
+                TrimStagedCapacity();
+                return;
+            }
+
+            if (_stagedHead >= StagedCompactHead)
+            {
+                CompactStagedPrefix();
             }
 
             return;
         }
 
         _staged.RemoveAt(chosen);
+    }
+
+    /// <summary>
+    /// Drops the retired prefix so <see cref="List{T}.Count"/> tracks packets still waiting to leave.
+    /// Shifting only the live tail, and only every <see cref="StagedCompactHead"/> retires, stays off the per-packet path.
+    /// </summary>
+    private void CompactStagedPrefix()
+    {
+        // Called only while a live tail remains. An empty queue is cleared by the caller.
+        _staged.RemoveRange(0, _stagedHead);
+        _stagedHead = 0;
+        TrimStagedCapacity();
+    }
+
+    private void TrimStagedCapacity()
+    {
+        if (_staged.Capacity > StagedCapacityCeiling && _staged.Count * 2 <= _staged.Capacity)
+        {
+            _staged.TrimExcess();
+        }
+    }
+
+    private static readonly byte[] StagedMarkerForTest = new byte[1];
+
+    internal int StagedSlotCapacityForTest => _staged.Capacity;
+
+    internal int StagedLiveForTest => _staged.Count - _stagedHead;
+
+    internal ulong StagedFrontNumberForTest => _staged[_stagedHead].Number;
+
+    internal void EnqueueStagedMarkerForTest(ulong number)
+    {
+        AddStaged(new Staged
+        {
+            Buffer = StagedMarkerForTest,
+            Length = 1,
+            Track = true,
+            Shared = true,
+            Kind = QuicPacketKind.OneRtt,
+            Number = number,
+        });
+    }
+
+    internal void RetireStagedFrontForTest()
+    {
+        if (_stagedHead < _staged.Count)
+        {
+            RetireStaged(_stagedHead);
+        }
     }
 
     private struct PathState
