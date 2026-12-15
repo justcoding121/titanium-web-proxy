@@ -230,6 +230,7 @@ public sealed class SignerSlotPoolTests
         Assert.IsFalse(pool.TryBorrow(out Token? blocked));
         Assert.IsNull(blocked);
         Assert.AreEqual(2, created);
+        Assert.AreEqual(2, pool.Capacity, "Capacity reports the configured slots");
         Assert.AreEqual(0, pool.IdleCount);
 
         pool.Return(first!);

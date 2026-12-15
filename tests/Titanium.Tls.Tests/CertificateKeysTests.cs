@@ -77,6 +77,35 @@ public sealed class CertificateKeysTests
         Assert.IsNull(CertificateKeys.Rsa(certificate));
     }
 
+    [TestMethod]
+    public void ACertificateWithoutAPrivateKeyLeasesNothing()
+    {
+        // A listener handed the wrong certificate answers a handshake with no signer at all rather than
+        // importing a public-only key.
+        using X509Certificate2 withKey = CreateEcdsa(exportable: true);
+        using X509Certificate2 withoutKey = X509CertificateLoader.LoadCertificate(withKey.Export(X509ContentType.Cert));
+        Assert.IsFalse(CertificateKeys.HasEcdsa(withoutKey));
+        Assert.IsNull(CertificateKeys.BorrowEcdsa(withoutKey));
+        Assert.IsNull(CertificateKeys.Rsa(withoutKey));
+        Assert.IsFalse(CertificateKeys.HasUsableRsaKey(withoutKey, TlsAlgorithmPolicy.Default));
+    }
+
+    [TestMethod]
+    public void HasUsableRsaKeyFollowsTheLeafsKeyTypeAndThePolicy()
+    {
+        using X509Certificate2 ecdsa = CreateEcdsa(exportable: true);
+        Assert.IsFalse(CertificateKeys.HasUsableRsaKey(ecdsa, TlsAlgorithmPolicy.Default), "an ECDSA leaf has no RSA signature");
+
+        using X509Certificate2 rsa = CreateRsa(exportable: true);
+        Assert.IsTrue(CertificateKeys.HasUsableRsaKey(rsa, TlsAlgorithmPolicy.Default));
+        Assert.IsFalse(CertificateKeys.HasEcdsa(rsa), "an RSA leaf has no ECDSA lease");
+
+        // The probe takes and releases a lease, so a later borrow still gets a usable signer.
+        RSA key = CertificateKeys.Rsa(rsa)!;
+        Assert.IsNotNull(key);
+        CertificateKeys.ReturnRsa(rsa, key);
+    }
+
     // A keychain-backed P-256 signature costs about 5.7 ms on macOS and the same key held in process costs about 0.14 ms. The bound is far above the second
     // and far below the first, so it separates the two and does not depend on the machine's speed.
     [TestMethod]

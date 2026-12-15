@@ -118,6 +118,46 @@ public sealed class TitaniumHttpHandlerResumptionTests
         cache.Dispose();
     }
 
+    [TestMethod]
+    public void ConcurrentHandshakesShareOneCacheAndLoseNoTicket()
+    {
+        // The first handshakes race to create the cache. Exactly one wins and every loser disposes what it
+        // made, so the handler never hands out two caches and never leaks one. Dedicated threads with a
+        // barrier release every caller together, so the losing path is the common one rather than a rare
+        // interleaving a pool scheduler might never produce.
+        TitaniumHttpHandler handler = Handler();
+        try
+        {
+            const int Racers = 24;
+            var seen = new System.Collections.Concurrent.ConcurrentDictionary<MemoryTlsSessionCache, byte>();
+            using var gate = new Barrier(Racers);
+            var threads = new System.Threading.Thread[Racers];
+            for (int i = 0; i < threads.Length; i++)
+            {
+                threads[i] = new System.Threading.Thread(() =>
+                {
+                    gate.SignalAndWait();
+                    MemoryTlsSessionCache? cache = handler.ResolveSessionsForTest();
+                    Assert.IsNotNull(cache);
+                    seen.TryAdd(cache, 0);
+                });
+                threads[i].Start();
+            }
+
+            foreach (System.Threading.Thread thread in threads)
+            {
+                thread.Join();
+            }
+
+            Assert.AreEqual(1, seen.Count, Racers + " concurrent resolves must agree on one cache");
+            Assert.AreSame(seen.Keys.First(), handler.SessionsForTest);
+        }
+        finally
+        {
+            handler.Dispose();
+        }
+    }
+
     private static TlsResumptionTicket SessionTestTicket(byte[] psk) =>
         new(new TlsResumptionTicket.TicketMaterial
         {

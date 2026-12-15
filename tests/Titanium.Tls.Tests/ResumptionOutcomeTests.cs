@@ -305,6 +305,58 @@ public sealed class ResumptionOutcomeTests
         Assert.IsTrue(cache.TryGet("localhost", "tls", Clock, out _));
     }
 
+    [TestMethod]
+    public void AClientThatDropsToTls12DiscardsTheTicketItOffered()
+    {
+        using X509Certificate2 leaf = ServerHandshakeTests.Certificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
+        using var cache = new MemoryTlsSessionCache();
+        using (Exchange primed = Run(leaf, tickets, cache, Clock))
+        {
+            Assert.IsTrue(primed.TicketIssued);
+        }
+
+        // The client offers both versions and a ticket in hand; the server picks TLS 1.2. The ticket cannot be
+        // used on this handshake, so the engine drops it rather than holding a TLS 1.3 secret for a TLS 1.2
+        // connection's lifetime.
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache)
+        {
+            EnabledProtocols = System.Security.Authentication.SslProtocols.None,
+            UnixTimeSeconds = Clock + 1,
+        };
+        using var server = new TlsEngine(TlsRole.Server)
+        {
+            EnabledProtocols = System.Security.Authentication.SslProtocols.Tls12,
+            UnixTimeSeconds = Clock + 1,
+        };
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        Assert.IsTrue(HasExtension(output.Bytes.ToArray(), ExtensionType.PskKeyExchangeModes),
+            "the dual-stack hello asks to resume before the version is known");
+
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = leaf, Tickets = tickets }, output);
+        client.Advance(output.Bytes.ToArray(), out _, output);
+        Assert.AreEqual(0, client.LastLocalAlert, "the dual-stack client must accept a TLS 1.2 answer");
+        Assert.IsFalse(client.IsResumption, "a TLS 1.2 handshake cannot resume a TLS 1.3 ticket");
+        Assert.IsFalse(server.AcceptedResumption, "the server never considered the ticket it could not use");
+
+        // The ticket stays in the cache for a later TLS 1.3 handshake.
+        Assert.IsTrue(cache.TryGet("localhost", "tls", Clock + 1, out _), "the TLS 1.2 fallback must not evict the ticket");
+    }
+
+    [TestMethod]
+    public void ACertificateWithoutAPrivateKeyCannotSignAResaumptionHandshake()
+    {
+        using X509Certificate2 withKey = ServerHandshakeTests.Certificate();
+        using X509Certificate2 publicOnly = X509CertificateLoader.LoadCertificate(withKey.Export(X509ContentType.Cert));
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
+        using var cache = new MemoryTlsSessionCache();
+        using Exchange exchange = Run(publicOnly, tickets, cache, Clock);
+        Assert.AreEqual(TlsEngineState.Closed, exchange.Server.State, "a listener with no signer cannot complete a handshake");
+        Assert.AreEqual((byte)40, exchange.Server.LastLocalAlert, "no usable signer is handshake_failure");
+    }
+
     /// <summary>Runs one exchange and records whether the client received a ticket.</summary>
     private static Exchange Run(
         X509Certificate2 leaf,
