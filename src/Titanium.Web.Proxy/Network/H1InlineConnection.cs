@@ -275,41 +275,50 @@ internal sealed class H1InlineConnection
 
         if (descriptor == _origin)
         {
-            if ((ready & H1InlineReady.Write) != 0 && _toOriginLength > _toOriginOffset)
-            {
-                // A one-shot writable signal is spent the moment it fires, whatever the flush manages to move, so the
-                // stored interest drops that bit and the recompute below re-arms only if the write is still blocked.
-                if (_kernel.WriteInterestIsOneShot)
-                {
-                    _originInterest &= unchecked((byte)~WriteInterest);
-                }
-
-                FlushToOrigin();
-            }
-
-            if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && _toOriginLength <= _toOriginOffset)
-            {
-                if (_requestPending)
-                {
-                    ReadOrigin();
-                }
-                else
-                {
-                    // No request is outstanding, so the origin is idle-closing its end. That is normal for a dedicated
-                    // descriptor and must not take the client down with it: close just this descriptor and dial a
-                    // fresh one on the next request, which is what a pooled origin connection would do.
-                    CloseOriginForRedial();
-                }
-            }
-
-            if (_origin >= 0)
-            {
-                UpdateInterest();
-            }
-
+            OnOriginEvent(ready);
             return;
         }
 
+        OnClientEvent(ready);
+    }
+
+    private void OnOriginEvent(H1InlineReady ready)
+    {
+        if ((ready & H1InlineReady.Write) != 0 && _toOriginLength > _toOriginOffset)
+        {
+            // A one-shot writable signal is spent the moment it fires, whatever the flush manages to move, so the
+            // stored interest drops that bit and the recompute below re-arms only if the write is still blocked.
+            if (_kernel.WriteInterestIsOneShot)
+            {
+                _originInterest &= unchecked((byte)~WriteInterest);
+            }
+
+            FlushToOrigin();
+        }
+
+        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && _toOriginLength <= _toOriginOffset)
+        {
+            if (_requestPending)
+            {
+                ReadOrigin();
+            }
+            else
+            {
+                // No request is outstanding, so the origin is idle-closing its end. That is normal for a dedicated
+                // descriptor and must not take the client down with it: close just this descriptor and dial a
+                // fresh one on the next request, which is what a pooled origin connection would do.
+                CloseOriginForRedial();
+            }
+        }
+
+        if (_origin >= 0)
+        {
+            UpdateInterest();
+        }
+    }
+
+    private void OnClientEvent(H1InlineReady ready)
+    {
         if ((ready & H1InlineReady.Write) != 0 && _toClientLength > _toClientOffset)
         {
             // A one-shot writable signal is spent the moment it fires, so the stored interest drops it here and the
@@ -329,17 +338,17 @@ internal sealed class H1InlineConnection
 
         if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && _toClientLength <= _toClientOffset)
         {
-            if (!_requestPending)
-            {
-                ReadClient();
-            }
-            else
+            if (_requestPending)
             {
                 // The response is still outstanding, so a readable client is either a pipelined request or a
                 // half-close. Parking the read side is what stops a level-triggered backend re-reporting it on every
                 // wait; CompleteResponse re-arms it, and a half-close then surfaces as a zero-byte read that drops the
                 // pair.
                 _clientReadParked = true;
+            }
+            else
+            {
+                ReadClient();
             }
         }
 
@@ -442,23 +451,9 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        var peek = _kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.PeekFlags);
-        var peeked = (int)peek.Count;
-
-        if (peeked == 0)
+        var peeked = PeekClient();
+        if (peeked <= 0)
         {
-            Drop();
-            return;
-        }
-
-        if (peeked < 0)
-        {
-            if (H1InlineErrors.IsRetry(peek.Error))
-            {
-                return;
-            }
-
-            Drop();
             return;
         }
 
@@ -481,50 +476,8 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        if (head.IsChunked)
+        if (!RequestIsRelayable(head, peeked))
         {
-            HandOff(H1InlineHandoffReason.ChunkedRequest);
-            return;
-        }
-
-        // The asterisk form (`OPTIONS *`) names the server, not a resource, and the asynchronous relay hands it to the
-        // session path. Relaying it verbatim would send a request line the origin's router cannot place.
-        if (head.TargetLength == 1 && head.TargetOffset >= 0
-            && head.TargetOffset < peeked && _clientRead[head.TargetOffset] == (byte)'*')
-        {
-            HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return;
-        }
-
-        if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
-        {
-            HandOff(H1InlineHandoffReason.BodyTooLarge);
-            return;
-        }
-
-        if (_server.InlineHeaderCountExceeded(head.HeaderCount))
-        {
-            HandOff(H1InlineHandoffReason.ProtocolError);
-            return;
-        }
-
-        // Exactly one rewrite implementation decides whether the head can leave verbatim. With no Connection
-        // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
-        var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
-        if (rewrite.StripConnection || rewrite.StripHopByHop || rewrite.ForceHttp11 || rewrite.AddKeepAlive)
-        {
-            HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return;
-        }
-
-        var bodyLength = head.ContentLength < 0 ? 0 : (int)head.ContentLength;
-        var total = head.HeadLength + bodyLength;
-        if (total > peeked)
-        {
-            // The whole request is not in the buffer yet. The session path streams a request body and can answer an
-            // origin's early response before the body finishes; this relay cannot, and waiting here would deadlock a
-            // client that is waiting for that early response. Nothing has been consumed, so hand the connection over.
-            HandOff(H1InlineHandoffReason.PartialBody);
             return;
         }
 
@@ -536,6 +489,97 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        ConsumeClientRequest(head, peeked);
+    }
+
+    /// <summary>
+    ///     Peeks the client's buffered bytes without consuming them. Returns the peeked count, or <c>0</c> when there
+    ///     is nothing to do yet; a fatal error or a peer close drops the pair.
+    /// </summary>
+    private int PeekClient()
+    {
+        var peek = _kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.PeekFlags);
+        var peeked = (int)peek.Count;
+        if (peeked > 0)
+        {
+            return peeked;
+        }
+
+        if (peeked < 0 && H1InlineErrors.IsRetry(peek.Error))
+        {
+            return 0;
+        }
+
+        Drop();
+        return 0;
+    }
+
+    /// <summary>
+    ///     Decides whether the peeked head is a request this relay can forward verbatim. Every refusal hands the
+    ///     untouched client to the session path, which owns request streaming, upgrades, and any real rewrite.
+    /// </summary>
+    private bool RequestIsRelayable(in H1FlatRequestHead head, int peeked)
+    {
+        if (head.IsChunked)
+        {
+            HandOff(H1InlineHandoffReason.ChunkedRequest);
+            return false;
+        }
+
+        // The asterisk form (`OPTIONS *`) names the server, not a resource, and the asynchronous relay hands it to the
+        // session path. Relaying it verbatim would send a request line the origin's router cannot place.
+        if (IsAsteriskTarget(head, peeked))
+        {
+            HandOff(H1InlineHandoffReason.RequiresRewrite);
+            return false;
+        }
+
+        if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
+        {
+            HandOff(H1InlineHandoffReason.BodyTooLarge);
+            return false;
+        }
+
+        if (_server.InlineHeaderCountExceeded(head.HeaderCount))
+        {
+            HandOff(H1InlineHandoffReason.ProtocolError);
+            return false;
+        }
+
+        // Exactly one rewrite implementation decides whether the head can leave verbatim. With no Connection
+        // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
+        var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
+        if (rewrite.StripConnection || rewrite.StripHopByHop || rewrite.ForceHttp11 || rewrite.AddKeepAlive)
+        {
+            HandOff(H1InlineHandoffReason.RequiresRewrite);
+            return false;
+        }
+
+        var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
+        if (total > peeked)
+        {
+            // The whole request is not in the buffer yet. The session path streams a request body and can answer an
+            // origin's early response before the body finishes; this relay cannot, and waiting here would deadlock a
+            // client that is waiting for that early response. Nothing has been consumed, so hand the connection over.
+            HandOff(H1InlineHandoffReason.PartialBody);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool IsAsteriskTarget(in H1FlatRequestHead head, int peeked) =>
+        head.TargetLength == 1
+        && head.TargetOffset >= 0
+        && head.TargetOffset < peeked
+        && _clientRead[head.TargetOffset] == (byte)'*';
+
+    /// <summary>Consumes exactly one relayable request and starts the exchange it describes.</summary>
+    private void ConsumeClientRequest(in H1FlatRequestHead head, int peeked)
+    {
+        _ = peeked;
+        var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
+
         // Consume exactly the request now, so head and body leave in one send.
         var read = (int)_kernel.Recv(_client, _clientRead.AsSpan(0, total), _kernel.RecvFlags).Count;
         if (read != total)
@@ -545,6 +589,11 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        BeginExchange(head, total);
+    }
+
+    private void BeginExchange(in H1FlatRequestHead head, int total)
+    {
         // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
@@ -636,27 +685,17 @@ internal sealed class H1InlineConnection
 
         if (received == 0)
         {
-            // The origin closed without answering. A dedicated origin descriptor goes stale the moment the origin
-            // idles it out, so an idempotent request that has had nothing forwarded yet is replayed on a fresh dial
-            // instead of failing the client. A non-idempotent request is never repeated.
-            if (TryReplayOnFreshOrigin())
-            {
-                return;
-            }
-
-            // A close-delimited body ends here; everything buffered has already been forwarded.
-            Drop();
+            HandleOriginClose();
             return;
         }
 
         if (received < 0)
         {
-            if (H1InlineErrors.IsRetry(result.Error))
+            if (!H1InlineErrors.IsRetry(result.Error))
             {
-                return;
+                Drop();
             }
 
-            Drop();
             return;
         }
 
@@ -666,6 +705,27 @@ internal sealed class H1InlineConnection
         // The origin may answer an interim head and the final head in one read (a `100 Continue` written immediately
         // before the response is the common case). Processing the buffer as a stream, rather than assuming one head
         // per read, is what keeps the final response from being discarded with the interim one.
+        FrameFromOriginRead(read);
+    }
+
+    /// <summary>Handles a zero-byte origin read: replay an idempotent request on a fresh dial, or end the pair.</summary>
+    private void HandleOriginClose()
+    {
+        // The origin closed without answering. A dedicated origin descriptor goes stale the moment the origin
+        // idles it out, so an idempotent request that has had nothing forwarded yet is replayed on a fresh dial
+        // instead of failing the client. A non-idempotent request is never repeated.
+        if (TryReplayOnFreshOrigin())
+        {
+            return;
+        }
+
+        // A close-delimited body ends here; everything buffered has already been forwarded.
+        Drop();
+    }
+
+    /// <summary>Frames every response record in the current read, starting at offset zero.</summary>
+    private void FrameFromOriginRead(int read)
+    {
         var offset = 0;
         while (offset < read)
         {
@@ -676,96 +736,138 @@ internal sealed class H1InlineConnection
                 return;
             }
 
-            var remaining = read - offset;
-            var head = H1FlatWireRelay.TryScanResponseHead(_originRead.AsSpan(offset, remaining));
-            if (head.Kind == H1FlatHeadKind.NeedMore)
+            if (!FrameNextHead(ref offset, read))
             {
-                if (remaining >= ReadBufferBytes)
-                {
-                    // A head that fills the whole buffer without a terminator can never be framed here, and the
-                    // request is spent, so the pair cannot go back to the session path; fail rather than mis-frame.
-                    Fail();
-                    return;
-                }
-
-                // A head that continues past this read is ordinary, whether it is the first head or the final one after
-                // an interim head. Move the fragment to the front so the next read completes it instead of losing it.
-                if (offset > 0)
-                {
-                    Buffer.BlockCopy(_originRead, offset, _originRead, 0, remaining);
-                }
-
-                _pendingOriginStart = remaining;
                 return;
             }
+        }
+    }
 
-            if (head.Kind == H1FlatHeadKind.Fallback)
-            {
-                Fail();
-                return;
-            }
+    /// <summary>
+    ///     Frames the next response head at <paramref name="offset" />. Returns <see langword="true" /> when the
+    ///     caller should keep scanning the same read, and <see langword="false" /> when the read has been consumed or
+    ///     the pair was closed.
+    /// </summary>
+    private bool FrameNextHead(ref int offset, int read)
+    {
+        var remaining = read - offset;
+        var head = H1FlatWireRelay.TryScanResponseHead(_originRead.AsSpan(offset, remaining));
+        if (head.Kind == H1FlatHeadKind.NeedMore)
+        {
+            HoldIncompleteHead(offset, remaining);
+            return false;
+        }
 
-            if (head.IsInterim && head.StatusCode != 101)
-            {
-                // Forward the interim head and keep scanning this same read for the final one.
-                Send(_originRead, offset, head.HeadLength);
-                offset += head.HeadLength;
-                _awaitingInterimHead = true;
-                continue;
-            }
+        if (head.Kind == H1FlatHeadKind.Fallback)
+        {
+            Fail();
+            return false;
+        }
 
-            if (head.IsInterim)
-            {
-                // 101 Switching Protocols is an upgrade: the client must see the origin's head exactly as sent, but
-                // this relay cannot frame a tunnelled byte stream and the request is already spent, so the pair is
-                // closed after the head rather than answered with an error the origin never produced.
-                Send(_originRead, offset, head.HeadLength);
-                _responseStatus = head.StatusCode;
-                Drop();
-                return;
-            }
+        if (head.IsInterim && head.StatusCode != 101)
+        {
+            // Forward the interim head and keep scanning this same read for the final one.
+            Send(_originRead, offset, head.HeadLength);
+            offset += head.HeadLength;
+            _awaitingInterimHead = true;
+            return true;
+        }
 
-            _awaitingInterimHead = false;
+        if (head.IsInterim)
+        {
+            // 101 Switching Protocols is an upgrade: the client must see the origin's head exactly as sent, but
+            // this relay cannot frame a tunnelled byte stream and the request is already spent, so the pair is
+            // closed after the head rather than answered with an error the origin never produced.
+            Send(_originRead, offset, head.HeadLength);
             _responseStatus = head.StatusCode;
-            _originResponseStarted = true;
+            Drop();
+            return false;
+        }
 
-            // 204 and 304 are bodiless by definition (RFC 9110 §6.4.1): no Content-Length and no chunked framing
-            // follows, so treating a missing length as "until close" would park the client until the origin happened
-            // to hang up. The same applies to a response to a HEAD request, which never carries a body regardless of
-            // what its Content-Length advertises.
-            var bodilessStatus = head.StatusCode is 204 or 304;
-            _bodyMode = bodilessStatus || (_requestIsHead && !head.IsInterim)
-                ? H1InlineBodyMode.None
-                : head.IsChunked
-                    ? H1InlineBodyMode.Chunked
-                    : head.ContentLength > 0
-                        ? H1InlineBodyMode.ContentLength
-                        : head.ContentLength == 0
-                            ? H1InlineBodyMode.None
-                            : H1InlineBodyMode.UntilClose;
+        ApplyFinalHead(head, offset, read);
+        return false;
+    }
 
-            _bodyRemaining = head.ContentLength;
-            _chunkPhase = ChunkPhase.SizeLine;
-            _chunkRemaining = 0;
-            _trailerIndex = 0;
-            if (head.CloseAfter)
-            {
-                _clientCloseAfter = true;
-            }
-
-            if (_bodyMode == H1InlineBodyMode.None)
-            {
-                // A bodiless response completes the exchange as soon as its head is out. This relay serves one request
-                // at a time, so anything after the head is not a response to a request we sent; stop here rather than
-                // try to frame it.
-                Send(_originRead, offset, head.HeadLength);
-                CompleteResponse();
-                return;
-            }
-
-            ForwardHeadAndBody(head, offset, read);
+    /// <summary>
+    ///     Deals with a head that continues past the end of this read: a fragment is moved to the front so the next
+    ///     read completes it, and a head that fills the whole buffer is failed because it can never be framed here.
+    /// </summary>
+    private void HoldIncompleteHead(int offset, int remaining)
+    {
+        if (remaining >= ReadBufferBytes)
+        {
+            // A head that fills the whole buffer without a terminator can never be framed here, and the request is
+            // spent, so the pair cannot go back to the session path; fail rather than mis-frame.
+            Fail();
             return;
         }
+
+        // A head that continues past this read is ordinary, whether it is the first head or the final one after an
+        // interim head. Move the fragment to the front so the next read completes it instead of losing it.
+        if (offset > 0)
+        {
+            Buffer.BlockCopy(_originRead, offset, _originRead, 0, remaining);
+        }
+
+        _pendingOriginStart = remaining;
+    }
+
+    /// <summary>Records the final head's framing and starts forwarding its body.</summary>
+    private void ApplyFinalHead(in H1FlatResponseHead head, int offset, int read)
+    {
+        _awaitingInterimHead = false;
+        _responseStatus = head.StatusCode;
+        _originResponseStarted = true;
+        _bodyMode = ResolveBodyMode(head);
+        _bodyRemaining = head.ContentLength;
+        _chunkPhase = ChunkPhase.SizeLine;
+        _chunkRemaining = 0;
+        _trailerIndex = 0;
+        if (head.CloseAfter)
+        {
+            _clientCloseAfter = true;
+        }
+
+        if (_bodyMode == H1InlineBodyMode.None)
+        {
+            // A bodiless response completes the exchange as soon as its head is out. This relay serves one request
+            // at a time, so anything after the head is not a response to a request we sent; stop here rather than
+            // try to frame it.
+            Send(_originRead, offset, head.HeadLength);
+            CompleteResponse();
+            return;
+        }
+
+        ForwardHeadAndBody(head, offset, read);
+    }
+
+    /// <summary>
+    ///     How the response body is delimited.
+    ///     <para>
+    ///         204 and 304 are bodiless by definition (RFC 9110 §6.4.1): no Content-Length and no chunked framing
+    ///         follows, so treating a missing length as "until close" would park the client until the origin happened
+    ///         to hang up. The same applies to a response to a HEAD request, which never carries a body regardless of
+    ///         what its Content-Length advertises.
+    ///     </para>
+    /// </summary>
+    private H1InlineBodyMode ResolveBodyMode(in H1FlatResponseHead head)
+    {
+        if (head.StatusCode is 204 or 304 || _requestIsHead)
+        {
+            return H1InlineBodyMode.None;
+        }
+
+        if (head.IsChunked)
+        {
+            return H1InlineBodyMode.Chunked;
+        }
+
+        return head.ContentLength switch
+        {
+            > 0 => H1InlineBodyMode.ContentLength,
+            0 => H1InlineBodyMode.None,
+            _ => H1InlineBodyMode.UntilClose,
+        };
     }
 
     /// <summary>
@@ -847,6 +949,11 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     Streams a chunked body through a size/CRLF state machine. Every byte is forwarded verbatim, so the
     ///     client sees exactly what the origin sent; the state machine only decides when the body terminated.
+    ///     <para>
+    ///         Each stop consumes one byte, or one run of chunk data, and hands the next index back. A <c>-1</c>
+    ///         return is the single "this framing cannot be followed" signal: what has arrived is forwarded and the
+    ///         pair closes, rather than the state machine mis-framing every later boundary.
+    ///     </para>
     /// </summary>
     private void ConsumeChunked(byte[] buffer, int offset, int count)
     {
@@ -854,114 +961,22 @@ internal sealed class H1InlineConnection
         var end = offset + count;
         var runStart = index;
 
-        while (index < end)
+        while (index < end && _chunkPhase != ChunkPhase.Done)
         {
-            if (_chunkPhase is ChunkPhase.Done)
-            {
-                index = end;
-                break;
-            }
+            var before = index;
+            index = _chunkPhase == ChunkPhase.Data
+                ? ConsumeChunkData(index, end)
+                : StepChunkPhase(buffer[index], index + 1);
 
-            if (_chunkPhase == ChunkPhase.Data)
+            if (index >= 0)
             {
-                // Copy as much of this chunk's data as the current buffer holds.
-                var available = end - index;
-                var take = (int)Math.Min(available, _chunkRemaining);
-                _chunkRemaining -= take;
-                index += take;
-                if (_chunkRemaining == 0)
-                {
-                    _chunkPhase = ChunkPhase.DataCr;
-                }
-
                 continue;
             }
 
-            if (_chunkPhase == ChunkPhase.Trailer)
-            {
-                // The trailer section is forwarded verbatim until its terminating empty line.
-                TrailerIndex = AdvanceTrailer(TrailerIndex, buffer[index]);
-                index++;
-                if (TrailerIndex == TrailerComplete)
-                {
-                    _chunkPhase = ChunkPhase.Done;
-                }
-
-                continue;
-            }
-
-            var b = buffer[index];
-            index++;
-            switch (_chunkPhase)
-            {
-                case ChunkPhase.SizeLine:
-                    if (b == (byte)'\r')
-                    {
-                        _chunkPhase = ChunkPhase.SizeLineLf;
-                        break;
-                    }
-
-                    // A bare LF is not a chunk-size terminator. The rest of this codebase already refuses bare LF in
-                    // HTTP/1 framing (the scanner rejects such a head outright, and chunked framing is the classic
-                    // smuggling vector), so it falls through to the hex check below and ends the connection rather
-                    // than being half-tolerated here. Half-tolerance was worse than either option: DataCr/DataLf
-                    // consume one byte each, so a single LF made the state machine eat the first byte of the next
-                    // size line and hang the client.
-
-                    if (b == (byte)';')
-                    {
-                        // Chunk extensions follow the size (`5;foo=bar`). They are forwarded verbatim and carry no
-                        // framing meaning here, but treating the whole line as hex would drop the connection.
-                        _chunkPhase = ChunkPhase.SizeLineExtension;
-                        break;
-                    }
-
-                    var digit = HexValue(b);
-                    if (digit < 0)
-                    {
-                        // Not a valid chunk size: forward what has arrived, then close rather than mis-frame.
-                        Send(buffer, runStart, index - runStart);
-                        Drop();
-                        return;
-                    }
-
-                    _chunkRemaining = (_chunkRemaining << 4) | (uint)digit;
-                    break;
-
-                case ChunkPhase.SizeLineExtension:
-                    // Skip the extension bytes up to the line terminator; the size already recorded is what counts.
-                    // Only CR is a terminator, matching the strict CRLF requirement everywhere else in this machine.
-                    if (b == (byte)'\r')
-                    {
-                        _chunkPhase = ChunkPhase.SizeLineLf;
-                    }
-                    else if (b == (byte)'\n')
-                    {
-                        // A bare LF inside an extension is not a terminator either; end the connection rather than
-                        // enter Data a byte early, which would mis-frame every subsequent chunk boundary.
-                        Send(buffer, runStart, index - runStart);
-                        Drop();
-                        return;
-                    }
-
-                    break;
-
-                case ChunkPhase.SizeLineLf:
-                    // After the size line's CR the LF follows; a zero size starts the trailer section.
-                    _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
-                    TrailerIndex = 0;
-                    break;
-
-                case ChunkPhase.DataCr:
-                    _chunkPhase = ChunkPhase.DataLf;
-                    break;
-
-                case ChunkPhase.DataLf:
-                    // After the data CRLF a new size line begins.
-                    _chunkRemaining = 0;
-                    _chunkPhase = ChunkPhase.SizeLine;
-                    break;
-            }
+            // Forward what has arrived, including the byte that could not be framed, then close.
+            Send(buffer, runStart, before + 1 - runStart);
+            Drop();
+            return;
         }
 
         if (index > runStart)
@@ -973,6 +988,118 @@ internal sealed class H1InlineConnection
         {
             CompleteResponse();
         }
+    }
+
+    /// <summary>
+    ///     Consumes as much of the current chunk's data as this buffer holds. Returns the next index; never fails,
+    ///     because a chunk's payload carries no framing of its own.
+    /// </summary>
+    private int ConsumeChunkData(int index, int end)
+    {
+        var take = (int)Math.Min(end - index, _chunkRemaining);
+        _chunkRemaining -= take;
+        index += take;
+        if (_chunkRemaining == 0)
+        {
+            _chunkPhase = ChunkPhase.DataCr;
+        }
+
+        return index;
+    }
+
+    /// <summary>
+    ///     Advances one non-data phase by one byte. Returns the next index, or <c>-1</c> when the byte cannot appear
+    ///     where it did.
+    /// </summary>
+    private int StepChunkPhase(byte b, int next)
+    {
+        switch (_chunkPhase)
+        {
+            case ChunkPhase.Trailer:
+                return StepTrailer(b, next);
+            case ChunkPhase.SizeLineLf:
+                // After the size line's CR the LF follows; a zero size starts the trailer section.
+                _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
+                TrailerIndex = 0;
+                return next;
+            case ChunkPhase.DataCr:
+                _chunkPhase = ChunkPhase.DataLf;
+                return next;
+            case ChunkPhase.DataLf:
+                // After the data CRLF a new size line begins.
+                _chunkRemaining = 0;
+                _chunkPhase = ChunkPhase.SizeLine;
+                return next;
+            case ChunkPhase.SizeLineExtension:
+                return StepSizeExtension(b, next);
+            default:
+                return StepSizeLine(b, next);
+        }
+    }
+
+    /// <summary>The trailer section is forwarded verbatim until its terminating empty line.</summary>
+    private int StepTrailer(byte b, int next)
+    {
+        TrailerIndex = AdvanceTrailer(TrailerIndex, b);
+        if (TrailerIndex == TrailerComplete)
+        {
+            _chunkPhase = ChunkPhase.Done;
+        }
+
+        return next;
+    }
+
+    /// <summary>
+    ///     Accumulates one hex digit of the chunk size.
+    ///     <para>
+    ///         A bare LF is not a chunk-size terminator. The rest of this codebase already refuses bare LF in HTTP/1
+    ///         framing (the scanner rejects such a head outright, and chunked framing is the classic smuggling vector),
+    ///         so it falls through to the hex check and ends the connection rather than being half-tolerated here:
+    ///         DataCr/DataLf consume one byte each, so a single LF would make the state machine eat the first byte of
+    ///         the next size line and hang the client.
+    ///     </para>
+    /// </summary>
+    private int StepSizeLine(byte b, int next)
+    {
+        if (b == (byte)'\r')
+        {
+            _chunkPhase = ChunkPhase.SizeLineLf;
+            return next;
+        }
+
+        if (b == (byte)';')
+        {
+            // Chunk extensions follow the size (`5;foo=bar`). They are forwarded verbatim and carry no framing meaning
+            // here, but treating the whole line as hex would drop the connection.
+            _chunkPhase = ChunkPhase.SizeLineExtension;
+            return next;
+        }
+
+        var digit = HexValue(b);
+        if (digit < 0)
+        {
+            return -1;
+        }
+
+        _chunkRemaining = (_chunkRemaining << 4) | (uint)digit;
+        return next;
+    }
+
+    /// <summary>
+    ///     Skips the extension bytes up to the line terminator; the size already recorded is what counts. Only CR is a
+    ///     terminator, matching the strict CRLF requirement everywhere else in this machine.
+    /// </summary>
+    private int StepSizeExtension(byte b, int next)
+    {
+        if (b == (byte)'\r')
+        {
+            _chunkPhase = ChunkPhase.SizeLineLf;
+            return next;
+        }
+
+        // A bare LF inside an extension is not a terminator either; entering Data a byte early would mis-frame every
+        // subsequent chunk boundary.
+        return b == (byte)'\n' ? -1 : next;
     }
 
     /// <summary>

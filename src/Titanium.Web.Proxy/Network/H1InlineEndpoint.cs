@@ -16,20 +16,18 @@ namespace Titanium.Web.Proxy.Network;
 internal sealed class H1InlineEndpoint
 {
     private readonly TransparentBaseProxyEndPoint _endPoint;
-    private readonly byte[] _originAddress = new byte[16];
-    private readonly int _originPort;
+    private readonly byte[] _originAddress = new byte[H1InlineNative.SockAddrInBytes];
 
     internal H1InlineEndpoint(ProxyServer owner, TransparentBaseProxyEndPoint endPoint, IPAddress originAddress,
         int originPort, H1FlatWireRelay.InlineRelayLane lane)
     {
         _endPoint = endPoint;
-        _originPort = originPort;
         Owner = owner;
         Lane = lane;
         H1InlineNative.WriteAddress(_originAddress, originAddress, originPort);
 
         // The listener binds the address the endpoint asked for, so 0.0.0.0 and a specific NIC both work.
-        _listenAddress = new byte[16];
+        _listenAddress = new byte[H1InlineNative.SockAddrInBytes];
         H1InlineNative.WriteAddress(_listenAddress, endPoint.IpAddress, endPoint.Port);
     }
 
@@ -152,7 +150,7 @@ internal sealed class H1InlineEndpoint
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
-    internal unsafe int TryDialOrigin()
+    internal int TryDialOrigin()
     {
         var origin = H1InlineNative.Socket(H1InlineNative.AfInet, H1InlineNative.SockStream, 0);
         if (origin < 0)
@@ -160,13 +158,7 @@ internal sealed class H1InlineEndpoint
             return -1;
         }
 
-        int result;
-        fixed (byte* pointer = _originAddress)
-        {
-            result = H1InlineNative.Connect(origin, pointer, 16);
-        }
-
-        if (result != 0)
+        if (H1InlineNative.Connect(origin, _originAddress, H1InlineNative.SockAddrInBytes) != 0)
         {
             LinuxEpollNative.Close(origin);
             return -1;

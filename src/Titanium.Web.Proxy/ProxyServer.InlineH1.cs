@@ -83,7 +83,9 @@ public partial class ProxyServer
         // O_NONBLOCK: that is the socket's own flag, and .NET's stream waits on readiness rather than on the flag, so
         // forcing it back to blocking here only risks a read that blocks a pool thread inside the session path.
         var socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
-        _ = Task.Run(() => HandleAcceptedClientAsync(socket, endPoint, Task.FromResult(0)));
+        // Deliberately unsignalled at dispatch: the handler rents its own per-connection cancellation, exactly like the
+        // accept path's AcceptedClientWorkItem, so a server stop reaches it through that source rather than this call.
+        _ = Task.Run(() => HandleAcceptedClientAsync(socket, endPoint, Task.FromResult(0)), CancellationToken.None);
     }
 
     /// <summary>Starts the inline reactor for one listener when it is eligible. Returns true when it owns the port.</summary>
