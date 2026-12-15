@@ -119,7 +119,9 @@ internal sealed class QuicNewReno : ICongestionController
 /// <summary>
 /// CUBIC from RFC 9438. The window is in bytes and one segment is <see cref="QuicNewReno.MaxDatagramSize"/>.
 /// Slow start follows Reno. Fast convergence stays off because a connection is one flow.
-/// A connection uses it only when the caller passes it in. The parameterless constructor stays on NewReno.
+/// This is the controller a connection uses unless the caller passes another in: it keeps <c>beta 0.7</c> of the bytes in
+/// flight on a loss and then grows back through the cubic curve, which is what a lossy path needs, while its slow start and its
+/// behaviour on a lossless path are the same as NewReno's.
 /// </summary>
 internal sealed class QuicCubic : ICongestionController
 {

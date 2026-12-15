@@ -1925,7 +1925,16 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         try
         {
-            AwaitCoalescedBurst();
+            if (ShouldDeferCoalescedBurst())
+            {
+                // Writers are still landing in this burst. Hand the turn back rather than spin on a pool worker: the queued
+                // turn that follows sees the whole burst and packs it into one datagram. The slot stays claimed (Scheduled), so
+                // no second turn is queued behind this one.
+                Interlocked.Exchange(ref _actorState, ActorScheduled);
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                return;
+            }
+
             ValueTask flush = Pump(wait: false);
             if (flush.IsCompletedSuccessfully)
             {
@@ -1969,29 +1978,53 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private bool HasDirty => Volatile.Read(ref _dirtyHead) is not null;
 
-    // Writers stage without the gate. When many bidirectional streams are open, wait until that
-    // burst stops growing so one StageReady packs them instead of sealing one datagram each.
-    private void AwaitCoalescedBurst()
+    // The dirty count the previous deferral of this burst observed, or -1 when the next turn must drain.
+    private int _burstDirtySeen = -1;
+
+    // Deferrals one burst may take. Writers that are still staging grow the count, so a couple of turns pack the burst.
+    private const int MaxBurstDeferrals = 4;
+
+    private int _burstDeferrals;
+
+    // Writers stage without the gate. When many bidirectional streams are open, the first writer to arrive takes a turn that
+    // can run before the rest have staged, and a pass that seals one stream's bytes per datagram is exactly what the coalescing
+    // exists to avoid. This looks at the burst once and, while writers are still landing, hands the slot back to the pool so a
+    // later turn packs them.
+    //
+    // This used to be a Thread.SpinWait(64) + Thread.Yield() loop of up to 32 iterations. Each iteration is a busy spin and a
+    // sched_yield syscall on a pool worker, and on a three- or four-vCPU runner that is a core the receive pump, the load
+    // generator, and the kernel's own drain work all need: a profile of the datagram cells put 79.5% of the wait in
+    // LowLevelLifoSemaphore.WaitForSignal with about forty workers churning. One extra pool item per coalesced burst costs a
+    // handful of microseconds and no CPU, and a writer that is already staged is packed by the turn that follows.
+    private bool ShouldDeferCoalescedBurst()
     {
-        if (!CoalesceWrites || ActiveBidirectionalStreams <= 1)
+        if (_disposed || !CoalesceWrites || ActiveBidirectionalStreams <= 1)
         {
-            return;
+            _burstDirtySeen = -1;
+            _burstDeferrals = 0;
+            return false;
         }
 
-        int previous = -1;
-        int active = ActiveBidirectionalStreams;
-        for (int i = 0; i < 32; i++)
+        int queued = CountDirty();
+        if (queued == 0 || queued >= ActiveBidirectionalStreams)
         {
-            int queued = CountDirty();
-            if (queued >= active || (queued > 0 && queued == previous))
-            {
-                return;
-            }
-
-            previous = queued;
-            Thread.SpinWait(64);
-            Thread.Yield();
+            _burstDirtySeen = -1;
+            _burstDeferrals = 0;
+            return false;
         }
+
+        // No writer landed since the previous deferral: the burst has stopped growing, so this turn packs what is here. The cap
+        // stops a stream that stays open with nothing to write from holding the turn open, and both bounds make the loop finite.
+        if (queued == _burstDirtySeen || _burstDeferrals >= MaxBurstDeferrals)
+        {
+            _burstDirtySeen = -1;
+            _burstDeferrals = 0;
+            return false;
+        }
+
+        _burstDirtySeen = queued;
+        _burstDeferrals++;
+        return true;
     }
 
     private int CountDirty()
@@ -2004,6 +2037,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         return count;
     }
+
+    /// <summary>Test hook. The decision one pool turn makes about a coalesced burst, without queueing the turn.</summary>
+    internal bool ShouldDeferCoalescedBurstForTest() => ShouldDeferCoalescedBurst();
+
+    /// <summary>Test hook. The dirty streams a burst has queued.</summary>
+    internal int DirtyCountForTest() => CountDirty();
 
     // The caller holds _gate.
     private void IngestDirtyLocked()
@@ -3327,6 +3366,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private const int DrainSlices = 64;
 
+    // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
+    // acknowledgements while the next datagrams are sealed. A full 64 KiB drain held the lock across every AEAD.
+    internal const int MaxPacketsPerDrain = 16;
+
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;
 
@@ -3362,9 +3405,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int count = 0;
         int budgetUsed = 0;
         int copyAt = 0;
-        // Release the connection gate after a short batch so the receive loop can apply ACKs
-        // while the next datagrams are sealed. A full 64 KiB drain held the lock across every AEAD.
-        const int MaxPacketsPerDrain = 16;
         while (count < MaxPacketsPerDrain)
         {
             DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);

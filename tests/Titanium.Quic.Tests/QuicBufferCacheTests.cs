@@ -59,6 +59,57 @@ public sealed class QuicBufferCacheTests
     }
 
     [TestMethod]
+    public void TheSlabCoversTheBulkWorkingSetRatherThanOneDrain()
+    {
+        // The slab is sized from measurement, not from the drain count. A drain seals at most MaxPacketsPerDrain packets
+        // before it drops the gate, but a busy connection holds the sealed buffer and the payload copy of every packet in
+        // flight and hands a whole batch to the socket before any is acknowledged. A slab smaller than that working set does
+        // not save memory: it moves the same traffic to the shared pool, which refills by allocating arrays it then keeps.
+        //
+        // Measured on the 256 KiB body cell at c=64 on macmini, median of 3 repeats:
+        //   48 slots -> 1584 MiB RSS, 379 rps
+        //  256 slots ->  668 MiB RSS, 389 rps
+        //  512 slots ->  594 MiB RSS, 393 rps
+        // 1024 slots ->  657 MiB RSS, 385 rps
+        Assert.IsTrue(QuicBufferCache.SmallSlots >= 2 * QuicConnectionSession.MaxPacketsPerDrain, "the slab covers more than one drain");
+
+        long windowPackets = QuicFlow.ApplicationFlightCap / QuicNewReno.MaxDatagramSize;
+        Assert.IsTrue(
+            QuicBufferCache.SmallSlots >= windowPackets / 4,
+            "the slab is within reach of the window's packet count: " + QuicBufferCache.SmallSlots + " slots against " + windowPackets);
+
+        // Every slot is small-object heap, and 64 connections at the slab's widest stay inside a tenth of a gigabyte of slabs
+        // in total, which is the order the measurement above showed (594 MiB of total resident memory, not all of it slabs).
+        long worstCase = 64L * QuicBufferCache.SmallSlots * QuicBufferCache.SmallBytes;
+        Assert.IsTrue(worstCase <= 96L * 1024 * 1024, "64 connections hold " + worstCase + " bytes of slabs at most");
+    }
+
+    [TestMethod]
+    public void ADrainThatNeedsMoreThanTheSlabAllocatesAndThenKeepsIt()
+    {
+        var cache = new QuicBufferCache();
+        int asked = QuicBufferCache.SmallSlots * 2;
+        byte[][] held = new byte[asked][];
+        for (int i = 0; i < asked; i++)
+        {
+            held[i] = cache.Rent(QuicBufferCache.SmallBytes);
+            Assert.AreEqual(QuicBufferCache.SmallBytes, held[i].Length);
+        }
+
+        // Every rent is a slab-sized buffer even past the slab's width, so the send path never depends on the slab being big
+        // enough; the surplus simply has to be allocated.
+        for (int i = 0; i < asked; i++)
+        {
+            cache.Return(held[i]);
+        }
+
+        Assert.AreEqual(QuicBufferCache.SmallSlots, cache.CountForTest, "the slab keeps what fits and drops the surplus it cannot hold");
+
+        cache.Trim();
+        Assert.IsTrue(cache.CountForTest <= 16, "a closed connection keeps only its retained floor");
+    }
+
+    [TestMethod]
     public void ALargeRentUsesItsOwnSlotAndNotTheSmallOne()
     {
         var cache = new QuicBufferCache();
