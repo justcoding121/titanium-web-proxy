@@ -195,69 +195,58 @@ public sealed class HandshakeCostTests
     }
 
     [TestMethod]
-    public void AProtectAndAnUnprotectOnDifferentKeysRunAtOnce()
+    [Timeout(60_000)]
+    public void AnUnprotectOnOneKeyIsNotBlockedByAProtectOnTheOther()
     {
-        // Bug class: one protector-wide lock serialized every ticket on every worker. Each slot now owns its lock, so a
-        // protect under the current key and an unprotect under the previous one overlap. The hook is what proves it
-        // without relying on timing: it reports that a second caller was inside a slot while the first one still was.
+        // Bug class: one protector-wide lock serialized every ticket on every worker, so a resumed handshake's unprotect
+        // queued behind a full handshake's protect even though the two touch different keys and different ciphers. Each
+        // slot now owns its lock. This proves the independence decisively rather than by racing: a protect is parked
+        // inside its slot, and an unprotect on the other key must finish while it is still parked. Under a single lock it
+        // could not finish at all.
         using var tickets = new MemoryTicketProtector { UnixTimeSeconds = 1_000 };
         byte[] previous = tickets.Protect([1, 2, 3]);
         tickets.ForceRotate();
         byte[] current = tickets.Protect([4, 5, 6]);
         Assert.AreNotEqual(previous[0], current[0], "the two tickets must name different keys, or the test proves nothing");
 
-        int inside = 0;
-        int overlapped = 0;
+        using var insideProtect = new ManualResetEventSlim(false);
+        using var releaseProtect = new ManualResetEventSlim(false);
+        int parked = 0;
         tickets.SlotHookForTest = entering =>
         {
-            if (entering)
+            // Only the first caller into a slot parks; the unprotect on the other key must pass straight through.
+            if (!entering || Interlocked.Increment(ref parked) != 1)
             {
-                if (Interlocked.Increment(ref inside) > 1)
-                {
-                    Interlocked.Exchange(ref overlapped, 1);
-                }
+                return;
             }
-            else
-            {
-                Interlocked.Decrement(ref inside);
-            }
+
+            insideProtect.Set();
+            // The protect holds its slot until the test has finished the unprotect on the other key.
+            releaseProtect.Wait(TimeSpan.FromSeconds(30));
         };
 
+        Task protectTask = Task.Factory.StartNew(() => tickets.Protect([7, 8, 9]), TaskCreationOptions.LongRunning);
         try
         {
-            var opened = new byte[3];
-            using var start = new ManualResetEventSlim(false);
-            Task[] tasks =
-            [
-                Task.Factory.StartNew(() =>
-                {
-                    start.Wait();
-                    for (int i = 0; i < 4_000; i++)
-                    {
-                        tickets.Protect([7, 8, 9]);
-                    }
-                }, TaskCreationOptions.LongRunning),
-                Task.Factory.StartNew(() =>
-                {
-                    start.Wait();
-                    for (int i = 0; i < 4_000; i++)
-                    {
-                        tickets.TryUnprotect(previous, opened, out _);
-                    }
-                }, TaskCreationOptions.LongRunning),
-            ];
+            Assert.IsTrue(insideProtect.Wait(TimeSpan.FromSeconds(10)), "the protect did not enter its slot");
 
-            start.Set();
-            Assert.IsTrue(Task.WaitAll(tasks, TimeSpan.FromMinutes(2)), "the workers did not finish");
+            byte[] opened = new byte[3];
+            Task<bool> unprotect = Task.Factory.StartNew(
+                () => tickets.TryUnprotect(previous, opened, out _),
+                TaskCreationOptions.LongRunning);
+
+            Assert.IsTrue(unprotect.Wait(TimeSpan.FromSeconds(5)),
+                "an unprotect on the other key must not wait for the protect's slot");
+            Assert.IsTrue(unprotect.Result);
+            CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, opened);
         }
         finally
         {
+            releaseProtect.Set();
             tickets.SlotHookForTest = null;
         }
 
-        Assert.AreEqual(1, Volatile.Read(ref overlapped),
-            "a protect and an unprotect on different keys must not serialize behind one lock");
-        Assert.AreEqual(0, Volatile.Read(ref inside), "every slot must be left");
+        Assert.IsTrue(protectTask.Wait(TimeSpan.FromSeconds(30)), "the parked protect did not finish");
 
         // Both tickets still open, and the ciphers are the ones construction and the rotation built.
         Assert.IsTrue(tickets.TryUnprotect(previous, new byte[3], out int previousWritten));
