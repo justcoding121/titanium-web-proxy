@@ -1,19 +1,41 @@
 using System;
 using System.IO;
+using System.Threading;
 
 namespace Titanium.Tls;
 
 /// <summary>Reads the operating system's FIPS mode without native calls.</summary>
+/// <remarks>
+///     The answer is read once per probe instance and then cached. A handshake asks for it several times
+///     (the stream's policy gate, each traffic-key protector, the cipher policy), and on Windows each read
+///     opens a registry key while on Linux each read touches <c>/proc</c>. The operating system does not
+///     change its FIPS state under a running process, so the cached answer is the same one a fresh read
+///     would produce.
+/// </remarks>
 public static class FipsEnvironment
 {
     private static IFipsProbe _probe = SystemFipsProbe.Instance;
+    private static Snapshot? _snapshot;
+    private static Snapshot? _systemSnapshot;
 
     /// <summary>
     /// True when Windows reports <c>FipsAlgorithmPolicy\Enabled</c> as 1, or Linux <c>/proc/sys/crypto/fips_enabled</c> is 1.
     /// macOS is false.
     /// </summary>
     /// <returns><see langword="true"/> when FIPS mode is on.</returns>
-    public static bool IsEnabled() => Evaluate(_probe);
+    public static bool IsEnabled()
+    {
+        IFipsProbe probe = Volatile.Read(ref _probe);
+        Snapshot? cached = Volatile.Read(ref _snapshot);
+        if (cached is not null && ReferenceEquals(cached.Probe, probe))
+        {
+            return cached.Enabled;
+        }
+
+        bool enabled = Evaluate(probe);
+        Volatile.Write(ref _snapshot, new Snapshot(probe, enabled));
+        return enabled;
+    }
 
     /// <summary>
     ///     Returns the startup refusal when FIPS mode is on, the managed stack was requested, and neither
@@ -32,7 +54,22 @@ public static class FipsEnvironment
         return "FIPS mode is on. The managed TLS and QUIC stacks refuse to start unless server.managedStackFipsOverride is true or TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1. With the override the managed stack is not FIPS-validated and fingerprint fidelity is reduced.";
     }
 
-    internal static bool SystemIsEnabled() => Evaluate(SystemFipsProbe.Instance);
+    /// <summary>
+    ///     The operating system's own answer, ignoring a probe installed by <see cref="Use"/>. Read once and
+    ///     kept, for the same reason <see cref="IsEnabled"/> keeps its answer.
+    /// </summary>
+    internal static bool SystemIsEnabled()
+    {
+        Snapshot? cached = Volatile.Read(ref _systemSnapshot);
+        if (cached is not null)
+        {
+            return cached.Enabled;
+        }
+
+        bool enabled = Evaluate(SystemFipsProbe.Instance);
+        Volatile.Write(ref _systemSnapshot, new Snapshot(SystemFipsProbe.Instance, enabled));
+        return enabled;
+    }
 
     internal static bool Evaluate(IFipsProbe probe)
     {
@@ -69,9 +106,32 @@ public static class FipsEnvironment
             StringComparison.Ordinal);
     }
 
-    internal static void Use(IFipsProbe probe) => _probe = probe;
+    internal static void Use(IFipsProbe probe)
+    {
+        _probe = probe;
+        Volatile.Write(ref _snapshot, null);
+    }
 
-    internal static void Reset() => _probe = SystemFipsProbe.Instance;
+    internal static void Reset()
+    {
+        _probe = SystemFipsProbe.Instance;
+        Volatile.Write(ref _snapshot, null);
+        Volatile.Write(ref _systemSnapshot, null);
+    }
+
+    /// <summary>One probe instance and the answer it produced. Immutable, so a reader needs no lock.</summary>
+    private sealed class Snapshot
+    {
+        internal Snapshot(IFipsProbe probe, bool enabled)
+        {
+            Probe = probe;
+            Enabled = enabled;
+        }
+
+        internal IFipsProbe Probe { get; }
+
+        internal bool Enabled { get; }
+    }
 }
 
 internal interface IFipsProbe
