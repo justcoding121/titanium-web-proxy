@@ -1087,7 +1087,24 @@ jobs:
     - name: Inline H1 reactor tests with coverage
       if: runner.os == 'Linux'
       run: |
-        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~H1InlineReactorTests"
+        # The class is named with its namespace prefix so this matches only the Linux suite: a bare
+        # `~H1InlineReactorTests` also matches `MacH1InlineReactorTests`, which would run Darwin-only tests on Linux.
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~UnitTests.H1InlineReactorTests"
+    # The kqueue backend only runs on Darwin, and coverage is collected on Windows, so the Darwin shard, interop,
+    # and endpoint lines would read 0% and sink the changed-line gate. This leg measures them for real: the shared
+    # inline suite runs here too, against the kqueue shard instead of the epoll one.
+    - name: Inline H1 reactor tests with coverage (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/macos-inline --filter "FullyQualifiedName~MacH1InlineReactorTests|FullyQualifiedName~H1InlineReactorTests"
+    - name: Upload inline H1 coverage (macOS)
+      if: runner.os == 'macOS'
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-ui-portable-macos-inline
+        path: coverage
+        if-no-files-found: error
+        retention-days: 1
     # Inspector unit coverage from Linux. The coverage job downloads every coverage-* artifact
     # and merges them, so this makes the Linux-only code measurable instead of reported at 0%.
     - name: Upload Inspector Linux coverage

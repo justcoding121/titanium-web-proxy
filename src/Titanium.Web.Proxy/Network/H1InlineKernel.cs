@@ -1,0 +1,206 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Titanium.Web.Proxy.Models;
+
+namespace Titanium.Web.Proxy.Network;
+
+/// <summary>What a descriptor is ready for, in terms both a level-triggered and a one-shot backend can report.</summary>
+[Flags]
+internal enum H1InlineReady : byte
+{
+    None = 0,
+
+    /// <summary>Bytes or an end-of-stream can be read.</summary>
+    Read = 1,
+
+    /// <summary>A previously blocked write can be retried.</summary>
+    Write = 2,
+
+    /// <summary>The peer is gone or the descriptor failed; the connection cannot continue.</summary>
+    Closed = 4,
+}
+
+/// <summary>One non-blocking call's result: the byte count, and the error when the count is negative.</summary>
+internal readonly struct H1InlineIoResult
+{
+    internal H1InlineIoResult(nint count, int error)
+    {
+        Count = count;
+        Error = error;
+    }
+
+    /// <summary>Bytes moved, or a negative value when the call failed.</summary>
+    internal nint Count { get; }
+
+    /// <summary>The platform error number, meaningful only when <see cref="Count" /> is negative.</summary>
+    internal int Error { get; }
+}
+
+/// <summary>
+///     The descriptor operations <see cref="H1InlineConnection" /> needs, so one relay state machine runs on Linux
+///     over <c>epoll</c> and on Darwin over <c>kqueue</c>.
+///     <para>
+///         A shard implements this and owns every descriptor on it, so the relay calls it from one thread with no lock.
+///         The interface is deliberately narrow — readiness, non-blocking I/O, and the descriptor table — so a backend
+///         changes how the relay waits but never what it decides.
+///     </para>
+///     <para>
+///         Interest is expressed as "what this side needs right now", not as a mutation, and applying it is idempotent.
+///         That is what lets one relay drive a level-triggered set (<c>epoll</c>) and a one-shot interest
+///         (<c>EVFILT_WRITE</c>) without knowing which it has.
+///     </para>
+/// </summary>
+internal interface IH1InlineKernel
+{
+    /// <summary>
+    ///     True when a writable signal is armed for exactly one delivery, so the backend removes it once it fires
+    ///     (<c>EVFILT_WRITE</c> with <c>EV_ONESHOT</c> on Darwin). A level-triggered set keeps it armed and only needs
+    ///     it removed when the write finally completes.
+    /// </summary>
+    bool WriteInterestIsOneShot { get; }
+
+    /// <summary>Flags for a non-blocking send, including whatever suppresses a broken-pipe signal on this platform.</summary>
+    int SendFlags { get; }
+
+    /// <summary>Flags for a non-blocking <c>recv</c> that leaves the bytes in the socket buffer.</summary>
+    int PeekFlags { get; }
+
+    /// <summary>Flags for a non-blocking <c>recv</c> that consumes the bytes it returns.</summary>
+    int RecvFlags { get; }
+
+    /// <summary>Registers a persistent read interest, which then stays armed for the life of the descriptor.</summary>
+    bool RegisterRead(int descriptor);
+
+    /// <summary>
+    ///     Applies the options a freshly dialed descriptor needs before it is registered: non-blocking, no Nagle
+    ///     delay, and whatever stops a broken pipe from becoming a process-wide signal.
+    /// </summary>
+    void PrepareDescriptor(int descriptor);
+
+    /// <summary>
+    ///     Brings a descriptor's interest to the state the relay needs. Called only where that state changes, so a
+    ///     steady keep-alive exchange issues no registration call at all.
+    /// </summary>
+    /// <param name="descriptor">The descriptor to adjust.</param>
+    /// <param name="readEnabled">The relay can consume this side now.</param>
+    /// <param name="writeWanted">A previous send could not finish, so the relay needs a writable signal.</param>
+    bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted);
+
+    /// <summary>Removes both descriptor entries for a connection, so a later event cannot resolve to it.</summary>
+    void Detach(H1InlineConnection connection, int client, int origin);
+
+    /// <summary>Re-keys a connection after it dialed a replacement origin descriptor.</summary>
+    void Attach(H1InlineConnection connection, int client, int origin);
+
+    H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags);
+
+    H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags);
+
+    int Close(int descriptor);
+}
+
+/// <summary>
+///     The listener an inline shard serves, reduced to what the shared relay needs: the lane it must reproduce, the
+///     endpoint whose admission counters it holds, and a dial for an origin descriptor.
+///     <para>
+///         A target is built once per shard rather than per connection, so the delegate is not allocated in the accept
+///         path, and the relay never has to know which platform produced it.
+///     </para>
+/// </summary>
+internal sealed class H1InlineRelayTarget
+{
+    internal H1InlineRelayTarget(H1FlatWireRelay.InlineRelayLane lane, TransparentBaseProxyEndPoint endPoint,
+        Func<int> dialOrigin)
+    {
+        Lane = lane;
+        EndPoint = endPoint;
+        DialOrigin = dialOrigin;
+    }
+
+    /// <summary>
+    ///     The single-destination lane the session path would serve for this listener, computed once at listener start
+    ///     because it cannot change while the listener lives.
+    /// </summary>
+    internal H1FlatWireRelay.InlineRelayLane Lane { get; }
+
+    /// <summary>The listener, which is always a transparent reverse listener: eligibility refused every other shape.</summary>
+    internal TransparentBaseProxyEndPoint EndPoint { get; }
+
+    /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
+    internal Func<int> DialOrigin { get; }
+}
+
+/// <summary>
+///     The inline reactor's process-wide counters. Both platform reactors increment the same ones, so an operator or
+///     a test sees one number per host whichever backend is running.
+/// </summary>
+internal static class H1InlineCounters
+{
+    /// <summary>Exchanges the inline path relayed end to end.</summary>
+    internal static long Exchanges;
+
+    /// <summary>Connections the inline path refused and returned to the session path.</summary>
+    internal static long Handoffs;
+
+    /// <summary>Shard threads currently running, so a stop can be shown to have joined them.</summary>
+    internal static int RunningThreads;
+
+    internal static void Reset()
+    {
+        Interlocked.Exchange(ref Exchanges, 0);
+        Interlocked.Exchange(ref Handoffs, 0);
+    }
+}
+
+/// <summary>
+///     The two error numbers the relay treats as "not a failure", across both platforms. <c>EINTR</c> is 4 everywhere;
+///     <c>EAGAIN</c> is 11 on Linux and 35 on Darwin, and a retry classifier has to accept both because the same relay
+///     binary shape runs on either host.
+/// </summary>
+internal static class H1InlineErrors
+{
+    internal const int Intr = 4;
+
+    internal const int LinuxAgain = 11;
+
+    internal const int DarwinAgain = 35;
+
+    /// <summary>True when the error means "try again once the descriptor is ready".</summary>
+    internal static bool IsRetry(int errno) => errno is Intr or LinuxAgain or DarwinAgain;
+}
+
+/// <summary>
+///     Safe <c>libc</c> read and write wrappers over a span, so the relay reaches a buffer without an <c>unsafe</c>
+///     block. The span's own length is what the kernel is told, which is how every length here is bounded.
+/// </summary>
+internal static partial class H1InlineLibcIo
+{
+    [LibraryImport("libc", EntryPoint = "recv", SetLastError = true)]
+    private static partial nint RecvSpan(int descriptor, ref byte buffer, nuint length, int flags);
+
+    [LibraryImport("libc", EntryPoint = "send", SetLastError = true)]
+    private static partial nint SendSpan(int descriptor, ref byte buffer, nuint length, int flags);
+
+    internal static H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+    {
+        if (buffer.IsEmpty)
+        {
+            return new H1InlineIoResult(0, 0);
+        }
+
+        var count = RecvSpan(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length, flags);
+        return new H1InlineIoResult(count, count < 0 ? Marshal.GetLastPInvokeError() : 0);
+    }
+
+    internal static H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+    {
+        if (buffer.IsEmpty)
+        {
+            return new H1InlineIoResult(0, 0);
+        }
+
+        var count = SendSpan(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length, flags);
+        return new H1InlineIoResult(count, count < 0 ? Marshal.GetLastPInvokeError() : 0);
+    }
+}

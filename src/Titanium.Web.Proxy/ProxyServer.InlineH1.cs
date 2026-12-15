@@ -24,6 +24,12 @@ public partial class ProxyServer
     private Network.H1InlineReactor? inlineReactor;
 
     /// <summary>
+    ///     The Darwin reactor, when this host started one. Kept separate from the Linux field because the two own
+    ///     different kernel objects and only one can ever be non-null on a given host.
+    /// </summary>
+    private Network.MacH1InlineReactor? macInlineReactor;
+
+    /// <summary>
     ///     True when a feature the inline reactor cannot serve is configured, so the listener must keep the session
     ///     path. Checked once when a listener starts, never per request.
     /// </summary>
@@ -83,6 +89,13 @@ public partial class ProxyServer
     /// <summary>Starts the inline reactor for one listener when it is eligible. Returns true when it owns the port.</summary>
     internal bool TryStartInlineReactor(ProxyEndPoint endPoint)
     {
+        // Darwin has its own readiness primitive (kqueue) and its own listener shape, so the platform picks the
+        // backend here and the shared relay below is the only thing the two have in common.
+        if (OperatingSystem.IsMacOS())
+        {
+            return TryStartMacInlineReactor(endPoint);
+        }
+
         if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane))
         {
             return false;
@@ -96,17 +109,39 @@ public partial class ProxyServer
     }
 
     /// <summary>
+    ///     Starts the <c>kqueue</c> reactor for an eligible Darwin listener. It shares the eligibility predicate with the
+    ///     Linux path, so a listener macOS relays is one Linux would relay too.
+    /// </summary>
+    private bool TryStartMacInlineReactor(ProxyEndPoint endPoint)
+    {
+        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane))
+        {
+            return false;
+        }
+
+        var endpoint = new Network.MacH1InlineEndpoint(
+            this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
+        macInlineReactor = Network.MacH1InlineReactor.TryStart(this, endpoint,
+            Network.MacH1InlineReactor.RecommendedShardCount());
+        return macInlineReactor != null;
+    }
+
+    /// <summary>
     ///     Closes the inline shards' listening sockets so a draining server takes no new connections on them, while
     ///     the connections already accepted keep running to completion.
     /// </summary>
     internal void BeginInlineDrain()
     {
         inlineReactor?.BeginDrain();
+        macInlineReactor?.BeginDrain();
     }
 
     internal void StopInlineReactor()
     {
         var reactor = Interlocked.Exchange(ref inlineReactor, null);
         reactor?.Stop();
+
+        var macReactor = Interlocked.Exchange(ref macInlineReactor, null);
+        macReactor?.Stop();
     }
 }

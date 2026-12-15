@@ -19,8 +19,10 @@ namespace Titanium.Web.Proxy.UnitTests;
 ///     <para>
 ///         Every test asserts through <see cref="H1InlineReactor.Exchanges" /> or
 ///         <see cref="H1InlineReactor.Handoffs" /> as well as the client-visible response, because a correct response
-///         on its own would not show whether the inline path or the session path produced it. On a non-Linux host the
-///         reactor never starts, so each test asserts the session path served the request and stops there.
+///         on its own would not show whether the inline path or the session path produced it. Those counters are shared
+///         by both backends, so the same suite proves the <c>kqueue</c> relay on Darwin and the <c>epoll</c> relay on
+///         Linux. On any other host neither reactor starts, so each test asserts the session path served the request
+///         and stops there.
 ///     </para>
 /// </summary>
 [TestClass]
@@ -29,19 +31,22 @@ public class H1InlineReactorTests
 {
     private static bool IsLinux => OperatingSystem.IsLinux();
 
+    /// <summary>Both inline hosts: Linux over <c>epoll</c>, Darwin over <c>kqueue</c>.</summary>
+    private static bool IsInlineHost => IsLinux || OperatingSystem.IsMacOS();
+
     /// <summary>
-    ///     The reactor only starts on Linux, so a test asserting inline counters must not run elsewhere. Marking it
-    ///     inconclusive is honest: the behaviour is not "passing" on a host that never exercises it, and the CI unit
-    ///     job runs on Windows.
+    ///     A test asserting inline counters must not run where neither reactor starts. Marking it inconclusive is
+    ///     honest: the behaviour is not "passing" on a host that never exercises it, and the Windows unit job is such a
+    ///     host.
     /// </summary>
     private static bool RequireInlineHost()
     {
-        if (IsLinux)
+        if (IsInlineHost)
         {
             return true;
         }
 
-        Assert.Inconclusive("The inline reactor only starts on Linux.");
+        Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
         return false;
     }
 
@@ -413,9 +418,9 @@ public class H1InlineReactorTests
         var port = proxy.ProxyEndPoints[0].Port;
 
         var started = H1InlineReactor.RunningThreads - baselineThreads;
-        if (IsLinux)
+        if (IsInlineHost)
         {
-            Assert.IsTrue(started > 0, "a plain reverse listener on Linux should have started the inline reactor");
+            Assert.IsTrue(started > 0, "a plain reverse listener should have started the inline reactor");
         }
 
         // An open keep-alive connection at stop time is the interesting case: the shard has to close it rather than
@@ -1141,9 +1146,9 @@ public class H1InlineReactorTests
     [TestMethod]
     public void IsEligible_AcceptsAPlainCleartextForwardListenerAndReportsItsLane()
     {
-        if (!IsLinux)
+        if (!IsInlineHost)
         {
-            Assert.Inconclusive("The inline reactor only starts on Linux.");
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
             return;
         }
 

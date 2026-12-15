@@ -23,20 +23,20 @@ internal sealed class H1InlineReactor
     /// <summary>
     ///     Exchanges the inline path relayed end to end, and connections it refused and handed to the session path.
     ///     Both are process-wide because the shards are; they exist so a test can tell which path served a request
-    ///     instead of inferring it from timing.
+    ///     instead of inferring it from timing. The storage is shared with the Darwin reactor, so one number per host
+    ///     describes whichever backend is running.
     /// </summary>
-    internal static long Exchanges;
+    internal static long Exchanges => Volatile.Read(ref H1InlineCounters.Exchanges);
 
-    internal static long Handoffs;
+    internal static long Handoffs => Volatile.Read(ref H1InlineCounters.Handoffs);
 
     internal static void ResetCounters()
     {
-        Interlocked.Exchange(ref Exchanges, 0);
-        Interlocked.Exchange(ref Handoffs, 0);
+        H1InlineCounters.Reset();
     }
 
     /// <summary>Shard threads that are currently running, so a stop can be shown to have joined them.</summary>
-    internal static int RunningThreads;
+    internal static int RunningThreads => Volatile.Read(ref H1InlineCounters.RunningThreads);
 
     private H1InlineReactor(ProxyServer server, H1InlineEndpoint endpoint, int shardCount)
     {
@@ -224,9 +224,21 @@ internal sealed class H1InlineReactor
         {
             _reactor = reactor;
             _index = index;
+            Kernel = new LinuxEpollKernel(this);
+            Target = new H1InlineRelayTarget(reactor._endpoint.Lane, reactor._endpoint.EndPoint,
+                reactor._endpoint.TryDialOrigin);
             _events = GC.AllocateUninitializedArray<byte>(
                 LinuxEpollNative.WaitSlots * LinuxEpollNative.EventStride, pinned: true);
         }
+
+        /// <summary>
+        ///     This shard's descriptor operations as the shared relay sees them. Created once per shard, because it only
+        ///     forwards to this shard's own kernel objects.
+        /// </summary>
+        internal IH1InlineKernel Kernel { get; }
+
+        /// <summary>The lane, endpoint, and origin dial this shard relays for, built once per shard.</summary>
+        internal H1InlineRelayTarget Target { get; }
 
         internal bool TryBind()
         {
@@ -330,7 +342,7 @@ internal sealed class H1InlineReactor
                 Name = "titanium-inline-h1-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
             // Counted so a stop can be shown to have joined every shard, not merely asked them to stop.
-            Interlocked.Increment(ref H1InlineReactor.RunningThreads);
+            Interlocked.Increment(ref H1InlineCounters.RunningThreads);
             _thread.Start();
         }
 
@@ -419,7 +431,7 @@ internal sealed class H1InlineReactor
 
             _connections.Clear();
             CloseResources();
-            Interlocked.Decrement(ref H1InlineReactor.RunningThreads);
+            Interlocked.Decrement(ref H1InlineCounters.RunningThreads);
         }
 
         /// <summary>
@@ -493,8 +505,35 @@ internal sealed class H1InlineReactor
 
             if (_connections.TryGetValue(descriptor, out var connection))
             {
-                connection.OnEvent(descriptor, mask);
+                connection.OnEvent(descriptor, ToReady(mask));
             }
+        }
+
+        /// <summary>
+        ///     Translates an <c>epoll</c> event word into the readiness the shared relay understands. An error or hang-up
+        ///     with nothing readable is the descriptor being gone; one that still reports readability is left to the
+        ///     read, which is where a half-close becomes a zero-byte result.
+        /// </summary>
+        private static H1InlineReady ToReady(uint mask)
+        {
+            var ready = H1InlineReady.None;
+            if ((mask & LinuxEpollNative.EpollIn) != 0)
+            {
+                ready |= H1InlineReady.Read;
+            }
+
+            if ((mask & LinuxEpollNative.EpollOut) != 0)
+            {
+                ready |= H1InlineReady.Write;
+            }
+
+            if ((mask & (LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup)) != 0
+                && (mask & LinuxEpollNative.EpollIn) == 0)
+            {
+                ready |= H1InlineReady.Closed;
+            }
+
+            return ready;
         }
 
         private unsafe void AcceptAll()
@@ -534,7 +573,7 @@ internal sealed class H1InlineReactor
                 }
 
                 H1InlineNative.PrepareDescriptor(client);
-                var connection = new H1InlineConnection(this, _reactor, client);
+                var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client);
                 _connections[client] = connection;
                 if (!connection.Register())
                 {
