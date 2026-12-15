@@ -526,7 +526,10 @@ public class Http2CopyOriginBenignRstFatGapTests
         using var suite = new TestSuite(sharedServer);
         var proxy = suite.GetProxy();
         proxy.EnableHttp2 = true;
-        proxy.EnableHttpInterception = false;
+        // The trailer block has to reach the header-block dispatcher for this gate: interception on
+        // takes the decoded session path, whereas interception off relays HEADERS verbatim and never
+        // decodes the trailer at all.
+        proxy.EnableHttpInterception = true;
 
         var uri = new Uri(origin.Url);
         using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
