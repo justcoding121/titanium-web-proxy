@@ -58,6 +58,13 @@ public partial class ProxyServer
 
     internal bool TryAdmitInlineClient(ProxyEndPoint endPoint) => TryAdmitClientConnection(endPoint);
 
+    /// <summary>
+    ///     True once the server has been asked to stop accepting new connections, for an orderly drain or a stop. The
+    ///     inline reactor owns its own listening sockets, so it has to consult this itself; without it a drain would
+    ///     keep serving brand-new clients while the session path was refusing them.
+    /// </summary>
+    internal bool IsDrainingNewConnections => !ProxyRunning || _stopAccepting || ShouldOverloadStopAccepting;
+
     internal void ReleaseInlineClient(ProxyEndPoint endPoint) => ReleaseClientConnection(endPoint);
 
     /// <summary>
@@ -86,6 +93,15 @@ public partial class ProxyServer
         inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint,
             Network.H1InlineReactor.RecommendedShardCount());
         return inlineReactor != null;
+    }
+
+    /// <summary>
+    ///     Closes the inline shards' listening sockets so a draining server takes no new connections on them, while
+    ///     the connections already accepted keep running to completion.
+    /// </summary>
+    internal void BeginInlineDrain()
+    {
+        inlineReactor?.BeginDrain();
     }
 
     internal void StopInlineReactor()

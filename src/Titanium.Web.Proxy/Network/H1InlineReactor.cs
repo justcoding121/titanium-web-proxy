@@ -177,6 +177,19 @@ internal sealed class H1InlineReactor
         return reactor;
     }
 
+    /// <summary>
+    ///     Closes every shard's listening socket so the reactor takes no new connections while the connections it
+    ///     already serves keep running. Called when the server starts draining; the shards are woken so this happens
+    ///     immediately rather than on the next client that happens to arrive.
+    /// </summary>
+    internal void BeginDrain()
+    {
+        foreach (var shard in _shards)
+        {
+            shard.Wake();
+        }
+    }
+
     internal void Stop()
     {
         if (Interlocked.Exchange(ref _stop, 1) != 0)
@@ -346,6 +359,25 @@ internal sealed class H1InlineReactor
             }
         }
 
+        /// <summary>
+        ///     Closes this shard's listening socket so it takes no new connections, leaving the connections it already
+        ///     serves untouched. Closing is deliberate: during a handover a successor process is listening on the same
+        ///     port, and closing hands new clients to it instead of swallowing them here.
+        /// </summary>
+        internal void CloseListenerForDrain()
+        {
+            var listener = _listener;
+            if (listener < 0)
+            {
+                return;
+            }
+
+            // Detach before closing so a later event for this descriptor cannot try to accept on a recycled number.
+            LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, listener, 0, 0);
+            _listener = -1;
+            LinuxEpollNative.Close(listener);
+        }
+
         private unsafe void Loop()
         {
             fixed (byte* events = _events)
@@ -443,10 +475,17 @@ internal sealed class H1InlineReactor
                     }
                 }
 
+                // A wake is also how a drain reaches a shard that has no traffic: without this the listener would stay
+                // open until the next client arrived, which is exactly the client a drain must not take.
+                if (_reactor.Server.IsDrainingNewConnections)
+                {
+                    CloseListenerForDrain();
+                }
+
                 return;
             }
 
-            if (descriptor == _listener)
+            if (_listener >= 0 && descriptor == _listener)
             {
                 AcceptAll();
                 return;
@@ -462,6 +501,17 @@ internal sealed class H1InlineReactor
         {
             while (true)
             {
+                // A draining server must stop taking new connections, but it must not swallow them either: during a
+                // handover another process is already listening on the same port through SO_REUSEPORT, and accepting
+                // then closing would steal a connection the successor would have served. Closing this shard's
+                // listener hands those clients to whoever is still listening, and when nobody is, the kernel refuses
+                // the connect outright — the refusal an orderly drain should produce.
+                if (_reactor.Server.IsDrainingNewConnections)
+                {
+                    CloseListenerForDrain();
+                    return;
+                }
+
                 var client = H1InlineNative.Accept4(_listener, null, null, H1InlineNative.ONonBlock);
                 if (client < 0)
                 {

@@ -385,7 +385,7 @@ public class H1InlineReactorTests
         var response = await ReadResponseAsync(stream);
 
         Assert.AreEqual(200, response.Status);
-        Assert.AreEqual(1, await WaitFor(() => H1InlineReactor.Exchanges, 1) ? 1 : 0,
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
             "the exchange was relayed inline");
         Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
             "the origin sees the forward target as Host");
@@ -509,6 +509,57 @@ public class H1InlineReactorTests
         Assert.IsTrue(count >= 1, $"a host must get at least one shard, saw {count}");
         Assert.IsTrue(count <= H1InlineReactor.MaxShards,
             $"the shard count is capped so an SMT host is not given one shard per logical CPU, saw {count}");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task DrainingServer_RefusesNewInlineConnectionsInsteadOfServingThem()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // Prove the listener is serving before the drain, so the assertion after it cannot pass vacuously.
+        using (var warm = new TcpClient())
+        {
+            await warm.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            await using var warmStream = warm.GetStream();
+            await WriteAsync(warmStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(warmStream)).Status);
+        }
+
+        var before = origin.RequestCount;
+        proxy.Server.StopAcceptingNewConnections();
+
+        // The reactor owns its own listening sockets, so it has to honour the drain itself: it closes them, which
+        // hands new clients to any process still listening on the port (a handover successor) and otherwise refuses
+        // the connect outright. What must never happen is a request being accepted and answered after shutdown.
+        var refused = false;
+        try
+        {
+            using var late = new TcpClient();
+            await late.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            await using var lateStream = late.GetStream();
+            await WriteAsync(lateStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var read = await lateStream.ReadAsync(new byte[256], timeout.Token);
+            refused = read == 0;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            // Refused connect, reset, or a read that never completes: none of these is a served request.
+            refused = true;
+        }
+
+        Assert.IsTrue(refused, "a connection attempted after the drain must be refused, not answered");
+        Assert.AreEqual(before, origin.RequestCount,
+            "a draining server must not forward a new request to the origin");
     }
 
     [TestMethod]
