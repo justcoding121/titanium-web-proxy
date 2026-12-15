@@ -1169,14 +1169,35 @@ public class MacH1InlineReactorTests
             Assert.AreEqual(0, MacKqueueInterop.Bind(listener, ref address[0], MacKqueueInterop.SockAddrInBytes));
             Assert.AreEqual(0, MacKqueueInterop.Listen(listener, 16));
 
-            var changes = new[]
+            var other = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(other >= 0);
+            try
             {
-                MacKqueueInterop.ReadToggle(listener, enabled: true),
-                MacKqueueInterop.Delete(listener, MacKqueueInterop.FilterWrite),
-            };
+                var changes = new[]
+                {
+                    new MacKevent
+                    {
+                        Ident = (nuint)listener,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = listener,
+                    },
+                    new MacKevent
+                    {
+                        Ident = (nuint)other,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = other,
+                    },
+                };
 
-            Assert.AreEqual(0, MacKqueueInterop.Submit(queue, ref changes[0], changes.Length),
-                "a batch the kernel accepts reports zero");
+                Assert.AreEqual(0, MacKqueueInterop.Submit(queue, ref changes[0], changes.Length),
+                    "a batch of valid changes the kernel accepts reports zero");
+            }
+            finally
+            {
+                MacKqueueInterop.Close(other);
+            }
 
             client = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
             Assert.AreEqual(0, MacKqueueInterop.Connect(client, ref address[0], MacKqueueInterop.SockAddrInBytes),
