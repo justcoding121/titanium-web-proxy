@@ -2083,10 +2083,9 @@ internal static partial class H1FlatWireRelay
         }
         finally
         {
-            if (!linked.IsCancellationRequested)
-            {
-                await linked.CancelAsync().ConfigureAwait(false);
-            }
+            // Idempotent, so this runs unconditionally rather than behind a guard that the normal
+            // path would leave unexercised.
+            await linked.CancelAsync().ConfigureAwait(false);
         }
     }
 

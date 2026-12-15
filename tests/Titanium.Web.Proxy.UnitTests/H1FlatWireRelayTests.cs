@@ -1906,6 +1906,88 @@ public class H1FlatWireRelayTests
         }
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_WebSocketUpgrade_KeepsTheOriginsFirstFramePastThe101Head()
+    {
+        // An origin may answer the handshake and start talking in the same segment. Those bytes are
+        // already buffered when the relay switches to the raw copy, so a relay that consumed only the
+        // head would drop the first frame of every tunnel that starts eagerly.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        byte[] frame = { 0x81, 0x03, (byte)'a', (byte)'b', (byte)'c' };
+        Task originTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var stream = accepted.GetStream();
+                var pending = new MemoryStream();
+                var scratch = new byte[4096];
+                byte[]? head = await ReadHeadersAsync(stream, pending, scratch);
+                if (head is null)
+                    return;
+
+                const string response = "HTTP/1.1 101 Switching Protocols\r\n" +
+                                        "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                byte[] headBytes = Encoding.ASCII.GetBytes(response);
+                byte[] greeting = new byte[headBytes.Length + frame.Length];
+                headBytes.CopyTo(greeting, 0);
+                frame.CopyTo(greeting, headBytes.Length);
+
+                // One write, so the frame is queued behind the head rather than after it.
+                await stream.WriteAsync(greeting);
+
+                // Hold the tunnel open until the client has read the frame, then let the close end it.
+                var tail = new byte[64];
+                _ = await stream.ReadAsync(tail);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = StartTransparent(port);
+            await using var client = await Connect(proxy.Port);
+            await client.WriteAsync(Encoding.ASCII.GetBytes(
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n" +
+                "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"));
+
+            var pending = new MemoryStream();
+            var headScratch = new byte[4096];
+            byte[]? responseHead = await ReadHeadersAsync(client, pending, headScratch);
+            Assert.IsNotNull(responseHead, "The proxy closed before answering the upgrade.");
+            StringAssert.StartsWith(Encoding.ASCII.GetString(responseHead), "HTTP/1.1 101");
+
+            byte[] received = new byte[frame.Length];
+            int filled = 0;
+            while (filled < received.Length)
+            {
+                int read = await pending.ReadAsync(received.AsMemory(filled));
+                if (read == 0)
+                {
+                    read = await client.ReadAsync(received.AsMemory(filled));
+                    if (read == 0)
+                        break;
+                }
+
+                filled += read;
+            }
+
+            CollectionAssert.AreEqual(frame, received,
+                "The frame the origin sent behind the 101 head must reach the client.");
+        }
+        finally
+        {
+            listener.Stop();
+            await originTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     private static async Task<byte[]?> ReadHeadersAsync(NetworkStream stream, MemoryStream pending, byte[] scratch)
     {
         while (true)
