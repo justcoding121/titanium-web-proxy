@@ -8,7 +8,7 @@ The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default 
 
 ## Benchmark reverse RPS (tiny requests)
 
-Six reverse protocol shapes with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS, eight clusters. Every cluster is a `core`-tier row, so a normal suite run measures the whole chart on one commit with a median of three repeats. Absolute RPS moves with runner heat between suite runs, so prefer the peer-to-peer ratios. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
+Six reverse protocol shapes with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS, eight clusters, each bar a `core`-tier row and a median of three repeats. The six wire clusters are one commit; the WebSocket and gRPC clusters come from the last run that measured them, so read every bar inside its own cluster and prefer the peer-to-peer ratios over absolute RPS. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).
 
 ### Windows
 

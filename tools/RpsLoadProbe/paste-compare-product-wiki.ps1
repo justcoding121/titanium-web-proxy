@@ -427,11 +427,16 @@ function Emit-MitmTable([string]$OsFolder) {
         $lite = Get-MedianMetrics $OsFolder $w.Lite
         $full = Get-MedianMetrics $OsFolder $w.Full
         if (-not $rev) { continue }
-        $lr = if ($lite) { [math]::Round($lite.Sustain / $rev.Sustain, 2) } else { 0 }
-        $fr = if ($full) { [math]::Round($full.Sustain / $rev.Sustain, 2) } else { 0 }
+        # A wedged bare-reverse arm has a zero sustain. Dividing by it would print "Infinity"
+        # as if interception were free, so say the ratio is unavailable instead.
+        $reverseLive = $rev.Sustain -gt 0
+        $lr = if ($lite -and $reverseLive) { [math]::Round($lite.Sustain / $rev.Sustain, 2) } else { 0 }
+        $fr = if ($full -and $reverseLive) { [math]::Round($full.Sustain / $rev.Sustain, 2) } else { 0 }
+        $lrText = if ($reverseLive) { "**$lr$mul**" } else { '—' }
+        $frText = if ($reverseLive) { "**$fr$mul**" } else { '—' }
         $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Lite) + ' |' } else { '' }
-        Write-Output ("| {0} | {1} | {2} | {3} | **{4}{5}** | **{6}{5}** |{7}" -f $w.C, $w.O,
-            (Format-RpsCell $lite), (Format-RpsCell $full), $lr, $mul, $fr, $ratio)
+        Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} |{6}" -f $w.C, $w.O,
+            (Format-RpsCell $lite), (Format-RpsCell $full), $lrText, $frText, $ratio)
     }
 }
 
