@@ -161,10 +161,10 @@ public class H2Track5bWriterAndFlowTests
 
     /// <summary>
     ///     The in-place coalesce appends siblings into the head's own rent. The head must still return to the
-    ///     pool afterwards: leaking it would drain the shared pool by one 64 KiB slab per coalesced write.
+    ///     pool afterwards: leaking it would drain the shared pool by one slab per coalesced write.
     /// </summary>
     [TestMethod]
-    public async Task Drain_InPlaceCoalesce_ReturnsTheHeadBufferToThePool()
+    public async Task Drain_InPlaceCoalesce_ReturnsEveryBufferToThePool()
     {
         await using var output = new RecordingStream(holdFirstWrite: true);
         await using var writer = new Http2FrameWriter(output);
@@ -185,17 +185,9 @@ public class H2Track5bWriterAndFlowTests
         CollectionAssert.AreEqual(new[] { PrimerBytes, 64 + 9 }, output.WriteLengths.ToArray(),
             "the sibling joined the head's own rent");
 
-        // The head is the most recently returned 4 KiB rent, so the very next identical rent is that array.
-        var again = ArrayPool<byte>.Shared.Rent(4096);
-        try
-        {
-            Assert.AreSame(head, again,
-                "the coalesced head must return to the pool: leaking it drains one slab per write");
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(again);
-        }
+        // The primer, the sibling and the head: one return per rent, and none for the head twice.
+        Assert.AreEqual(3, writer.RentReturns,
+            "every rent this writer took must return exactly once (head included), got " + writer.RentReturns);
     }
 
     /// <summary>

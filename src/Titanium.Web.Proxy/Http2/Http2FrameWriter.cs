@@ -47,6 +47,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private int _socketOwner;
     private int highWaterMark;
     private int watermarkTierCrossed; // bit0=soft, bit1=warn, bit2=critical (per writer lifetime)
+    private int rentReturns;
 
     public Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock = null)
     {
@@ -72,6 +73,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     /// <summary>Peak pending depth observed on this writer.</summary>
     public int HighWaterMark => Volatile.Read(ref highWaterMark);
+
+    /// <summary>Rented buffers this writer returned to <see cref="ArrayPool{T}.Shared" /> (tests assert no leak).</summary>
+    internal int RentReturns => Volatile.Read(ref rentReturns);
 
     /// <summary>
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
@@ -144,11 +148,17 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     ///     Drops a batch that will never be written. A batch with a completion keeps its buffer — its owner
     ///     refills that exact slot on the callback — and a plain rent goes back to the shared pool.
     /// </summary>
-    private static void AbandonBatch(byte[] rented, IBatchWriteCompletion? completion)
+    private void AbandonBatch(byte[] rented, IBatchWriteCompletion? completion)
     {
         if (completion == null)
-            ArrayPool<byte>.Shared.Return(rented);
+            ReturnRent(rented);
         completion?.OnBatchWritten();
+    }
+
+    private void ReturnRent(byte[] rented)
+    {
+        ArrayPool<byte>.Shared.Return(rented);
+        Interlocked.Increment(ref rentReturns);
     }
 
     /// <summary>
@@ -357,7 +367,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 {
                     items[i].Segment.AsSpan().CopyTo(head.AsSpan(pos));
                     pos += items[i].Length;
-                    ArrayPool<byte>.Shared.Return(items[i].Buffer!);
+                    ReturnRent(items[i].Buffer!);
                     items[i] = default;
                 }
 
@@ -376,7 +386,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 {
                     items[i].Segment.AsSpan().CopyTo(coalesced.AsSpan(pos));
                     pos += items[i].Length;
-                    ArrayPool<byte>.Shared.Return(items[i].Buffer!);
+                    ReturnRent(items[i].Buffer!);
                     items[i] = default;
                 }
 
@@ -386,7 +396,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(coalesced);
+                ReturnRent(coalesced);
             }
         }
         finally
@@ -396,7 +406,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             {
                 if (items[i].Buffer is { } owned)
                 {
-                    ArrayPool<byte>.Shared.Return(owned);
+                    ReturnRent(owned);
                     items[i] = default;
                 }
             }
@@ -424,10 +434,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     ///     Releases a written or abandoned batch. A batch with a completion keeps its buffer: the producer
     ///     still owns the slot and refills it on the completion callback.
     /// </summary>
-    private static void ReleaseBatchBuffer(FrameItem item)
+    private void ReleaseBatchBuffer(FrameItem item)
     {
         if (item.Completion == null && item.Buffer != null)
-            ArrayPool<byte>.Shared.Return(item.Buffer);
+            ReturnRent(item.Buffer);
     }
 
     /// <summary>True when the frame ends a message: a HEADERS frame, or any frame with END_STREAM set.</summary>
