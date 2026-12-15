@@ -2066,21 +2066,22 @@ internal static partial class H1FlatWireRelay
             // Whichever direction ends first, carry its EOF across instead of just cancelling the other
             // pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it can
             // observe the close is a half-close on the socket it is reading from. Cancelling both pumps
-            // alone leaves the peer waiting for an end that is never signalled.
+            // alone leaves the peer waiting for an end that is never signalled. The flat relay is
+            // cleartext, so both ends are plain sockets and a send-side shutdown is the FIN the peer
+            // reads as EOF.
             Task first = await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
+            Socket? peer = first == clientToOrigin ? origin.TcpSocket : client.Connection.ClientSocket;
+            peer?.Shutdown(SocketShutdown.Send);
 
-            // The direction that finished first was feeding this peer, so half-close it to carry the EOF
-            // across. Then drain both pumps: the first only to observe its result, the second to let the
-            // peer answer the half-close before the tunnel is torn down.
-            Stream peer = first == clientToOrigin ? origin.Stream.Transport : client.Transport;
-            await peer.TryHalfCloseSendAsync().ConfigureAwait(false);
-            await DrainTunnelPumpAsync(first).ConfigureAwait(false);
-            await DrainTunnelPumpAsync(first == clientToOrigin ? originToClient : clientToOrigin)
-                .ConfigureAwait(false);
+            // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
+            // transport fault observed here rather than unobserved on a returned task.
+            await Task.WhenAll(clientToOrigin, originToClient)
+                .WaitAsync(TunnelDrainTimeout).ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsTransportFault(ex) || ex is OperationCanceledException)
+        catch (Exception ex) when (IsTransportFault(ex) || ex is OperationCanceledException or TimeoutException)
         {
-            // Either peer closing ends the tunnel; the caller closes the client connection next.
+            // Either peer closing ends the tunnel; the caller closes the client connection next. A peer
+            // that ignores the FIN reaches this through the bounded wait instead of pinning the tunnel.
         }
         finally
         {
@@ -2088,28 +2089,6 @@ internal static partial class H1FlatWireRelay
             {
                 await linked.CancelAsync().ConfigureAwait(false);
             }
-        }
-    }
-
-    /// <summary>
-    /// Waits for the surviving tunnel pump after its peer was half-closed. The peer has seen the FIN, so
-    /// it closes in turn and the pump ends on its own; the bounded wait only stops a peer that ignores the
-    /// FIN from pinning the tunnel open.
-    /// </summary>
-    private static async Task DrainTunnelPumpAsync(Task pump)
-    {
-        try
-        {
-            await pump.WaitAsync(TunnelDrainTimeout).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
-        {
-            // A peer that ignores the FIN would otherwise pin the tunnel open; the caller's cleanup
-            // cancels the linked token, which ends the pump.
-        }
-        catch (Exception ex) when (IsTransportFault(ex))
-        {
-            // The peer dropped the socket instead of answering the half-close.
         }
     }
 

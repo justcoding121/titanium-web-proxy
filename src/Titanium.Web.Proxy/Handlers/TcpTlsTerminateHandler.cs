@@ -17,7 +17,6 @@ using Titanium.Web.Proxy.Abstractions.Scripting;
 using Titanium.Web.Proxy.Certificates;
 using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Diagnostics;
-using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -651,7 +650,40 @@ public partial class ProxyServer
 
     private static async Task TryHalfCloseWriteAsync(Stream sink)
     {
-        // Shared with the raw 101 tunnel, so every half-close path signals EOF the same way.
-        await sink.TryHalfCloseSendAsync().ConfigureAwait(false);
+        try
+        {
+            if (sink is SslStream ssl)
+            {
+                await ssl.ShutdownAsync().ConfigureAwait(false);
+                return;
+            }
+
+            if (sink is TlsStream managed)
+            {
+                await managed.ShutdownAsync().ConfigureAwait(false);
+                return;
+            }
+
+            if (sink is NetworkStream network)
+            {
+                network.Socket.Shutdown(SocketShutdown.Send);
+                return;
+            }
+
+            if (sink is LinuxEpollStream epoll)
+            {
+                epoll.ShutdownSend();
+                return;
+            }
+
+            if (sink is LinuxIoUringStream uring)
+            {
+                uring.ShutdownSend();
+            }
+        }
+        catch (Exception)
+        {
+            // Peer already closed or the stream was disposed by the other pump.
+        }
     }
 }

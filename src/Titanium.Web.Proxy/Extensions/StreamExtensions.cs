@@ -1,13 +1,11 @@
 ﻿using System;
 using System.Buffers;
 using System.IO;
-using System.Net.Security;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Helpers;
-using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 
 namespace Titanium.Web.Proxy.Extensions;
@@ -203,53 +201,5 @@ internal static class StreamExtensions
         if (stream is HttpStream http)
             stream = http.Transport;
         return stream is not NetworkStream and not ISyscallTransport and not TlsStream;
-    }
-
-    /// <summary>
-    ///     Half-closes the send side of a transport so the peer observes EOF while this side can still
-    ///     read. A raw tunnel has no message boundary to return to, so the end of one direction has to be
-    ///     signalled with a FIN; dropping or deferring the socket instead leaves the peer's read waiting for
-    ///     an end that never arrives. <see cref="HttpStream"/> is unwrapped to the transport it writes.
-    /// </summary>
-    internal static async ValueTask TryHalfCloseSendAsync(this Stream stream)
-    {
-        if (stream is HttpStream http)
-            stream = http.Transport;
-
-        try
-        {
-            if (stream is NetworkStream network)
-            {
-                network.Socket.Shutdown(SocketShutdown.Send);
-                return;
-            }
-
-            if (stream is SslStream ssl)
-            {
-                await ssl.ShutdownAsync().ConfigureAwait(false);
-                return;
-            }
-
-            if (stream is TlsStream managed)
-            {
-                await managed.ShutdownAsync().ConfigureAwait(false);
-                return;
-            }
-
-            if (stream is LinuxEpollStream epoll)
-            {
-                epoll.ShutdownSend();
-                return;
-            }
-
-            if (stream is LinuxIoUringStream uring)
-            {
-                uring.ShutdownSend();
-            }
-        }
-        catch (Exception ex) when (ex is SocketException or ObjectDisposedException or IOException)
-        {
-            // The peer already closed, or the stream was disposed by the other pump.
-        }
     }
 }
