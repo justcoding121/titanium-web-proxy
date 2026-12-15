@@ -156,7 +156,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             proxyArgs.Append(CultureInfo.InvariantCulture, $" --max-cached-connections {m}");
         proxyArgs.Append(FormatOriginWorkloadArgs(workload));
 
-        var proxy = StartChild(exe, proxyArgs.ToString(), childEnv);
+        var proxy = StartChild(exe, proxyArgs.ToString(), ProxyChildEnv(childEnv));
         Dictionary<string, string> proxyLines;
         try
         {
@@ -420,6 +420,28 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         proxyProcess?.Dispose();
         if (originProcess != null && !ReferenceEquals(originProcess, proxyProcess))
             originProcess.Dispose();
+    }
+
+    /// <summary>
+    /// Child environment for the proxy process, which must run the garbage collector the shipped binary runs.
+    /// </summary>
+    /// <remarks>
+    /// Every child here is this probe's own executable, so it inherits the probe's runtime configuration. The probe hosts a
+    /// load generator over many concurrent connections and asks for Server GC on that basis, while the shipped
+    /// <c>titanium</c> binary keeps the desktop default of Workstation GC. Measuring a proxy child under Server GC therefore
+    /// measures a collector the product never runs: eight heaps commit against a small live set, so resident memory follows
+    /// the committed heap instead of the data. The same 256 KiB body cell that reported about 994 MiB of resident memory for
+    /// the proxy child reported about 205 MiB with Workstation GC, and the measured rate did not move. The collector is set on
+    /// the proxy child explicitly so an arm matches what an operator gets from the shipped binary, and the load generator
+    /// keeps Server GC. This is not a benchmark-only shortcut: it removes a harness-only difference rather than adding one.
+    /// </remarks>
+    private static Dictionary<string, string> ProxyChildEnv(Dictionary<string, string> childEnv)
+    {
+        var env = new Dictionary<string, string>(childEnv, StringComparer.Ordinal)
+        {
+            ["DOTNET_gcServer"] = "0"
+        };
+        return env;
     }
 
     private static Process StartChild(string exe, string args, IReadOnlyDictionary<string, string>? extraEnv = null)
