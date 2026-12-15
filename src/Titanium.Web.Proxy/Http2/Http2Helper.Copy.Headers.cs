@@ -445,6 +445,19 @@ namespace Titanium.Web.Proxy.Http2
                     // only completes in SendBody after this method returns (frame-loop deadlock). Trailers
                     // also replace DATA END_STREAM, so the body-end path that runs SendBody sits right
                     // after we return — enqueueing trailers here would put them on the FIFO before HEADERS.
+                    //
+                    // An abandoned upload (the origin reset the stream after answering, see
+                    // Http2StreamState.UploadAbandoned) must not forward its trailer block either: the
+                    // origin leg for this stream is already released, so a HEADERS frame written on its
+                    // old wire id would be a protocol violation. The block above still decoded it, which
+                    // is all this connection's HPACK state needs.
+                    if (isClient && !isMainHeaders
+                        && connectionState.Streams.TryGetValue(hbStreamId, out var trailerUploadState)
+                        && trailerUploadState.UploadAbandoned)
+                    {
+                        return false;
+                    }
+
                     if (!syntheticStreams.ContainsKey(hbStreamId) && headerRr.Http2HeadersQueued)
                     {
                         // Streamed path: HEADERS (and DATA) are already on the FIFO. Await only this
