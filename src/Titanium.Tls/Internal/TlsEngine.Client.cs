@@ -178,10 +178,14 @@ internal sealed partial class TlsEngine
 
         if (_schedule!.Stage == KeyScheduleStage.None)
         {
-            // A ticket is loaded for either hello shape. The dual-stack hello can carry the PSK extensions too
-            // (RFC 8446 leaves them ignored by a server that picks TLS 1.2), and a client that never loads its
-            // ticket can never resume, whatever protocols it offered.
-            LoadTicket();
+            // A ticket is loaded whenever TLS 1.3 is on the table, including the dual-stack hello the handler
+            // sends by default: a client that never loads its ticket can never resume. A TLS 1.2-only hello
+            // stays on the TLS 1.2 key schedule, which no ticket feeds.
+            if (OffersTls13)
+            {
+                LoadTicket();
+            }
+
             _schedule.InitializeEarly(_psk ?? ReadOnlySpan<byte>.Empty);
         }
 
@@ -217,10 +221,11 @@ internal sealed partial class TlsEngine
             return null;
         }
 
-        if (_psk is not null)
+        // The binder covers the hello up to the binder itself. A dual-stack hello carries the same
+        // pre_shared_key a TLS 1.3-selecting server may accept, but a TLS 1.2-only hello carries no PSK
+        // extension at all, so patching it would write over the last extension's bytes.
+        if (_psk is not null && OffersTls13)
         {
-            // The binder covers the hello up to the binder itself, so it is patched for either hello shape: a
-            // dual-stack hello carries the same pre_shared_key the server may accept if it picks TLS 1.3.
             PatchBinder(hello);
         }
 

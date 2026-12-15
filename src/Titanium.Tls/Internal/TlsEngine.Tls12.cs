@@ -348,6 +348,14 @@ internal sealed partial class TlsEngine
         _tls12IvLength = ivLength;
         _tls12EcdsaSuite = ecdsa;
         _serverRandom = hello.Random.ToArray();
+        if (_psk is not null)
+        {
+            // The server chose TLS 1.2, so the ticket this hello offered cannot be used. Drop it rather than
+            // letting a TLS 1.3 secret sit in the engine for the life of a TLS 1.2 connection.
+            CryptographicOperations.ZeroMemory(_psk);
+            _psk = null;
+            _ticketIdentity = null;
+        }
         if (hash != HashAlgorithmName.SHA256)
         {
             _transcript!.Retarget(hash);
