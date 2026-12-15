@@ -310,6 +310,12 @@ jobs:
       run: dotnet restore src/Titanium.Web.Proxy.sln --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
     - name: Build
       run: dotnet build src/Titanium.Web.Proxy.sln --configuration Release --no-restore --warnaserror
+    # The harness's own decisions (origin TLS version, resumption per arm, window CPU delta, lossy
+    # teardown) are cheap to assert here and expensive to discover later as a published table reading
+    # 0 RPS / 100% errors. The socket case skips on Windows; Linux and macOS legs run it via
+    # rps-saturation.yml.
+    - name: Probe self-test
+      run: dotnet tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll --self-test
 
   # UnitTests alone, then xDS, then the light independent assemblies.
   unit:

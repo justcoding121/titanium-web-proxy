@@ -1,0 +1,268 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+
+namespace Titanium.Web.Proxy.RpsLoadProbe;
+
+/// <summary>
+/// Executable self-test for the harness fixes that a ramp can only observe indirectly.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The probe is a console tool, not a test project, and its regressions surface as a published table
+/// reading <c>0 RPS / 100% errors</c> or as a CPU column that silently measures the wrong window. Both
+/// are expensive to discover on a lab host, so the decisions behind them are pinned here and run from
+/// CI in seconds: <c>dotnet run --project tools/RpsLoadProbe -c Release -- --self-test</c>.
+/// </para>
+/// <para>
+/// Each case asserts an observable contract, not an implementation detail. A case that would still pass
+/// after the behaviour it guards was deleted is not worth having, so the lossy-teardown case drives real
+/// loopback sockets end to end.
+/// </para>
+/// </remarks>
+internal static class SelfTest
+{
+    public static int Run()
+    {
+        var failures = new List<string>();
+
+        try
+        {
+            CheckTlsResumptionFollowsTheWorkload(failures);
+            CheckOriginTlsVersionIsServable(failures);
+            CheckPeerUpstreamMinimumFollowsTheOrigin(failures);
+            CheckWindowCpuDelta(failures);
+            CheckLossyTeardownKeepsTheResponse(failures);
+        }
+        catch (Exception ex)
+        {
+            failures.Add($"self-test threw: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        if (failures.Count == 0)
+        {
+            Console.WriteLine("rps-probe self-test ok");
+            return 0;
+        }
+
+        foreach (var failure in failures)
+            Console.Error.WriteLine("self-test FAILED: " + failure);
+        return 1;
+    }
+
+    private static void Check(string name, bool ok, List<string> failures)
+    {
+        if (!ok)
+            failures.Add(name);
+    }
+
+    /// <summary>
+    /// <c>nc-tiny</c> must measure a full handshake and <c>nc-resume</c> a resumed one. Both rows ran
+    /// with resumption forced on, so the pair measured the same thing and the "resumption is free"
+    /// conclusion was unfounded.
+    /// </summary>
+    private static void CheckTlsResumptionFollowsTheWorkload(List<string> failures)
+    {
+        Check("nc-tiny must not offer a resumption PSK",
+            !EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsNewConnection()), failures);
+        Check("nc-resume must offer a resumption PSK",
+            EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsResume()), failures);
+        Check("keep-alive arms keep resumption on",
+            EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsKeepAlive(64)), failures);
+
+        // The two compare-tls-cost rows must actually differ, or the pair is a duplicate measurement.
+        Check("nc-tiny and nc-resume must differ in resumption",
+            EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsNewConnection())
+            != EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsResume()), failures);
+    }
+
+    /// <summary>
+    /// The origin listener must offer a version its TLS backend can serve. On macOS the origin child runs
+    /// on Secure Transport, so a TLS 1.3-only Kestrel listener there cannot complete a handshake at all.
+    /// </summary>
+    private static void CheckOriginTlsVersionIsServable(List<string> failures)
+    {
+        var origin = TitaniumCliHost.OriginSslProtocol;
+        Check($"origin listener offers exactly one TLS version ({origin})",
+            origin is SslProtocols.Tls12 or SslProtocols.Tls13, failures);
+        Check("OriginIsTls12Only agrees with the origin protocol list",
+            TitaniumCliHost.OriginIsTls12Only == (origin == SslProtocols.Tls12), failures);
+
+        if (OperatingSystem.IsMacOS())
+        {
+            // Unless the operator deliberately puts the origin back on Network.framework, the macOS origin
+            // must be the TLS 1.2 Secure Transport listener; that is the whole macOS fix.
+            Check("macOS origin stays on Secure Transport TLS 1.2 " +
+                  "(unless TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK=1)",
+                TitaniumCliHost.MacOsOriginNetworkFramework || origin == SslProtocols.Tls12, failures);
+            Check("macOS origin offers TLS 1.3 under the Network.framework escape hatch",
+                !TitaniumCliHost.MacOsOriginNetworkFramework
+                || (origin & SslProtocols.Tls13) != 0, failures);
+        }
+        else if (!TitaniumCliHost.Tls12Requested)
+        {
+            Check("Linux and Windows origins stay on TLS 1.3", origin == SslProtocols.Tls13, failures);
+        }
+
+        // The origin choice must never leak into the client leg, which is a separate listener/connection.
+        var client = TitaniumCliHost.ProbeSslProtocol;
+        Check("the client leg stays at TLS 1.3 unless --tls12",
+            TitaniumCliHost.Tls12Requested || (client & SslProtocols.Tls13) != 0, failures);
+    }
+
+    /// <summary>
+    /// A peer's upstream TLS minimum has to follow the origin. Hard-coded TLS 1.3 made every
+    /// <c>h2tls-h2tls</c> row fail the upstream handshake on a Mac and blamed the peer.
+    /// </summary>
+    private static void CheckPeerUpstreamMinimumFollowsTheOrigin(List<string> failures)
+    {
+        var haproxy = HaproxyHost.UpstreamTlsMinimumVersion;
+        var envoy = EnvoyHost.UpstreamTlsMinimumVersion;
+
+        Check("HAProxy upstream minimum matches the origin listener",
+            haproxy == (TitaniumCliHost.OriginIsTls12Only ? "TLSv1.2" : "TLSv1.3"), failures);
+        Check("Envoy upstream minimum matches the origin listener",
+            envoy == (TitaniumCliHost.OriginIsTls12Only ? "TLSv1_2" : "TLSv1_3"), failures);
+        Check("peer upstream minimums agree on the version",
+            haproxy.Replace("TLSv1.", string.Empty) == envoy.Replace("TLSv1_", string.Empty), failures);
+    }
+
+    /// <summary>
+    /// A handshake arm's CPU must be the delta across the measure window, and its RSS the end reading.
+    /// Sampling CPU for a second after the window charges teardown and the next step's setup to the arm.
+    /// </summary>
+    private static void CheckWindowCpuDelta(List<string> failures)
+    {
+        var window = TimeSpan.FromSeconds(8);
+        var before = new ProcessTreeCounters(40 * 1024 * 1024, TimeSpan.FromSeconds(30));
+        // One second of extra CPU over an eight-second window is an eighth of a core — below one core on
+        // any host, so the guard in FromWindow never rejects it on a small CI runner.
+        var after = new ProcessTreeCounters(52 * 1024 * 1024, TimeSpan.FromSeconds(31));
+
+        var sample = ProcessResourceSampler.FromWindow(before, after, window);
+        Check("a window with a CPU delta produces a sample", sample is not null, failures);
+        if (sample is { } measured)
+        {
+            // The published figure is per logical CPU, so one busy 8th of a core is 12.5 / ProcessorCount.
+            var expected = 0.125 / Math.Max(1, Environment.ProcessorCount) * 100.0;
+            Check($"handshake CPU is the window delta ({measured.AvgCpuPercent:0.####}% vs {expected:0.####}%)",
+                measured.AvgCpuPercent is { } pct && Math.Abs(pct - expected) < 0.0001, failures);
+            Check("handshake RSS is the reading taken at the end of the window",
+                measured.PeakRssBytes == after.RssBytes, failures);
+        }
+
+        // The old code sampled for a second after the window ended. A delta measured over a two-second
+        // window must therefore read higher than the same delta over eight seconds.
+        var twoSecond = ProcessResourceSampler.FromWindow(before, after, TimeSpan.FromSeconds(2));
+        Check("a shorter window reports the higher per-second cost",
+            twoSecond?.AvgCpuPercent is { } fast && sample?.AvgCpuPercent is { } slow && fast > slow,
+            failures);
+
+        // A process that never ran must leave the column blank, not publish a fabricated 0%.
+        var idle = ProcessResourceSampler.FromWindow(before, before, window);
+        Check("no CPU delta leaves the percentage blank rather than zero",
+            idle is null || idle.AvgCpuPercent is null, failures);
+
+        Check("a zero-length window produces no sample",
+            ProcessResourceSampler.FromWindow(before, after, TimeSpan.Zero) is null, failures);
+    }
+
+    /// <summary>
+    /// The lossy shim must deliver the whole response when the client closes its send half first, which is
+    /// what a <c>Connection: close</c> request looks like. Disposing both sockets as soon as one pump ended
+    /// sent an abortive RST and charged the measured proxy for an error the shim created.
+    /// </summary>
+    /// <remarks>
+    /// Loopback listening sockets are skipped on Windows on purpose: a freshly built binary opening a
+    /// listener from a new path can raise a Defender Firewall / UAC prompt, which an unattended run cannot
+    /// answer. Linux and macOS cover the case, and the macOS lossy smoke covers it on the lab host too.
+    /// </remarks>
+    private static void CheckLossyTeardownKeepsTheResponse(List<string> failures)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var backend = new TcpListener(IPAddress.Loopback, 0);
+        backend.Start();
+        var backendPort = ((IPEndPoint)backend.LocalEndpoint).Port;
+        var payload = Encoding.ASCII.GetBytes(new string('r', 48 * 1024));
+
+        // Stand-in origin: read one request, then answer after a pause. The pause is what makes this case
+        // deterministic — the client's FIN arrives first, so a shim that disposes both sockets as soon as
+        // the client-to-origin pump ends drops the response entirely. That is the live bug this guards:
+        // a Connection: close reply (or any response behind the 150 ms stall) was cut off at teardown.
+        var originTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await backend.AcceptTcpClientAsync();
+                var stream = accepted.GetStream();
+                var request = new byte[1024];
+                await stream.ReadAtLeastAsync(request, 1, throwOnEndOfStream: false);
+                await Task.Delay(200);
+                await stream.WriteAsync(payload, CancellationToken.None);
+                await stream.FlushAsync(CancellationToken.None);
+                accepted.Client.Shutdown(SocketShutdown.Send);
+                // Keep the accepted socket open briefly so the FIN (not an RST) is what the shim sees.
+                await Task.Delay(100);
+            }
+            finally
+            {
+                backend.Stop();
+            }
+        });
+
+        var link = LossyTcpLink.Start(new Uri($"http://127.0.0.1:{backendPort}/"), delayMs: 0, lossPercent: 100);
+
+        try
+        {
+            using var client = new TcpClient();
+            var connect = client.ConnectAsync(IPAddress.Loopback, link.Port);
+            if (!connect.Wait(TimeSpan.FromSeconds(5)))
+            {
+                failures.Add("lossy shim did not accept a connection");
+                return;
+            }
+
+            var clientStream = client.GetStream();
+            clientStream.Write(Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            clientStream.Flush();
+            // Half-close immediately: this is what the request-then-FIN shape does.
+            client.Client.Shutdown(SocketShutdown.Send);
+
+            var received = new MemoryStream();
+            var readBuffer = new byte[8 * 1024];
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var completed = Task.Run(async () =>
+            {
+                try
+                {
+                    int read;
+                    while ((read = await clientStream.ReadAsync(readBuffer, readCts.Token)) > 0)
+                        received.Write(readBuffer, 0, read);
+                    return true;
+                }
+                catch (IOException)
+                {
+                    // A reset is the regression this case exists to catch; report it as a short read.
+                    return false;
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            });
+
+            var closedCleanly = completed.Wait(TimeSpan.FromSeconds(12)) && completed.Result;
+            Check($"lossy teardown delivered the whole {payload.Length}-byte response " +
+                  $"(got {received.Length})", received.Length == payload.Length, failures);
+            Check("lossy teardown closed with FIN, not an RST", closedCleanly, failures);
+        }
+        finally
+        {
+            link.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+            originTask.Wait(TimeSpan.FromSeconds(5));
+        }
+    }
+}

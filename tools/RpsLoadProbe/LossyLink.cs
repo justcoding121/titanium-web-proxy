@@ -18,6 +18,13 @@ internal sealed class LossyTcpLink : IAsyncDisposable
     private readonly Random random = new();
     private Task? acceptLoop;
 
+    /// <summary>
+    /// Upper bound on the half-close drain in <see cref="CloseGracefullyAsync"/>. Longer than the 150 ms
+    /// connection stall so a stalled direction still gets its FIN through, short enough that a peer which
+    /// never closes cannot hold a shim socket for the rest of the arm.
+    /// </summary>
+    private static readonly TimeSpan DrainGrace = TimeSpan.FromMilliseconds(500);
+
     public int Port { get; }
 
     private LossyTcpLink(TcpListener listener, IPEndPoint backend, int delayMs, double lossPercent)
@@ -67,19 +74,100 @@ internal sealed class LossyTcpLink : IAsyncDisposable
     {
         using (client)
         {
+            TcpClient? backendClient = null;
             try
             {
-                using var backendClient = new TcpClient();
+                backendClient = new TcpClient();
                 await backendClient.ConnectAsync(backend, cts.Token);
                 var stall = ShouldStall();
-                var c2b = PumpAsync(client.GetStream(), backendClient.GetStream(), stall, cts.Token);
-                var b2c = PumpAsync(backendClient.GetStream(), client.GetStream(), stall: false, cts.Token);
-                await Task.WhenAny(c2b, b2c);
+                var clientStream = client.GetStream();
+                var backendStream = backendClient.GetStream();
+                var c2b = PumpAsync(clientStream, backendStream, stall, cts.Token);
+                var b2c = PumpAsync(backendStream, clientStream, stall: false, cts.Token);
+                var finished = await Task.WhenAny(c2b, b2c);
+                await CloseGracefullyAsync(clientStream, backendStream, c2b, b2c, finished);
             }
             catch
             {
                 // connection closed / cancelled
             }
+            finally
+            {
+                backendClient?.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Wind a relayed pair down with a FIN in each direction instead of disposing both sockets while the
+    /// opposite pump may still have a segment in flight.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Disposing the sockets the moment <c>Task.WhenAny</c> returned sent an <b>abortive RST</b> whenever
+    /// the surviving direction still had queued bytes — which is exactly the state the 150 ms stall in
+    /// <see cref="PumpAsync"/> leaves behind, and the normal state for a <c>Connection: close</c> reply,
+    /// where the client closes its send half as soon as the request is written and the response is still
+    /// on its way. The measured proxy then saw a reset instead of the client's own clean close, so a shim
+    /// whose entire job is to add latency was charging it for resets — on Titanium, HAProxy, and YARP
+    /// alike, and the lossy hard-bar gate scores that error column.
+    /// </para>
+    /// <para>
+    /// A real lossy link does not reset a connection that is still delivering; it delivers and then sends
+    /// FIN. So: half-close the direction that already ended (FIN towards the peer that closed), let the
+    /// opposite pump finish what it is carrying, then half-close that direction too. Both waits are
+    /// bounded by <see cref="DrainGrace"/> so a peer that never closes cannot wedge the shim.
+    /// </para>
+    /// </remarks>
+    private async Task CloseGracefullyAsync(NetworkStream clientStream, NetworkStream backendStream,
+        Task c2b, Task b2c, Task finished)
+    {
+        // `finished` is the pump whose read saw EOF, a reset, or a write failure. Its direction is done:
+        // pass the FIN on, and wait for the other direction to drain.
+        var survivor = ReferenceEquals(finished, c2b) ? b2c : c2b;
+        await HalfCloseAsync(ReferenceEquals(finished, c2b) ? backendStream : clientStream);
+
+        try
+        {
+            await survivor.WaitAsync(DrainGrace, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // teardown bounded the drain
+        }
+        catch (TimeoutException)
+        {
+            // teardown bounded the drain
+        }
+        catch
+        {
+            // the survivor failed on its own; nothing left to drain
+        }
+
+        // Both directions are done (or the grace expired); FIN the side that has not been closed yet.
+        await HalfCloseAsync(clientStream);
+        await HalfCloseAsync(backendStream);
+    }
+
+    private static async Task HalfCloseAsync(NetworkStream stream)
+    {
+        try
+        {
+            // Flush what the pump queued before FIN, so the peer sees the last response byte first.
+            await stream.FlushAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // peer already gone
+        }
+
+        try
+        {
+            stream.Socket.Shutdown(SocketShutdown.Send);
+        }
+        catch
+        {
+            // already closed or reset
         }
     }
 

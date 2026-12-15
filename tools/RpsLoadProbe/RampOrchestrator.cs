@@ -3412,6 +3412,20 @@ internal static class RampOrchestrator
             async Task<(LoadResult Result, ProcessResourceSample? Resources)> MeasureOnceAsync(int stepConcurrency)
             {
                 ProbeLog.Info($"  measure c={stepConcurrency} for {options.StepDuration.TotalSeconds:F0}s...");
+
+                // Handshake (new-connection TLS) arms are p99-tight on a 4-core macOS, and the 200 ms
+                // polling sampler steals CPU from the very handshakes being timed. They are measured with
+                // a start/end Process.TotalProcessorTime delta instead: two reads of the tree, no polling
+                // at all. The end read doubles as the RSS figure. Sampling the CPU for a second *after* the
+                // window ended was worse than the polling it replaced — it charged teardown, connection
+                // draining, and the next step's setup to the arm, so a handshake row reported a CPU cost
+                // that no request ever incurred.
+                var handshakeWindow = workload.IsHandshake;
+                var sampledBefore = handshakeWindow && samplePid is int beforePid
+                    ? ProcessResourceSampler.Capture(beforePid)
+                    : null;
+                var measureClock = handshakeWindow ? Stopwatch.StartNew() : null;
+
                 Task<LoadResult> measureTask;
                 if (useQuic)
                 {
@@ -3436,11 +3450,7 @@ internal static class RampOrchestrator
                         cancellationToken);
                 }
 
-                // Handshake (new-connection TLS) is p99-tight on 4-core macOS. Concurrent
-                // Process.Refresh / pgrep sampling steals CPU from SslStream and tipped historical
-                // c=8 p99 over the 200 ms SLO. Measure first; snapshot RSS/CPU afterward.
-                var deferResourceSample = workload.IsHandshake;
-                Task<ProcessResourceSample?>? sampleTask = !deferResourceSample && samplePid is int pid
+                Task<ProcessResourceSample?>? sampleTask = !handshakeWindow && samplePid is int pid
                     ? ProcessResourceSampler.SampleDuringAsync(pid, options.StepDuration, cancellationToken)
                     : null;
 
@@ -3449,12 +3459,15 @@ internal static class RampOrchestrator
                 var measured = await measureTask.WaitAsync(measureBudget, cancellationToken);
                 ProcessResourceSample? sampled = null;
                 if (sampleTask != null)
-                    sampled = await sampleTask.WaitAsync(measureBudget, cancellationToken);
-                else if (deferResourceSample && samplePid is int sampleAfterPid)
                 {
-                    sampled = await ProcessResourceSampler
-                        .SampleDuringAsync(sampleAfterPid, TimeSpan.FromSeconds(1), cancellationToken)
-                        .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+                    sampled = await sampleTask.WaitAsync(measureBudget, cancellationToken);
+                }
+                else if (handshakeWindow && sampledBefore is not null && samplePid is int afterPid)
+                {
+                    var elapsed = measureClock!.Elapsed;
+                    sampled = ProcessResourceSampler.Capture(afterPid) is { } sampledAfter
+                        ? ProcessResourceSampler.FromWindow(sampledBefore, sampledAfter, elapsed)
+                        : null;
                 }
 
                 return (measured, sampled);

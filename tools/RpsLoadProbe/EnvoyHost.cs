@@ -24,6 +24,18 @@ internal sealed class EnvoyHost : IDisposable
     public string ListenUrl { get; }
     public string Version { get; }
 
+    /// <summary>
+    /// Envoy <c>UpstreamTlsContext</c> minimum protocol version, spelled as Envoy spells it.
+    /// </summary>
+    /// <remarks>
+    /// The upstream minimum follows the origin listener rather than hard-coding TLS 1.3: on macOS the
+    /// origin is TLS 1.2 (see <see cref="TitaniumCliHost.OriginSslProtocol"/>), and a 1.3-only upstream
+    /// minimum fails the handshake and reports the peer as broken. The downstream listener stays TLS 1.3
+    /// on every OS, so the wire the load generator sees is unchanged.
+    /// </remarks>
+    internal static string UpstreamTlsMinimumVersion =>
+        TitaniumCliHost.OriginIsTls12Only ? "TLSv1_2" : "TLSv1_3";
+
     private EnvoyHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {
         this.process = process;
@@ -477,13 +489,21 @@ internal sealed class EnvoyHost : IDisposable
             W(8, "sni: localhost");
             W(8, "common_tls_context:");
             W(10, "tls_params:");
-            W(12, "tls_minimum_protocol_version: TLSv1_3");
+            // The upstream minimum follows the origin listener: a macOS origin is TLS 1.2 (see
+            // TitaniumCliHost.OriginSslProtocol) and a 1.3-only upstream minimum fails the handshake.
+            W(12, $"tls_minimum_protocol_version: {UpstreamTlsMinimumVersion}");
             W(12, "tls_maximum_protocol_version: TLSv1_3");
             if (alpn is { Length: > 0 })
                 W(10, $"alpn_protocols: [{string.Join(", ", alpn.Select(a => $"\"{a}\""))}]");
             W(10, "validation_context:");
             W(12, "trust_chain_verification: ACCEPT_UNTRUSTED");
         }
+
+        /// <summary>
+        /// Upstream TLS minimum for the origin this cluster dials. Follows
+        /// <see cref="EnvoyHost.UpstreamTlsMinimumVersion"/> so a macOS run still completes the handshake.
+        /// </summary>
+        private static string UpstreamTlsMinimumVersion => EnvoyHost.UpstreamTlsMinimumVersion;
 
         private void WriteUpstreamQuic()
         {

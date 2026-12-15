@@ -261,9 +261,11 @@ internal sealed class HaproxyHost : IDisposable
 global
     nbthread {Environment.ProcessorCount}
     maxconn 4096
-    # TLS binds and servers speak only TLS 1.3, matching the .NET and nginx arms.
+    # TLS binds speak only TLS 1.3, matching the .NET and nginx arms. The server side follows the
+    # origin: on macOS that origin is TLS 1.2 (see TitaniumCliHost.OriginSslProtocol), and a 1.3-only
+    # server minimum there fails every handshake and reports the arm as a peer defect.
     ssl-default-bind-options ssl-min-ver TLSv1.3
-    ssl-default-server-options ssl-min-ver TLSv1.3
+    ssl-default-server-options ssl-min-ver {UpstreamTlsMinimumVersion}
     # Match Titanium's 64 KiB HTTP/2 window and 16 KiB frames. Default tune.bufsize is 16 KiB
     # and flow-controls a large body down to that buffer.
     tune.bufsize 65536
@@ -278,6 +280,13 @@ defaults
     timeout http-keep-alive 65s
     maxconn 4096
 """;
+
+    /// <summary>
+    /// HAProxy <c>ssl-default-server-options</c> minimum. Follows the origin listener rather than
+    /// hard-coding TLS 1.3, so a macOS run (TLS 1.2 origin) still completes the upstream handshake.
+    /// </summary>
+    internal static string UpstreamTlsMinimumVersion =>
+        TitaniumCliHost.OriginIsTls12Only ? "TLSv1.2" : "TLSv1.3";
 
     private static Func<string, int, string> BuildHttp1Conf(int originHttpPort) => (_, port) => $"""
 {GlobalDefaults()}

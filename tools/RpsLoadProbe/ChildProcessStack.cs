@@ -102,7 +102,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         var certDir = LoopbackCertificateAuthority.SeedDirectory();
         var childEnv = BuildChildEnv(workload, certDir, enableHttpInterception, mutateHttpInterception, mode);
 
-        var origin = StartChild(exe, FormatOriginSpawnArgs(mode, workload), childEnv);
+        var origin = StartChild(exe, FormatOriginSpawnArgs(mode, workload), OriginChildEnv(childEnv));
         Dictionary<string, string> originLines;
         try
         {
@@ -442,6 +442,41 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             ["DOTNET_gcServer"] = "0"
         };
         return env;
+    }
+
+    /// <summary>
+    /// Origin-child environment. On macOS it forces the Secure Transport SslStream backend even when the
+    /// probe itself (and therefore the inherited environment) selected Network.framework.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The probe sets <c>DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1</c> so the load generator can
+    /// negotiate TLS 1.3 on a Mac, and every child inherits it. That is correct for the proxy children,
+    /// which serve one handshake per client connection, and wrong for the origin child: Network.framework
+    /// collapses under concurrent server-side handshakes (about one or two per process) and can abort the
+    /// process in <c>SafeDeleteNwContext</c> when the peer resets a connection
+    /// (<see href="https://github.com/dotnet/runtime/issues/138774">dotnet/runtime#138774</see>). With the
+    /// variable inherited, every <c>h2tls-h2tls</c> and <c>h2tls-h2tls-lossy</c> row on a Mac measured
+    /// <b>0 RPS at 100% errors</b> for Titanium, HAProxy, and YARP alike — the origin died, not the proxy.
+    /// </para>
+    /// <para>
+    /// Forcing <c>0</c> keeps Kestrel on Secure Transport, which serves the concurrency but has no TLS
+    /// 1.3. <see cref="OriginServer"/> therefore pins its listener to TLS 1.2 on macOS
+    /// (<see cref="TitaniumCliHost.OriginSslProtocol"/>), and the native peers raise their upstream
+    /// TLS minimum to match, so every arm still compares the same origin configuration.
+    /// <c>TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK=1</c> keeps the inherited backend instead, which is what
+    /// re-testing a .NET preview that fixes the upstream issue needs.
+    /// </para>
+    /// </remarks>
+    private static Dictionary<string, string> OriginChildEnv(Dictionary<string, string> childEnv)
+    {
+        if (!OperatingSystem.IsMacOS() || TitaniumCliHost.MacOsOriginNetworkFramework)
+            return childEnv;
+
+        return new Dictionary<string, string>(childEnv, StringComparer.Ordinal)
+        {
+            [TitaniumCliHost.NetworkFrameworkEnvironmentVariable] = "0"
+        };
     }
 
     private static Process StartChild(string exe, string args, IReadOnlyDictionary<string, string>? extraEnv = null)
