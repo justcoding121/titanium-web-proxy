@@ -1033,13 +1033,19 @@ internal sealed class H3FlatRequestRunner
 
             if (filled > 0)
                 await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
-            // The origin observes the terminator on this flush and the caller then checks that the
-            // exchange completed. Publish that completion before the flush, once the response is
-            // already on the client stream, so the check cannot win the race.
-            if (Volatile.Read(ref _responseReady) != 0)
-                PublishClientCompletion();
+
+            // Terminate the origin body before this pump reports the exchange complete. Publishing
+            // first (FIN + the completion counter) let a waiter observe a finished exchange while the
+            // origin still owed a chunk terminator: it read a truncated chunked body and closed the
+            // connection instead of pooling it, so the next stream had to redial.
             await origin.WriteAsync(ZeroChunk, token).ConfigureAwait(false);
             await origin.FlushAsync(token).ConfigureAwait(false);
+
+            // Only now is the exchange finished on both sides. Publish it, and leave the wrapper to
+            // ReleaseClientStream: this pump still reads that stream, so disposing it here would hand
+            // the pooled wrapper to another request mid-exchange.
+            if (Volatile.Read(ref _responseReady) != 0)
+                PublishClientCompletion();
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
@@ -1281,9 +1287,10 @@ internal sealed class H3FlatRequestRunner
     }
 
     /// <summary>
-    ///     The client already has the finished response. Record the exchange and drop the request
-    ///     stream before the origin is told the body ended, so a waiter on that end cannot observe
-    ///     a still-open exchange.
+    ///     The client already has the finished response: FIN the request stream and record the
+    ///     exchange. This runs from the request-body pump as well, which may still be reading the
+    ///     same stream, so it deliberately does not dispose it — <see cref="ReleaseClientStream" />
+    ///     owns the wrapper lifetime and runs once the runner has settled.
     /// </summary>
     private void PublishClientCompletion()
     {
@@ -1299,8 +1306,26 @@ internal sealed class H3FlatRequestRunner
         {
             // The completing write already closed the send side.
         }
+    }
 
-        _stream.Dispose();
+    /// <summary>
+    ///     Drops the request stream once nothing can touch it any more. Disposing from the body pump
+    ///     instead returned the wrapper to its pool while that same pump still had a read in flight
+    ///     on it, so a concurrent stream could rent it and the pump then faulted with
+    ///     <see cref="ObjectDisposedException" /> — which marked the origin connection for closing.
+    ///     <see cref="Http3QuicStream.Dispose" /> is idempotent, so the success and failure paths can
+    ///     both call this without coordinating.
+    /// </summary>
+    private void ReleaseClientStream()
+    {
+        try
+        {
+            _stream.Dispose();
+        }
+        catch (Exception)
+        {
+            // Dispose is idempotent; a second failure is ignored.
+        }
     }
 
     private static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
@@ -1333,6 +1358,7 @@ internal sealed class H3FlatRequestRunner
         if (Volatile.Read(ref _clientSettled) == 0)
             PublishClientCompletion();
         var connection = _connection;
+        ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
     }
@@ -1363,20 +1389,12 @@ internal sealed class H3FlatRequestRunner
                 // The stream is already closed.
             }
 
-            try
-            {
-                _stream.Dispose();
-            }
-            catch (Exception)
-            {
-                // Dispose is idempotent; a second failure is ignored.
-            }
-
             if (ex is Http3ConnectionException connectionError)
                 _connection.TrackAbort(connectionError);
         }
 
         var connection = _connection;
+        ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
     }
