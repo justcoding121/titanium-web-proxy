@@ -209,6 +209,70 @@ public sealed class MacUdpTests
     }
 
     [TestMethod]
+    public void SendProbeTreatsEnobufsAsAFullBufferNotAFailure()
+    {
+        // ENOBUFS is the kernel saying it had no buffer for this datagram right now. It is a transient refusal of the same kind
+        // as EAGAIN, so the datagram is still the caller's and the send falls back to the wait for writability.
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        byte[] payload = [1, 2, 3];
+        try
+        {
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = MacUdp.NoBuffers;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out int sent, out bool wouldBlock));
+            Assert.AreEqual(0, sent);
+            Assert.IsTrue(wouldBlock, "ENOBUFS waits for room exactly as EAGAIN does");
+            Assert.AreEqual(MacUdpNative.NoBuffers, MacUdp.NoBuffers);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public void ABatchThatRunsIntoEnobufsKeepsWhatItSentAndReportsTheRefusal()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            new byte[] { 1, 2, 3, 4 },
+            new byte[] { 5, 6, 7, 8 },
+            new byte[] { 9, 9, 9, 9 }
+        };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                if (calls < 3)
+                {
+                    error = 0;
+                    return 4;
+                }
+
+                error = MacUdp.NoBuffers;
+                return -1;
+            };
+
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock));
+            Assert.AreEqual(2, sentDatagrams);
+            Assert.AreEqual(8, sentBytes);
+            Assert.IsTrue(wouldBlock, "the two datagrams that fit stay sent and the third waits for room");
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
     public void ReceiveProbeCoversSuccessWouldBlockInterruptAndAClosedSocket()
     {
         using Socket socket = Bind(AddressFamily.InterNetwork, out _);

@@ -24,6 +24,9 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
     /// <summary><c>EAGAIN</c>. A non-blocking call found an empty queue or a full send buffer.</summary>
     internal const int Again = MacUdpNative.Again;
 
+    /// <summary><c>ENOBUFS</c>. The kernel had no buffer for this datagram right now, which is a transient refusal of the same kind.</summary>
+    internal const int NoBuffers = MacUdpNative.NoBuffers;
+
     /// <summary><c>EINTR</c>. The call was interrupted and can be issued again.</summary>
     internal const int Interrupted = MacUdpNative.Interrupted;
 
@@ -401,7 +404,7 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
                     continue;
                 }
 
-                wouldBlock = error == Again;
+                wouldBlock = error == Again || error == NoBuffers;
                 return false;
             }
 
@@ -478,7 +481,7 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
                         continue;
                     }
 
-                    wouldBlock = error == Again;
+                    wouldBlock = error == Again || error == NoBuffers;
                     return sentDatagrams > 0 || wouldBlock;
                 }
 

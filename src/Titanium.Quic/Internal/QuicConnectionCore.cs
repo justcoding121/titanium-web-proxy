@@ -592,6 +592,12 @@ internal sealed partial class QuicConnectionCore
 
     internal long BytesInFlight => _loss.BytesInFlight;
 
+    /// <summary>Packets loss recovery has declared lost on this connection. Zero means the path has never shown loss.</summary>
+    internal int DeclaredLost => _loss.DeclaredLost;
+
+    /// <summary>The congestion controller this connection chose, named for a test that asserts the default.</summary>
+    internal string CongestionControllerName => _loss.ControllerName;
+
     internal bool IsPathValidated(in PathInfo path)
     {
         int index = IndexOf(path);

@@ -26,6 +26,12 @@ internal static unsafe partial class MacUdpNative // NOSONAR S6640 -- the socket
     /// <summary><c>EAGAIN</c> on Darwin. A non-blocking call found a full send buffer, or an empty receive queue.</summary>
     internal const int Again = 35;
 
+    /// <summary>
+    /// <c>ENOBUFS</c> on Darwin. The kernel had no buffer for this datagram right now. It is a transient refusal of the same
+    /// kind as <c>EAGAIN</c> and is treated the same way: the datagram stays the caller's, and nothing was sent.
+    /// </summary>
+    internal const int NoBuffers = 55;
+
     /// <summary><c>ENOSYS</c> on Darwin. The kernel has no such call.</summary>
     internal const int NoSystemCall = 78;
 
@@ -228,7 +234,7 @@ internal static unsafe partial class MacUdpNative // NOSONAR S6640 -- the socket
                     continue;
                 }
 
-                if (error == Again)
+                if (error == Again || error == NoBuffers)
                 {
                     // The queue is full. What earlier calls accepted stays in the out values, and the caller drains the rest.
                     wouldBlock = true;
