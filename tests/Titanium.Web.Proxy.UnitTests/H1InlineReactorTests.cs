@@ -685,6 +685,181 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(60_000)]
+    public async Task ConnectionCloseRequest_IsHandedOffBecauseItNeedsAHeaderRewrite()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A request that carries Connection: close needs the header stripped, which is a rewrite the verbatim relay
+        // cannot perform, so the session path must own it.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a header the relay would have to rewrite must hand off");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task RequestBodyAboveTheFlatLimit_IsHandedOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Past MaxFlatBodyBytes (64 KiB) the relay buffers the whole request, which it will not do, so the session
+        // path streams it instead.
+        await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\n");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "an oversized request body hands off rather than being buffered");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task AsteriskFormTarget_IsHandedOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // `OPTIONS *` names the server, not a resource; relaying it verbatim would send a request line the origin
+        // cannot route, so it belongs to the session path.
+        await WriteAsync(stream, "OPTIONS * HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "the asterisk form hands off");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task RequestBodyStillArriving_IsHandedOffRatherThanWaitedOn()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Announce a body and send only part of it. The relay cannot answer an origin's early response while a body
+        // is still arriving, so it must hand the connection over instead of waiting for the rest.
+        await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nonly-part");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a partially delivered request body hands off");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task BodilessResponse_CompletesTheExchangeImmediately()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // 204 carries no body at all, so the exchange completes as soon as the head is out; the client must be able
+        // to reuse the connection immediately.
+        await WriteAsync(stream, "GET /204 HTTP/1.1\r\nHost: h\r\n\r\n");
+        var noContent = await ReadResponseHeadAsync(stream);
+        Assert.AreEqual(204, noContent, "a 204 reaches the client");
+
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body),
+            "the connection is reusable after a bodiless response");
+    }
+
+    /// <summary>Reads a response head and returns only its status, for a response with no body to consume.</summary>
+    private static async Task<int> ReadResponseHeadAsync(Stream stream)
+    {
+        var buffer = new MemoryStream();
+        var scratch = new byte[1024];
+        var headEnd = FindHeadEnd(buffer);
+        while (headEnd < 0)
+        {
+            var read = await stream.ReadAsync(scratch);
+            if (read == 0)
+            {
+                return 0;
+            }
+
+            buffer.Write(scratch, 0, read);
+            headEnd = FindHeadEnd(buffer);
+        }
+
+        var text = Encoding.ASCII.GetString(buffer.GetBuffer(), 0, headEnd);
+        var parts = text.Split(' ');
+        return parts.Length > 1 && int.TryParse(parts[1], out var status) ? status : 0;
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ResponseHeadLargerThanTheBuffer_IsAnsweredWith502()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The response head cannot fit the relay buffer, and the request is already spent, so the pair cannot go back
+        // to the session path. A 502 is the only answer that does not mis-frame the client.
+        await WriteAsync(stream, "GET /huge-head HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(502, response.Status);
+    }
+
+    [TestMethod]
     public void ClassifySend_CoversEveryOutcomeTheRelayBranchesOn()
     {
         // These are the decisions that were previously inline in the hot path and unreachable by any real traffic.
@@ -2506,6 +2681,30 @@ public class H1InlineReactorTests
                             $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n");
                         await stream.WriteAsync(head);
                         await stream.WriteAsync(body);
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/huge-head")
+                    {
+                        // A response head larger than the relay's 64 KiB buffer. The request is already spent, so the
+                        // only safe answer is a 502 rather than waiting forever for a terminator that cannot fit.
+                        var big = new StringBuilder("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n");
+                        var pad = new string('p', 1000);
+                        for (var i = 0; i < 80; i++)
+                        {
+                            big.Append("X-Pad").Append(i).Append(": ").Append(pad).Append("\r\n");
+                        }
+
+                        big.Append("\r\n");
+                        await WriteAsync(stream, big.ToString());
+                        continue;
+                    }
+
+                    if (path == "/204")
+                    {
+                        // A bodiless status: the exchange completes as soon as the head is out.
+                        await stream.WriteAsync("HTTP/1.1 204 No Content\r\n\r\n"u8.ToArray());
                         await stream.FlushAsync();
                         continue;
                     }

@@ -111,6 +111,12 @@ internal sealed class H1InlineConnection
     private int _toClientOffset;
     private bool _clientCloseAfter;
     private bool _requestPending;
+
+    /// <summary>
+    ///     True when the current request was a HEAD, whose response never carries a body regardless of the
+    ///     Content-Length it advertises. Without this the relay would wait for a body the origin will not send.
+    /// </summary>
+    private bool _requestIsHead;
     private int _released;
 
     // Readability stays armed on both descriptors for the life of the connection, so a keep-alive exchange issues no
@@ -540,6 +546,7 @@ internal sealed class H1InlineConnection
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
         _requestPending = true;
+        _requestIsHead = head.IsHead;
         _requestIdempotent = head.IsIdempotent;
         _retriedOrigin = false;
         _originResponseStarted = false;
@@ -723,13 +730,21 @@ internal sealed class H1InlineConnection
             _awaitingInterimHead = false;
             _responseStatus = head.StatusCode;
             _originResponseStarted = true;
-            _bodyMode = head.IsChunked
-                ? H1InlineBodyMode.Chunked
-                : head.ContentLength > 0
-                    ? H1InlineBodyMode.ContentLength
-                    : head.ContentLength == 0
-                        ? H1InlineBodyMode.None
-                        : H1InlineBodyMode.UntilClose;
+
+            // 204 and 304 are bodiless by definition (RFC 9110 §6.4.1): no Content-Length and no chunked framing
+            // follows, so treating a missing length as "until close" would park the client until the origin happened
+            // to hang up. The same applies to a response to a HEAD request, which never carries a body regardless of
+            // what its Content-Length advertises.
+            var bodilessStatus = head.StatusCode is 204 or 304;
+            _bodyMode = bodilessStatus || (_requestIsHead && !head.IsInterim)
+                ? H1InlineBodyMode.None
+                : head.IsChunked
+                    ? H1InlineBodyMode.Chunked
+                    : head.ContentLength > 0
+                        ? H1InlineBodyMode.ContentLength
+                        : head.ContentLength == 0
+                            ? H1InlineBodyMode.None
+                            : H1InlineBodyMode.UntilClose;
 
             _bodyRemaining = head.ContentLength;
             _chunkPhase = ChunkPhase.SizeLine;
