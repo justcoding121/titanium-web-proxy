@@ -368,7 +368,16 @@ public class Http2FlowControllerTests
     public void SelectDataPayloadCap_TrimsToCreditAboveFloor()
     {
         Assert.AreEqual(4096, Http2FlowController.SelectDataPayloadCap(16384, 256 * 1024, 4096));
-        Assert.AreEqual(16383, Http2FlowController.SelectDataPayloadCap(16384, 256 * 1024, 16383));
+        // 16,383 bytes is the leftover of the RFC 65535 window after three full frames: at least three
+        // PartialDataFrameFloor frames of credit, so the sender keeps the full frame and waits for the next
+        // update instead of emitting a permanently-short frame the peer echoes back as a tiny increment.
+        Assert.AreEqual(16384, Http2FlowController.SelectDataPayloadCap(16384, 256 * 1024, 16383));
+        Assert.AreEqual(16384, Http2FlowController.SelectDataPayloadCap(16384, 256 * 1024,
+            3 * Http2FlowController.PartialDataFrameFloor));
+        Assert.AreEqual(3 * Http2FlowController.PartialDataFrameFloor - 1,
+            Http2FlowController.SelectDataPayloadCap(16384, 256 * 1024,
+                3 * Http2FlowController.PartialDataFrameFloor - 1),
+            "below three floors the frame still shrinks to the credit so the write makes progress");
     }
 
     [TestMethod]
