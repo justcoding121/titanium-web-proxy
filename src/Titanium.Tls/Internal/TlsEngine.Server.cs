@@ -791,71 +791,67 @@ internal sealed partial class TlsEngine
         }
 
         Span<byte> plain = stackalloc byte[1024];
-        if (!_selection.Tickets.TryUnprotect(identity, plain, out int plainLength) || !TryReadTicket(plain[..plainLength], out TicketView ticket))
+        try
         {
-            return false;
-        }
+            if (!_selection.Tickets.TryUnprotect(identity, plain, out int plainLength) || !TryReadTicket(plain[..plainLength], out TicketView ticket))
+            {
+                return false;
+            }
 
-        long now = Now();
-        bool acceptable = ticket.Cipher == _selectedCipher &&
-            ticket.Lifetime is > 0 and <= MaxTicketLifetime &&
-            now <= ticket.Issued + ticket.Lifetime &&
-            NamesMatch(ticket.ServerName, _clientHelloInfo?.ServerName) &&
-            string.Equals(ticket.Alpn, _selectedAlpn, StringComparison.Ordinal) &&
-            ticket.LeafHash.SequenceEqual(SHA256.HashData(_selection.Certificate.RawData));
-        Span<byte> expected = stackalloc byte[48];
-        int hashLength = binder.Length;
-        if (hashLength != TlsHkdf.HashLength(HashOf(_selectedCipher)))
-        {
-            CryptographicOperations.ZeroMemory(ticket.Psk);
-            alert = AlertIllegalParameter;
-            return false;
-        }
+            HashAlgorithmName hash = HashOf(_selectedCipher);
+            int hashLength = TlsHkdf.HashLength(hash);
+            if (binder.Length != hashLength)
+            {
+                alert = AlertIllegalParameter;
+                return false;
+            }
 
-        Span<byte> transcriptHash = stackalloc byte[48];
-        _transcript!.HashWith(message.AsSpan(0, message.Length - binderTail), transcriptHash);
-        using var early = new TlsKeySchedule(HashOf(_selectedCipher));
-        early.InitializeEarly(ticket.Psk);
-        Span<byte> empty = stackalloc byte[48];
-        empty[..hashLength].Clear();
-        if (HashOf(_selectedCipher) == HashAlgorithmName.SHA256)
-        {
-            SHA256.HashData(ReadOnlySpan<byte>.Empty, empty[..hashLength]);
-        }
-        else
-        {
-            SHA384.HashData(ReadOnlySpan<byte>.Empty, empty[..hashLength]);
-        }
+            long now = Now();
+            bool acceptable = ticket.Cipher == _selectedCipher &&
+                ticket.Lifetime is > 0 and <= MaxTicketLifetime &&
+                now <= ticket.Issued + ticket.Lifetime &&
+                AsciiEquals(ticket.ServerName, _clientHelloInfo?.ServerName) &&
+                AsciiEquals(ticket.Alpn, _selectedAlpn) &&
+                ticket.LeafHash.SequenceEqual(CertificateKeys.LeafHash(_selection.Certificate));
+            Span<byte> expected = stackalloc byte[48];
+            Span<byte> transcriptHash = stackalloc byte[48];
+            _transcript!.HashWith(message.AsSpan(0, message.Length - binderTail), transcriptHash);
+            using var early = new TlsKeySchedule(hash);
+            early.InitializeEarly(ticket.Psk);
+            ReadOnlySpan<byte> empty = TlsHkdf.EmptyHash(hash);
+            Span<byte> binderKey = stackalloc byte[48];
+            Span<byte> finishedKey = stackalloc byte[48];
+            early.DeriveEarly("res binder"u8, empty, binderKey[..hashLength]);
+            TlsKeySchedule.FinishedKey(hash, binderKey[..hashLength], finishedKey[..hashLength]);
+            Mac(hash, finishedKey[..hashLength], transcriptHash[..hashLength], expected);
+            // Stryker disable once statement: the temporary is not read after the bytes are copied
+            CryptographicOperations.ZeroMemory(binderKey);
+            // Stryker disable once statement: the temporary is not read after the bytes are copied
+            CryptographicOperations.ZeroMemory(finishedKey);
+            bool binderMatches = CryptographicOperations.FixedTimeEquals(expected[..hashLength], binder);
+            if (!acceptable)
+            {
+                return false;
+            }
 
-        Span<byte> binderKey = stackalloc byte[48];
-        Span<byte> finishedKey = stackalloc byte[48];
-        early.DeriveEarly("res binder"u8, empty[..hashLength], binderKey[..hashLength]);
-        TlsKeySchedule.FinishedKey(HashOf(_selectedCipher), binderKey[..hashLength], finishedKey[..hashLength]);
-        Mac(HashOf(_selectedCipher), finishedKey[..hashLength], transcriptHash[..hashLength], expected);
-        // Stryker disable once statement: the temporary is not read after the bytes are copied
-        CryptographicOperations.ZeroMemory(binderKey);
-        // Stryker disable once statement: the temporary is not read after the bytes are copied
-        CryptographicOperations.ZeroMemory(finishedKey);
-        bool binderMatches = CryptographicOperations.FixedTimeEquals(expected[..hashLength], binder);
-        if (!acceptable)
-        {
-            CryptographicOperations.ZeroMemory(ticket.Psk);
-            return false;
-        }
+            if (!binderMatches)
+            {
+                alert = AlertDecryptError;
+                return false;
+            }
 
-        if (!binderMatches)
-        {
-            CryptographicOperations.ZeroMemory(ticket.Psk);
-            alert = AlertDecryptError;
-            return false;
+            psk = ticket.Psk.ToArray();
+            _resumed = true;
+            _ticketMaxEarlyData = ticket.MaxEarlyData;
+            _ticketExpires = ticket.Issued + ticket.Lifetime;
+            _resumedIdentity = identity.ToArray();
+            return true;
         }
-
-        psk = ticket.Psk;
-        _resumed = true;
-        _ticketMaxEarlyData = ticket.MaxEarlyData;
-        _ticketExpires = ticket.Issued + ticket.Lifetime;
-        _resumedIdentity = identity.ToArray();
-        return true;
+        finally
+        {
+            // The unwrapped ticket holds the resumption PSK, whether or not this handshake resumes.
+            CryptographicOperations.ZeroMemory(plain);
+        }
     }
 
     private void SendTicket(HashAlgorithmName hash, TlsOutput output)
@@ -873,7 +869,7 @@ internal sealed partial class TlsEngine
             Alpn = _selectedAlpn,
             Issued = Now(),
             Lifetime = DefaultTicketLifetime,
-            LeafHash = SHA256.HashData(_selection!.Certificate.RawData),
+            LeafHash = CertificateKeys.LeafHash(_selection!.Certificate),
             MaxEarlyData = maxEarly,
         });
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -1489,9 +1485,33 @@ internal sealed partial class TlsEngine
         return false;
     }
 
-    private static bool NamesMatch(string? left, string? right)
+    /// <summary>
+    /// Compares a ticket's stored server name or ALPN bytes with the value this handshake selected. Both are
+    /// ASCII on the wire, so the comparison is over the raw bytes and allocates nothing.
+    /// </summary>
+    internal static bool AsciiEquals(ReadOnlySpan<byte> stored, string? current)
     {
-        return string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.Ordinal);
+        if (current is null)
+        {
+            return stored.IsEmpty;
+        }
+
+        int length = current.Length;
+        if (stored.Length != length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < length; i++)
+        {
+            char c = current[i];
+            if (c > 0x7F || stored[i] != (byte)c)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static byte[] VersionExtension() => [0x03, 0x04];
@@ -1728,11 +1748,12 @@ internal sealed partial class TlsEngine
         return message;
     }
 
-    private readonly struct TicketPlain
+    /// <summary>The fields written into a ticket plaintext. Every field is read once, in order.</summary>
+    private readonly ref struct TicketPlain
     {
         internal ushort Cipher { get; init; }
 
-        internal byte[] Psk { get; init; }
+        internal ReadOnlySpan<byte> Psk { get; init; }
 
         internal string? ServerName { get; init; }
 
@@ -1742,7 +1763,7 @@ internal sealed partial class TlsEngine
 
         internal uint Lifetime { get; init; }
 
-        internal byte[] LeafHash { get; init; }
+        internal ReadOnlySpan<byte> LeafHash { get; init; }
 
         internal uint MaxEarlyData { get; init; }
     }
@@ -1750,16 +1771,18 @@ internal sealed partial class TlsEngine
     private static byte[] WriteTicket(TicketPlain fields)
     {
         ushort cipher = fields.Cipher;
-        byte[] psk = fields.Psk;
+        ReadOnlySpan<byte> psk = fields.Psk;
         string? serverName = fields.ServerName;
         string? alpn = fields.Alpn;
         long issued = fields.Issued;
         uint lifetime = fields.Lifetime;
-        byte[] leafHash = fields.LeafHash;
+        ReadOnlySpan<byte> leafHash = fields.LeafHash;
         uint maxEarly = fields.MaxEarlyData;
-        byte[] name = System.Text.Encoding.ASCII.GetBytes(serverName ?? string.Empty);
-        byte[] protocol = System.Text.Encoding.ASCII.GetBytes(alpn ?? string.Empty);
-        var plain = new byte[2 + 1 + psk.Length + 2 + name.Length + 1 + protocol.Length + 8 + 4 + 32 + (maxEarly == 0 ? 0 : 4)];
+        string name = serverName ?? string.Empty;
+        string protocol = alpn ?? string.Empty;
+        int nameLength = System.Text.Encoding.ASCII.GetByteCount(name);
+        int protocolLength = System.Text.Encoding.ASCII.GetByteCount(protocol);
+        var plain = new byte[2 + 1 + psk.Length + 2 + nameLength + 1 + protocolLength + 8 + 4 + 32 + (maxEarly == 0 ? 0 : 4)];
         int at = 0;
         plain[at++] = (byte)(cipher >> 8);
         plain[at++] = (byte)cipher;
@@ -1767,13 +1790,15 @@ internal sealed partial class TlsEngine
         psk.CopyTo(plain.AsSpan(at));
         at += psk.Length;
         // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        plain[at++] = (byte)(name.Length >> 8);
-        plain[at++] = (byte)name.Length;
-        name.CopyTo(plain.AsSpan(at));
-        at += name.Length;
-        plain[at++] = (byte)protocol.Length;
-        protocol.CopyTo(plain.AsSpan(at));
-        at += protocol.Length;
+        plain[at++] = (byte)(nameLength >> 8);
+        plain[at++] = (byte)nameLength;
+        // The ticket carries the server name and the ALPN protocol as bytes, so they are encoded straight
+        // into the buffer instead of through a temporary ASCII array per field.
+        System.Text.Encoding.ASCII.GetBytes(name, plain.AsSpan(at));
+        at += nameLength;
+        plain[at++] = (byte)protocolLength;
+        System.Text.Encoding.ASCII.GetBytes(protocol, plain.AsSpan(at));
+        at += protocolLength;
         for (int i = 7; i >= 0; i--)
         {
             plain[at++] = (byte)(issued >> (8 * i));
@@ -1829,17 +1854,17 @@ internal sealed partial class TlsEngine
             issued = (issued << 8) | part;
         }
 
-        ticket = new TicketView(new TicketView.TicketFields
+        ticket = new TicketView
         {
             Cipher = cipher,
-            Psk = psk.ToArray(),
-            ServerName = name.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(name),
-            Alpn = alpn.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(alpn),
+            Psk = psk,
+            ServerName = name,
+            Alpn = alpn,
             Issued = issued,
             Lifetime = lifetime,
-            LeafHash = leaf.ToArray(),
+            LeafHash = leaf,
             MaxEarlyData = maxEarly,
-        });
+        };
         return true;
     }
 
@@ -1878,62 +1903,27 @@ internal sealed partial class TlsEngine
         destination[at + 3] = (byte)value;
     }
 
-    private readonly struct TicketView
-    {
-    internal readonly struct TicketFields
+    /// <summary>
+    /// The fields of an unwrapped ticket, holding spans into the plaintext the caller decrypted. Nothing is
+    /// copied out, so reading a ticket for one handshake allocates nothing.
+    /// </summary>
+    private readonly ref struct TicketView
     {
         internal ushort Cipher { get; init; }
 
-        internal byte[] Psk { get; init; }
+        internal ReadOnlySpan<byte> Psk { get; init; }
 
-        internal string? ServerName { get; init; }
+        internal ReadOnlySpan<byte> ServerName { get; init; }
 
-        internal string? Alpn { get; init; }
+        internal ReadOnlySpan<byte> Alpn { get; init; }
 
         internal long Issued { get; init; }
 
         internal uint Lifetime { get; init; }
 
-        internal byte[] LeafHash { get; init; }
+        internal ReadOnlySpan<byte> LeafHash { get; init; }
 
         internal uint MaxEarlyData { get; init; }
-    }
-
-    internal TicketView(TicketFields fields)
-    {
-        ushort cipher = fields.Cipher;
-        byte[] psk = fields.Psk;
-        string? serverName = fields.ServerName;
-        string? alpn = fields.Alpn;
-        long issued = fields.Issued;
-        uint lifetime = fields.Lifetime;
-        byte[] leafHash = fields.LeafHash;
-        uint maxEarlyData = fields.MaxEarlyData;
-            Cipher = cipher;
-            Psk = psk;
-            ServerName = serverName;
-            Alpn = alpn;
-            Issued = issued;
-            Lifetime = lifetime;
-            LeafHash = leafHash;
-            MaxEarlyData = maxEarlyData;
-        }
-
-        internal ushort Cipher { get; }
-
-        internal byte[] Psk { get; }
-
-        internal string? ServerName { get; }
-
-        internal string? Alpn { get; }
-
-        internal long Issued { get; }
-
-        internal uint Lifetime { get; }
-
-        internal byte[] LeafHash { get; }
-
-        internal uint MaxEarlyData { get; }
     }
 }
 
@@ -1941,6 +1931,7 @@ internal static class CertificateKeys
 {
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<ECDsa>> EcdsaKeys = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<RSA>> RsaKeys = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> LeafHashes = new();
 
     internal static ECDsa? Ecdsa(X509Certificate2 certificate)
     {
@@ -1950,6 +1941,17 @@ internal static class CertificateKeys
     internal static RSA? Rsa(X509Certificate2 certificate)
     {
         return RsaKeys.GetValue(certificate, CreateRsa).Lease();
+    }
+
+    /// <summary>
+    /// The SHA-256 digest of the certificate's DER encoding, which is what a session ticket stores to bind
+    /// itself to one leaf. Hashed once per certificate rather than once per ticket, because
+    /// <see cref="X509Certificate2.RawData"/> hands out a fresh copy of the encoding on every read. The
+    /// returned array is the cache entry: callers read it and never write to it.
+    /// </summary>
+    internal static byte[] LeafHash(X509Certificate2 certificate)
+    {
+        return LeafHashes.GetValue(certificate, static cert => SHA256.HashData(cert.RawData));
     }
 
     // A certificate private key is a provider handle, and one handle cannot sign on two threads.
