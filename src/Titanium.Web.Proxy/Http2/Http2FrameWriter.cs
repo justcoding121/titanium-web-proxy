@@ -351,7 +351,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             if (head.Length >= firstItem.Offset + total)
             {
                 // Append the siblings into the head's own rent: no third 64 KiB rent, and the head bytes are
-                // never copied.
+                // never copied. The head keeps ownership, so the finally below returns it.
                 var pos = firstItem.Offset + firstItem.Length;
                 for (var i = 1; i < count; i++)
                 {
@@ -365,7 +365,6 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                     .ConfigureAwait(false);
                 if (firstItem.FlushImmediately)
                     await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-                items[0] = default;
                 return;
             }
 
