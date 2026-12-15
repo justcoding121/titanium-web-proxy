@@ -14,7 +14,17 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>
     private byte[] _buffer = [];
     private int _written;
 
+    /// <summary>
+    /// The largest slab this writer will rent. A handshake flight is a few hundred bytes in the ordinary
+    /// case, and a certificate chain is the only part that grows it. Keeping the ceiling at one pooled
+    /// bucket means a flight never reaches the large object heap, whatever the peer sends.
+    /// </summary>
+    internal const int MaxLength = 65536;
+
     internal ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _written);
+
+    /// <summary>The written bytes as a mutable span, so a length prefix can be patched in place.</summary>
+    internal Span<byte> MutableWrittenSpan => _buffer.AsSpan(0, _written);
 
     internal int WrittenCount => _written;
 
@@ -80,6 +90,14 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>
         while (size - _written < need)
         {
             size *= 2;
+        }
+
+        if (size > MaxLength)
+        {
+            // A flight this large could never be emitted: TlsOutput caps one advance well below this, and the
+            // record protector caps a single record at 16 KiB. Refusing here keeps the pool out of the large
+            // object heap rather than silently renting a slab the handshake cannot use.
+            throw new InvalidOperationException("A handshake flight may not exceed " + MaxLength + " bytes.");
         }
 
         byte[] next = ArrayPool<byte>.Shared.Rent(size);

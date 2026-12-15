@@ -129,6 +129,25 @@ public sealed class SecretBufferPoolTests
     }
 
     [TestMethod]
+    public void ARentedSlabIsAnOrdinaryHeapArrayRatherThanAPinnedOne()
+    {
+        SecretBufferPool.Clear();
+        try
+        {
+            byte[] slab = SecretBufferPool.Rent();
+            // A pinned allocation lands on the pinned object heap, which reports generation 2 straight away.
+            // These secrets are short lived and need no stable address, so the slab must stay in the young
+            // generation where it is collected with the rest of the handshake.
+            Assert.AreNotEqual(2, GC.GetGeneration(slab), "a secret slab must not be allocated on the pinned object heap");
+            Assert.AreEqual(SecretBufferPool.SlabLength, slab.Length);
+        }
+        finally
+        {
+            SecretBufferPool.Clear();
+        }
+    }
+
+    [TestMethod]
     public void ConcurrentRentAndReturnStayExactAndDistinct()
     {
         SecretBufferPool.Clear();

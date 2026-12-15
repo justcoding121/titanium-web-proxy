@@ -1919,6 +1919,9 @@ public sealed class TlsStream : Stream
     {
         X509Certificate2 certificate = CertificateOf(options) ?? throw new InvalidOperationException("A server certificate is required.");
         string[]? protocols = ProtocolNames(options.ApplicationProtocols);
+        // An explicit CipherSuites policy is the caller's order, and the default prefers the server's own
+        // order over the client's: RFC 8446 section 4.1.3 leaves the choice to the server, and every
+        // production proxy prefers AES-128-GCM-SHA256 ahead of the wider and slower suites.
         ushort[]? ciphers = _options.CipherSuites ?? CipherIds(options.CipherSuitesPolicy);
         return new TlsServerSelection
         {
@@ -1931,7 +1934,7 @@ public sealed class TlsStream : Stream
             ClientTrustAnchors = _options.ClientTrustAnchors,
             Groups = _options.Groups,
             CipherSuites = ciphers,
-            PreferServerCipherOrder = _options.CipherSuites is not null,
+            PreferServerCipherOrder = true,
             Tickets = _options.Tickets,
         };
     }

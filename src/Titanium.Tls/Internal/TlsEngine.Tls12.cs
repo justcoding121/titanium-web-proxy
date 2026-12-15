@@ -757,8 +757,7 @@ internal sealed partial class TlsEngine
     private bool TryChooseTls12Server(ClientHelloView hello, X509Certificate2 leaf, bool hasEcdsa, TlsOutput output, out Tls12ServerChoice choice)
     {
         choice = default;
-        RSA? rsa = hasEcdsa ? null : CertificateKeys.Rsa(leaf);
-        if (!hasEcdsa && (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize)))
+        if (!hasEcdsa && !CertificateKeys.HasUsableRsaKey(leaf, _algorithmPolicy))
         {
             Fail(output, AlertHandshakeFailure);
             return false;
@@ -1109,7 +1108,7 @@ internal sealed partial class TlsEngine
             }
         }
 
-        return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), offered, signedContent, out scheme, out signature, out alert);
+        return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), leaf, offered, signedContent, out scheme, out signature, out alert);
     }
 
     private bool TrySignTls12Ecdsa(ECDsa ecdsa, ushort cachedScheme, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
@@ -1134,53 +1133,65 @@ internal sealed partial class TlsEngine
         return true;
     }
 
-    private bool TrySignTls12Rsa(RSA? rsa, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySignTls12Rsa(RSA? rsa, X509Certificate2 leaf, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
     {
         scheme = 0;
         signature = [];
         alert = AlertHandshakeFailure;
-        if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize))
+        if (rsa is null)
         {
-            alert = AlertHandshakeFailure;
             return false;
         }
 
-        // PKCS#1 is what TLS 1.2 stacks select when the client offers it, and it signs
-        // several times faster than PSS on the platform CNG provider. PSS stays available.
-        ReadOnlySpan<ushort> preference = [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806];
-        foreach (ushort candidate in preference)
+        try
         {
-            if (OfferedScheme(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
+            if (rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize))
             {
-                scheme = candidate;
-                break;
+                alert = AlertHandshakeFailure;
+                return false;
             }
-        }
 
-        if (scheme == 0)
-        {
-            alert = AlertHandshakeFailure;
-            return false;
-        }
+            // PKCS#1 is what TLS 1.2 stacks select when the client offers it, and it signs
+            // several times faster than PSS on the platform CNG provider. PSS stays available.
+            ReadOnlySpan<ushort> preference = [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806];
+            foreach (ushort candidate in preference)
+            {
+                if (OfferedScheme(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
+                {
+                    scheme = candidate;
+                    break;
+                }
+            }
 
-        HashAlgorithmName rsaHash;
-        if (scheme is 0x0804 or 0x0401)
-        {
-            rsaHash = HashAlgorithmName.SHA256;
-        }
-        else if (scheme is 0x0805 or 0x0501)
-        {
-            rsaHash = HashAlgorithmName.SHA384;
-        }
-        else
-        {
-            rsaHash = HashAlgorithmName.SHA512;
-        }
+            if (scheme == 0)
+            {
+                alert = AlertHandshakeFailure;
+                return false;
+            }
 
-        RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-        signature = rsa.SignData(signedContent, rsaHash, padding);
-        alert = 0;
-        return true;
+            HashAlgorithmName rsaHash;
+            if (scheme is 0x0804 or 0x0401)
+            {
+                rsaHash = HashAlgorithmName.SHA256;
+            }
+            else if (scheme is 0x0805 or 0x0501)
+            {
+                rsaHash = HashAlgorithmName.SHA384;
+            }
+            else
+            {
+                rsaHash = HashAlgorithmName.SHA512;
+            }
+
+            RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
+            signature = rsa.SignData(signedContent, rsaHash, padding);
+            alert = 0;
+            return true;
+        }
+        finally
+        {
+            CertificateKeys.ReturnRsa(leaf, rsa);
+        }
     }
 
     private bool TrySelectTls12Cipher(ReadOnlySpan<byte> offered, bool ecdsa, out ushort cipher)

@@ -17,6 +17,13 @@ internal sealed partial class TlsEngine
     private const int MaxTicketsStored = 8;
     private const int MaxStoredTicketBytes = 2048;
 
+    /// <summary>
+    /// The <c>psk_key_exchange_modes</c> body this client offers: one mode, <c>psk_dhe_ke</c> (1). The
+    /// extension keeps the forward secret key exchange in a resumed handshake, which is what a server needs
+    /// before it will accept a ticket.
+    /// </summary>
+    private static ReadOnlySpan<byte> PskDheKeyExchangeModes => [0x01, 0x01];
+
     // RFC 9849 section 5: both the ECHHelloRetryRequest confirmation and the random value a server
     // sends when it did not decrypt the outer hello are exactly eight bytes.
     private const int EchHelloRetryConfirmationLength = 8;
@@ -26,7 +33,6 @@ internal sealed partial class TlsEngine
     private const string ProfileName = "tls";
 
     private static ReadOnlySpan<byte> DowngradeTls12 => [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01];
-
     private static ReadOnlySpan<byte> DowngradeTls11 => [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00];
 
     private readonly ushort[] _offered = new ushort[32];
@@ -915,8 +921,7 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        RSA? rsa = CertificateKeys.Rsa(LocalCertificate!);
-        return rsa is not null && rsa.KeySize >= 2048 && TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize);
+        return CertificateKeys.HasUsableRsaKey(LocalCertificate!, _algorithmPolicy);
     }
 
     private byte[] SignClientCertificate(ReadOnlySpan<byte> hash)
@@ -941,8 +946,15 @@ internal sealed partial class TlsEngine
         }
 
         RSA rsa = CertificateKeys.Rsa(LocalCertificate!)!;
-        byte[] rsaSignature = rsa.SignData(content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
-        return CertificateVerifyMessage(0x0804, rsaSignature);
+        try
+        {
+            byte[] rsaSignature = rsa.SignData(content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+            return CertificateVerifyMessage(0x0804, rsaSignature);
+        }
+        finally
+        {
+            CertificateKeys.ReturnRsa(LocalCertificate!, rsa);
+        }
     }
 
     private static bool CanSignP256(X509Certificate2 certificate)
@@ -1533,8 +1545,18 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        if (_psk is not null
-            && (!WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, [0x01, 0x01]) || !WritePreSharedKey(ref writer)))
+        // RFC 8446 section 4.2.9: psk_key_exchange_modes is what tells a server this client can present a
+        // ticket on a later handshake. It is offered whenever a cache could store one, not only when a ticket
+        // is already in hand: a server only issues NewSessionTicket to a client that could use it, so a
+        // first handshake without this extension can never be resumed. It has to precede pre_shared_key,
+        // which is required to be the final extension of the hello.
+        if ((_cache is not null || _psk is not null)
+            && !WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, PskDheKeyExchangeModes))
+        {
+            return false;
+        }
+
+        if (_psk is not null && !WritePreSharedKey(ref writer))
         {
             return false;
         }
