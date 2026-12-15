@@ -326,13 +326,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (!firstItem.FlushImmediately)
             SpinForQueuedFrame(reader, ExtraCoalesceYields(firstItem.Segment));
 
-        // A buffer that already fills half the coalesce budget is one TLS record group on its own: copying
-        // it into a third 64 KiB rent to append a short sibling writes more bytes than the syscall it saves.
-        // A batch that carries a completion owns its rent outright and is never appended to.
-        if (firstItem.CompleteBatch
-            || firstItem.Completion != null
-            || firstItem.Length >= DirectWriteBytes
-            || !reader.TryPeek(out _))
+        if (!CanCoalesce(reader, firstItem, out var peekedNext))
         {
             await WriteItemAsync(firstItem, cancellationToken).ConfigureAwait(false);
             return;
@@ -340,76 +334,127 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         var items = coalesceItems;
         items[0] = firstItem;
-        var count = 1;
-        var total = firstItem.Length;
-        while (count < CoalesceMaxFrames
-               && total < CoalesceByteBudget
-               && reader.TryPeek(out var peekedNext)
-               && peekedNext.Completion == null
-               && !peekedNext.CompleteBatch
-               && total + peekedNext.Length <= CoalesceByteBudget
-               && reader.TryRead(out var nextItem))
+        var count = CollectFrames(reader, peekedNext, out var total);
+        if (count == 1)
         {
-            Interlocked.Decrement(ref pendingFrames);
-            items[count++] = nextItem;
-            total += nextItem.Length;
+            // The peeked sibling was rejected (budget or ownership): this is still a single-batch write, so
+            // it keeps the single-batch flush rules.
+            items[0] = default;
+            await WriteItemAsync(firstItem, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        var head = firstItem.Buffer!;
         try
         {
-            if (head.Length >= firstItem.Offset + total)
+            if (firstItem.Buffer!.Length >= firstItem.Offset + total)
             {
                 // Append the siblings into the head's own rent: no third 64 KiB rent, and the head bytes are
                 // never copied. The head keeps ownership, so the finally below returns it.
-                var pos = firstItem.Offset + firstItem.Length;
-                for (var i = 1; i < count; i++)
-                {
-                    items[i].Segment.AsSpan().CopyTo(head.AsSpan(pos));
-                    pos += items[i].Length;
-                    ReturnRent(items[i].Buffer!);
-                    items[i] = default;
-                }
-
-                await WriteLockedAsync(head.AsMemory(firstItem.Offset, total), cancellationToken)
+                AppendIntoFirst(items, count, firstItem);
+                await WriteLockedAsync(firstItem.Buffer!.AsMemory(firstItem.Offset, total), cancellationToken)
                     .ConfigureAwait(false);
-                if (firstItem.FlushImmediately)
-                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-                return;
+            }
+            else
+            {
+                await WriteFlattenedAsync(items, count, total, cancellationToken).ConfigureAwait(false);
             }
 
-            var coalesced = ArrayPool<byte>.Shared.Rent(total);
-            try
-            {
-                var pos = 0;
-                for (var i = 0; i < count; i++)
-                {
-                    items[i].Segment.AsSpan().CopyTo(coalesced.AsSpan(pos));
-                    pos += items[i].Length;
-                    ReturnRent(items[i].Buffer!);
-                    items[i] = default;
-                }
-
-                await WriteLockedAsync(coalesced.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
-                if (firstItem.FlushImmediately)
-                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                ReturnRent(coalesced);
-            }
+            if (firstItem.FlushImmediately)
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             // A fault part-way through the append leaves later frames still owned here.
             for (var i = 0; i < count; i++)
+                ReleaseCollected(items, i);
+        }
+    }
+
+    /// <summary>
+    ///     True when this head may take the frames queued directly behind it. A batch that already fills
+    ///     half the coalesce budget is one TLS record group on its own — copying it into a third 64 KiB rent
+    ///     to append a short sibling writes more bytes than the syscall it saves — and a batch that carries
+    ///     a completion owns its rent outright.
+    /// </summary>
+    private static bool CanCoalesce(ChannelReader<FrameItem> reader, FrameItem head, out FrameItem next)
+    {
+        next = default;
+        if (head.CompleteBatch || head.Completion != null || head.Length >= DirectWriteBytes)
+            return false;
+        return reader.TryPeek(out next);
+    }
+
+    /// <summary>Gathers the coalescable frames behind the head; returns the total frame count.</summary>
+    private int CollectFrames(ChannelReader<FrameItem> reader, FrameItem next, out int total)
+    {
+        var items = coalesceItems;
+        total = items[0].Length;
+        var count = 1;
+        while (count < CoalesceMaxFrames && total + next.Length <= CoalesceByteBudget)
+        {
+            if (next.Completion != null || next.CompleteBatch)
+                break;
+            if (!reader.TryRead(out var taken))
+                break;
+            Interlocked.Decrement(ref pendingFrames);
+            items[count++] = taken;
+            total += taken.Length;
+            if (!reader.TryPeek(out next))
+                break;
+        }
+
+        return count;
+    }
+
+    /// <summary>Copies the collected siblings into the head's own rent and releases their buffers.</summary>
+    private void AppendIntoFirst(FrameItem[] items, int count, FrameItem head)
+    {
+        var buffer = head.Buffer!;
+        var pos = head.Offset + head.Length;
+        for (var i = 1; i < count; i++)
+        {
+            items[i].Segment.AsSpan().CopyTo(buffer.AsSpan(pos));
+            pos += items[i].Length;
+            ReleaseCollected(items, i);
+        }
+    }
+
+    /// <summary>
+    ///     Flattens the collected frames into one rent when the head has no slack for them. This is the
+    ///     only path that touches every byte, so it is kept out of the common case.
+    /// </summary>
+    private async ValueTask WriteFlattenedAsync(FrameItem[] items, int count, int total,
+        CancellationToken cancellationToken)
+    {
+        var coalesced = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            var pos = 0;
+            for (var i = 0; i < count; i++)
             {
-                if (items[i].Buffer is { } owned)
-                {
-                    ReturnRent(owned);
-                    items[i] = default;
-                }
+                items[i].Segment.AsSpan().CopyTo(coalesced.AsSpan(pos));
+                pos += items[i].Length;
+                ReleaseCollected(items, i);
             }
+
+            await WriteLockedAsync(coalesced.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReturnRent(coalesced);
+        }
+    }
+
+    /// <summary>
+    ///     Returns and clears one collected frame. Idempotent, so both the flatten loop and the failure
+    ///     sweep can call it.
+    /// </summary>
+    private void ReleaseCollected(FrameItem[] items, int index)
+    {
+        if (items[index].Buffer is { } owned)
+        {
+            ReturnRent(owned);
+            items[index] = default;
         }
     }
 
