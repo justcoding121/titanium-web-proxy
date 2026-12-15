@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Options;
 
@@ -36,9 +37,20 @@ internal sealed class Http2FlowController
     private readonly Dictionary<int, long> streamWindows = new();
     private long connectionWindow = InitialConnectionWindow;
     private int initialStreamWindow = InitialConnectionWindow;
-    private TaskCompletionSource<bool> creditAvailable =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TimeSpan reservationTimeout;
+
+    /// <summary>
+    ///     Suspended <see cref="ReserveAsync" /> callers, one node each. Signalling a node never allocates:
+    ///     the node itself is reused from <see cref="spareWaiters" /> and only its
+    ///     <see cref="ManualResetValueTaskSourceCore{T}" /> version advances, replacing the old design that
+    ///     rented a fresh <see cref="TaskCompletionSource{TResult}" /> on every inbound WINDOW_UPDATE even
+    ///     when no one was waiting. Both lists are guarded by <see cref="gate" />.
+    /// </summary>
+    private readonly List<CreditWaiter> pendingWaiters = new();
+    private readonly Stack<CreditWaiter> spareWaiters = new();
+
+    /// <summary>Waiter nodes allocated for suspended reservations (tests assert they are reused, not re-rented).</summary>
+    internal int WaiterAllocations { get; private set; }
 
     internal Http2FlowController(TimeSpan? reservationTimeout = null)
     {
@@ -195,7 +207,17 @@ internal sealed class Http2FlowController
 
         var cap = remaining >= maxFrameSize ? maxFrameSize : (int)remaining;
         if (availableCredit >= PartialDataFrameFloor && availableCredit < cap)
+        {
+            // A sub-frame that still leaves a scrap of window trains the peer onto tiny WINDOW_UPDATE
+            // increments: it echoes the short frame, the window never re-aligns, and every later frame is
+            // short too. Once the window holds several frames' worth of credit the sender is better off
+            // waiting for the next update and emitting one full frame, so the cap stays at the full frame
+            // and ReserveAsync parks instead.
+            if (availableCredit >= 3 * PartialDataFrameFloor)
+                return cap;
             return availableCredit;
+        }
+
         return cap;
     }
 
@@ -311,48 +333,130 @@ internal sealed class Http2FlowController
 
     private async ValueTask ReserveSlowAsync(int streamId, int bytes, CancellationToken cancellationToken)
     {
-        while (true)
+        var waiter = RentWaiter();
+        // True while the node is neither in the pending list nor awaited, so the pool can take it back.
+        var recyclable = true;
+        try
         {
-            Task wait;
-            lock (gate)
+            while (true)
             {
-                if (!streamWindows.TryGetValue(streamId, out var streamWindow))
+                short version;
+                lock (gate)
                 {
-                    // defensive: a stream that was never registered (e.g. a synthetic/promise edge case)
-                    // is treated as having the current initial window rather than failing the write.
-                    streamWindow = initialStreamWindow;
-                    streamWindows[streamId] = streamWindow;
+                    if (!streamWindows.TryGetValue(streamId, out var streamWindow))
+                    {
+                        // defensive: a stream that was never registered (e.g. a synthetic/promise edge case)
+                        // is treated as having the current initial window rather than failing the write.
+                        streamWindow = initialStreamWindow;
+                        streamWindows[streamId] = streamWindow;
+                    }
+
+                    if (connectionWindow >= bytes && streamWindow >= bytes)
+                    {
+                        connectionWindow -= bytes;
+                        streamWindows[streamId] = streamWindow - bytes;
+                        return;
+                    }
+
+                    // Register inside the gate: a WINDOW_UPDATE that landed between the credit check and
+                    // the suspension would otherwise signal nobody, parking this caller for the whole
+                    // reservation timeout (lost wakeup). Every registered node is signalled on a credit
+                    // event, and a node that still cannot be served re-registers from this loop.
+                    waiter.Reset();
+                    version = waiter.Version;
+                    pendingWaiters.Add(waiter);
+                    recyclable = false;
                 }
 
-                if (connectionWindow >= bytes && streamWindow >= bytes)
+                try
                 {
-                    connectionWindow -= bytes;
-                    streamWindows[streamId] = streamWindow - bytes;
-                    return;
+                    await new ValueTask<bool>(waiter, version).AsTask()
+                        .WaitAsync(reservationTimeout, cancellationToken).ConfigureAwait(false);
+                    // The waker dropped this node from the pending list before signalling it.
+                    recyclable = true;
                 }
-
-                wait = creditAvailable.Task;
+                catch (TimeoutException)
+                {
+                    AbandonWaiter(waiter);
+                    ProxyLog.LimitExceeded(ProxyDiagnostics.Logger, LimitId.Http2WindowUpdate, PolicyMode.Enforce,
+                        (long)reservationTimeout.TotalSeconds, (long)reservationTimeout.TotalSeconds, "stream reset");
+                    throw new TimeoutException(
+                        $"HTTP/2 flow-control reservation for stream {streamId} timed out after {reservationTimeout} " +
+                        "waiting for WINDOW_UPDATE credit from the peer.");
+                }
+                catch
+                {
+                    // The abandoned node is never pooled: a waker racing this exit could still be about to
+                    // signal it, and a recycled node must never receive a stale signal.
+                    AbandonWaiter(waiter);
+                    throw;
+                }
             }
-
-            try
+        }
+        finally
+        {
+            if (recyclable)
             {
-                await wait.WaitAsync(reservationTimeout, cancellationToken);
-            }
-            catch (TimeoutException)
-            {
-                ProxyLog.LimitExceeded(ProxyDiagnostics.Logger, LimitId.Http2WindowUpdate, PolicyMode.Enforce,
-                    (long)reservationTimeout.TotalSeconds, (long)reservationTimeout.TotalSeconds, "stream reset");
-                throw new TimeoutException(
-                    $"HTTP/2 flow-control reservation for stream {streamId} timed out after {reservationTimeout} " +
-                    "waiting for WINDOW_UPDATE credit from the peer.");
+                lock (gate)
+                    spareWaiters.Push(waiter);
             }
         }
     }
 
+    /// <summary>Drops <paramref name="waiter" /> from the pending list after an abandoned wait.</summary>
+    private void AbandonWaiter(CreditWaiter waiter)
+    {
+        lock (gate)
+            pendingWaiters.Remove(waiter);
+    }
+
+    private CreditWaiter RentWaiter()
+    {
+        lock (gate)
+        {
+            if (spareWaiters.Count > 0)
+                return spareWaiters.Pop();
+
+            WaiterAllocations++;
+        }
+
+        return new CreditWaiter();
+    }
+
     private void WakeWaitersNoLock()
     {
-        var previous = creditAvailable;
-        creditAvailable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        previous.TrySetResult(true);
+        if (pendingWaiters.Count == 0)
+            return;
+
+        // Signal every registered waiter and clear the list; each waiter that still cannot reserve
+        // re-registers from its own loop. No TaskCompletionSource is allocated per credit event.
+        for (var i = 0; i < pendingWaiters.Count; i++)
+            pendingWaiters[i].Signal();
+        pendingWaiters.Clear();
+    }
+
+    /// <summary>
+    ///     One suspended reservation. Its core is reset before each registration, so the node returns to
+    ///     <see cref="spareWaiters" /> and is reused instead of a
+    ///     <see cref="TaskCompletionSource{TResult}" /> being rented on every credit event.
+    /// </summary>
+    private sealed class CreditWaiter : IValueTaskSource<bool>
+    {
+        private ManualResetValueTaskSourceCore<bool> core;
+
+        public CreditWaiter() => core.RunContinuationsAsynchronously = true;
+
+        public short Version => core.Version;
+
+        public void Reset() => core.Reset();
+
+        public void Signal() => core.SetResult(true);
+
+        public bool GetResult(short token) => core.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags) => core.OnCompleted(continuation, state, token, flags);
     }
 }

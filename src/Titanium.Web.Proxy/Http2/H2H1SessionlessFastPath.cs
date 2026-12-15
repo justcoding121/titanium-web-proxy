@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Diagnostics;
@@ -1003,11 +1004,26 @@ internal static partial class H2H1SessionlessFastPath
     }
 
     /// <summary>
-    /// Reads the origin body into the gaps of an already-headed DATA batch and writes that batch.
-    /// The batch matches one TLS record group, so the frame bytes are not copied again on the idle path.
-    /// <paramref name="headWritten" /> is the length of the response HEADERS frames already laid into
-    /// <paramref name="framed" />, which the first batch writes out ahead of its own frames, and
-    /// <paramref name="firstBatchPayload" /> caps that first batch so both still fit one rented buffer.
+    ///     DATA frames per bulk ping-pong slot. One slot is two TLS-aligned DATA frames
+    ///     (<c>2 × (9 + 16,353) = 32,724</c> wire bytes), so two slots stay inside the shared pool's 64 KiB
+    ///     small-object bucket and never reach the large-object heap. While one slot is being written, the
+    ///     other is filled from the origin.
+    /// </summary>
+    private const int BulkSlotFrames = 2;
+
+    /// <summary>Bulk ping-pong slot buffers rented from the pool (tests assert rents balance returns).</summary>
+    internal static long BulkSlotRents;
+
+    /// <summary>Bulk ping-pong slot buffers returned to the pool.</summary>
+    internal static long BulkSlotReturns;
+
+    /// <summary>
+    ///     Reads the origin body into TLS-aligned DATA batches, handing each batch's buffer straight to
+    ///     <see cref="Http2FrameWriter" /> as it fills, so the read for batch <c>n+1</c> overlaps the
+    ///     socket write of batch <c>n</c>.
+    ///     <paramref name="headWritten" /> is the length of the response HEADERS frames already laid into
+    ///     <paramref name="framed" />, which the first batch writes out ahead of its own frames, and
+    ///     <paramref name="firstBatchPayload" /> caps that first batch so both still fit one rented buffer.
     /// </summary>
     private static async Task<int> WriteLengthBodyAsync(
         TcpServerConnection origin,
@@ -1026,62 +1042,209 @@ internal static partial class H2H1SessionlessFastPath
             framePayload = 16384;
         if (batchPayload <= 0)
             batchPayload = framePayload;
-        // firstBatchPayload is passed as the coalesced head's batch, and both callers pass a value above zero or
-        // batchPayload itself, so no floor check is needed here.
 
         var sent = 0;
         var remaining = contentLength;
         var flow = connectionState.ClientSendFlow;
         var writer = Writer(connectionState);
+        // A slot is a whole TLS record group, so the batch payload per slot stops at two frames.
+        var slotPayload = Math.Min(batchPayload, BulkSlotFrames * framePayload);
+
+        var first = new BulkBatchSlot();
+        var second = new BulkBatchSlot();
+        var slots = new[] { first, second };
+        // The caller's buffer already holds the response HEADERS frames (when the head could be coalesced),
+        // so the first batch fills it instead of a slot. Its write is awaited before this method returns,
+        // because the caller returns that buffer to the pool.
+        var head = new BulkBatchSlot(framed, ownsBuffer: false);
+        var rotate = 0;
         var prefix = headWritten;
-        var batch = firstBatchPayload;
-        while (remaining > 0)
+        var payloadCap = firstBatchPayload;
+        try
         {
-            if (ResponseAborted(state))
-                return sent;
-
-            var want = (int)Math.Min(batch, remaining);
-            var reserved = flow.TryReservePartial(streamId, want);
-            if (reserved == 0)
+            var next = head;
+            while (remaining > 0)
             {
-                var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
-                if (waitFor <= 0)
-                    waitFor = 1;
-                await flow.ReserveAsync(streamId, waitFor, cancellationToken).ConfigureAwait(false);
-                reserved = waitFor;
-            }
+                if (ResponseAborted(state))
+                    return sent;
 
-            var cursor = prefix;
-            var produced = 0;
-            while (produced < reserved)
-            {
-                var take = Math.Min(framePayload, reserved - produced);
-                var end = remaining - produced == take;
-                var flags = end ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
-                Http2FrameHeader.Write(framed.AsSpan(cursor), take, Http2FrameType.Data, flags, streamId);
-                cursor += 9;
-                var got = 0;
-                while (got < take)
+                var slot = next;
+                next = null;
+                if (slot == null)
                 {
-                    var n = await origin.Stream.ReadAsync(framed.AsMemory(cursor + got, take - got), cancellationToken)
-                        .ConfigureAwait(false);
-                    if (n == 0)
-                        throw new IOException("HTTP/1 origin response body ended early.");
-                    got += n;
+                    slot = slots[rotate];
+                    rotate ^= 1;
+                    payloadCap = slotPayload;
+                    // Reuse only after the writer has finished the previous batch in this slot: that is the
+                    // whole point of the pair, and reusing early would hand live bytes to the socket.
+                    if (slot.Enqueued)
+                        await slot.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else if (slot == head)
+                {
+                    // The head's buffer carries HEADERS frames; the first batch appends after them.
+                    payloadCap = firstBatchPayload;
                 }
 
-                cursor += take;
-                produced += take;
+                var want = (int)Math.Min(payloadCap, remaining);
+                var reserved = flow.TryReservePartial(streamId, want);
+                if (reserved == 0)
+                {
+                    var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
+                    if (waitFor <= 0)
+                        waitFor = 1;
+                    await flow.ReserveAsync(streamId, waitFor, cancellationToken).ConfigureAwait(false);
+                    reserved = waitFor;
+                }
+
+                // Reset after the wait, never before: Reset clears the slot's completion, and a slot whose
+                // previous write is still in flight must keep it until that write signals.
+                var frames = (reserved + framePayload - 1) / framePayload;
+                slot.Reset(prefix + reserved + (9 * frames));
+
+                var buffer = slot.Buffer!;
+                var cursor = prefix;
+                var produced = 0;
+                while (produced < reserved)
+                {
+                    var take = Math.Min(framePayload, reserved - produced);
+                    var end = remaining - produced == take;
+                    var flags = end ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
+                    Http2FrameHeader.Write(buffer.AsSpan(cursor), take, Http2FrameType.Data, flags, streamId);
+                    cursor += 9;
+                    var got = 0;
+                    while (got < take)
+                    {
+                        var n = await origin.Stream.ReadAsync(buffer.AsMemory(cursor + got, take - got), cancellationToken)
+                            .ConfigureAwait(false);
+                        if (n == 0)
+                            throw new IOException("HTTP/1 origin response body ended early.");
+                        got += n;
+                    }
+
+                    cursor += take;
+                    produced += take;
+                }
+
+                // Ownership of the slot's buffer stays with the slot (the completion keeps the writer from
+                // returning it), so the loop can refill it the moment the write finishes.
+                slot.Enqueue(writer, cursor);
+                prefix = 0;
+                remaining -= produced;
+                sent += produced;
             }
 
-            await writer.SubmitAsync(framed.AsMemory(0, cursor), flush: true, cancellationToken).ConfigureAwait(false);
-            prefix = 0;
-            batch = batchPayload;
-            remaining -= produced;
-            sent += produced;
+            return sent;
+        }
+        finally
+        {
+            // Every batch already handed over is still owned by its slot; wait for the socket write before
+            // the buffers go back to the pool. A timed-out drain keeps the buffer out of the pool rather
+            // than handing live bytes to the next renter.
+            foreach (var slot in slots)
+            {
+                if (await slot.TryDrainAsync().ConfigureAwait(false))
+                    slot.Release();
+            }
+
+            // The first batch used the caller's buffer; only its write is awaited here.
+            await head.TryDrainAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    ///     One buffer of the bulk ping-pong pair: the framed DATA batch it holds, plus the completion the
+    ///     frame writer signals once the socket write of that batch finished.
+    /// </summary>
+    private sealed class BulkBatchSlot : Http2FrameWriter.IBatchWriteCompletion, IValueTaskSource<bool>
+    {
+        private readonly bool ownsBuffer;
+        // A class-held core: ValueTask<bool> takes the slot itself as the source, so no boxing per wait.
+        private ManualResetValueTaskSourceCore<bool> written;
+
+        public BulkBatchSlot()
+            : this(null, ownsBuffer: true)
+        {
         }
 
-        return sent;
+        public BulkBatchSlot(byte[]? buffer, bool ownsBuffer)
+        {
+            this.ownsBuffer = ownsBuffer;
+            Buffer = buffer;
+            written.RunContinuationsAsynchronously = true;
+        }
+
+        /// <summary>The framed batch this slot currently owns, or <see langword="null" /> before its first rent.</summary>
+        public byte[]? Buffer { get; private set; }
+
+        /// <summary>True while a batch from this slot is queued or being written.</summary>
+        public bool Enqueued { get; private set; }
+
+        /// <summary>Prepares the slot for a new batch, renting <paramref name="rentBytes" /> when it has no buffer.</summary>
+        public void Reset(int rentBytes)
+        {
+            written.Reset();
+            Enqueued = false;
+            if (Buffer == null && ownsBuffer)
+            {
+                Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(rentBytes, 1));
+                Interlocked.Increment(ref BulkSlotRents);
+            }
+        }
+
+        /// <summary>Hands the framed batch to the writer; the completion releases the slot.</summary>
+        public void Enqueue(Http2FrameWriter writer, int length)
+        {
+            Enqueued = true;
+            writer.EnqueueRentedSlice(Buffer!, 0, length, flushImmediately: false, completeBatch: true,
+                completion: this);
+        }
+
+        /// <summary>Waits for the in-flight batch before this slot is refilled.</summary>
+        public Task WaitAsync(CancellationToken cancellationToken) =>
+            new ValueTask<bool>(this, written.Version).AsTask().WaitAsync(cancellationToken);
+
+        /// <summary>
+        ///     Waits for the in-flight batch with a bounded wait, for the cleanup path. Returns
+        ///     <see langword="false" /> when the write never completed, so the caller keeps the buffer out of
+        ///     the pool instead of recycling bytes that may still be in use.
+        /// </summary>
+        public async ValueTask<bool> TryDrainAsync()
+        {
+            if (!Enqueued)
+                return true;
+
+            try
+            {
+                await new ValueTask<bool>(this, written.Version).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                Enqueued = false;
+                return true;
+            }
+            catch (TimeoutException)
+            {
+                return false;
+            }
+        }
+
+        public void OnBatchWritten() => written.SetResult(true);
+
+        /// <summary>Returns this slot's rented buffer to the pool once its batch is known to be written.</summary>
+        public void Release()
+        {
+            if (!ownsBuffer || Buffer == null)
+                return;
+            ArrayPool<byte>.Shared.Return(Buffer);
+            Buffer = null;
+            Interlocked.Increment(ref BulkSlotReturns);
+        }
+
+        public bool GetResult(short token) => written.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => written.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags) => written.OnCompleted(continuation, state, token, flags);
     }
 
     private static void EnsureResponseFlow(Http2ConnectionState connectionState, Http2StreamState state)
@@ -2021,15 +2184,18 @@ internal sealed class H2H1InboundBody
 {
     private static readonly byte[] FinalChunk = "0\r\n\r\n"u8.ToArray();
 
-    /// <summary>
-    ///     Most framed bytes the origin pump takes in one transport write. The ring already hands whole
+    /// <summary>Most framed bytes the origin pump takes in one transport write. The ring already hands whole
     ///     records, so a batch of this size is 64 KiB of body behind one socket write instead of sixteen
-    ///     4 KiB writes; going wider only delays the first byte reaching the origin.
-    /// </summary>
+    ///     4 KiB writes; going wider only delays the first byte reaching the origin.</summary>
     private const int OriginPumpBatchBytes = 64 * 1024;
 
-    /// <summary>Framed bytes accumulated before the origin stream is flushed. Network writes are unbuffered, so this only bounds SslStream record flushes.</summary>
-    private const int OriginFlushBytes = 32 * 1024;
+    /// <summary>
+    ///     Framed bytes accumulated before the origin stream is flushed: three pump batches. Network writes
+    ///     are unbuffered, so this only bounds SslStream record flushes; flushing per 64 KiB batch stalled
+    ///     the pump on every batch and cost more than the record it sealed. Stream credit is granted per
+    ///     batch regardless, so the client is never held back by this timer.
+    /// </summary>
+    private const int OriginFlushBytes = 3 * OriginPumpBatchBytes;
 
     private readonly byte[] _buffer;
     private readonly int _declared;

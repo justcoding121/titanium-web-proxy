@@ -179,16 +179,20 @@ public class Http2FramedRelayCommit5Tests
     {
         Assert.IsTrue(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: true, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true));
+            responseDataCompressedRelay: true, headerTableSizesMatch: true));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: true, forceStaticHpack: true, trailingMutationCount: 1,
-            responseDataCompressedRelay: true));
+            responseDataCompressedRelay: true, headerTableSizesMatch: true));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: true, endStream: true, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true));
+            responseDataCompressedRelay: true, headerTableSizesMatch: true));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: false, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true));
+            responseDataCompressedRelay: true, headerTableSizesMatch: true));
+        Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
+            isClient: false, endStream: true, forceStaticHpack: false, trailingMutationCount: 0,
+            responseDataCompressedRelay: true, headerTableSizesMatch: false),
+            "differing HPACK dynamic-table sizes desync the downstream decoder: never relay verbatim");
     }
 
     [TestMethod]

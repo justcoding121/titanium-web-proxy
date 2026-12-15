@@ -555,11 +555,25 @@ namespace Titanium.Web.Proxy.Http2
                 QueueSendHeader(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, rr, endStream: !hasBody && !hasTrailers, output, pushPromise: false);
 
+            var maxFrameSize = settings.MaxFrameSize > 0
+                ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
+                : maxDataFrameSize;
+
+            if (hasBody && hasTrailers && body!.Length <= maxFrameSize
+                && body.Length <= Http2FrameWriter.SmallUnaryFrameBytes)
+            {
+                // A unary message whose body fits one frame is DATA immediately followed by the terminal
+                // trailer HEADERS. One enqueue means one TCP segment (and one TLS record) instead of the
+                // client waiting for a second flush to learn the call completed, which is the whole latency
+                // of a small gRPC call. SendBody runs off the frame loop, so awaiting credit here is safe.
+                await QueueSmallBodyWithTrailerAsync(connectionState, towardServer, writeLock, settings,
+                    frameHeader, frameHeaderBuffer, streamId, body, rr.TrailingHeaders, flow, output,
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             if (hasBody)
             {
-                var maxFrameSize = settings.MaxFrameSize > 0
-                    ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
-                    : maxDataFrameSize;
                 // SendBody runs off the frame loop (admission / body-complete); awaiting credit is safe.
                 await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body!,
                     endStream: !hasTrailers, maxFrameSize, flow, output, cancellationToken)
@@ -569,6 +583,38 @@ namespace Titanium.Web.Proxy.Http2
             if (hasTrailers)
                 QueueSendTrailer(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, streamId, rr.TrailingHeaders, endStream: true, output);
+        }
+
+        /// <summary>
+        ///     Frames one DATA payload and the terminal trailer HEADERS block into a single rented buffer
+        ///     and enqueues it once, so a client sees the end of a unary call without a second write.
+        /// </summary>
+        private static async ValueTask QueueSmallBodyWithTrailerAsync( // NOSONAR S107 -- Frame fields stay explicit; a context object would allocate on this path.
+            Http2ConnectionState connectionState, bool towardServer, SemaphoreSlim writeLock,
+            Http2Settings settings, Http2FrameHeader frameHeader, byte[] frameHeaderBuffer, int streamId,
+            byte[] body, HeaderCollection trailingHeaders, Http2FlowController flow, Stream output,
+            CancellationToken cancellationToken)
+        {
+            // Encode the trailer before the DATA frame: HPACK blocks must be encoded in wire order relative
+            // to each other, and DATA carries no header-block bytes.
+            var trailer = RentFramedTrailers(settings, frameHeader, frameHeaderBuffer, streamId, trailingHeaders,
+                endStream: true);
+            try
+            {
+                await flow.ReserveAsync(streamId, body.Length, cancellationToken).ConfigureAwait(false);
+
+                var offset = Http2FrameIntake.FrameHeaderPrefix;
+                var total = offset + body.Length + trailer.Count;
+                var rented = ArrayPool<byte>.Shared.Rent(total);
+                Http2FrameHeader.Write(rented, body.Length, Http2FrameType.Data, 0, streamId);
+                body.CopyTo(rented.AsSpan(offset));
+                trailer.AsSpan().CopyTo(rented.AsSpan(offset + body.Length));
+                connectionState.EnqueueWriteRented(towardServer, writeLock, output, rented, total);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(trailer.Array!);
+            }
         }
 
         /// <summary>
