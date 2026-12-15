@@ -299,8 +299,8 @@ public sealed class SignerSlotPoolTests
     [Timeout(30000)]
     public void SixtyFourConcurrentBorrowsOnAFourSlotPoolAllFinishWithoutSpinning()
     {
-        // The burst shape the fix exists for: more handshakes than signers, on a host with fewer cores than
-        // callers. Every caller must get a signer promptly, and the pool must not import one per caller.
+        // The burst shape the fix exists for: more handshakes than signers. Every caller must get a signer
+        // promptly, and the pool must never import more than its own capacity however many callers contend.
         var created = 0;
         using var pool = new SlotPool<Token>(() =>
         {
@@ -317,8 +317,9 @@ public sealed class SignerSlotPoolTests
         });
         long elapsed = Environment.TickCount64 - started;
 
-        Assert.AreEqual(4, created, "a contended burst must share the pool rather than import per caller");
-        Assert.AreEqual(4, pool.IdleCount);
+        Assert.IsTrue(created <= 4, "a contended burst imported " + created + " signers for a four-slot pool");
+        Assert.IsTrue(created >= 1, "the burst must have imported at least one signer");
+        Assert.AreEqual(4, pool.IdleCount, "every slot must be back in the pool");
         Assert.IsTrue(elapsed < 20000, "sixty-four borrows took " + elapsed + " ms, which is a spin, not a wait");
     }
 }

@@ -25,8 +25,14 @@ public sealed class CertificateKeysTests
         CertificateKeys.ReturnEcdsa(certificate, key);
         using ECDsa verify = certificate.GetECDsaPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+
+        // The signer is leased for one handshake at a time, so the next borrow after a return still signs.
+        // Whether it is the same object depends on the host: a pooled import reuses a slot, while a handle
+        // that cannot be exported is shared.
         ECDsa again = CertificateKeys.BorrowEcdsa(certificate)!;
-        Assert.AreSame(key, again);
+        Assert.IsNotNull(again, "a returned signer must be handed out again");
+        byte[] second = again.SignData(Content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        Assert.IsTrue(verify.VerifyData(Content, second, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         CertificateKeys.ReturnEcdsa(certificate, again);
     }
 
@@ -53,7 +59,15 @@ public sealed class CertificateKeysTests
         byte[] signature = key.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
         using RSA verify = certificate.GetRSAPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss));
-        Assert.AreSame(key, CertificateKeys.Rsa(certificate));
+
+        // The lease must survive a round trip through the pool: whatever the host does underneath (a pooled
+        // import, or one shared provider handle when the key cannot be exported), the next borrow still signs.
+        CertificateKeys.ReturnRsa(certificate, key);
+        RSA again = CertificateKeys.Rsa(certificate)!;
+        Assert.IsNotNull(again, "a returned signer must be handed out again");
+        byte[] second = again.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        Assert.IsTrue(verify.VerifyData(Content, second, HashAlgorithmName.SHA256, RSASignaturePadding.Pss));
+        CertificateKeys.ReturnRsa(certificate, again);
     }
 
     [TestMethod]
