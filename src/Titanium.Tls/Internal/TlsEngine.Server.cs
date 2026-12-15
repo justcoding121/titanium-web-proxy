@@ -661,15 +661,35 @@ internal sealed partial class TlsEngine
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(hash, _clientApplication!.Span, key[..keyLength], iv);
-        _read?.Dispose();
-        _read = new TlsRecordProtector(aead, key[..keyLength], iv);
+        _read = InstallDirection(_read, aead, key[..keyLength], iv);
         TlsKeySchedule.DeriveTrafficKeys(hash, _serverApplication!.Span, key[..keyLength], iv);
-        _write?.Dispose();
-        _write = new TlsRecordProtector(aead, key[..keyLength], iv);
+        _write = InstallDirection(_write, aead, key[..keyLength], iv);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(iv);
+    }
+
+    /// <summary>
+    ///     Points one direction at the application traffic key. The handshake protector was keyed for exactly
+    ///     one flight of records, so it is rekeyed in place when it already carries this suite, and built only
+    ///     when there is nothing to reuse.
+    /// </summary>
+    /// <param name="protector">The direction's current protector, or null when none was installed.</param>
+    /// <param name="aead">The suite the application keys were derived for.</param>
+    /// <param name="key">The application traffic key.</param>
+    /// <param name="iv">The application traffic IV.</param>
+    /// <returns>The protector to use for the direction from now on.</returns>
+    internal static TlsRecordProtector InstallDirection(TlsRecordProtector? protector, TlsAeadSuite aead, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
+    {
+        if (protector is null || protector.Suite != aead)
+        {
+            protector?.Dispose();
+            return new TlsRecordProtector(aead, key, iv);
+        }
+
+        protector.Rekey(key, iv);
+        return protector;
     }
 
     private void EmitRecord(TlsOutput output, int level, ReadOnlySpan<byte> handshake)
