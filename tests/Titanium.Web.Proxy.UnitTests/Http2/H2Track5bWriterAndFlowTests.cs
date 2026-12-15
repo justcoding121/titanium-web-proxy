@@ -340,16 +340,15 @@ public class H2Track5bWriterAndFlowTests
     }
 
     /// <summary>
-    ///     A unary message whose body fits one frame is enqueued once: the DATA frame and the terminal
-    ///     trailer HEADERS share a single buffer and a single transport write, so the client learns the call
-    ///     finished without waiting for a second producer pass.
+    ///     A unary message whose body fits one frame enqueues the DATA frame and the terminal trailer
+    ///     HEADERS together, so no transport-write boundary falls between the body and the call's
+    ///     completion. The writer may still batch the pair with the preceding HEADERS; what must not happen
+    ///     is a flush separating DATA from the trailer.
     /// </summary>
     [TestMethod]
-    public async Task SendBody_SmallBodyWithTrailers_EnqueuesDataAndTrailerTogether()
+    public async Task SendBody_SmallBodyWithTrailers_KeepsDataAndTrailerInOneWrite()
     {
-        // The drain parks on the HEADERS write, so the DATA+trailer pair is queued before it resumes and
-        // the two writes are deterministic.
-        var capture = new RecordingStream(holdFirstWrite: true);
+        var capture = new RecordingStream();
         var settings = new Http2Settings { MaxFrameSize = 16384 };
         var request = NewBufferedPost("payload");
         request.TrailingHeaders.AddHeader("grpc-status", "0");
@@ -364,25 +363,56 @@ public class H2Track5bWriterAndFlowTests
         await Http2Helper.SendBody(state, towardServer: true, settings, request,
             new Http2FrameHeader { StreamId = 1 }, new byte[9], 16384, flow, capture,
             CancellationToken.None, gate);
-
-        Assert.IsTrue(await capture.WaitForHeldWriteAsync(TimeSpan.FromSeconds(5)),
-            "the drain never reached the HEADERS write");
-        capture.Release();
         await writer.DisposeAsync();
 
-        var segments = capture.WriteSegments;
-        Assert.AreEqual(2, segments.Count,
-            "HEADERS on its own, then DATA and the trailer block together: [" +
-            string.Join(',', segments.Select(s => s.Length)) + "]");
+        var frames = ParseFrames(capture.ToArray());
+        CollectionAssert.AreEqual(new[]
+        {
+            (byte)Http2FrameType.Headers, (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers
+        }, frames.Select(f => f.Type).ToArray());
+        Assert.AreEqual(7, frames[1].Length, "the whole body is one DATA frame");
+        Assert.AreEqual(0, frames[1].Flags & 0x1, "DATA must not set END_STREAM when trailers follow");
+        Assert.AreEqual(0x1, frames[^1].Flags & 0x1, "the trailer block carries END_STREAM");
+        Assert.AreEqual(0x4, frames[^1].Flags & 0x4, "the trailer block is a complete header block");
 
-        var frames = ParseFrames(segments[1]);
-        CollectionAssert.AreEqual(new[] { (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers },
-            frames.Select(f => f.Type).ToArray(),
-            "the unary body and its trailer must be one enqueue, with nothing between them");
-        Assert.AreEqual(7, frames[0].Length, "the whole body is one DATA frame");
-        Assert.AreEqual(0, frames[0].Flags & 0x1, "DATA must not set END_STREAM when trailers follow");
-        Assert.AreEqual(0x1, frames[1].Flags & 0x1, "the trailer block carries END_STREAM");
-        Assert.AreEqual(0x4, frames[1].Flags & 0x4, "the trailer block is a complete header block");
+        // The DATA frame and its trailer HEADERS must sit inside one transport write: a write boundary
+        // between them is exactly the extra flush this coalesce removes.
+        var dataLength = frames[1].Length;
+        var sawPairInOneWrite = false;
+        foreach (var segment in capture.WriteSegments)
+        {
+            if (ContainsDataImmediatelyFollowedByHeaders(segment, dataLength))
+            {
+                sawPairInOneWrite = true;
+                break;
+            }
+        }
+
+        Assert.IsTrue(sawPairInOneWrite,
+            "DATA and its trailer HEADERS must share a transport write, got writes of [" +
+            string.Join(',', capture.WriteLengths) + "]");
+    }
+
+    /// <summary>
+    ///     True when <paramref name="segment" /> holds a DATA frame of <paramref name="dataLength" /> payload
+    ///     bytes immediately followed by a HEADERS frame: the unary DATA+trailer pair.
+    /// </summary>
+    private static bool ContainsDataImmediatelyFollowedByHeaders(byte[] segment, int dataLength)
+    {
+        var offset = 0;
+        while (offset + 9 <= segment.Length)
+        {
+            var length = (segment[offset] << 16) | (segment[offset + 1] << 8) | segment[offset + 2];
+            if (offset + 9 + length > segment.Length)
+                return false;
+            var next = offset + 9 + length;
+            if (segment[offset + 3] == (byte)Http2FrameType.Data && length == dataLength
+                && next + 9 <= segment.Length && segment[next + 3] == (byte)Http2FrameType.Headers)
+                return true;
+            offset = next;
+        }
+
+        return false;
     }
 
     /// <summary>
