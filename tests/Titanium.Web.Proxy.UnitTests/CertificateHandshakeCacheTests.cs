@@ -117,6 +117,42 @@ public sealed class CertificateHandshakeCacheTests
 
     [TestMethod]
     [Timeout(90_000)]
+    public void TheThumbprintOfADisposedLeafIsRememberedAsAbsent()
+    {
+        // A handshake can still be holding a leaf another thread evicted and disposed. That read throws, and paying the
+        // throwing hash on every later handshake would be worse than the cache it replaced, so the absence is cached.
+        using var mgr = NewMgr();
+        mgr.CreateRootCertificate(false);
+        using var leaf = mgr.CreateCertificate("thumb-dead.example", false);
+        Assert.IsNotNull(leaf);
+
+        // Never read while alive, so the first read is the one that meets the dead handle.
+        leaf!.Dispose();
+        Assert.IsNull(mgr.LeafThumbprint(leaf), "a leaf whose handle is gone has no thumbprint");
+        Assert.IsNull(mgr.LeafThumbprint(leaf), "the absence is cached, not re-attempted");
+    }
+
+    [TestMethod]
+    [Timeout(90_000)]
+    public void PresentingADisposedLeafFallsBackToTheLeafWithoutAContext()
+    {
+        // The failure path a handshake takes when the leaf's handle went away: no cached context can be built, so the leaf
+        // itself is presented rather than throwing out of the handshake.
+        using var mgr = NewMgr();
+        mgr.CreateRootCertificate(false);
+        using var leaf = mgr.CreateCertificate("thumb-dead-present.example", false);
+        Assert.IsNotNull(leaf);
+        leaf!.Dispose();
+
+        var options = new System.Net.Security.SslServerAuthenticationOptions();
+        mgr.ConfigureServerCertificate(options, leaf);
+
+        Assert.IsNull(options.ServerCertificateContext);
+        Assert.AreSame(leaf, options.ServerCertificate, "the disposed leaf is presented as-is");
+    }
+
+    [TestMethod]
+    [Timeout(90_000)]
     public async Task TheFastColdStartPresetPersistsWhenTheHostAsksForIt()
     {
         using var mgr = NewMgr();

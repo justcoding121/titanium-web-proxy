@@ -568,6 +568,69 @@ public sealed class HandshakeCostTests
         }
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public void AHandshakeWithAnExhaustedPoolFailsInsteadOfImportingOrHanging()
+    {
+        // Bug class, end to end: the old saturated pool imported a private signer and the handshake silently succeeded,
+        // so a lost lease was invisible and paid a CNG key import per queued handshake. Now the lease reports no signer
+        // and the handshake answers handshake_failure, which is what a listener's own metrics see.
+        using var leaf = EcdsaCertificate();
+
+        // A pooled lease is what Windows and macOS build; naming the shape puts that lease in the table this handshake
+        // reads, so the exhausted-pool path is reachable on any host.
+        var keys = new CertificateKeys.CertificateKeySet(leaf, CertificateKeys.EcdsaLeaseKind.Pooled, poolRsa: false);
+        SeedKeySet(leaf, keys);
+
+        var pool = (SlotPool<ECDsa>)typeof(CertificateKeys.KeyLease<ECDsa>)
+            .GetField("_pool", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(keys.Ecdsa)!;
+        pool.SaturationWait = TimeSpan.FromMilliseconds(50);
+
+        var held = new List<ECDsa>();
+        for (int i = 0; i < pool.Capacity; i++)
+        {
+            held.Add(keys.Ecdsa.Lease()!);
+        }
+
+        try
+        {
+            using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+            using var server = new TlsEngine(TlsRole.Server);
+            var output = new TlsOutput();
+            client.Advance([], out _, output);
+            server.Advance(output.Bytes.ToArray(), out _, output);
+            server.Resume(_ => new TlsServerSelection { Certificate = leaf }, output);
+
+            Assert.AreEqual(TlsEngineState.Closed, server.State, "a handshake with no signer must not reach Connected");
+            Assert.AreEqual((byte)40, output.Bytes[6], "handshake_failure");
+        }
+        finally
+        {
+            foreach (ECDsa signer in held)
+            {
+                keys.Ecdsa.Return(signer);
+            }
+        }
+
+        // With the slots back, the same leaf signs a handshake again.
+        using var retryClient = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        using var retryServer = new TlsEngine(TlsRole.Server);
+        var retry = new TlsOutput();
+        retryClient.Advance([], out _, retry);
+        retryServer.Advance(retry.Bytes.ToArray(), out _, retry);
+        retryServer.Resume(_ => new TlsServerSelection { Certificate = leaf }, retry);
+        Assert.AreEqual(TlsEngineState.WaitFinished, retryServer.State);
+    }
+
+    /// <summary>Puts <paramref name="keys" /> in the table a handshake reads for <paramref name="leaf" />.</summary>
+    private static void SeedKeySet(X509Certificate2 leaf, CertificateKeys.CertificateKeySet keys)
+    {
+        var table = typeof(CertificateKeys).GetField("KeySets", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        table.GetType().GetMethod("Add", [typeof(X509Certificate2), typeof(CertificateKeys.CertificateKeySet)])!
+            .Invoke(table, [leaf, keys]);
+    }
+
     private static byte[] Random(int count)
     {
         byte[] buffer = new byte[count];
