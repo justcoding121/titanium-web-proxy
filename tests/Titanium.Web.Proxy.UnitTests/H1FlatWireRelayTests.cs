@@ -1264,7 +1264,8 @@ public class H1FlatWireRelayTests
     {
         var raw = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\n\r\nbody");
         var head = H1FlatWireRelay.TryScanRequestHead(raw);
-        Assert.AreEqual(0, H1InlineOriginHead.Length(head, raw.Length, default, stripConnection: false));
+        Assert.AreEqual(raw.Length, H1InlineOriginHead.Length(head, raw.Length, default, stripConnection: false),
+            "with no edit the length is the request length");
 
         var destination = new byte[raw.Length];
         var written = H1InlineOriginHead.Write(destination, raw, head, default, stripConnection: false);

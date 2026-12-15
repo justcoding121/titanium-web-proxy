@@ -2967,7 +2967,13 @@ public class H1InlineReactorTests
 
         public void Dispose()
         {
-            Server.Stop();
+            // A drain has already stopped the server, and Stop() throws when it is not running. Disposal is the end of
+            // the test either way, so it is idempotent rather than an assertion about state.
+            if (Server.ProxyRunning)
+            {
+                Server.Stop();
+            }
+
             Server.Dispose();
         }
     }
