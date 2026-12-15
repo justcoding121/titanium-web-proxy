@@ -2438,9 +2438,9 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
 
     internal bool TryBorrow(out T? item)
     {
-        if (!_available.Wait(0))
+        item = null;
+        if (Volatile.Read(ref _disposed) || !_available.Wait(0))
         {
-            item = null;
             return false;
         }
 
@@ -2450,8 +2450,10 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
 
     internal T Borrow()
     {
-        // A wait short enough that a contended pool still answers in the same order of magnitude as a
-        // signature, and long enough that a mere burst of handshakes drains normally instead of importing.
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+        // A wait long enough that a burst of handshakes drains normally instead of importing per caller, and
+        // short enough that a lost lease costs about one signature rather than hanging the handshake.
         if (_available.Wait(SaturationWait))
         {
             return Take();
@@ -2466,6 +2468,7 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
     {
         ArgumentNullException.ThrowIfNull(item);
         bool released = false;
+        bool pooled = false;
         lock (_gate)
         {
             for (var i = 0; i < _slots.Length; i++)
@@ -2475,6 +2478,9 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
                     continue;
                 }
 
+                // A signer the pool still holds is never disposed here: a duplicate return is ignored, and
+                // only a signer imported under saturation belongs to the caller.
+                pooled = true;
                 if (_held[i])
                 {
                     _held[i] = false;
@@ -2486,14 +2492,16 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
             }
         }
 
-        if (released)
+        if (released && !Volatile.Read(ref _disposed))
         {
             _available.Release();
             return;
         }
 
-        // Either a duplicate return or a signer imported under saturation: it belongs to this handshake.
-        item.Dispose();
+        if (!pooled)
+        {
+            item.Dispose();
+        }
     }
 
     public void Dispose()

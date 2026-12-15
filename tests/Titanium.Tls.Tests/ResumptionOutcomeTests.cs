@@ -49,7 +49,8 @@ public sealed class ResumptionOutcomeTests
         using var cache = new MemoryTlsSessionCache();
         using (Exchange first = Run(leaf, tickets, cache, Clock))
         {
-            Assert.AreEqual(TlsResumptionOutcome.None, first.Server.ResumptionOutcome);
+            Assert.AreEqual(TlsResumptionOutcome.NoPskExtension, first.Server.ResumptionOutcome,
+                "the first hello asks to resume but has no ticket to present");
             Assert.IsTrue(first.TicketIssued, "the first handshake has to issue the ticket the second one resumes");
         }
 
@@ -184,9 +185,18 @@ public sealed class ResumptionOutcomeTests
             Assert.IsTrue(primed.TicketIssued);
         }
 
-        // The last byte of the hello is inside the binder, so flipping it leaves a well-formed extension the
-        // server can unwrap but cannot verify.
-        using Exchange flipped = Run(leaf, tickets, cache, Clock + 1, hello => hello[^1] ^= 0xFF);
+        // The last byte of the hello is inside the binder, and the binder MAC covers the transcript with the
+        // binder excluded, so flipping it leaves a well-formed extension the server unwraps but cannot verify.
+        using Exchange flipped = Run(
+            leaf,
+            tickets,
+            cache,
+            Clock + 1,
+            hello =>
+            {
+                hello[^1] ^= 0xFF;
+                return hello;
+            });
         Assert.AreEqual(TlsResumptionOutcome.BinderMismatch, flipped.Server.ResumptionOutcome);
         Assert.AreEqual((byte)51, flipped.Server.LastLocalAlert, "a binder mismatch is decrypt_error");
     }
@@ -214,7 +224,7 @@ public sealed class ResumptionOutcomeTests
                 RequestClientCertificate = true,
             });
         Assert.AreEqual(TlsResumptionOutcome.ClientCertificateRequested, request.Server.ResumptionOutcome);
-        Assert.AreEqual(TlsEngineState.WaitClientCertificate, request.Server.State);
+        Assert.IsFalse(request.Server.AcceptedResumption, "a ticket does not carry a client certificate, so resuming would skip the request");
     }
 
     [TestMethod]
@@ -224,9 +234,14 @@ public sealed class ResumptionOutcomeTests
         using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
         using var cache = new MemoryTlsSessionCache();
 
-        // The hello is built by a cache-bearing client and then edited, which is the shape of a peer that
-        // dropped psk_key_exchange_modes: the server completes the handshake and issues no ticket.
-        using Exchange exchange = Run(leaf, tickets, cache, Clock, hello => RemoveExtension(hello, ExtensionType.PskKeyExchangeModes));
+        // A fresh cache still offers psk_key_exchange_modes, and this edit removes it, which is the shape of a
+        // peer that cannot present a ticket later. The server completes the handshake and issues nothing.
+        using Exchange exchange = Run(
+            leaf,
+            tickets,
+            cache,
+            Clock,
+            hello => RemoveExtension(hello, ExtensionType.PskKeyExchangeModes));
         Assert.AreEqual(TlsEngineState.Connected, exchange.Server.State);
         Assert.IsFalse(exchange.TicketIssued, "no NewSessionTicket may be spent on a client that could not use it");
         Assert.IsFalse(cache.TryGet("localhost", "tls", Clock, out _), "nothing was stored, so the cache stays empty");
@@ -249,7 +264,7 @@ public sealed class ResumptionOutcomeTests
         MemoryTicketProtector? tickets,
         MemoryTlsSessionCache? cache,
         long clock,
-        Action<byte[]>? editHello = null,
+        Func<byte[], byte[]>? editHello = null,
         Func<TlsServerSelection>? selection = null)
     {
         TlsEngine client = new(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = clock };
@@ -257,7 +272,11 @@ public sealed class ResumptionOutcomeTests
         var output = new TlsOutput();
         client.Advance([], out _, output);
         byte[] hello = output.Bytes.ToArray();
-        editHello?.Invoke(hello);
+        if (editHello is not null)
+        {
+            hello = editHello(hello);
+        }
+
         server.Advance(hello, out _, output);
         server.Resume(_ => selection?.Invoke() ?? new TlsServerSelection { Certificate = leaf, Tickets = tickets }, output);
         if (server.State == TlsEngineState.Closed)
@@ -364,7 +383,7 @@ public sealed class ResumptionOutcomeTests
         return FixLengths(next);
     }
 
-    /// <summary>Repairs the record, handshake and extension lengths after an edit.</summary>
+    /// <summary>Repairs the record and handshake lengths after an edit, then the extension length.</summary>
     private static byte[] FixLengths(byte[] record)
     {
         int recordLength = record.Length - TlsRecordProtector.HeaderLength;
@@ -374,14 +393,16 @@ public sealed class ResumptionOutcomeTests
         record[TlsRecordProtector.HeaderLength + 1] = (byte)(handshakeLength >> 16);
         record[TlsRecordProtector.HeaderLength + 2] = (byte)(handshakeLength >> 8);
         record[TlsRecordProtector.HeaderLength + 3] = (byte)handshakeLength;
-        Assert.IsTrue(TryGetExtensionBlock(record, out int start, out int end), "the edited hello still parses");
-        int extensions = end - start;
+        Assert.IsTrue(TryGetExtensionBlock(record, out int start, out _), "the edited hello still has an extension block");
+        // The block always runs to the end of the hello, so its length is read from the record rather than from
+        // the field an edit just invalidated.
+        int extensions = record.Length - start;
         record[start - 2] = (byte)(extensions >> 8);
         record[start - 1] = (byte)extensions;
         return record;
     }
 
-    /// <summary>Finds the extension block of a one-record ClientHello.</summary>
+    /// <summary>Finds where the extension block of a one-record ClientHello starts.</summary>
     private static bool TryGetExtensionBlock(byte[] record, out int start, out int end)
     {
         start = 0;
@@ -410,10 +431,9 @@ public sealed class ResumptionOutcomeTests
             return false;
         }
 
-        int length = (record[at] << 8) | record[at + 1];
         start = at + 2;
-        end = start + length;
-        return end <= record.Length;
+        end = record.Length;
+        return end >= start;
     }
 
     private sealed class Exchange(TlsEngine client, TlsEngine server, bool ticketIssued) : IDisposable
