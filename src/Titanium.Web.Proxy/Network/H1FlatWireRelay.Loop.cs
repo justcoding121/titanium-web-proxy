@@ -2074,7 +2074,7 @@ internal static partial class H1FlatWireRelay
             // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
             // transport fault observed here rather than unobserved on a returned task.
             await Task.WhenAll(clientToOrigin, originToClient)
-                .WaitAsync(TunnelDrainTimeout).ConfigureAwait(false);
+                .WaitAsync(TunnelDrainTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsTransportFault(ex) || ex is OperationCanceledException or TimeoutException)
         {
