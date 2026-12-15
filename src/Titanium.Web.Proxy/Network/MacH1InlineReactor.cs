@@ -363,7 +363,20 @@ internal sealed class MacH1InlineReactor
         {
             var sink = new byte[H1InlineDrain.SinkBytes];
             return new H1InlineDrainAbi(
-                accept: () => MacKqueueInterop.Accept(listener, 0, 0),
+                accept: () =>
+                {
+                    var client = MacKqueueInterop.Accept(listener, 0, 0);
+                    // Darwin's accept does not inherit the listener's non-blocking flag the way Linux's
+                    // accept4(O_NONBLOCK) does, so the refused descriptor is made non-blocking here. Without this the
+                    // shared refusal would be draining a blocking descriptor on one host and a non-blocking one on the
+                    // other, and the quiet-window read would then mean something different on each.
+                    if (client >= 0)
+                    {
+                        MacKqueueInterop.SetNonBlocking(client);
+                    }
+
+                    return client;
+                },
                 receive: client => (int)MacKqueueInterop.Recv(client, ref MemoryMarshal.GetArrayDataReference(sink),
                     (nuint)sink.Length, MacKqueueInterop.MsgDontWait),
                 shutdownWrite: client => MacKqueueInterop.Shutdown(client, MacKqueueInterop.ShutWr),
