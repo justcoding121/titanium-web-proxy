@@ -109,7 +109,7 @@ public class H2Track5bWriterAndFlowTests
 
         CollectionAssert.AreEqual(new[] { PrimerBytes, 64, 9 }, output.WriteLengths.ToArray());
         Assert.AreEqual(1, completion.Written);
-        CollectionAssert.AreEqual(new byte[64], completion.Buffer.AsSpan(0, 64).ToArray(),
+        Assert.AreSame(owned, completion.Buffer,
             "the completion's buffer must survive the write: its producer refills that exact slot");
         ArrayPool<byte>.Shared.Return(owned);
     }
@@ -162,23 +162,26 @@ public class H2Track5bWriterAndFlowTests
     public async Task ReserveAsync_ManyWaitersOnConnectionWindow_AllWakeAndComplete()
     {
         var flow = new Http2FlowController();
-        const int streamCount = 8;
-        for (var id = 1; id <= streamCount; id += 2)
+        // Stream 1 drains the connection window; the waiters below use streams whose own windows stay open.
+        int[] waiting = [3, 5, 7, 9];
+        flow.RegisterStream(1);
+        foreach (var id in waiting)
             flow.RegisterStream(id);
 
-        // Drain the connection window on one stream, leaving every per-stream window large enough.
         await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
 
         var waiters = new List<Task>();
-        for (var id = 1; id <= streamCount; id += 2)
+        foreach (var id in waiting)
             waiters.Add(flow.ReserveAsync(id, 100, CancellationToken.None).AsTask());
 
         foreach (var waiter in waiters)
             Assert.IsFalse(waiter.IsCompleted, "no waiter can be served before any credit arrives");
 
-        flow.OnWindowUpdate(0, 100 * streamCount);
+        flow.OnWindowUpdate(0, 100 * waiting.Length);
 
         await Task.WhenAll(waiters).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, flow.AvailableSendCredit(3),
+            "each waiter took exactly its own 100-byte slice of the single connection update");
     }
 
     /// <summary>
@@ -196,7 +199,9 @@ public class H2Track5bWriterAndFlowTests
         {
             var waiter = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
             Assert.IsFalse(waiter.IsCompleted);
+            // Both windows were drained above, so both need credit before the waiter can be served.
             flow.OnWindowUpdate(1, 100);
+            flow.OnWindowUpdate(0, 100);
             await waiter.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
@@ -335,14 +340,16 @@ public class H2Track5bWriterAndFlowTests
     }
 
     /// <summary>
-    ///     A unary message whose body fits one frame leaves as DATA immediately followed by the terminal
-    ///     trailer HEADERS in one transport write, so the client learns the call finished without a second
-    ///     flush.
+    ///     A unary message whose body fits one frame is enqueued once: the DATA frame and the terminal
+    ///     trailer HEADERS share a single buffer and a single transport write, so the client learns the call
+    ///     finished without waiting for a second producer pass.
     /// </summary>
     [TestMethod]
-    public async Task SendBody_SmallBodyWithTrailers_LeavesInOneWrite()
+    public async Task SendBody_SmallBodyWithTrailers_EnqueuesDataAndTrailerTogether()
     {
-        var capture = new RecordingStream();
+        // The drain parks on the HEADERS write, so the DATA+trailer pair is queued before it resumes and
+        // the two writes are deterministic.
+        var capture = new RecordingStream(holdFirstWrite: true);
         var settings = new Http2Settings { MaxFrameSize = 16384 };
         var request = NewBufferedPost("payload");
         request.TrailingHeaders.AddHeader("grpc-status", "0");
@@ -350,29 +357,32 @@ public class H2Track5bWriterAndFlowTests
 
         var flow = new Http2FlowController();
         flow.RegisterStream(1);
-        await using (var writer = new Http2FrameWriter(capture))
-        using (var gate = new SemaphoreSlim(1, 1))
-        using (var cts = new CancellationTokenSource())
-        {
-            var state = new Http2ConnectionState(1, cts) { ServerFrameWriter = writer };
-            await Http2Helper.SendBody(state, towardServer: true, settings, request,
-                new Http2FrameHeader { StreamId = 1 }, new byte[9], 16384, flow, capture,
-                CancellationToken.None, gate);
-            await writer.DisposeAsync();
-        }
+        await using var writer = new Http2FrameWriter(capture);
+        using var gate = new SemaphoreSlim(1, 1);
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts) { ServerFrameWriter = writer };
+        await Http2Helper.SendBody(state, towardServer: true, settings, request,
+            new Http2FrameHeader { StreamId = 1 }, new byte[9], 16384, flow, capture,
+            CancellationToken.None, gate);
 
-        Assert.AreEqual(1, capture.WriteLengths.Count,
-            "HEADERS, DATA and the trailer block must share one write: [" +
-            string.Join(',', capture.WriteLengths) + "]");
+        Assert.IsTrue(await capture.WaitForHeldWriteAsync(TimeSpan.FromSeconds(5)),
+            "the drain never reached the HEADERS write");
+        capture.Release();
+        await writer.DisposeAsync();
 
-        var frames = ParseFrames(capture.ToArray());
-        CollectionAssert.AreEqual(new[]
-        {
-            (byte)Http2FrameType.Headers, (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers
-        }, frames.Select(f => f.Type).ToArray());
-        Assert.AreEqual(7, frames[1].Length, "the whole body is one DATA frame");
-        Assert.AreEqual(0x1, frames[^1].Flags & 0x1, "the trailer block carries END_STREAM");
-        Assert.AreEqual(0x4, frames[^1].Flags & 0x4, "the trailer block is a complete header block");
+        var segments = capture.WriteSegments;
+        Assert.AreEqual(2, segments.Count,
+            "HEADERS on its own, then DATA and the trailer block together: [" +
+            string.Join(',', segments.Select(s => s.Length)) + "]");
+
+        var frames = ParseFrames(segments[1]);
+        CollectionAssert.AreEqual(new[] { (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers },
+            frames.Select(f => f.Type).ToArray(),
+            "the unary body and its trailer must be one enqueue, with nothing between them");
+        Assert.AreEqual(7, frames[0].Length, "the whole body is one DATA frame");
+        Assert.AreEqual(0, frames[0].Flags & 0x1, "DATA must not set END_STREAM when trailers follow");
+        Assert.AreEqual(0x1, frames[1].Flags & 0x1, "the trailer block carries END_STREAM");
+        Assert.AreEqual(0x4, frames[1].Flags & 0x4, "the trailer block is a complete header block");
     }
 
     /// <summary>
@@ -487,7 +497,7 @@ public class H2Track5bWriterAndFlowTests
     private sealed class RecordingStream : Stream
     {
         private readonly MemoryStream written = new();
-        private readonly List<int> lengths = new();
+        private readonly List<byte[]> segments = new();
         private readonly TaskCompletionSource entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource release =
@@ -509,14 +519,24 @@ public class H2Track5bWriterAndFlowTests
         {
             get
             {
-                lock (lengths)
-                    return lengths.ToArray();
+                lock (segments)
+                    return segments.Select(static s => s.Length).ToArray();
+            }
+        }
+
+        /// <summary>The bytes of each transport write, in order.</summary>
+        public IReadOnlyList<byte[]> WriteSegments
+        {
+            get
+            {
+                lock (segments)
+                    return segments.ToArray();
             }
         }
 
         public byte[] ToArray()
         {
-            lock (lengths)
+            lock (segments)
                 return written.ToArray();
         }
 
@@ -542,9 +562,9 @@ public class H2Track5bWriterAndFlowTests
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            lock (lengths)
+            lock (segments)
             {
-                lengths.Add(count);
+                segments.Add(buffer.AsSpan(offset, count).ToArray());
                 written.Write(buffer, offset, count);
             }
         }
@@ -553,9 +573,9 @@ public class H2Track5bWriterAndFlowTests
             CancellationToken cancellationToken = default)
         {
             var hold = Interlocked.Exchange(ref holdFirst, 0) == 1;
-            lock (lengths)
+            lock (segments)
             {
-                lengths.Add(buffer.Length);
+                segments.Add(buffer.ToArray());
                 written.Write(buffer.Span);
             }
 

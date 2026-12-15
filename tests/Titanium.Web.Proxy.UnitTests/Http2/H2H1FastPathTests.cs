@@ -475,19 +475,30 @@ public class H2H1FastPathTests
 
         Assert.AreEqual(6 * piece, await pumping);
 
-        // Credit is granted once per written batch plus the terminal zero-byte grant, never batched.
-        var batches = grants.FindAll(static g => g.Bytes > 0);
-        Assert.IsTrue(batches.Count >= 3, "each written batch grants its own credit, got " + batches.Count);
-        Assert.IsTrue(grants.Exists(static g => g.End && g.Bytes == 0), "the terminal grant closes the stream");
-        var batchCredit = 0;
-        foreach (var grant in batches)
-            batchCredit += grant.Bytes;
-        Assert.AreEqual(6 * piece, batchCredit,
-            "the granted credit covers exactly the payload that reached the origin");
+        int grantCount;
+        int grantedBytes;
+        bool sawEnd;
+        lock (grants)
+        {
+            grantCount = grants.Count;
+            grantedBytes = 0;
+            sawEnd = false;
+            foreach (var grant in grants)
+            {
+                grantedBytes += grant.Bytes;
+                sawEnd |= grant.End;
+            }
+        }
 
-        // Flush cadence is now three batches, so a 192 KiB upload flushes far less than once per batch.
-        Assert.IsTrue(sink.FlushCount < batches.Count,
-            "flushes (" + sink.FlushCount + ") must be fewer than batches (" + batches.Count +
+        // Credit is granted per written batch, never accumulated until the flush.
+        Assert.IsTrue(grantCount >= 3, "each written batch grants its own credit, got " + grantCount);
+        Assert.AreEqual(6 * piece, grantedBytes,
+            "the granted credit covers exactly the payload that reached the origin");
+        Assert.IsTrue(sawEnd, "the batch carrying the terminal chunk grants its credit with end set");
+
+        // The flush cadence is three batches, so a 192 KiB upload flushes fewer times than it writes.
+        Assert.IsTrue(sink.FlushCount < grantCount,
+            "flushes (" + sink.FlushCount + ") must be fewer than batches (" + grantCount +
             "): credit is granted per batch, the flush is not");
         Assert.IsTrue(sink.FlushCount >= 1, "the terminal flush always happens");
 
