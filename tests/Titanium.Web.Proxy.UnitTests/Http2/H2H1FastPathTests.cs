@@ -354,6 +354,63 @@ public class H2H1FastPathTests
         Assert.IsFalse(connection.WasClientReset(-1));
     }
 
+    /// <summary>
+    ///     The request half is dead only once the client closed it or the origin abandoned the upload.
+    ///     Keeping these apart is what stops an absorbed origin reset from making <c>IsClosed</c> true
+    ///     while the client is still uploading (see <c>Http2StreamState.UploadAbandoned</c>).
+    /// </summary>
+    [TestMethod]
+    public void RequestHalfIsDead_TracksClientCloseAndAbandonedUpload()
+    {
+        var state = new Http2StreamState(5);
+        state.EnableResponseDataCompressedRelay();
+        Assert.IsFalse(Http2Helper.RequestHalfIsDead(state));
+
+        // An abandoned upload is not a closed request half: the shell must stay registered.
+        state.UploadAbandoned = true;
+        Assert.IsTrue(Http2Helper.RequestHalfIsDead(state));
+        Assert.IsFalse(state.RequestClosed);
+        Assert.IsFalse(state.IsClosed, "an abandoned upload must not read as a fully closed stream");
+
+        state.RequestClosed = true;
+        Assert.IsFalse(state.IsClosed, "the response half is still open here");
+        state.ResponseClosed = true;
+        Assert.IsTrue(state.IsClosed);
+        Assert.IsTrue(Http2Helper.RequestHalfIsDead(state));
+
+        // A fresh stream starts with no abandoned-upload marker (pooled shells are reused).
+        var fresh = new Http2StreamState(9);
+        Assert.IsFalse(fresh.UploadAbandoned);
+
+        // Pooled shells must not carry the marker into the next request.
+        state.PrepareForPool();
+        Assert.IsFalse(state.UploadAbandoned);
+    }
+
+    /// <summary>
+    ///     The client's own END_STREAM is the only close an abandoned upload gets, so it must report
+    ///     exactly once that the stream is ready to finalize.
+    /// </summary>
+    [TestMethod]
+    public void CloseOnClientEndStream_FinalizesOnlyWhenTheResponseHalfIsDone()
+    {
+        var state = new Http2StreamState(11);
+        state.EnableResponseDataCompressedRelay();
+        state.UploadAbandoned = true;
+
+        // Response half still draining: the client's END_STREAM must not finalize yet.
+        Assert.IsFalse(Http2Helper.CloseOnClientEndStream(state));
+        Assert.IsTrue(state.RequestClosed);
+        Assert.IsFalse(state.IsClosed);
+
+        var closed = new Http2StreamState(13);
+        closed.EnableResponseDataCompressedRelay();
+        closed.UploadAbandoned = true;
+        closed.ResponseClosed = true;
+        Assert.IsTrue(Http2Helper.CloseOnClientEndStream(closed));
+        Assert.IsTrue(closed.IsClosed);
+    }
+
     [TestMethod]
     public async Task OpenStream_WritesNineFramesIncludingTheEmptyEndStream()
     {

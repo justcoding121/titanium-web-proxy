@@ -157,6 +157,25 @@ namespace Titanium.Web.Proxy.Http2
         internal static bool TrailingDataAfterClientReset(Http2ConnectionState state, bool isClient, int streamId) =>
             isClient && state.WasClientReset(streamId);
 
+        /// <summary>
+        ///     True when request bytes on this stream must be consumed for flow-control hygiene but never
+        ///     forwarded: the client already closed its half, or the origin reset the stream after it had
+        ///     already answered (early response — see <see cref="Http2StreamState.UploadAbandoned" />).
+        /// </summary>
+        internal static bool RequestHalfIsDead(Http2StreamState state) =>
+            state.RequestClosed || state.UploadAbandoned;
+
+        /// <summary>
+        ///     Records the client's own <c>END_STREAM</c> on a stream whose upload was abandoned. This is
+        ///     the only close such a stream gets (the origin already reset its half), so the caller that
+        ///     sees <see langword="true" /> must remove and finalize it exactly once.
+        /// </summary>
+        internal static bool CloseOnClientEndStream(Http2StreamState state)
+        {
+            state.RequestClosed = true;
+            return state.IsClosed;
+        }
+
         internal static void EnqueueCompressedDataWireFrame(
             ReadOnlySpan<byte> payload,
             bool endStream,

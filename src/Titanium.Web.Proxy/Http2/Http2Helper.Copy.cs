@@ -713,16 +713,18 @@ namespace Titanium.Web.Proxy.Http2
                             }
                         }
 
-                        // Request half already closed (e.g. absorbed origin RST after early response):
-                        // consume bytes for flow-control hygiene but do not forward toward a dead origin.
-                        if (isClient && compressedDataState.RequestClosed)
+                        // Request half is dead toward the origin — either the client already closed it, or
+                        // the origin reset the stream after answering while this upload was still open
+                        // (see <see cref="Http2StreamState.UploadAbandoned" />). Consume the bytes for
+                        // flow-control hygiene but never forward them toward a dead origin, and let the
+                        // client's own END_STREAM be the single finalize.
+                        if (isClient && RequestHalfIsDead(compressedDataState))
                         {
                             if (length > 0)
                                 ArrayPool<byte>.Shared.Return(payloadRented);
                             if (!dataEndStream && length > 0)
                                 await GrantStreamCreditAsync(creditStreamId, length);
-                            // already RequestClosed; may now finalize if response half is done
-                            if (dataEndStream && compressedDataState.IsClosed)
+                            if (dataEndStream && CloseOnClientEndStream(compressedDataState))
                             {
                                 connectionState.OriginRelayPool?.ReleaseStream(dataStreamId);
                                 connectionState.RemoveStream(dataStreamId);
@@ -1726,6 +1728,25 @@ namespace Titanium.Web.Proxy.Http2
 
                     connectionState.Streams.TryGetValue(streamId, out var dataStreamState);
 
+                    // Origin reset this stream after it already answered, while this upload was still
+                    // open (early response). The request half is dead toward the origin: consume the
+                    // tail for flow-control hygiene, never forward it, and finalize only on the
+                    // client's own END_STREAM. Without this the frame would be forwarded onto a
+                    // released origin leg, or (before the shell was kept) earn a RST_STREAM(STREAM_CLOSED).
+                    if (isClient && dataStreamState is { UploadAbandoned: true })
+                    {
+                        if (!dataEndStream && length > 0)
+                            await GrantStreamCreditAsync(streamId, length);
+                        if (dataEndStream && CloseOnClientEndStream(dataStreamState))
+                        {
+                            connectionState.OriginRelayPool?.ReleaseStream(streamId);
+                            connectionState.RemoveStream(streamId);
+                            ScheduleFinalize(dataStreamState, onAfterResponse, logger, connectionState);
+                        }
+
+                        continue;
+                    }
+
                     // RFC 8441 h2→h1 bridge: route frame payload directly to the per-stream channel
                     // rather than the normal body-buffering path. The channel is created by
                     // BridgeOnBeforeRequest before the tunnel task starts, so it is always populated
@@ -2671,17 +2692,23 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             // continue below skips the sendPacket check for this frame.
                             connectionState.ServerOutboundDeferred.CancelStream(streamId);
-                            absorbState.RequestClosed = true;
-                            if (absorbState.IsClosed)
+                            connectionState.OriginRelayPool?.ReleaseStream(streamId);
+
+                            // The response half is done, but the client may still be uploading (early
+                            // response: the origin answered after 8 KiB of a 64 KiB body). Tearing the
+                            // shell down here made every remaining client DATA frame land on a
+                            // "closed" stream and earn RST_STREAM(STREAM_CLOSED) — which
+                            // HttpClient reports as "Error while copying content to a stream". Park
+                            // the request half as abandoned instead: the shell stays registered, the
+                            // DATA handler consumes the tail for flow-control credit without
+                            // forwarding, and the single finalize happens on the client's own
+                            // END_STREAM (or the connection-teardown sweep if it never comes).
+                            absorbState.UploadAbandoned = true;
+
+                            if (absorbState.RequestClosed && absorbState.IsClosed)
                             {
-                                connectionState.OriginRelayPool?.ReleaseStream(streamId);
                                 connectionState.RemoveStream(streamId);
                                 ScheduleFinalize(absorbState, onAfterResponse, logger, connectionState);
-                            }
-                            else
-                            {
-                                // Response DATA still draining; do not tear the stream down yet.
-                                connectionState.OriginRelayPool?.ReleaseStream(streamId);
                             }
 
                             continue;
