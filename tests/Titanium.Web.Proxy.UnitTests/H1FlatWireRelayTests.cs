@@ -1816,6 +1816,7 @@ public class H1FlatWireRelayTests
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         string? seenRequest = null;
+        bool originSawEof = false;
         Task originTask = Task.Run(async () =>
         {
             try
@@ -1838,7 +1839,13 @@ public class H1FlatWireRelayTests
                 {
                     int read = await stream.ReadAsync(frameScratch);
                     if (read == 0)
+                    {
+                        // A real EOF on the origin's send side, which is what a half-close delivers.
+                        // A pump that is merely cancelled never sets this.
+                        originSawEof = true;
                         break;
+                    }
+
                     await stream.WriteAsync(frameScratch.AsMemory(0, read));
                 }
             }
@@ -1889,7 +1896,13 @@ public class H1FlatWireRelayTests
         finally
         {
             listener.Stop();
+
+            // Waiting on the origin is the point of the test: it must end because it read EOF, not
+            // because a pump was cancelled. The bounded wait turns a tunnel that never signals the
+            // close into a failure instead of a hang.
             await originTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(originSawEof,
+                "The origin never observed EOF: the 101 tunnel dropped the connection without half-closing it.");
         }
     }
 
