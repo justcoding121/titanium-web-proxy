@@ -705,12 +705,18 @@ jobs:
 
   # Merge shard coverage, finish Sonar (same workspace path the begin step recorded), then publish docs.
   coverage:
-    needs: [changes, sonar-build, unit, heavy-suites, integration, managed-stack]
+    needs: [changes, sonar-build, unit, heavy-suites, integration, managed-stack, ui-portable]
     # always() is required: an if that only compares needs.*.result does not override the
     # default success() check, so the managed-stack failure arm never ran and a cancelled
     # dependency could still schedule the merge. Coverage still waits for the code jobs
     # that produce the artifacts, and it runs when managed-stack succeeded or failed.
-    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success' && (needs.managed-stack.result == 'success' || needs.managed-stack.result == 'failure')
+    # ui-portable is required because it uploads coverage-ui-portable-macos-inline. Without
+    # waiting for it this job downloaded coverage-* before that artifact existed, so the
+    # merge silently omitted every Darwin-only line and the diff gate scored them as
+    # uncovered. When the macOS leg fails there is no Darwin coverage to merge, so this job
+    # reports that honestly by not running instead of publishing a percentage that measures
+    # half the change.
+    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success' && needs.ui-portable.result == 'success' && (needs.managed-stack.result == 'success' || needs.managed-stack.result == 'failure')
     runs-on: windows-latest
     # DocFX publish and Sonar end usually finish under 10 minutes; keep headroom for artifact download.
     timeout-minutes: 30
