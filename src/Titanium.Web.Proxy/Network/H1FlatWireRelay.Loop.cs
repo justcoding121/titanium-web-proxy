@@ -2066,12 +2066,10 @@ internal static partial class H1FlatWireRelay
             // Whichever direction ends first, carry its EOF across instead of just cancelling the other
             // pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it can
             // observe the close is a half-close on the socket it is reading from. Cancelling both pumps
-            // alone leaves the peer waiting for an end that is never signalled. The flat relay is
-            // cleartext, so both ends are plain sockets and a send-side shutdown is the FIN the peer
-            // reads as EOF.
+            // alone leaves the peer waiting for an end that is never signalled.
             Task first = await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
-            Socket? peer = first == clientToOrigin ? origin.TcpSocket : client.Connection.ClientSocket;
-            peer?.Shutdown(SocketShutdown.Send);
+            Stream peer = first == clientToOrigin ? origin.Stream.Transport : client.Transport;
+            await ProxyServer.TryHalfCloseWriteAsync(peer).ConfigureAwait(false);
 
             // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
             // transport fault observed here rather than unobserved on a returned task.

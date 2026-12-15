@@ -648,7 +648,7 @@ public partial class ProxyServer
         return total;
     }
 
-    private static async Task TryHalfCloseWriteAsync(Stream sink)
+    internal static async Task TryHalfCloseWriteAsync(Stream sink)
     {
         try
         {
