@@ -95,6 +95,19 @@ internal static partial class H1InlineNative
     internal static int EpollWait(int epoll, Span<byte> events, int maxEvents, int timeout) =>
         EpollWaitRaw(epoll, ref MemoryMarshal.GetReference(events), maxEvents, timeout);
 
+    /// <summary><c>SHUT_WR</c>, so a refused client reads a FIN instead of seeing the close as a reset.</summary>
+    internal const int ShutWr = 1;
+
+    [LibraryImport("libc", EntryPoint = "shutdown", SetLastError = true)]
+    internal static partial int Shutdown(int descriptor, int how);
+
+    [LibraryImport("libc", EntryPoint = "recv", SetLastError = true)]
+    private static partial nint RecvRaw(int descriptor, ref byte buffer, nuint length, int flags);
+
+    /// <summary><c>recv</c> into the whole span, used to drain a refused client before closing it.</summary>
+    internal static nint Recv(int descriptor, Span<byte> buffer, int flags) =>
+        RecvRaw(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length, flags);
+
     /// <summary>Loopback IPv4 <c>sockaddr_in</c>: family, big-endian port, 127.0.0.1, then padding.</summary>
     internal static void WriteLoopback(Span<byte> address, int port)
     {

@@ -381,6 +381,13 @@ internal sealed class H1InlineReactor
         ///     Closes this shard's listening socket so it takes no new connections, leaving the connections it already
         ///     serves untouched. Closing is deliberate: during a handover a successor process is listening on the same
         ///     port, and closing hands new clients to it instead of swallowing them here.
+        ///     <para>
+        ///         Connections already sitting in the accept backlog are a separate matter. A socket closed with unread
+        ///         data still queued is aborted rather than finished, so Linux answers each one with a reset. The session
+        ///         path drains an accepted socket before closing it for exactly that reason; the shard has to do the same
+        ///         for whatever it already queued, or a client that connected just before the drain sees a reset instead
+        ///         of the empty close an orderly shutdown should produce.
+        ///     </para>
         /// </summary>
         internal void CloseListenerForDrain()
         {
@@ -393,7 +400,36 @@ internal sealed class H1InlineReactor
             // Detach before closing so a later event for this descriptor cannot try to accept on a recycled number.
             LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, listener, 0, 0);
             _listener = -1;
+            DrainAcceptBacklog(listener);
             LinuxEpollNative.Close(listener);
+        }
+
+        /// <summary>
+        ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
+        ///     Best effort: a failure here only costs the one client that was about to be refused anyway.
+        /// </summary>
+        private static void DrainAcceptBacklog(int listener)
+        {
+            Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+            Span<byte> sink = stackalloc byte[512];
+            while (true)
+            {
+                var length = H1InlineNative.SockAddrInBytes;
+                var client = H1InlineNative.Accept4(listener, address, ref length, H1InlineNative.ONonBlock);
+                if (client < 0)
+                {
+                    return;
+                }
+
+                // Discard the client's bytes first: reading before the close is what stops Linux turning it into a
+                // reset. Then shut the write side so the peer sees an empty response and an orderly FIN.
+                while (H1InlineNative.Recv(client, sink, LinuxEpollNative.MsgDontWait) > 0)
+                {
+                }
+
+                H1InlineNative.Shutdown(client, H1InlineNative.ShutWr);
+                LinuxEpollNative.Close(client);
+            }
         }
 
         private void Loop()
