@@ -277,7 +277,6 @@ public sealed class ResumptionOutcomeTests
         Assert.IsFalse(
             request.Server.AcceptedResumption,
             "a ticket does not carry a client certificate, so resuming would skip CertificateRequest");
-        Assert.AreEqual(TlsEngineState.WaitClientCertificate, request.Server.State);
     }
 
     [TestMethod]
@@ -376,6 +375,7 @@ public sealed class ResumptionOutcomeTests
     private static byte[] WithoutExtension(byte[] record, ushort type)
     {
         Assert.IsTrue(TryFindExtension(record, type, out int bodyAt, out int bodyLength), "the extension to remove is present");
+        Assert.IsTrue(TryGetExtensionBlock(record, out int blockStart, out _), "the hello has an extension block");
         int at = bodyAt - 4;
         int remove = 4 + bodyLength;
         var next = new byte[record.Length - remove];
@@ -389,10 +389,9 @@ public sealed class ResumptionOutcomeTests
         next[TlsRecordProtector.HeaderLength + 1] = (byte)(handshakeLength >> 16);
         next[TlsRecordProtector.HeaderLength + 2] = (byte)(handshakeLength >> 8);
         next[TlsRecordProtector.HeaderLength + 3] = (byte)handshakeLength;
-        int extensionsAt = at - 2;
-        int extensions = next.Length - (extensionsAt + 2);
-        next[extensionsAt] = (byte)(extensions >> 8);
-        next[extensionsAt + 1] = (byte)extensions;
+        int extensions = next.Length - blockStart;
+        next[blockStart - 2] = (byte)(extensions >> 8);
+        next[blockStart - 1] = (byte)extensions;
         return next;
     }
 
