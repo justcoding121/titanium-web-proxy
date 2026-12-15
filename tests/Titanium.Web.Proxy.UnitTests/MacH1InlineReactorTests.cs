@@ -1169,58 +1169,50 @@ public class MacH1InlineReactorTests
             Assert.AreEqual(0, MacKqueueInterop.Bind(listener, ref address[0], MacKqueueInterop.SockAddrInBytes));
             Assert.AreEqual(0, MacKqueueInterop.Listen(listener, 16));
 
-            // Two valid registrations on the one descriptor: a persistent read filter and a one-shot write filter. This is
-            // the shape the shard submits each iteration - several changes for descriptors it already owns - and the
-            // kernel must accept them as one call rather than one call each. A listening socket is always writable, so
-            // both registrations are ones the kernel can honour.
-            var changes = new[]
+            // Two valid registrations, one per live descriptor, in a single call. This is the shape the shard submits each
+            // iteration - several changes for descriptors it already owns - and the kernel must accept them as one call
+            // rather than one call each. Both are persistent read filters, which the kernel accepts on any descriptor.
+            var second = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(second >= 0);
+            try
             {
-                new MacKevent
+                var changes = new[]
                 {
-                    Ident = (nuint)listener,
-                    Filter = MacKqueueInterop.FilterRead,
-                    Flags = MacKqueueInterop.FlagAdd,
-                    UserData = listener,
-                },
-                new MacKevent
-                {
-                    Ident = (nuint)listener,
-                    Filter = MacKqueueInterop.FilterWrite,
-                    Flags = (ushort)(MacKqueueInterop.FlagAdd | MacKqueueInterop.FlagOneShot),
-                    UserData = listener,
-                },
-            };
-
-            Assert.AreEqual(0, MacKqueueInterop.Submit(queue, ref changes[0], changes.Length),
-                "a batch of valid changes the kernel accepts reports zero");
-
-            // Both filters landed: the writable one fires immediately, and the read one reports the connect below.
-            client = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
-            Assert.AreEqual(0, MacKqueueInterop.Connect(client, ref address[0], MacKqueueInterop.SockAddrInBytes),
-                "an ephemeral loopback listener is connectable");
-
-            var sawWrite = false;
-            var sawRead = false;
-            var events = new MacKevent[4];
-            var deadline = Environment.TickCount64 + 2_000;
-            while (Environment.TickCount64 < deadline && !(sawWrite && sawRead))
-            {
-                var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 200);
-                for (var i = 0; i < ready; i++)
-                {
-                    if (events[i].Filter == MacKqueueInterop.FilterWrite)
+                    new MacKevent
                     {
-                        sawWrite = true;
-                    }
-                    else if (events[i].Filter == MacKqueueInterop.FilterRead)
+                        Ident = (nuint)listener,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = listener,
+                    },
+                    new MacKevent
                     {
-                        sawRead = true;
-                    }
-                }
+                        Ident = (nuint)second,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = second,
+                    },
+                };
+
+                var submitted = MacKqueueInterop.Submit(queue, ref changes[0], changes.Length);
+                Assert.AreEqual(0, submitted,
+                    $"a batch of valid changes is accepted, errno {Marshal.GetLastPInvokeError()}");
+
+                // The read filter on the listener from that batch really is live: a connect to it is reported.
+                client = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+                Assert.AreEqual(0, MacKqueueInterop.Connect(client, ref address[0], MacKqueueInterop.SockAddrInBytes),
+                    "an ephemeral loopback listener is connectable");
+
+                var events = new MacKevent[4];
+                var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 2_000);
+                Assert.IsTrue(ready > 0, "the read filter the batch registered must report the pending connect");
+                Assert.AreEqual((nuint)listener, events[0].Ident,
+                    "the connect arrived on the listening descriptor, not the idle one");
             }
-
-            Assert.IsTrue(sawWrite, "the write filter from the batch was delivered, so the batch reached the kernel");
-            Assert.IsTrue(sawRead, "the read filter from the same batch reported the pending connect");
+            finally
+            {
+                MacKqueueInterop.Close(second);
+            }
         }
         finally
         {
