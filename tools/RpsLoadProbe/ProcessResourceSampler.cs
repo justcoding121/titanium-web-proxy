@@ -37,6 +37,16 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </remarks>
 internal sealed record ProcessResourceSample(long PeakRssBytes, double? AvgCpuPercent);
 
+/// <summary>
+/// Counters for one process tree at a single instant: summed resident bytes and cumulative CPU time.
+/// </summary>
+/// <remarks>
+/// Two of these bracket a measure window so the CPU figure is a delta over that window alone. That is
+/// what the handshake arms need: they are p99-tight, and polling them on a cadence steals CPU from the
+/// very handshakes being timed.
+/// </remarks>
+internal sealed record ProcessTreeCounters(long RssBytes, TimeSpan CpuTime);
+
 internal static class ProcessResourceSampler
 {
     private const int MaxPollSamples = 4096;
@@ -63,17 +73,11 @@ internal static class ProcessResourceSampler
 
         try
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                return await SampleTreeAsync(duration, new WindowsTreeSource(pid), cancellationToken)
-                    .ConfigureAwait(false);
+            var source = TryCreateSource(pid);
+            if (source == null)
+                return null;
 
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                return await SampleTreeAsync(duration, new LinuxTreeSource(pid), cancellationToken)
-                    .ConfigureAwait(false);
-
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                return await SampleTreeAsync(duration, new MacTreeSource(pid), cancellationToken)
-                    .ConfigureAwait(false);
+            return await SampleTreeAsync(duration, source, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -85,6 +89,117 @@ internal static class ProcessResourceSampler
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// One instantaneous read of <paramref name="pid"/> plus its descendants: summed resident bytes and
+    /// cumulative CPU time. Null when the platform is unknown or the process cannot be read.
+    /// </summary>
+    /// <remarks>
+    /// This is the poll-free path. Two captures bracket a measure window (four counter reads in total),
+    /// so a short, latency-tight arm pays no sampling overhead at all — see
+    /// <see cref="FromWindow"/> for the resulting figures.
+    /// </remarks>
+    public static ProcessTreeCounters? Capture(int pid)
+    {
+        if (pid <= 0)
+            return null;
+
+        try
+        {
+            var source = TryCreateSource(pid);
+            return source == null ? null : CaptureTree(source);
+        }
+        catch
+        {
+            // Sampling is best-effort; CSV columns stay empty.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Turn two <see cref="Capture"/> readings into the same sample shape the polling path produces, with
+    /// the CPU figure computed over exactly the window they bracket and the RSS figure taken from the
+    /// end reading.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The end reading is the right RSS for a short arm: peak and end are the same thing over a window
+    /// that never returns to idle, and taking the end avoids a third read inside the window.
+    /// </para>
+    /// <para>
+    /// A non-positive CPU delta means the process was not scheduled (or the counter went backwards across
+    /// a PID reuse), so the percentage stays null rather than being published as a fabricated 0%.
+    /// </para>
+    /// </remarks>
+    public static ProcessResourceSample? FromWindow(ProcessTreeCounters before, ProcessTreeCounters after,
+        TimeSpan window)
+    {
+        if (window <= TimeSpan.Zero)
+            return null;
+
+        var cpuDelta = after.CpuTime - before.CpuTime;
+        double? avgCpu = null;
+        var processors = Math.Max(1, Environment.ProcessorCount);
+        if (cpuDelta > TimeSpan.Zero)
+        {
+            var busyFraction = cpuDelta.TotalSeconds / window.TotalSeconds;
+            // Same guard the polling path uses: a tick boundary or PID reuse cannot produce a fraction
+            // above one busy core per logical CPU.
+            if (busyFraction >= 0 && busyFraction <= processors && !double.IsNaN(busyFraction))
+                avgCpu = busyFraction / processors * 100.0;
+        }
+
+        if (after.RssBytes <= 0 && avgCpu is null)
+            return null;
+
+        return new ProcessResourceSample(Math.Max(0, after.RssBytes), avgCpu);
+    }
+
+    private static ITreeSource? TryCreateSource(int pid)
+    {
+        if (pid <= 0)
+            return null;
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return new WindowsTreeSource(pid);
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return new LinuxTreeSource(pid);
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            return new MacTreeSource(pid);
+
+        return null;
+    }
+
+    /// <summary>Single pass over the tree: summed RSS and summed cumulative CPU time.</summary>
+    private static ProcessTreeCounters? CaptureTree(ITreeSource source)
+    {
+        source.RefreshTree();
+        var pids = source.Descendants();
+        if (pids.Count == 0)
+            return null;
+
+        long rssSum = 0;
+        var cpuSum = TimeSpan.Zero;
+        var read = 0;
+        foreach (var pid in pids)
+        {
+            var rss = source.TryReadRssBytes(pid);
+            var cpu = source.TryReadCpuTime(pid);
+            if (rss is null && cpu is null)
+                continue;
+
+            read++;
+            if (rss is > 0)
+                rssSum += rss.Value;
+            if (cpu is { } cpuTime)
+                cpuSum += cpuTime;
+        }
+
+        return read == 0 ? null : new ProcessTreeCounters(rssSum, cpuSum);
     }
 
     /// <summary>

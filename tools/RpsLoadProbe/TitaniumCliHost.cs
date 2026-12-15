@@ -76,6 +76,82 @@ internal sealed class TitaniumCliHost : IDisposable
                 ? SslProtocols.Tls12 | SslProtocols.Tls13
                 : SslProtocols.Tls13;
 
+    /// <summary>
+    ///     <c>DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK</c>: <c>1</c> selects the Network.framework
+    ///     SslStream backend on macOS, <c>0</c> keeps Secure Transport. Windows and Linux ignore it.
+    /// </summary>
+    public const string NetworkFrameworkEnvironmentVariable = "DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK";
+
+    /// <summary>
+    ///     Protocol list the origin child serves on its TLS listener, shared by every proxy arm so a row
+    ///     compares proxies against one origin configuration rather than one per family.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         On macOS this is TLS 1.2, because the origin runs on Secure Transport: Kestrel on
+    ///         Network.framework cannot serve concurrent handshakes and can abort the process in
+    ///         <c>SafeDeleteNwContext</c> on a TCP RST (dotnet/runtime#138774), which took every
+    ///         <c>h2tls-h2tls</c> and <c>h2tls-h2tls-lossy</c> row on a Mac to 0 RPS at 100% errors for
+    ///         Titanium, HAProxy, and YARP alike. Secure Transport has no TLS 1.3, so the listener pins the
+    ///         one version that backend actually serves.
+    ///     </para>
+    ///     <para>
+    ///         The client leg is a separate choice (<see cref="ProbeSslProtocol"/>), so those rows still
+    ///         measure a TLS 1.3 handshake on the connection the load generator opens. The origin leg is the
+    ///         one that collapsed.
+    ///     </para>
+    ///     <para>
+    ///         Native peers raise their own upstream minimum to match through
+    ///         <see cref="OriginIsTls12Only"/>: <see cref="HaproxyHost"/> and <see cref="EnvoyHost"/> write
+    ///         it into <c>ssl-default-server-options</c> and <c>UpstreamTlsContext</c>, and nginx's
+    ///         <c>proxy_ssl</c> defaults already accept 1.2.
+    ///     </para>
+    ///     <para>
+    ///         <see cref="MacOsOriginNetworkFramework"/> is the single escape hatch: it puts the origin back
+    ///         on Network.framework, so the listener has to offer TLS 1.3 again. That is how a .NET preview
+    ///         claiming to fix the upstream issue gets re-tested.
+    ///     </para>
+    /// </remarks>
+    public static SslProtocols OriginSslProtocol =>
+        Tls12Requested
+            ? SslProtocols.Tls12
+            : !OperatingSystem.IsMacOS()
+                ? SslProtocols.Tls13
+                : MacOsOriginNetworkFramework
+                    ? SslProtocols.Tls12 | SslProtocols.Tls13
+                    : SslProtocols.Tls12;
+
+    /// <summary>
+    ///     <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c>: keep the macOS TCP TLS rows in the arm list. It is arm
+    ///     selection only; the origin backend is <see cref="MacOsOriginNetworkFramework"/>.
+    /// </summary>
+    public static bool MacOsTls13Allowed => IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
+
+    /// <summary>
+    ///     <c>TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK=1</c>: let the macOS origin child keep the inherited
+    ///     Network.framework SslStream backend instead of being forced onto Secure Transport.
+    /// </summary>
+    /// <remarks>
+    ///     This is the escape hatch for re-testing a .NET preview that fixes
+    ///     <see href="https://github.com/dotnet/runtime/issues/138774">dotnet/runtime#138774</see>, and it
+    ///     only makes sense together with <see cref="MacOsTls13Allowed"/>. Until then the origin stays on
+    ///     Secure Transport, because that backend is what sustains concurrent H2-TLS handshakes.
+    /// </remarks>
+    public static bool MacOsOriginNetworkFramework =>
+        OperatingSystem.IsMacOS() && IsEnvTrue("TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK");
+
+    private static bool IsEnvTrue(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        return !string.IsNullOrWhiteSpace(value) && value.Trim() is "1" or "true" or "True";
+    }
+
+    /// <summary>
+    ///     True when <see cref="OriginSslProtocol"/> cannot negotiate TLS 1.3, so an upstream TLS policy
+    ///     written for the Linux and Windows origin would fail the handshake against this one.
+    /// </summary>
+    public static bool OriginIsTls12Only => (OriginSslProtocol & SslProtocols.Tls13) == 0;
+
     private readonly Process process;
     private readonly string workDir;
     private readonly StringBuilder stdout = new();

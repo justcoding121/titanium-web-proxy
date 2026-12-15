@@ -343,10 +343,38 @@ internal static class EmbeddedLoadGenerator
     internal static SslProtocols ResolveSslProtocols(WorkloadOptions workload) =>
         workload.IsTls12 ? SslProtocols.Tls12 : TitaniumCliHost.ProbeSslProtocol;
 
+    /// <summary>
+    ///     Whether the client handler may offer a TLS session ticket (PSK) for this arm.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Two new-connection rows sit side by side in <c>compare-tls-cost</c> and must differ in exactly
+    ///         one thing: <c>nc-tiny</c> measures a <b>full</b> handshake, <c>nc-resume</c> measures a
+    ///         <b>resumed</b> one. Both ran with resumption hard-wired on, so the client offered a PSK in
+    ///         both and the second row measured whatever the listener happened to do — on a peer whose
+    ///         session cache is full, the same full handshake as <c>nc-tiny</c>. The row then reported
+    ///         "resumption costs nothing" without ever having resumed.
+    ///     </para>
+    ///     <para>
+    ///         The flag therefore follows the workload: a new-connection arm offers resumption only when
+    ///         the arm is the resumption arm. Keep-alive arms leave it on, because their connections are
+    ///         pooled for minutes and a ticket changes nothing once a session is up — turning it off there
+    ///         would only churn tickets during warmup.
+    ///     </para>
+    ///     <para>
+    ///         It is applied to both client stacks: <see cref="TitaniumHttpHandler.AllowTlsResume"/> on the
+    ///         managed path and <see cref="SslClientAuthenticationOptions.AllowTlsResume"/> on
+    ///         <c>SocketsHttpHandler</c>, so the row measures the same thing whichever one is selected.
+    ///     </para>
+    /// </remarks>
+    internal static bool ResolveAllowTlsResume(WorkloadOptions workload) =>
+        workload.KeepAlive || workload.IsTlsResume;
+
     private static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
         bool pinOneConnection = false, WorkloadOptions? workload = null)
     {
         workload ??= WorkloadOptions.TinyGet;
+        var allowTlsResume = ResolveAllowTlsResume(workload);
         // An mTLS arm must present the probe CA's client certificate, or the listener refuses the
         // handshake before a single request is counted.
         X509CertificateCollection? clientCertificates = workload.IsMutualTls
@@ -360,12 +388,17 @@ internal static class EmbeddedLoadGenerator
                 PooledConnectionLifetime = keepAlive ? TimeSpan.FromMinutes(10) : TimeSpan.Zero,
                 PooledConnectionIdleTimeout = keepAlive ? TimeSpan.FromMinutes(2) : TimeSpan.Zero,
                 UseProxy = !string.IsNullOrEmpty(explicitProxyUrl),
+                // The handler owns the session cache, so the arm's resumption choice is set on the handler
+                // as well as on SslOptions: without this the managed client keeps offering a PSK and
+                // nc-tiny measures a resumed handshake too.
+                AllowTlsResume = allowTlsResume,
                 SslOptions = new SslClientAuthenticationOptions
                 {
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                    // A resumed TLS 1.3 handshake is only offered while resumption is allowed.
-                    AllowTlsResume = true,
+                    // A resumed TLS 1.3 handshake is only offered while resumption is allowed, so the
+                    // nc-tiny row (full handshake) and the nc-resume row (resumed handshake) differ.
+                    AllowTlsResume = allowTlsResume,
                     ClientCertificates = clientCertificates,
                     EnabledSslProtocols = ResolveSslProtocols(workload)
                 }

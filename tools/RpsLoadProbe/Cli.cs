@@ -6,6 +6,11 @@ internal static class Cli
 {
     public static int Run(string[] args)
     {
+        // Harness self-check, run from CI in seconds. Before argument parsing: it starts its own origin
+        // stand-in and must not inherit a ramp mode or an arm filter from the same command line.
+        if (args.Contains("--self-test"))
+            return SelfTest.Run();
+
         if (args.Length == 0 || args.Contains("-h") || args.Contains("--help"))
         {
             PrintHelp();
@@ -1333,6 +1338,9 @@ internal static class Cli
                                       and macos on compare-editions keep only the cross-OS CLI rows
                                       (edition-cli-h1, edition-cli-tls, edition-route).
               --exclude-macos-tls13   Alias of --for-os macos for --print-groups
+              --self-test             Assert the harness's own decisions (origin TLS version, per-arm TLS
+                                      resumption, window CPU delta, lossy teardown) and exit. Runs in
+                                      seconds from CI; no ramp, no origin, no proxy.
             """);
     }
 }

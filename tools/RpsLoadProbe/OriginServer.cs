@@ -39,6 +39,14 @@ internal sealed class OriginServer : IAsyncDisposable
     public string HttpUrl => $"http://127.0.0.1:{HttpPort}/";
     public string HttpsUrl => $"https://127.0.0.1:{HttpsPort}/";
 
+    /// <summary>
+    ///     TLS versions this origin's HTTPS listener accepts. Always
+    ///     <see cref="TitaniumCliHost.OriginSslProtocol"/>, never the client leg's list: on macOS the
+    ///     origin child runs on Secure Transport (see <c>ChildProcessStack.OriginChildEnv</c>) and a
+    ///     TLS 1.3-only listener there is a process that cannot complete a handshake at all.
+    /// </summary>
+    internal static SslProtocols OriginSslProtocols => TitaniumCliHost.OriginSslProtocol;
+
     private OriginServer(IHost host, int httpPort, int httpsPort, IReadOnlyList<int> extraHttpsPorts,
         X509Certificate2? serverCertificate)
     {
@@ -142,7 +150,7 @@ internal sealed class OriginServer : IAsyncDisposable
                             listenOptions.UseHttps(https =>
                             {
                                 https.ServerCertificate = cert;
-                                https.SslProtocols = TitaniumCliHost.ProbeSslProtocol;
+                                https.SslProtocols = OriginSslProtocols;
                             });
                         });
                     }
@@ -155,7 +163,7 @@ internal sealed class OriginServer : IAsyncDisposable
                             listenOptions.UseHttps(https =>
                             {
                                 https.ServerCertificate = cert!;
-                                https.SslProtocols = TitaniumCliHost.ProbeSslProtocol;
+                                https.SslProtocols = OriginSslProtocols;
                             });
                         });
                     }

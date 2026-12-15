@@ -910,6 +910,17 @@ jobs:
         shell: pwsh
         run: pwsh tools/RpsLoadProbe/smoke-validate-gates.ps1
 
+      # The harness's own decisions (origin TLS version, resumption per arm, window CPU delta, lossy
+      # teardown) are cheap to assert and expensive to discover in a published table. Seconds here
+      # replace a multi-hour ramp that silently reports 0 RPS or a CPU column measured after the window.
+      - name: Probe self-test
+        shell: pwsh
+        run: |
+          dotnet build -c Release tools/RpsLoadProbe/RpsLoadProbe.csproj --nologo -v q
+          if ($LASTEXITCODE -ne 0) { throw 'RpsLoadProbe build failed' }
+          dotnet tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll --self-test
+          if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe --self-test failed (exit $LASTEXITCODE)" }
+
       # Pass workflow_dispatch inputs via env (not ${{ }} in the script) to avoid
       # githubactions:S7630 script-injection findings on user-controlled values.
       - name: Run saturation ramp

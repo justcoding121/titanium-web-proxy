@@ -10,13 +10,17 @@ using Titanium.Web.Proxy.RpsLoadProbe;
 // An explicit DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK is honoured rather than
 // overwritten, so a run can deliberately select Secure Transport (=0) for diagnosis.
 // Overwriting it here made every "=0" experiment silently run as =1.
+//
+// The origin child is the exception: ChildProcessStack starts it with the variable at
+// "0" because Network.framework cannot serve concurrent TLS handshakes (see the
+// remarks on ChildProcessStack.OriginChildEnv).
 if (OperatingSystem.IsMacOS())
 {
-    var requested = Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK");
+    var requested = Environment.GetEnvironmentVariable(TitaniumCliHost.NetworkFrameworkEnvironmentVariable);
     if (string.IsNullOrEmpty(requested))
     {
         AppContext.SetSwitch("System.Net.Security.UseNetworkFramework", true);
-        Environment.SetEnvironmentVariable("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1");
+        Environment.SetEnvironmentVariable(TitaniumCliHost.NetworkFrameworkEnvironmentVariable, "1");
     }
     else
     {
