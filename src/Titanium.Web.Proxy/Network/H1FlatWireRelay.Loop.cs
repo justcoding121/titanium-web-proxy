@@ -359,6 +359,86 @@ internal static partial class H1FlatWireRelay
         return ApplyFlatCluster(server, transparent, ref lane);
     }
 
+    /// <summary>
+    ///     The single-destination lane an inline listener relays, computed once at listener start.
+    /// </summary>
+    /// <param name="HostOverrideBytes">
+    ///     The Host value to substitute, or <see langword="null" /> when the head can leave verbatim.
+    /// </param>
+    /// <param name="RouteId">Route the lane is bound to, for the request metric. Null when unowned.</param>
+    /// <param name="ClusterId">Cluster the lane is bound to, for the request metric. Null when unowned.</param>
+    internal readonly record struct InlineRelayLane(byte[]? HostOverrideBytes, string? RouteId, string? ClusterId)
+    {
+        /// <summary>
+        ///     True when both lanes would put the same bytes on the wire and report the same route, which is the only
+        ///     thing that can change between accepting two connections. Compared by value because the Host array is a
+        ///     fresh allocation each time the lane is recomputed.
+        /// </summary>
+        internal bool SameBytesAs(in InlineRelayLane other) =>
+            string.Equals(RouteId, other.RouteId, StringComparison.Ordinal)
+            && string.Equals(ClusterId, other.ClusterId, StringComparison.Ordinal)
+            && HostOverrideBytes.AsSpan().SequenceEqual(other.HostOverrideBytes);
+    }
+
+    /// <summary>
+    ///     Decides whether a listener can be relayed by a shard that builds the request head itself, and reports the
+    ///     lane it must reproduce.
+    ///     <para>
+    ///         This reuses <see cref="TryBeginTransparent" />, so there is exactly one computation of the lane and the
+    ///         inline relay cannot drift from the asynchronous one. The only rewrite a head-building relay can apply
+    ///         is a Host-value substitution (<see cref="IsHostOnlyRewrite" /> shape), which is the shape
+    ///         <c>ForwardCleartext</c> produces: the bytes are otherwise identical to what the session path sends.
+    ///         Anything else — origin-form or absolute-form rewriting, injected upstream credentials, proxy-header
+    ///         stripping, a header patch, or a per-request cluster/route pick — means the listener keeps the session
+    ///         path, because those change bytes the inline relay does not know how to produce.
+    ///     </para>
+    /// </summary>
+    internal static bool TryGetInlineRelayLane(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint endPoint,
+        out InlineRelayLane laneInfo)
+    {
+        laneInfo = default;
+        if (!TryBeginTransparent(server, endPoint, originIsHttps: false, out var lane))
+        {
+            return false;
+        }
+
+        // A static single-destination cluster still records RouteId/ClusterId, and that alone rewrites nothing, so
+        // it stays eligible; a per-request pick (Dynamic/SelectEachRequest) or a cluster that supplies the host
+        // does not, because then the bytes depend on this request.
+        if (lane.AbsolutePrefix is not null
+            || lane.ProxyAuthorization is not null
+            || lane.StripProxyHeaders
+            || lane.Dynamic
+            || lane.SelectEachRequest
+            || lane.ClusterSuppliesHost)
+        {
+            return false;
+        }
+
+        laneInfo = new InlineRelayLane(lane.HostOverrideBytes, lane.RouteId, lane.ClusterId);
+        return true;
+    }
+
+    /// <summary>
+    ///     Records one inline-relayed exchange in the same request metric and audit sink the asynchronous relay
+    ///     writes, so an inline listener does not silently lose its request accounting. The exchange counter is the
+    ///     same one the asynchronous relay increments, so an observer cannot tell the two paths apart by counting.
+    /// </summary>
+    internal static void NoteInlineExchange(
+        ProxyServer server,
+        int status,
+        long startedTimestamp,
+        long bytesIn,
+        long bytesOut,
+        string? routeId,
+        string? clusterId)
+    {
+        Interlocked.Increment(ref Exchanges);
+        NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None), startedTimestamp,
+            bytesIn, bytesOut, null, default, new FlatDestination { RouteId = routeId, ClusterId = clusterId });
+    }
     private static bool TryBeginClusterSupplied(
         ProxyServer server,
         TransparentBaseProxyEndPoint transparent,

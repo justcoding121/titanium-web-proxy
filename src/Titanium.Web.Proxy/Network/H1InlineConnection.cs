@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Titanium.Quic.UdpOffload;
+using Titanium.Web.Proxy.Diagnostics;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -19,6 +20,8 @@ internal enum H1InlineHandoffReason : byte
     ProtocolError = 7,
     RequiresRewrite = 8,
     SplitHead = 9,
+    PartialBody = 10,
+    OriginUnavailable = 11,
 }
 
 /// <summary>How the byte count of the current response body is delimited.</summary>
@@ -51,7 +54,6 @@ internal sealed class H1InlineConnection
 
     private const uint InMask = LinuxEpollNative.EpollIn;
     private const uint OutMask = LinuxEpollNative.EpollOut;
-    private const uint RdHupMask = LinuxEpollNative.EpollRdHup;
     private const uint ErrMask = LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup;
 
     private readonly H1InlineReactor.Shard _shard;
@@ -60,6 +62,13 @@ internal sealed class H1InlineConnection
 
     private readonly byte[] _clientRead = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
     private readonly byte[] _originRead = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
+
+    /// <summary>
+    ///     Staging for a request whose Host value has to be replaced. Only used when the listener carries a Host
+    ///     override and the request's Host differs from it; the steady-state path sends straight from
+    ///     <see cref="_clientRead" />.
+    /// </summary>
+    private readonly byte[] _originWrite = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
 
     /// <summary>
     ///     Staging buffer for bytes queued to the client. Separate from <see cref="_originRead" /> because the
@@ -71,11 +80,22 @@ internal sealed class H1InlineConnection
     private int _origin;
     private int _toOriginLength;
     private int _toOriginOffset;
+    private byte[] _toOriginBuffer;
     private int _toClientLength;
     private int _toClientOffset;
     private bool _clientCloseAfter;
     private bool _requestPending;
     private int _released;
+
+    // Readability stays armed on both descriptors for the life of the connection, so a keep-alive exchange issues no
+    // epoll_ctl at all: the interest genuinely does not change between "request in flight" and "waiting for one".
+    // EPOLLOUT is the only bit that toggles, and it toggles only on a real short write. The parked flags exist for
+    // the one case permanent arming cannot cover — an event that arrives while the side cannot be consumed, such as
+    // a pipelined request this relay deliberately does not serve — where the bit is dropped until the blocking state
+    // clears. That conversion is rare, so the amortised cost on a steady connection is zero.
+    private uint _clientMask;
+    private uint _originMask;
+    private bool _clientReadParked;
 
     // Response framing progress.
     private H1InlineBodyMode _bodyMode;
@@ -85,6 +105,19 @@ internal sealed class H1InlineConnection
     private int _trailerIndex;
     private bool _awaitingInterimHead;
 
+    // Request accounting for the metrics sink, mirroring what the asynchronous relay records per exchange.
+    private long _exchangeStarted;
+    private long _requestBytes;
+    private long _responseBytes;
+    private int _responseStatus;
+    private bool _exchangeRecorded;
+
+    // Origin-reuse recovery. The origin descriptor is dedicated to this pair, but the origin may still close it
+    // between requests; a request already buffered here can then be replayed on a fresh dial, but only when repeating
+    // it is safe and when no response byte has been forwarded yet.
+    private bool _requestIdempotent;
+    private bool _retriedOrigin;
+    private bool _originResponseStarted;
     /// <summary>
     ///     Trailer section progress, tracking whether the current line is empty.
     ///     <c>0</c> at the start of a line, <c>1</c> mid-line with content, <c>2</c> after a CR that closed a
@@ -128,26 +161,40 @@ internal sealed class H1InlineConnection
         DataLf = 4,
         Trailer = 5,
         Done = 6,
+        SizeLineExtension = 7,
     }
 
-    internal H1InlineConnection(H1InlineReactor.Shard shard, H1InlineReactor reactor, int client, int origin)
+    internal H1InlineConnection(H1InlineReactor.Shard shard, H1InlineReactor reactor, int client)
     {
         _shard = shard;
         _reactor = reactor;
         _endPoint = reactor.EndPoint;
         _client = client;
-        _origin = origin;
+        _origin = -1;
+        _toOriginBuffer = _clientRead;
     }
 
     internal int Client => _client;
 
     internal int Origin => _origin;
 
-    internal bool Register() =>
-        _shard.Register(_client, InMask | RdHupMask) && _shard.Register(_origin, InMask | RdHupMask);
+    internal bool Register()
+    {
+        // Only the client is registered up front: the origin dial is deferred to the first request, so a connection
+        // that turns out to need the session path costs no origin accept at all.
+        if (!_shard.Register(_client, InMask))
+        {
+            return false;
+        }
+
+        _clientMask = InMask;
+        _originMask = 0;
+        return true;
+    }
 
     internal void Close()
     {
+        RecordExchange();
         if (_client >= 0)
         {
             LinuxEpollNative.Close(_client);
@@ -183,10 +230,19 @@ internal sealed class H1InlineConnection
                 FlushToOrigin();
             }
 
-            if (_origin >= 0 && (mask & InMask) != 0 && _requestPending
-                && _toOriginLength <= _toOriginOffset)
+            if (_origin >= 0 && (mask & InMask) != 0 && _toOriginLength <= _toOriginOffset)
             {
-                ReadOrigin();
+                if (_requestPending)
+                {
+                    ReadOrigin();
+                }
+                else
+                {
+                    // No request is outstanding, so the origin is idle-closing its end. That is normal for a dedicated
+                    // descriptor and must not take the client down with it: close just this descriptor and dial a
+                    // fresh one on the next request, which is what a pooled origin connection would do.
+                    CloseOriginForRedial();
+                }
             }
 
             if (_origin >= 0)
@@ -207,10 +263,19 @@ internal sealed class H1InlineConnection
             }
         }
 
-        if (_client >= 0 && (mask & InMask) != 0 && !_requestPending
-            && _toClientLength <= _toClientOffset)
+        if (_client >= 0 && (mask & InMask) != 0 && _toClientLength <= _toClientOffset)
         {
-            ReadClient();
+            if (!_requestPending)
+            {
+                ReadClient();
+            }
+            else
+            {
+                // The response is still outstanding, so a readable client is either a pipelined request or a
+                // half-close. Parking the read bit is what stops level-triggered epoll re-reporting it on every wait;
+                // CompleteResponse re-arms it, and a half-close then surfaces as a zero-byte read that drops the pair.
+                _clientReadParked = true;
+            }
         }
 
         if (_client >= 0)
@@ -220,42 +285,82 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
-    ///     Recomputes both descriptors' epoll interest from the current state. Level-triggered epoll re-reports a
-    ///     ready descriptor every wait, so each side is enabled only while it can make progress: the client is
-    ///     readable only between exchanges, the origin only while a request is outstanding, and EPOLLOUT is armed
-    ///     only while bytes are actually queued. That is what keeps the loop from busy-spinning.
+    ///     Recomputes both descriptors' epoll interest and pushes it only where it actually changed.
     /// </summary>
+    /// <remarks>
+    ///     A steady keep-alive exchange must not cost an <c>epoll_ctl</c> at all, so each mask below is "what can this
+    ///     side do right now" and comes out identical on every request of a healthy connection: the client is always
+    ///     readable, and once the request has fully left, so is the origin. A bit only toggles on a genuinely rare
+    ///     transition — a request write that hit <c>EAGAIN</c> and needs EPOLLOUT, a response write that hit
+    ///     <c>EAGAIN</c>, or a pipelined request this serial relay parks.
+    ///     <para>
+    ///         <c>EPOLLRDHUP</c> is deliberately not part of the interest set. A half-close is already reported by
+    ///         EPOLLIN followed by a zero-byte read, and a level-triggered RDHUP would re-fire on a descriptor we are
+    ///         intentionally not reading yet (a response still outstanding), which is a spin loop rather than a signal.
+    ///     </para>
+    /// </remarks>
     private void UpdateInterest()
     {
-        if (_client < 0 || _origin < 0)
+        if (_client < 0)
         {
             return;
         }
 
-        var clientMask = RdHupMask;
+        // The client is readable whenever nothing of a previous response is still queued. A parked read stays off
+        // until the response completes, because re-arming it would only re-report the pipelined bytes. While response
+        // bytes are still queued the read must stay off too: the relay cannot consume a request mid-response, so a
+        // level-triggered EPOLLIN there would re-fire on every wait. The flush recomputes this and re-arms the read.
+        var clientMask = InMask;
         if (_toClientLength > _toClientOffset)
         {
-            clientMask |= OutMask;
-        }
-        else if (!_requestPending)
-        {
-            clientMask |= InMask;
+            clientMask = OutMask;
         }
 
-        var originMask = RdHupMask;
+        if (_clientReadParked)
+        {
+            clientMask &= ~InMask;
+        }
+
+        var clientChanged = clientMask != _clientMask;
+        if (clientChanged)
+        {
+            if (!_shard.Modify(_client, clientMask))
+            {
+                Drop();
+                return;
+            }
+
+            _clientMask = clientMask;
+        }
+
+        // No origin descriptor means the origin idle-closed its end and a replacement is dialed on the next request;
+        // there is nothing to arm until then.
+        if (_origin < 0)
+        {
+            return;
+        }
+
+        // The origin is only read once the whole request has left: a response read while request bytes are still in
+        // our send buffer would frame the body against the wrong request. So a pending request arms EPOLLOUT only.
+        var originMask = InMask;
         if (_toOriginLength > _toOriginOffset)
         {
             originMask |= OutMask;
-        }
-        else if (_requestPending)
-        {
-            originMask |= InMask;
+            originMask &= ~InMask;
         }
 
-        if (!_shard.Modify(_client, clientMask) || !_shard.Modify(_origin, originMask))
+        if (originMask == _originMask)
+        {
+            return;
+        }
+
+        if (!_shard.Modify(_origin, originMask))
         {
             Drop();
+            return;
         }
+
+        _originMask = originMask;
     }
 
     private void Drop()
@@ -324,6 +429,15 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        // The asterisk form (`OPTIONS *`) names the server, not a resource, and the asynchronous relay hands it to the
+        // session path. Relaying it verbatim would send a request line the origin's router cannot place.
+        if (head.TargetLength == 1 && head.TargetOffset >= 0
+            && head.TargetOffset < peeked && _clientRead[head.TargetOffset] == (byte)'*')
+        {
+            HandOff(H1InlineHandoffReason.RequiresRewrite);
+            return;
+        }
+
         if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
         {
             HandOff(H1InlineHandoffReason.BodyTooLarge);
@@ -349,7 +463,18 @@ internal sealed class H1InlineConnection
         var total = head.HeadLength + bodyLength;
         if (total > peeked)
         {
-            // The body is still arriving. Park; the next edge peeks the whole request.
+            // The whole request is not in the buffer yet. The session path streams a request body and can answer an
+            // origin's early response before the body finishes; this relay cannot, and waiting here would deadlock a
+            // client that is waiting for that early response. Nothing has been consumed, so hand the connection over.
+            HandOff(H1InlineHandoffReason.PartialBody);
+            return;
+        }
+
+        // The origin may have idle-closed its end after the previous exchange; dial a replacement before consuming the
+        // request, so a dial failure can still hand the untouched client to the session path for its 502.
+        if (_origin < 0 && !TryDialOriginNow())
+        {
+            HandOff(H1InlineHandoffReason.OriginUnavailable);
             return;
         }
 
@@ -367,12 +492,81 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
+        // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
         _requestPending = true;
-        _toOriginLength = total;
+        _requestIdempotent = head.IsIdempotent;
+        _retriedOrigin = false;
+        _originResponseStarted = false;
+
+        // Always stamped: the exchange counter is observable state an operator and the tests both read, so it must
+        // not depend on whether a metrics sink happens to be attached.
+        _exchangeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        _requestBytes = total;
+        _responseBytes = 0;
+        _responseStatus = 0;
+        _exchangeRecorded = false;
+        _toOriginBuffer = BuildRequestForOrigin(head, total, out var sendLength);
+        _toOriginLength = sendLength;
         _toOriginOffset = 0;
         FlushToOrigin();
         UpdateInterest();
+    }
+
+    /// <summary>
+    ///     Returns the buffer holding the request bytes for the origin, appending the listener's Host substitution
+    ///     when the request needs one, and reports how many of those bytes to send.
+    /// </summary>
+    /// <remarks>
+    ///     A request whose Host already matches goes out straight from the read buffer. So does an equal-length
+    ///     substitution, because rewriting the value in place preserves the head length, every later offset, and the
+    ///     single-send shape. Only a length change needs the staging buffer, and it is still one copy, not a head
+    ///     reassembly.
+    /// </remarks>
+    /// <summary>
+    ///     Releases the origin descriptor after the origin closed it while idle, leaving the client side untouched.
+    ///     The next request dials a replacement, so a keep-alive client survives an origin idle timeout exactly as it
+    ///     would through a pooled origin connection.
+    /// </summary>
+    private void CloseOriginForRedial()
+    {
+        if (_origin < 0)
+        {
+            return;
+        }
+
+        var stale = _origin;
+        _origin = -1;
+        _originMask = 0;
+        _shard.Detach(this, client: -1, origin: stale);
+        LinuxEpollNative.Close(stale);
+    }
+
+    private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength)
+    {
+        sendLength = length;
+        if (_endPoint.Lane.HostOverrideBytes is not { Length: > 0 } hostOverride || head.HostValueOffset < 0)
+        {
+            return _clientRead;
+        }
+
+        var message = _clientRead.AsSpan(0, length);
+        var actual = message.Slice(head.HostValueOffset, head.HostValueLength);
+        if (H1FlatWireRelay.HostBytesEqual(actual, hostOverride))
+        {
+            return _clientRead;
+        }
+
+        if (actual.Length == hostOverride.Length)
+        {
+            hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
+            return _clientRead;
+        }
+
+        sendLength = H1FlatWireRelay.SpliceHostValue(_originWrite, message, head.HostValueOffset,
+            head.HostValueLength, hostOverride);
+        return _originWrite;
     }
 
     // ---- origin -> client -------------------------------------------------
@@ -387,6 +581,14 @@ internal sealed class H1InlineConnection
 
         if (read == 0)
         {
+            // The origin closed without answering. A dedicated origin descriptor goes stale the moment the origin
+            // idles it out, so an idempotent request that has had nothing forwarded yet is replayed on a fresh dial
+            // instead of failing the client. A non-idempotent request is never repeated.
+            if (TryReplayOnFreshOrigin())
+            {
+                return;
+            }
+
             // A close-delimited body ends here; everything buffered has already been forwarded.
             Drop();
             return;
@@ -431,12 +633,18 @@ internal sealed class H1InlineConnection
 
             if (head.IsInterim)
             {
-                // 101 Switching Protocols is an upgrade; the session path owns it.
-                Fail();
+                // 101 Switching Protocols is an upgrade: the client must see the origin's head exactly as sent, but
+                // this relay cannot frame a tunnelled byte stream and the request is already spent, so the pair is
+                // closed after the head rather than answered with an error the origin never produced.
+                Send(_originRead, 0, head.HeadLength);
+                _responseStatus = head.StatusCode;
+                Drop();
                 return;
             }
 
             _awaitingInterimHead = false;
+            _responseStatus = head.StatusCode;
+            _originResponseStarted = true;
             _bodyMode = head.IsChunked
                 ? H1InlineBodyMode.Chunked
                 : head.ContentLength > 0
@@ -613,6 +821,14 @@ internal sealed class H1InlineConnection
                         break;
                     }
 
+                    if (b == (byte)';')
+                    {
+                        // Chunk extensions follow the size (`5;foo=bar`). They are forwarded verbatim and carry no
+                        // framing meaning here, but treating the whole line as hex would drop the connection.
+                        _chunkPhase = ChunkPhase.SizeLineExtension;
+                        break;
+                    }
+
                     var digit = HexValue(b);
                     if (digit < 0)
                     {
@@ -623,6 +839,20 @@ internal sealed class H1InlineConnection
                     }
 
                     _chunkRemaining = (_chunkRemaining << 4) | (uint)digit;
+                    break;
+
+                case ChunkPhase.SizeLineExtension:
+                    // Skip the extension bytes up to the line terminator; the size already recorded is what counts.
+                    if (b == (byte)'\r')
+                    {
+                        _chunkPhase = ChunkPhase.SizeLineLf;
+                    }
+                    else if (b == (byte)'\n')
+                    {
+                        _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
+                        TrailerIndex = 0;
+                    }
+
                     break;
 
                 case ChunkPhase.SizeLineLf:
@@ -662,10 +892,96 @@ internal sealed class H1InlineConnection
         _ => -1,
     };
 
+    /// <summary>
+    ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here — normal
+    ///     completion, the 502 fallback, and the shard's shutdown sweep — so a connection that ends early is still
+    ///     attributed, and one that never relayed a request records nothing at all.
+    /// </summary>
+    private void RecordExchange()
+    {
+        if (_exchangeRecorded || _exchangeStarted == 0)
+        {
+            return;
+        }
+
+        _exchangeRecorded = true;
+        Interlocked.Increment(ref H1InlineReactor.Exchanges);
+        H1FlatWireRelay.NoteInlineExchange(_reactor.Server, _responseStatus, _exchangeStarted,
+            _requestBytes, _responseBytes, _endPoint.Lane.RouteId, _endPoint.Lane.ClusterId);
+    }
+
+    /// <summary>
+    ///     Dials a fresh origin descriptor, replacing the one this pair owns. Returns <see langword="false" /> when the
+    ///     dial fails, in which case the caller keeps whatever descriptor state it had.
+    /// </summary>
+    private bool TryDialOriginNow()
+    {
+        var fresh = _endPoint.TryDialOrigin();
+        if (fresh < 0)
+        {
+            return false;
+        }
+
+        H1InlineNative.PrepareDescriptor(fresh);
+
+        var stale = _origin;
+        if (stale >= 0)
+        {
+            _shard.Detach(this, client: -1, origin: stale);
+            LinuxEpollNative.Close(stale);
+        }
+
+        _origin = fresh;
+        _originMask = InMask;
+        if (!_shard.Register(fresh, InMask))
+        {
+            LinuxEpollNative.Close(fresh);
+            _origin = -1;
+            return false;
+        }
+
+        _shard.Attach(this, _client, fresh);
+        return true;
+    }
+
+    /// <summary>
+    ///     Re-dials the origin and replays the buffered request when that is provably safe: the request is idempotent,
+    ///     it has not been replayed yet, and no response byte has reached the client. Any other case leaves the pair
+    ///     to close, which is what the session path does for a non-repeatable request.
+    /// </summary>
+    private bool TryReplayOnFreshOrigin()
+    {
+        if (_retriedOrigin || !_requestIdempotent || _originResponseStarted || !_requestPending)
+        {
+            return false;
+        }
+
+        if (!TryDialOriginNow())
+        {
+            return false;
+        }
+
+        _retriedOrigin = true;
+
+        // The request bytes are still in the buffer they were sent from, so the replay is a straight re-send.
+        _toOriginOffset = 0;
+        FlushToOrigin();
+        UpdateInterest();
+        return true;
+    }
+
     private void CompleteResponse()
     {
         _bodyMode = H1InlineBodyMode.None;
         _requestPending = false;
+
+        // A pipelined request parked the client's read bit while this response was outstanding; the exchange is over,
+        // so the next request can be read again.
+        _clientReadParked = false;
+
+        // Same accounting the asynchronous relay writes, so an inline listener does not silently lose its requests.
+        RecordExchange();
+
         if (_clientCloseAfter)
         {
             // Everything is queued; the send path closes once it drains.
@@ -680,9 +996,21 @@ internal sealed class H1InlineConnection
         _awaitingInterimHead = false;
     }
 
-    private void Send(byte[] buffer, int offset, int count)
+    /// <summary>
+    ///     Sends <paramref name="count" /> bytes to the client. The common case — the whole read fits in the socket
+    ///     buffer — goes out directly from the origin read buffer with no copy. Only a short write stages the
+    ///     remainder, because the read buffer is about to be reused for the next read.
+    /// </summary>
+    private unsafe void Send(byte[] buffer, int offset, int count)
     {
-        // A previous batch must drain before the staging buffer can be refilled.
+        if (count <= 0)
+        {
+            return;
+        }
+
+        _responseBytes += count;
+
+        // A previous batch must drain before anything new is written, or the client would see bytes out of order.
         if (_toClientLength > _toClientOffset)
         {
             FlushToClient();
@@ -693,19 +1021,46 @@ internal sealed class H1InlineConnection
             }
         }
 
-        Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
-        _toClientLength = count;
+        nint sent;
+        fixed (byte* pointer = buffer)
+        {
+            sent = LinuxEpollNative.Send(_client, pointer + offset, (nuint)count,
+                LinuxEpollNative.MsgDontWait | LinuxEpollNative.MsgNoSignal);
+        }
+
+        if (sent == count)
+        {
+            // Fully written: no copy, no queued state, and the interest recompute finds nothing to change.
+            return;
+        }
+
+        if (sent < 0)
+        {
+            var err = Marshal.GetLastPInvokeError();
+            if (err is not (LinuxEpollNative.EAgain or LinuxEpollNative.EIntr))
+            {
+                Drop();
+                return;
+            }
+
+            sent = 0;
+        }
+
+        // Partial: stage the rest so the read buffer is free for the next read, and arm EPOLLOUT for the remainder.
+        var pending = count - (int)sent;
+        Buffer.BlockCopy(buffer, offset + (int)sent, _clientWrite, 0, pending);
+        _toClientLength = pending;
         _toClientOffset = 0;
-        FlushToClient();
         UpdateInterest();
     }
 
     private unsafe void FlushToOrigin()
     {
+        var bufferSource = _toOriginBuffer;
         while (_toOriginOffset < _toOriginLength)
         {
             nint sent;
-            fixed (byte* buffer = _clientRead)
+            fixed (byte* buffer = bufferSource)
             {
                 sent = LinuxEpollNative.Send(_origin, buffer + _toOriginOffset,
                     (nuint)(_toOriginLength - _toOriginOffset),
@@ -777,6 +1132,8 @@ internal sealed class H1InlineConnection
                 LinuxEpollNative.MsgDontWait | LinuxEpollNative.MsgNoSignal);
         }
 
+        // The exchange ended without a usable origin response, so record it as a failure rather than losing it.
+        _responseStatus = 502;
         Drop();
     }
 
@@ -786,6 +1143,9 @@ internal sealed class H1InlineConnection
     /// </summary>
     private void HandOff(H1InlineHandoffReason reason)
     {
+        // Inline's own counter: the shared flat counter measures the asynchronous relay's handoffs, and a test that
+        // asserts it stayed at zero must not be perturbed by this path declining a connection.
+        Interlocked.Increment(ref H1InlineReactor.Handoffs);
         var client = _client;
         var origin = _origin;
         _client = -1;

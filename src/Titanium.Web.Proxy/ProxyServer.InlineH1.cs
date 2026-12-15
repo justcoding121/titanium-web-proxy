@@ -66,7 +66,9 @@ public partial class ProxyServer
     /// </summary>
     internal void QueueInlineHandOff(ProxyEndPoint endPoint, int descriptor, H1InlineHandoffReason reason)
     {
-        // Admission was already taken by the reactor, so hand straight to the client handler.
+        // Admission was already taken by the reactor, so hand straight to the client handler. The descriptor keeps
+        // O_NONBLOCK: that is the socket's own flag, and .NET's stream waits on readiness rather than on the flag, so
+        // forcing it back to blocking here only risks a read that blocks a pool thread inside the session path.
         var socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
         _ = Task.Run(() => HandleAcceptedClientAsync(socket, endPoint, Task.FromResult(0)));
     }
@@ -74,14 +76,15 @@ public partial class ProxyServer
     /// <summary>Starts the inline reactor for one listener when it is eligible. Returns true when it owns the port.</summary>
     internal bool TryStartInlineReactor(ProxyEndPoint endPoint)
     {
-        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port))
+        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane))
         {
             return false;
         }
 
         var endpoint = new Network.H1InlineEndpoint(
-            (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port);
-        inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint, Environment.ProcessorCount);
+            this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
+        inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint,
+            Network.H1InlineReactor.RecommendedShardCount());
         return inlineReactor != null;
     }
 

@@ -19,10 +19,13 @@ internal sealed class H1InlineEndpoint
     private readonly byte[] _originAddress = new byte[16];
     private readonly int _originPort;
 
-    internal H1InlineEndpoint(TransparentBaseProxyEndPoint endPoint, IPAddress originAddress, int originPort)
+    internal H1InlineEndpoint(ProxyServer owner, TransparentBaseProxyEndPoint endPoint, IPAddress originAddress,
+        int originPort, H1FlatWireRelay.InlineRelayLane lane)
     {
         _endPoint = endPoint;
         _originPort = originPort;
+        Owner = owner;
+        Lane = lane;
         H1InlineNative.WriteAddress(_originAddress, originAddress, originPort);
 
         // The listener binds the address the endpoint asked for, so 0.0.0.0 and a specific NIC both work.
@@ -33,6 +36,16 @@ internal sealed class H1InlineEndpoint
     private readonly byte[] _listenAddress;
 
     internal byte[] ListenAddress => _listenAddress;
+
+    /// <summary>The server that owns this listener, for the policy and configuration re-check per connection.</summary>
+    internal ProxyServer Owner { get; }
+
+    /// <summary>
+    ///     The single-destination lane the session path would serve for this listener, computed once at listener
+    ///     start because it cannot change while the listener lives. A per-request value would have kept the
+    ///     connection on the session path instead.
+    /// </summary>
+    internal H1FlatWireRelay.InlineRelayLane Lane { get; }
 
     /// <summary>
     ///     Adopts the port the first shard actually bound, so an ephemeral listener (port 0) is one port for
@@ -57,10 +70,17 @@ internal sealed class H1InlineEndpoint
     ///     True when this listener can run without user code: a cleartext transparent reverse listener with a
     ///     fixed literal-address forward target, no callback, and no policy the session path owns.
     /// </summary>
-    internal static bool IsEligible(ProxyServer server, ProxyEndPoint endPoint, out string originHost, out int originPort)
+    /// <param name="lane">
+    ///     The lane the inline relay must reproduce. Its Host override is always present for a cleartext forward
+    ///     listener, because the session path rewrites Host to the forward target; the inline relay applies the same
+    ///     substitution instead of skipping it.
+    /// </param>
+    internal static bool IsEligible(ProxyServer server, ProxyEndPoint endPoint, out string originHost,
+        out int originPort, out H1FlatWireRelay.InlineRelayLane lane)
     {
         originHost = string.Empty;
         originPort = 0;
+        lane = default;
 
         if (!OperatingSystem.IsLinux())
         {
@@ -81,6 +101,22 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
+        // Any configured feature that runs user code or emits a log line has to see the session path, because the
+        // inline relay has no seam to call it. Without this check a server with handlers silently skipped them.
+        if (server.HasInlineBlockingFeature)
+        {
+            return false;
+        }
+
+        // The inline relay builds the request head itself, so it may only take a listener whose lane needs no rewrite
+        // beyond a Host substitution. An absolute-form rewrite with injected upstream credentials, proxy header
+        // stripping, or any per-request cluster dispatch hands the connection to the session path instead. Without
+        // this, inline silently skipped the rewrite the session path performs.
+        if (!H1FlatWireRelay.TryGetInlineRelayLane(server, transparent, out lane))
+        {
+            return false;
+        }
+
         // A literal address only: the inline dial resolves it once, so a hostname would freeze DNS at start.
         if (!IPAddress.TryParse(host, out var parsed) || parsed.AddressFamily != AddressFamily.InterNetwork)
         {
@@ -90,6 +126,27 @@ internal sealed class H1InlineEndpoint
         originHost = host;
         originPort = transparent.ForwardPort ?? 80;
         return true;
+    }
+
+    /// <summary>
+    ///     Re-derives the lane for a newly accepted connection. Configuration can change after the listener starts —
+    ///     routes added, forwarded-header rules set — and the asynchronous relay decides eligibility per connection,
+    ///     so the inline path has to as well or it would keep relaying verbatim under a configuration that now
+    ///     requires rewriting. Cheap on purpose: no syscalls, and it runs once per connection rather than per request.
+    /// </summary>
+    /// <returns>
+    ///     <see langword="true" /> when the connection can be relayed with the lane this endpoint was built for;
+    ///     <see langword="false" /> when the caller must hand the client to the session path instead.
+    /// </returns>
+    internal bool LaneStillApplies()
+    {
+        if (Owner.HasInlineBlockingFeature)
+        {
+            return false;
+        }
+
+        return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane)
+               && lane.SameBytesAs(Lane);
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>

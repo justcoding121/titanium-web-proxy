@@ -20,6 +20,24 @@ internal sealed class H1InlineReactor
     private readonly Shard[] _shards;
     private int _stop;
 
+    /// <summary>
+    ///     Exchanges the inline path relayed end to end, and connections it refused and handed to the session path.
+    ///     Both are process-wide because the shards are; they exist so a test can tell which path served a request
+    ///     instead of inferring it from timing.
+    /// </summary>
+    internal static long Exchanges;
+
+    internal static long Handoffs;
+
+    internal static void ResetCounters()
+    {
+        Interlocked.Exchange(ref Exchanges, 0);
+        Interlocked.Exchange(ref Handoffs, 0);
+    }
+
+    /// <summary>Shard threads that are currently running, so a stop can be shown to have joined them.</summary>
+    internal static int RunningThreads;
+
     private H1InlineReactor(ProxyServer server, H1InlineEndpoint endpoint, int shardCount)
     {
         Server = server;
@@ -37,7 +55,91 @@ internal sealed class H1InlineReactor
 
     internal int ShardCount => _shards.Length;
 
-    /// <summary>Starts one shard per processor. Returns null when the bind fails, so the session path keeps the port.</summary>
+    /// <summary>
+    ///     Shard count for this host. One shard per logical processor is the throughput default, but an SMT sibling
+    ///     pair shares one core's L1/L2 and the kernel bounces between them, so the count is capped at the physical
+    ///     core count where that is known, and at <see cref="MaxShards" /> regardless. A 4-vCPU host keeps all four.
+    ///     <para>
+    ///         <c>TITANIUM_INLINE_SHARDS</c> overrides the result. It exists so the shard count can be measured against
+    ///         a real workload instead of assumed, and it is not a benchmark-only shortcut: the default is the shipped
+    ///         policy and nothing in the hot path reads it.
+    ///     </para>
+    /// </summary>
+    internal const int MaxShards = 8;
+
+    internal const string ShardCountEnvironmentVariable = "TITANIUM_INLINE_SHARDS";
+
+    internal static int RecommendedShardCount()
+    {
+        if (Environment.GetEnvironmentVariable(ShardCountEnvironmentVariable) is { Length: > 0 } configured
+            && int.TryParse(configured, out var forced)
+            && forced > 0)
+        {
+            return Math.Clamp(forced, 1, 256);
+        }
+
+        var logical = Environment.ProcessorCount;
+        if (logical <= 0)
+        {
+            return 1;
+        }
+
+        var physical = PhysicalCoreCount();
+        var count = physical > 0 ? Math.Min(logical, physical) : logical;
+        return Math.Clamp(count, 1, MaxShards);
+    }
+
+    /// <summary>
+    ///     Physical (non-SMT) core count from <c>/proc/cpuinfo</c>, or <c>0</c> when it cannot be determined. One
+    ///     file read at listener start, never per connection, so it costs nothing in the hot path.
+    /// </summary>
+    private static int PhysicalCoreCount()
+    {
+        try
+        {
+            var coresPerSocket = 0;
+            var sockets = 0;
+            var lastSocket = int.MinValue;
+            foreach (var line in System.IO.File.ReadLines("/proc/cpuinfo"))
+            {
+                // "cpu cores : 6" is repeated per logical CPU; the first value describes the socket layout.
+                if (coresPerSocket == 0 && line.StartsWith("cpu cores", StringComparison.Ordinal))
+                {
+                    coresPerSocket = ParseAfterColon(line);
+                }
+                else if (line.StartsWith("physical id", StringComparison.Ordinal))
+                {
+                    // Count distinct sockets rather than trusting a "sockets" header that not every kernel emits.
+                    var id = ParseAfterColon(line);
+                    if (id != lastSocket)
+                    {
+                        sockets = Math.Max(sockets + 1, 1);
+                        lastSocket = id;
+                    }
+                }
+            }
+
+            if (coresPerSocket <= 0)
+            {
+                return 0;
+            }
+
+            var physical = Math.Max(sockets, 1) * coresPerSocket;
+            return physical > 0 && physical <= Environment.ProcessorCount ? physical : 0;
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    private static int ParseAfterColon(string line)
+    {
+        var separator = line.IndexOf(':');
+        return separator > 0 && int.TryParse(line[(separator + 1)..].Trim(), out var value) ? value : 0;
+    }
+
+    /// <summary>Starts one shard per recommended processor slot. Returns null when the bind fails.</summary>
     internal static H1InlineReactor? TryStart(ProxyServer server, H1InlineEndpoint endpoint, int shardCount)
     {
         if (!OperatingSystem.IsLinux() || shardCount <= 0)
@@ -214,6 +316,8 @@ internal sealed class H1InlineReactor
                 IsBackground = true,
                 Name = "titanium-inline-h1-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
+            // Counted so a stop can be shown to have joined every shard, not merely asked them to stop.
+            Interlocked.Increment(ref H1InlineReactor.RunningThreads);
             _thread.Start();
         }
 
@@ -246,26 +350,33 @@ internal sealed class H1InlineReactor
         {
             fixed (byte* events = _events)
             {
-                while (Volatile.Read(ref _reactor._stop) == 0)
+                try
                 {
-                    var count = LinuxEpollNative.EpollWait(_epoll, events, LinuxEpollNative.WaitSlots, -1);
-                    if (count < 0)
+                    while (Volatile.Read(ref _reactor._stop) == 0)
                     {
-                        if (Marshal.GetLastPInvokeError() == LinuxEpollNative.EIntr)
+                        var count = LinuxEpollNative.EpollWait(_epoll, events, LinuxEpollNative.WaitSlots, -1);
+                        if (count <= 0)
                         {
+                            // EINTR is ordinary; any other error is retried rather than spinning harder, because the
+                            // shard has no way to re-create its epoll set without losing every connection on it.
                             continue;
                         }
 
-                        continue;
+                        for (var i = 0; i < count; i++)
+                        {
+                            var slot = events + (i * LinuxEpollNative.EventStride);
+                            var descriptor = (int)LinuxEpollNative.ReadData(slot);
+                            var mask = LinuxEpollNative.ReadEvents(slot);
+                            DispatchGuarded(descriptor, mask);
+                        }
                     }
-
-                    for (var i = 0; i < count; i++)
-                    {
-                        var slot = events + (i * LinuxEpollNative.EventStride);
-                        var descriptor = (int)LinuxEpollNative.ReadData(slot);
-                        var mask = LinuxEpollNative.ReadEvents(slot);
-                        Dispatch(descriptor, mask);
-                    }
+                }
+                catch (Exception)
+                {
+                    // A shard must never die with its listener still bound: SO_REUSEPORT keeps handing this shard new
+                    // connections, and with no thread accepting them each client would wait until its own timeout.
+                    // Leaving the loop closes the listener in the cleanup below, so the kernel sends those clients to
+                    // a live shard instead of into a black hole.
                 }
             }
 
@@ -276,6 +387,27 @@ internal sealed class H1InlineReactor
 
             _connections.Clear();
             CloseResources();
+            Interlocked.Decrement(ref H1InlineReactor.RunningThreads);
+        }
+
+        /// <summary>
+        ///     Runs one event, turning a per-connection failure into that connection closing. A malformed request must
+        ///     cost one client, never the whole shard.
+        /// </summary>
+        private void DispatchGuarded(int descriptor, uint mask)
+        {
+            try
+            {
+                Dispatch(descriptor, mask);
+            }
+            catch (Exception)
+            {
+                if (_connections.TryGetValue(descriptor, out var connection))
+                {
+                    Detach(connection, connection.Client, connection.Origin);
+                    connection.Close();
+                }
+            }
         }
 
         internal void CloseResources()
@@ -342,23 +474,21 @@ internal sealed class H1InlineReactor
                     continue;
                 }
 
-                H1InlineNative.PrepareDescriptor(client);
-                var origin = _reactor._endpoint.TryDialOrigin();
-                if (origin < 0)
+                // Configuration can change after the listener starts, so confirm the lane still describes this
+                // listener before relaying anything. A listener that now needs a rewrite hands the connection over.
+                if (!_reactor._endpoint.LaneStillApplies())
                 {
-                    _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
-                    LinuxEpollNative.Close(client);
+                    _reactor.Server.QueueInlineHandOff(_reactor._endpoint.EndPoint, client,
+                        H1InlineHandoffReason.RequiresRewrite);
                     continue;
                 }
 
-                H1InlineNative.PrepareDescriptor(origin);
-                var connection = new H1InlineConnection(this, _reactor, client, origin);
+                H1InlineNative.PrepareDescriptor(client);
+                var connection = new H1InlineConnection(this, _reactor, client);
                 _connections[client] = connection;
-                _connections[origin] = connection;
                 if (!connection.Register())
                 {
                     _connections.Remove(client);
-                    _connections.Remove(origin);
                     connection.Close();
                 }
             }
@@ -373,6 +503,16 @@ internal sealed class H1InlineReactor
         internal void Detach(H1InlineConnection connection)
         {
             Detach(connection, connection.Client, connection.Origin);
+        }
+
+        /// <summary>
+        ///     Re-keys a connection that dialed a replacement origin descriptor, so a later event for the new
+        ///     descriptor resolves to this connection.
+        /// </summary>
+        internal void Attach(H1InlineConnection connection, int client, int origin)
+        {
+            _connections[client] = connection;
+            _connections[origin] = connection;
         }
 
         /// <summary>
