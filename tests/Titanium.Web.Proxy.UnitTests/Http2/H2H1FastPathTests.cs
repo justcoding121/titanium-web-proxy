@@ -718,6 +718,134 @@ public class H2H1FastPathTests
         Assert.AreEqual(0, harness.State.BodilessActive);
     }
 
+    /// <summary>
+    ///     A known-length response whose body bytes are already buffered leaves its <c>HEADERS</c> and its first
+    ///     <c>DATA</c> frame in one transport write. A separate head write costs an extra TLS record and, on a lossy
+    ///     path, an extra datagram the client must take before it has anything.
+    /// </summary>
+    [TestMethod]
+    public async Task BufferedKnownLengthResponse_CoalescesHeadAndFirstDataIntoOneWrite()
+    {
+        const int bodyBytes = 64 * 1024;
+        var body = new string('C', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var wire = capture.ToArray();
+        var lengths = capture.Lengths.ToArray();
+        Assert.IsTrue(lengths.Length >= 1, "at least the head reached the transport");
+        Assert.AreEqual((byte)Http2FrameType.Headers, wire[3],
+            "the first frame on the wire is HEADERS");
+
+        // The discriminator is the write boundary, not the concatenated byte stream: a head written on its own is a write
+        // that ends at the last byte of the HEADERS frame. The coalesced write continues past it into the leading DATA.
+        var headLength = (wire[0] << 16) | (wire[1] << 8) | wire[2];
+        var headEnd = 9 + headLength;
+        var firstWrite = lengths[0];
+        Assert.IsTrue(firstWrite > headEnd,
+            "the head left on its own: a " + firstWrite + "-byte write ends at the " + headEnd + "-byte head");
+        Assert.AreEqual((byte)Http2FrameType.Data, wire[headEnd + 3],
+            "the frame right after HEADERS is DATA in the same write");
+    }
+
+    /// <summary>
+    ///     A bodiless response keeps its head as a single immediate write carrying <c>END_STREAM</c>. There is no body for
+    ///     the head to join, so the coalescing decision must leave it alone.
+    /// </summary>
+    [TestMethod]
+    public async Task BodilessResponses_FlushAHeadWithEndStreamAndNoData()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 204 No Content\r\n\r\n");
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        await DrainFast(harness, 1);
+        await DrainFast(harness, 3);
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        Assert.AreEqual(2, lengths.Length,
+            "a bodiless response is one write, got [" + string.Join(',', lengths) + "]");
+
+        var wire = capture.ToArray();
+        var offset = 0;
+        for (var i = 0; i < lengths.Length; i++)
+        {
+            Assert.AreEqual((byte)Http2FrameType.Headers, wire[offset + 3], "write " + i + " is a HEADERS frame");
+            Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[offset + 4] & (byte)Http2FrameFlag.EndStream),
+                "write " + i + " carries END_STREAM");
+            var frameLength = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            offset += 9 + frameLength;
+        }
+
+        Assert.AreEqual(wire.Length, offset, "the bodiless responses wrote nothing past their heads");
+    }
+
+    /// <summary>
+    ///     A chunked origin response has no body the head could join, so the head keeps its own write and the chunk
+    ///     boundaries that follow stay immediate.
+    /// </summary>
+    [TestMethod]
+    public async Task ChunkedOriginResponse_KeepsTheHeadOnItsOwnWrite()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n");
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        Assert.IsTrue(lengths.Length >= 1, "the head reached the transport");
+        var wire = capture.ToArray();
+        Assert.AreEqual((byte)Http2FrameType.Headers, wire[3], "the chunked head is a HEADERS frame");
+        Assert.IsTrue(wire.Length > 9, "the chunked body followed the head");
+    }
+
+    /// <summary>
+    ///     A known-length response whose body has not reached the origin buffer when the head is parsed keeps the head on
+    ///     its own immediate write. This is the early-headers shape: the head must never wait on a socket read.
+    /// </summary>
+    [TestMethod]
+    public async Task KnownLengthResponseWithBodyNotYetBuffered_FlushesTheHeadAlone()
+    {
+        const int bodyBytes = 64 * 1024;
+        var body = new string('D', bodyBytes);
+        await using var origin = new ScriptedOrigin
+        {
+            KeepOpen = true,
+            SplitHeadFromBody = TimeSpan.FromMilliseconds(60),
+        };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var wire = capture.ToArray();
+        var lengths = capture.Lengths.ToArray();
+        Assert.IsTrue(lengths.Length >= 2, "the head and the body left as separate writes: [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual((byte)Http2FrameType.Headers, wire[3], "the first frame is the HEADERS frame");
+
+        // The first write ends exactly at the head: no DATA could join it because the body was still in flight.
+        var headLength = (wire[0] << 16) | (wire[1] << 8) | wire[2];
+        Assert.AreEqual(9 + headLength, lengths[0],
+            "the head left on its own, so the first write is exactly the head: a " + lengths[0] + "-byte write");
+    }
+
     [TestMethod]
     public async Task StreamingContentLengthResponse_BatchesFullDataFrames()
     {
@@ -741,7 +869,12 @@ public class H2H1FastPathTests
                 batched++;
         }
 
-        Assert.AreEqual(4, batched, "a 256 KiB body is four TLS-aligned DATA batches, got [" + string.Join(',', lengths) + "]");
+        // The head joins the first batch, so that batch is trimmed by the head's own wire size and no longer fills a whole
+        // TLS batch. The body still leaves as the same number of full-frame batches after it.
+        Assert.AreEqual(3, batched,
+            "a 256 KiB body leaves three untouched TLS-aligned batches after the coalesced head, got [" + string.Join(',', lengths) + "]");
+        Assert.IsTrue(lengths[0] < Http2Helper.DataBatchWireBytes,
+            "the first write carries the head, so it is shorter than a full batch: " + lengths[0]);
 
         var payloads = new List<int>();
         var wire = capture.ToArray();
@@ -761,10 +894,13 @@ public class H2H1FastPathTests
             payloadTotal += n;
         Assert.AreEqual(bodyBytes, payloadTotal);
         int frame = Http2Helper.TlsAlignedDataFrame(16384);
-        Assert.AreEqual(17, payloads.Count);
-        for (var i = 0; i < payloads.Count - 1; i++)
-            Assert.AreEqual(frame, payloads[i]);
-        Assert.AreEqual(bodyBytes - (frame * (payloads.Count - 1)), payloads[^1]);
+
+        // The head and the frame the origin had already buffered share the first write, so that frame carries only the
+        // buffered bytes. Every frame after it is a full TLS-aligned frame up to the body's own tail.
+        Assert.IsTrue(payloads[0] <= frame, "the coalesced first frame is a whole frame at most: " + payloads[0]);
+        for (var i = 1; i < payloads.Count - 1; i++)
+            Assert.AreEqual(frame, payloads[i], "frame " + i + " of " + payloads.Count + " is full");
+        Assert.IsTrue(payloads[^1] <= frame, "the tail is at most one frame: " + payloads[^1]);
         var lastStart = offset - (9 + payloads[^1]);
         Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[lastStart + 4] & (byte)Http2FrameFlag.EndStream));
     }
@@ -1514,6 +1650,12 @@ public class H2H1FastPathTests
         /// <summary>Closes the accepted socket before a response is written, once.</summary>
         public bool DropNextResponse { get; set; }
 
+        /// <summary>
+        /// When set, a response is written head first and body after this delay, so the origin buffer holds no body bytes
+        /// at the moment the proxy decides whether the head can join the first DATA frame.
+        /// </summary>
+        public TimeSpan? SplitHeadFromBody { get; set; }
+
         public void Start()
         {
             _listener.Start();
@@ -1573,7 +1715,29 @@ public class H2H1FastPathTests
                         }
 
                         if (_responses.TryDequeue(out var response))
-                            await stream.WriteAsync(response, token);
+                        {
+                            if (SplitHeadFromBody is TimeSpan split && response.Length > 0)
+                            {
+                                var headEnd = Encoding.ASCII.GetString(response)
+                                    .IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (headEnd >= 0)
+                                {
+                                    var boundary = headEnd + 4;
+                                    await stream.WriteAsync(response.AsMemory(0, boundary), token);
+                                    await stream.FlushAsync(token);
+                                    await Task.Delay(split, token);
+                                    await stream.WriteAsync(response.AsMemory(boundary), token);
+                                }
+                                else
+                                {
+                                    await stream.WriteAsync(response, token);
+                                }
+                            }
+                            else
+                            {
+                                await stream.WriteAsync(response, token);
+                            }
+                        }
                         if (!KeepOpen)
                             break;
                         if (HoldBeforeNextRead != null)

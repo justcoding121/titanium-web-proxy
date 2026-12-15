@@ -815,11 +815,11 @@ internal static partial class H2H1SessionlessFastPath
             }
 
             EnsureResponseFlow(connectionState, state);
-            EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+            var sent = await StreamRemainderAsync(origin, connectionState, streamId, state, headers, block,
+                    hpackLength, cancellationToken)
+                .ConfigureAwait(false);
             ReturnAltSvc(grownAltSvc);
             H2H1HpackResponseReader.ReturnHpack(headers);
-            var sent = await StreamRemainderAsync(origin, connectionState, streamId, state, headers, cancellationToken)
-                .ConfigureAwait(false);
             bytesOut += sent;
             if (headers.IsChunked)
             {
@@ -882,6 +882,8 @@ internal static partial class H2H1SessionlessFastPath
         int streamId,
         Http2StreamState state,
         H2H1HpackResponseReader.HeaderRead headers,
+        byte[] block,
+        int hpackLength,
         CancellationToken cancellationToken)
     {
         var sent = 0;
@@ -892,6 +894,9 @@ internal static partial class H2H1SessionlessFastPath
             readCap = 16 * 1024;
         if (headers.IsChunked || headers.ContentLength < 0)
         {
+            // A chunked or unknown-length body is a series of latency points, and the head is the first of them: it leaves
+            // on its own immediate write, and every chunk after it keeps its own immediate flush.
+            EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
             using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
                 headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
             var buffer = ArrayPool<byte>.Shared.Rent(readCap);
@@ -934,11 +939,52 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         var plan = Http2Helper.PlanDataBatch(aligned, long.MaxValue, int.MaxValue);
-        var wire = plan.Wire > 0 && plan.Wire <= 65536 ? plan.Wire : readCap;
-        var framed = ArrayPool<byte>.Shared.Rent(wire);
+        var wire = plan.Wire > 0 && plan.Wire <= MaxCoalescedFrameBytes ? plan.Wire : readCap;
+        // The response HEADERS leave in the same transport write as the first DATA frame when the origin has already
+        // delivered body bytes, so the head does not pay a transport write, a TLS record, and on a lossy path a whole extra
+        // datagram the client must take serially before it has anything. Only bytes already in the origin buffer are read,
+        // and only when the send window is already open, so the head never waits on the socket or on credit: a chunked,
+        // bodiless, or not-yet-delivered body, or a peer still opening its window, flushes its head immediately as before.
+        var headFrames = HeaderFramesLength(hpackLength, maxFrame);
+        // The first DATA frame takes what the origin has already buffered, capped by the room the head leaves in the bucket.
+        // Those bytes read synchronously, so the head never waits on the socket, and a shorter mid-body frame is legal HTTP/2
+        // that the next batch simply continues. A batch below the DATA batcher's floor is not worth the coalesce: a frame
+        // that small trains the peer onto tiny window increments.
+        var room = MaxCoalescedFrameBytes - headFrames - 9;
+        var buffered = origin.Stream.UnreadCount;
+        var firstPayload = room > 0
+            ? (int)Math.Min(Math.Min(buffered, room), headers.ContentLength)
+            : 0;
+        if (firstPayload < Http2FlowController.PartialDataFrameFloor
+            || connectionState.ClientSendFlow.AvailableSendCredit(streamId) < firstPayload)
+        {
+            firstPayload = 0;
+        }
+
+        if (firstPayload == 0)
+        {
+            EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+            var plain = ArrayPool<byte>.Shared.Rent(wire);
+            try
+            {
+                sent += await WriteLengthBodyAsync(origin, connectionState, streamId, state, headers.ContentLength, aligned,
+                        plan.Payload, plan.Payload, plain, 0, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(plain);
+            }
+
+            return sent;
+        }
+
+        var framed = ArrayPool<byte>.Shared.Rent(Math.Max(headFrames + 9 + firstPayload, wire));
         try
         {
-            sent += await WriteLengthBodyAsync(origin, connectionState, streamId, state, headers.ContentLength, aligned, plan.Payload, framed, cancellationToken)
+            var headWritten = WriteHeaderFrames(framed, block.AsSpan(0, hpackLength), endStream: false, maxFrame, streamId);
+            sent += await WriteLengthBodyAsync(origin, connectionState, streamId, state, headers.ContentLength, aligned,
+                    firstPayload, plan.Payload, framed, headWritten, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -949,9 +995,19 @@ internal static partial class H2H1SessionlessFastPath
         return sent;
     }
 
+    /// <summary>Wire length of the <c>HEADERS</c> frame and any <c>CONTINUATION</c> frames for a block.</summary>
+    private static int HeaderFramesLength(int hpackLength, int maxFrame)
+    {
+        var frames = Math.Max(1, (hpackLength + maxFrame - 1) / maxFrame);
+        return hpackLength + (9 * frames);
+    }
+
     /// <summary>
     /// Reads the origin body into the gaps of an already-headed DATA batch and writes that batch.
     /// The batch matches one TLS record group, so the frame bytes are not copied again on the idle path.
+    /// <paramref name="headWritten" /> is the length of the response HEADERS frames already laid into
+    /// <paramref name="framed" />, which the first batch writes out ahead of its own frames, and
+    /// <paramref name="firstBatchPayload" /> caps that first batch so both still fit one rented buffer.
     /// </summary>
     private static async Task<int> WriteLengthBodyAsync(
         TcpServerConnection origin,
@@ -960,25 +1016,31 @@ internal static partial class H2H1SessionlessFastPath
         Http2StreamState state,
         long contentLength,
         int framePayload,
+        int firstBatchPayload,
         int batchPayload,
         byte[] framed,
+        int headWritten,
         CancellationToken cancellationToken)
     {
         if (framePayload <= 0)
             framePayload = 16384;
         if (batchPayload <= 0)
             batchPayload = framePayload;
+        // firstBatchPayload is passed as the coalesced head's batch, and both callers pass a value above zero or
+        // batchPayload itself, so no floor check is needed here.
 
         var sent = 0;
         var remaining = contentLength;
         var flow = connectionState.ClientSendFlow;
         var writer = Writer(connectionState);
+        var prefix = headWritten;
+        var batch = firstBatchPayload;
         while (remaining > 0)
         {
             if (ResponseAborted(state))
                 return sent;
 
-            var want = (int)Math.Min(batchPayload, remaining);
+            var want = (int)Math.Min(batch, remaining);
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
             {
@@ -989,7 +1051,7 @@ internal static partial class H2H1SessionlessFastPath
                 reserved = waitFor;
             }
 
-            var cursor = 0;
+            var cursor = prefix;
             var produced = 0;
             while (produced < reserved)
             {
@@ -1013,6 +1075,8 @@ internal static partial class H2H1SessionlessFastPath
             }
 
             await writer.SubmitAsync(framed.AsMemory(0, cursor), flush: true, cancellationToken).ConfigureAwait(false);
+            prefix = 0;
+            batch = batchPayload;
             remaining -= produced;
             sent += produced;
         }
@@ -1776,15 +1840,28 @@ internal static partial class H2H1SessionlessFastPath
         if (maxFrame < 16384)
             maxFrame = 16384;
         var frames = Math.Max(1, (block.Length + maxFrame - 1) / maxFrame);
-        var total = block.Length + (9 * frames);
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(total, 9));
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(block.Length + (9 * frames), 9));
+        length = WriteHeaderFrames(buffer, block, endStream, maxFrame, streamId);
+        return buffer;
+    }
+
+    /// <summary>
+    ///     Lays the <c>HEADERS</c> frame and any <c>CONTINUATION</c> frames for <paramref name="block" /> into
+    ///     <paramref name="dest" /> and returns the bytes written, so a caller that is about to append DATA frames can
+    ///     frame the header block into the same rented buffer instead of paying a transport write of its own.
+    /// </summary>
+    private static int WriteHeaderFrames(Span<byte> dest, ReadOnlySpan<byte> block, bool endStream, int maxFrame,
+        int streamId)
+    {
+        // Every caller passes MaxFrame(connectionState) or a value it already clamped, so no re-clamp here.
+        var frames = Math.Max(1, (block.Length + maxFrame - 1) / maxFrame);
         var offset = 0;
         var cursor = 0;
         for (var i = 0; i < frames; i++)
         {
             var chunk = Math.Min(maxFrame, block.Length - cursor);
             var last = i == frames - 1;
-            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk,
+            Http2FrameHeader.Write(dest.Slice(offset), chunk,
                 i == 0 ? Http2FrameType.Headers : Http2FrameType.Continuation,
                 (last ? Http2FrameFlag.EndHeaders : (Http2FrameFlag)0) |
                 (last && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0),
@@ -1792,14 +1869,13 @@ internal static partial class H2H1SessionlessFastPath
             offset += 9;
             if (chunk > 0)
             {
-                block.Slice(cursor, chunk).CopyTo(buffer.AsSpan(offset));
+                block.Slice(cursor, chunk).CopyTo(dest.Slice(offset));
                 offset += chunk;
                 cursor += chunk;
             }
         }
 
-        length = offset;
-        return buffer;
+        return offset;
     }
 
     /// <summary>
