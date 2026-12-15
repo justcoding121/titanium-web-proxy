@@ -111,6 +111,9 @@ internal sealed class QuicLossRecovery
 
     internal ICongestionController Controller => _controller;
 
+    /// <summary>The controller's type name, for a test that asserts which one a connection chose.</summary>
+    internal string ControllerName => _controller.GetType().Name;
+
     internal bool HandshakeConfirmed { get; set; }
 
     internal ulong? LargestAcked(QuicPacketKind kind) => _largestAcked[Space(kind)];

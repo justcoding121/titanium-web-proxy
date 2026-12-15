@@ -551,8 +551,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return new ValueTask<int>(nativeSent);
         }
 
-        // A would-block and any other native refusal share the portable send: it waits for writability rather
-        // than burning this thread on a buffer only another thread can drain.
+        // A full send buffer (EAGAIN or ENOBUFS) and any other native refusal share the portable send: it waits for
+        // writability rather than burning this thread on a buffer only another thread can drain, and it reports a real error
+        // the one time a refusal is not a would-block.
         return SendPortableAsync(datagram, destination, cancellationToken);
     }
 
@@ -809,17 +810,62 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 return new ValueTask<int>(macBytes);
             }
 
-            // A full send queue is a burst the kernel has not drained yet, not a reason to leave this thread. The
-            // remainder goes out on the same connection's sendto path, which is a synchronous MSG_DONTWAIT call.
-            // SendPortableRangeAsync used to take it, and that posted one kqueue completion per datagram: a bulk
-            // transfer's allocation and CPU profile put about a quarter of the process inside Socket.SendToAsync.
+            // A full send queue is a burst the kernel has not drained yet, not a reason to leave this thread. The remainder
+            // stays on this connection's synchronous MSG_DONTWAIT sendto, and only the head of what is left waits for room, so
+            // a full queue costs one completion per refill rather than one kqueue completion per datagram.
             if (wouldBlock || macSent > 0)
             {
-                return SendRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
+                return SendMacRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
             }
         }
 
         return SendBatchOffload(datagrams, destination, cancellationToken);
+    }
+
+    // The remainder of a Darwin batch, synchronous first. Every datagram the send buffer has room for leaves on this thread
+    // with a MSG_DONTWAIT sendto; the first one that finds the queue full goes to SendMacRangeTailAsync, which waits for
+    // writability once and then comes back here. SendRangeAsync posts one Socket.SendToAsync per datagram instead, and a bulk
+    // transfer's profile put 11.1% of exclusive CPU in SocketPal.TryCompleteSendTo: one kqueue completion for every datagram the
+    // remainder carried.
+    private ValueTask<int> SendMacRangeAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        for (; index < datagrams.Length; index++)
+        {
+            if (MacUdp.TrySendOne(_socket, datagrams.Span[index].Span, destination, out int written, out bool blocked))
+            {
+                sent += written;
+                if (QuicPathCounters.Enabled)
+                {
+                    QuicPathCounters.Send(1);
+                }
+
+                continue;
+            }
+
+            if (!blocked)
+            {
+                // A refusal that is not a full buffer. The portable send reports a real error and counts an MTU probe as lost.
+                return SendRangeAsync(datagrams, index, sent, destination, cancellationToken);
+            }
+
+            return SendMacRangeTailAsync(datagrams, index, sent, destination, cancellationToken);
+        }
+
+        return new ValueTask<int>(sent);
+    }
+
+    private async ValueTask<int> SendMacRangeTailAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        // One wait for room, for the datagram that found the queue full. Everything after it goes back through the synchronous
+        // range, which keeps this thread until the queue is full again and then waits once more, so a burst costs one completion
+        // per refill instead of one per datagram.
+        sent += await _socket.SendToAsync(datagrams.Span[index], SocketFlags.None, destination, cancellationToken).ConfigureAwait(false);
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.Send(1);
+        }
+
+        return sent + await SendMacRangeAsync(datagrams, index + 1, 0, destination, cancellationToken).ConfigureAwait(false);
     }
 
     private ValueTask<int> SendBatchOffload(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)

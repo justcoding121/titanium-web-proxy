@@ -33,10 +33,24 @@ internal sealed class QuicBufferCache
     internal const int LargeBytes = 8192;
 
     /// <summary>
-    /// Small slots the slab keeps. The congestion window admits 256 KiB of data in flight, which is about 220 packets at a
-    /// 1200-byte path, and every unsent packet holds one sealed buffer and one payload copy at once.
+    /// Small slots the slab keeps, sized from measurement rather than from the congestion window.
+    /// <para>
+    /// The window is a byte bound, not a buffer bound, but it is also not an upper bound on how many of these buffers are
+    /// live at once: a busy connection holds the sealed buffer and the payload copy of every packet in flight, and it hands a
+    /// batch of them to the socket before any is acknowledged. A slab smaller than that working set does not save a connection
+    /// anything — it moves the same bytes to the shared pool, which refills by allocating, and the arrays it allocates are then
+    /// held by the pool for the life of the process. That is the opposite of the intent: on the 256 KiB body cell at
+    /// <c>c=64</c> a 48-slot slab measured 1584 MiB of resident memory, 256 slots measured 668 MiB, and 512 slots measured
+    /// 594 MiB, against 389 to 393 rps in every case. The small cell (<c>h3-h1c</c>) was flat at about 24.7k rps and 149 MiB
+    /// across all three, so this bound only matters for bulk.
+    /// </para>
+    /// <para>
+    /// 512 is where the curve turned: it beat 256 on both repeats of an interleaved comparison, and 1024 measured worse
+    /// (657 MiB) because a slab wider than a connection can use is idle heap that 64 connections multiply. At 2 KiB a slot
+    /// this is 1 MiB per connection at its widest, which is still small-object heap and still trims on close.
+    /// </para>
     /// </summary>
-    internal const int SmallSlots = 256;
+    internal const int SmallSlots = 512;
 
     /// <summary>Large slots the slab keeps. Only a joined acknowledgement and payload needs one, and only one at a time.</summary>
     internal const int LargeSlots = 4;

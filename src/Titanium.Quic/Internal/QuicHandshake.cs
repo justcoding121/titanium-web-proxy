@@ -28,7 +28,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private int _datagramPacketBudget;
 
     internal QuicConnectionCore()
-        : this(new QuicNewReno())
+        : this(new QuicCubic())
     {
     }
 

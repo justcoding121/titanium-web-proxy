@@ -22,6 +22,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private const int MaxBatch = 32;
 
     // Receive buffer for the shared listener socket. The host may clamp the request.
+    //
+    // This stays at 4 MiB because the flow-control window depends on it: QuicFlow.ReceiveWindowBytes advertises a 2 MiB
+    // receive window, so the peer may have 2 MiB of flow-controlled data on the wire before it needs more credit. The socket
+    // buffer has to hold that data until this loop reads it, and a datagram the kernel drops for want of room is a datagram
+    // the connection retransmits. A 1 MiB buffer was measured and rejected on that ground, not on cost: it is one socket, so
+    // the whole saving was 3 MiB, and it would have put the advertised window above the buffer that backstops it.
     private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
 
     private readonly object _gate = new();
@@ -788,6 +794,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             taken++;
         }
 
+        if (taken > 0)
+        {
+            // These datagrams are the posts the signal recorded. Clearing here, before the drain can park, is what keeps the
+            // next wait from returning on a post it has already handled.
+            queue.Signal.Take();
+        }
+
         return taken;
     }
 
@@ -924,7 +937,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         bool queueEmpty = queue.Count == 0;
         if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
         {
-            WaitForQueuedDatagram(queue, BulkFollowOnTicks);
+            // The next datagram of this burst is usually already on its way, so the parked bulk read is left parked for one
+            // short window rather than completed and re-parked.
+            queue.WaitForQueuedDatagram(BulkFollowOnTicks);
             queueEmpty = queue.Count == 0;
         }
 
@@ -946,15 +961,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         DrainAfterFlush(queue, batch, taken, flush);
         return true;
-    }
-
-    private static void WaitForQueuedDatagram(ShortHeaderQueue queue, long budgetTicks)
-    {
-        long start = Stopwatch.GetTimestamp();
-        while (queue.Count == 0 && Stopwatch.GetTimestamp() - start < budgetTicks)
-        {
-            Thread.SpinWait(32);
-        }
     }
 
     private static void FinishBulk(ShortHeaderQueue queue, bool force)
@@ -1414,6 +1420,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         private bool _closed;
 
+        // The condition a drain parks on for the next datagram of a burst. Signalled from Post once this queue's gate is
+        // dropped, so the two gates are never nested in the opposite order.
+        private readonly QuicDatagramSignal _signal = new();
+
         /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
         internal IThreadPoolWorkItem Work { get; }
 
@@ -1496,6 +1506,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Queues a datagram whose slot the caller already reserved, and starts a drain if none is running.</summary>
         internal void Post(byte[] datagram, int length)
         {
+            bool start;
             lock (_gate)
             {
                 if (_closed)
@@ -1506,13 +1517,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
 
                 _items.Enqueue(new Queued(datagram, length));
-                if (_running)
+                // A drain is already taking items, or this starts one. Either way the datagram is recorded on the queue's
+                // signal once this gate is dropped, so a drain parked on an empty queue for the next datagram of a burst wakes
+                // at once instead of sitting out its window.
+                start = !_running;
+                if (start)
                 {
-                    // A drain is already taking items. It rechecks the queue under the gate before it leaves, so this one is seen.
-                    return;
+                    _running = true;
                 }
+            }
 
-                _running = true;
+            _signal.Set();
+            if (!start)
+            {
+                return;
             }
 
             if (QuicPathCounters.Enabled)
@@ -1533,9 +1551,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         /// <summary>
-        /// Ends the drain if the queue is empty, atomically with respect to <see cref="Post"/>. A datagram that arrived while
-        /// the last pass was running keeps the drain alive, so a queue never has two drains at once.
+        /// Waits on this queue's own signal for a datagram to be posted, for at most <paramref name="budgetTicks"/>.
+        /// <para>
+        /// A drain that has just emptied the queue parks here instead of spinning. <see cref="Post"/> records the datagram when
+        /// a drain is running, so the wait ends the moment the next one of the burst is queued and not when the budget runs out;
+        /// an idle socket costs one parked thread for the budget and no CPU at all.
+        /// </para>
         /// </summary>
+        /// <param name="budgetTicks">The longest to wait, in <see cref="Stopwatch"/> ticks.</param>
+        internal void WaitForQueuedDatagram(long budgetTicks)
+        {
+            long start = Stopwatch.GetTimestamp();
+            while (Count == 0)
+            {
+                long remaining = budgetTicks - (Stopwatch.GetTimestamp() - start);
+                if (remaining <= 0 || !_signal.WaitOne(remaining))
+                {
+                    return;
+                }
+
+                _signal.Take();
+            }
+        }
+
+        /// <summary>The signal a drain parks on between two batches of a burst.</summary>
+        internal QuicDatagramSignal Signal => _signal;
+
+        /// <summary>Ends the drain if the queue is empty, atomically with respect to <see cref="Post"/>. A datagram that arrived while
+        /// the last pass was running keeps the drain alive, so a queue never has two drains at once.</summary>
         internal bool Stop()
         {
             lock (_gate)
@@ -1581,6 +1624,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 _waiters.Clear();
                 _running = false;
             }
+
+            // A drain parked for the next datagram of a burst has to observe the close now, not when its budget ends.
+            _signal.Close();
 
             for (int i = 0; i < leftover.Length; i++)
             {

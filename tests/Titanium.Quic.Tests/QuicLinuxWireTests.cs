@@ -211,9 +211,14 @@ public sealed class QuicLinuxWireTests
         }, cancel.Token);
 
         // Eight rounds of 64 KiB, each followed by a short wait, so the acknowledgements that drive the search have time to come back.
+        // The loop watches BOTH peers: the two searches are independent, so a client that has reached its ceiling says nothing
+        // about the server, which can still be one probe behind. Exiting on the client alone made the server assertion below a
+        // race that a loaded runner lost (server at 1475 against the 1476 ceiling), so the wait is on the end state both peers
+        // have to reach.
         DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
         int rounds = 0;
-        while (rounds < 8 || (PathSearchOn && client.PathMtu < UdpSocketTransport.ProbeCeiling && DateTime.UtcNow < deadline && rounds < 64))
+        while (rounds < 8 || (PathSearchOn && DateTime.UtcNow < deadline && rounds < 64
+            && (client.PathMtu < UdpSocketTransport.ProbeCeiling || server.PathMtu < UdpSocketTransport.ProbeCeiling)))
         {
             for (int i = 0; i < 8; i++)
             {
