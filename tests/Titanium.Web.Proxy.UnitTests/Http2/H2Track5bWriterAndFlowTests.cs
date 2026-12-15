@@ -132,6 +132,63 @@ public class H2Track5bWriterAndFlowTests
     }
 
     /// <summary>
+    ///     A coalesced batch whose head carries the flush flag still flushes: a pre-framed response that
+    ///     lands behind a sibling must not skip the flush that makes it visible.
+    /// </summary>
+    [TestMethod]
+    public async Task Drain_CoalescedBatchWithFlushFlag_StillFlushes()
+    {
+        await using var output = new RecordingStream(holdFirstWrite: true);
+        await using var writer = new Http2FrameWriter(output);
+        await ParkDrainAsync(output, writer);
+
+        var flushed = ArrayPool<byte>.Shared.Rent(24);
+        FillDataFrame(flushed, 24, streamId: 5, endStream: false);
+        var sibling = ArrayPool<byte>.Shared.Rent(16);
+        FillDataFrame(sibling, 16, streamId: 5, endStream: true);
+
+        writer.EnqueueRented(flushed, 24, flushImmediately: true);
+        writer.EnqueueRented(sibling, 16);
+        output.Release();
+
+        await writer.DisposeAsync();
+
+        CollectionAssert.AreEqual(new[] { PrimerBytes, 24 + 16 }, output.WriteLengths.ToArray(),
+            "the flushed head and its sibling share one write");
+        Assert.AreEqual(1, output.FlushCount,
+            "the head's flush flag must survive the coalesce and flush the combined write exactly once");
+    }
+
+    /// <summary>
+    ///     A batch with a completion that is still queued when the writer is disposed is signalled exactly
+    ///     once — written by the final drain or abandoned with the channel — and its buffer is never
+    ///     returned, because the producer still owns the slot and is waiting for the callback.
+    /// </summary>
+    [TestMethod]
+    public async Task Dispose_SignalsAQueuedCompletionBatchExactlyOnce()
+    {
+        await using var output = new RecordingStream(holdFirstWrite: true);
+        var writer = new Http2FrameWriter(output);
+        await ParkDrainAsync(output, writer);
+
+        var completion = new CountingCompletion();
+        var owned = ArrayPool<byte>.Shared.Rent(32);
+        FillDataFrame(owned, 32, streamId: 7, endStream: true);
+        completion.Buffer = owned;
+        writer.EnqueueRentedSlice(owned, 0, 32, completeBatch: true, completion: completion);
+
+        // Dispose while the primer still holds the drain, then let the drain finish.
+        var dispose = writer.DisposeAsync().AsTask();
+        output.Release();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(1, completion.Written,
+            "a batch queued across dispose must signal its completion exactly once");
+        Assert.AreSame(owned, completion.Buffer, "the producer keeps ownership of the slot");
+        ArrayPool<byte>.Shared.Return(owned);
+    }
+
+    /// <summary>
     ///     Frames past the unary window take no extra coalesce spin, so a bulk body never waits on a sibling
     ///     that is not coming. DATA and HEADERS at or under the window do take it; control frames never do.
     /// </summary>
@@ -571,6 +628,9 @@ public class H2Track5bWriterAndFlowTests
 
         public void Release() => release.TrySetResult();
 
+        /// <summary>Number of flush calls the drain made.</summary>
+        public int FlushCount { get; private set; }
+
         /// <summary>Total bytes written across every transport write.</summary>
         public int TotalBytes => (int)written.Length;
 
@@ -609,11 +669,13 @@ public class H2Track5bWriterAndFlowTests
             set => throw new NotSupportedException();
         }
 
-        public override void Flush()
-        {
-        }
+        public override void Flush() => FlushCount++;
 
-        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            FlushCount++;
+            return Task.CompletedTask;
+        }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
