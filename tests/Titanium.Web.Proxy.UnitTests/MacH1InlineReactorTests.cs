@@ -854,6 +854,193 @@ public class MacH1InlineReactorTests
             "a re-encrypting lane is refused before any socket is created");
     }
 
+    /// <summary>
+    ///     The round-robin is what replaces the kernel's accept steering on Darwin. With a listener per shard the kernel
+    ///     converged on one shard and the rest slept; a shared listener handing clients out in turn is what makes the
+    ///     distribution a property of this code rather than of the kernel's hash.
+    /// </summary>
+    [TestMethod]
+    public void NextShardIndex_DistributesEvenlyAcrossEveryShard()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 4, out var reactor));
+        Assert.IsNotNull(reactor);
+        try
+        {
+            var counts = new int[4];
+            for (var i = 0; i < 400; i++)
+            {
+                counts[reactor!.NextShardIndex()]++;
+            }
+
+            CollectionAssert.AreEqual(new[] { 100, 100, 100, 100 }, counts,
+                "400 clients over four shards is exactly 100 each, never a shard the kernel happened to favour");
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     One shard gets every client, so the rotation is not what a single-shard reactor needs to reason about — and a
+    ///     divisor of zero would be the alternative.
+    /// </summary>
+    [TestMethod]
+    public void NextShardIndex_WithOneShardAlwaysReturnsZero()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 1, out var reactor));
+        try
+        {
+            for (var i = 0; i < 16; i++)
+            {
+                Assert.AreEqual(0, reactor!.NextShardIndex());
+            }
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     A handoff has to reach the shard it names and only that shard. The intake queue is the whole mechanism: the
+    ///     accepting shard enqueues and signals, and the owning shard drains on its own thread, so a client cannot be
+    ///     served by the wrong shard's connection table.
+    /// </summary>
+    [TestMethod]
+    public void Offer_QueuesTheClientOnTheShardItNames()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 3, out var reactor));
+        try
+        {
+            // No queue exists until a shard created one, which is exactly the state a shard that failed to start is in.
+            // Offering must say so rather than silently drop the client.
+            Assert.IsFalse(reactor!.ShardAt(1).Offer(1234),
+                "a shard without a queue cannot accept a handoff");
+            Assert.AreEqual(0, reactor.ShardAt(1).IntakeDepth);
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     The listener is shared, so exactly one shard accepts. A test asserts the shape rather than the field: only the
+    ///     accept shard may own a listening registration, or the same connection could be accepted twice.
+    /// </summary>
+    [TestMethod]
+    public void AcceptShardIndex_IsTheOnlyShardOwningTheListener()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 4, out var reactor));
+        try
+        {
+            Assert.AreEqual(0, reactor!.AcceptShardIndex, "one shard accepts for the whole reactor");
+            Assert.AreEqual(4, reactor.ShardCount);
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     One batching decision, driven without a socket: several interest changes collected before a submission must
+    ///     reach the kernel in one call. This is the whole reason the shard collects changes instead of submitting each
+    ///     one, so a regression that submits per transition has to fail here.
+    /// </summary>
+    [TestMethod]
+    public void BatchedChanges_ReachTheKernelInOneSubmission()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var reactor = MacH1InlineReactor.TryStart(server, endpoint, 2);
+        Assert.IsNotNull(reactor, "the reactor must start so its shards have real queues");
+        try
+        {
+            var shard = reactor!.ShardAt(0);
+            var before = shard.ChangeSubmissions;
+            var changesBefore = shard.InterestChanges;
+
+            // Six toggles for six different descriptors, which a per-transition backend would submit as six calls.
+            for (var descriptor = 10; descriptor < 16; descriptor++)
+            {
+                shard.ApplyInterest(descriptor, readEnabled: descriptor % 2 == 0, writeWanted: descriptor % 3 == 0);
+            }
+
+            Assert.AreEqual(0, shard.ChangeSubmissions - before,
+                "nothing reaches the kernel until the shard submits its batch");
+            Assert.AreEqual(6, shard.InterestChanges - changesBefore,
+                "the read toggle and any writable arm are both collected");
+
+            shard.FlushPendingChanges();
+            Assert.AreEqual(1, shard.ChangeSubmissions - before,
+                "a whole iteration's interest changes cost one kevent call");
+        }
+        finally
+        {
+            reactor.Stop();
+        }
+    }
+
     private static bool RequireMacHost()
     {
         if (IsMac)

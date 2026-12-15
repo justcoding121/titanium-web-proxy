@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -9,11 +10,20 @@ namespace Titanium.Web.Proxy.Network;
 /// <summary>
 ///     Shard-local inline HTTP/1 reactor for an eligible plain reverse-proxy listener on Darwin.
 ///     <para>
-///         Each shard owns an <c>SO_REUSEPORT</c> listener and one <c>kevent</c> loop, so a relayed exchange costs no
-///         thread-pool hop. Readability is registered once per descriptor and only toggled when the relay genuinely
-///         cannot consume a side; a writable signal is armed <c>EV_ONESHOT</c> only after a <c>send</c> actually
-///         returned <c>EAGAIN</c>, and the kernel removes it on delivery. A steady keep-alive exchange therefore
-///         issues no <c>kevent</c> change at all.
+///         One <em>shared</em> listener is bound for the whole reactor and one shard accepts on it, handing each
+///         accepted client to a shard through a per-shard intake queue plus an <c>EVFILT_USER</c> trigger. That shape
+///         exists because Darwin does not spread <c>SO_REUSEPORT</c> accepts across a listening group the way Linux
+///         does: with a listener per shard the kernel converged on a single shard, so one shard relayed while the rest
+///         slept, and the reactor measured less throughput than the CPU it was burning. A shared listener with an
+///         explicit round-robin cannot be skewed by the kernel's own accept steering.
+///     </para>
+///     <para>
+///         Each shard then owns one <c>kevent</c> loop and one <c>kqueue</c>, so a relayed exchange costs no thread-pool
+///         hop. Readability is registered once per descriptor and only toggled when the relay genuinely cannot consume
+///         a side; a writable signal is armed <c>EV_ONESHOT</c> only after a <c>send</c> actually returned
+///         <c>EAGAIN</c>, and the kernel removes it on delivery. Every interest change a dispatch iteration produces is
+///         collected and submitted in a single <c>kevent</c> call, and the wait itself has no deadline, so a shard with
+///         no traffic sleeps in the kernel instead of waking every half second to re-read server state.
 ///     </para>
 ///     <para>
 ///         The relay itself is <see cref="H1InlineConnection" />, the same state machine the Linux shard drives, so
@@ -25,6 +35,12 @@ internal sealed class MacH1InlineReactor
     private readonly MacH1InlineEndpoint _endpoint;
     private readonly Shard[] _shards;
     private int _stop;
+
+    /// <summary>
+    ///     The next shard an accepted client is handed to. Only the accepting shard calls this, so a single atomic
+    ///     increment is the whole round-robin and two clients can never claim the same slot.
+    /// </summary>
+    private int _nextShard = -1;
 
     /// <summary>
     ///     Exchanges the inline path relayed end to end, and connections it refused and handed to the session path.
@@ -76,6 +92,9 @@ internal sealed class MacH1InlineReactor
 
     internal int ShardCount => _shards.Length;
 
+    /// <summary>The shard that accepts, and therefore the one that owns the shared listening socket.</summary>
+    internal int AcceptShardIndex => 0;
+
     /// <summary>The largest shard count this reactor will start, whatever the host reports.</summary>
     internal const int MaxShards = 8;
 
@@ -120,7 +139,10 @@ internal sealed class MacH1InlineReactor
         return physical > 0 ? Math.Min(logical, physical) : logical;
     }
 
-    /// <summary>Starts one shard per recommended processor slot. Returns null when the bind fails.</summary>
+    /// <summary>
+    ///     Starts the shared listener and one shard thread per recommended processor slot. Returns null when the bind
+    ///     or a shard's queue fails, leaving no descriptor and no thread behind.
+    /// </summary>
     internal static MacH1InlineReactor? TryStart(ProxyServer server, MacH1InlineEndpoint endpoint, int shardCount)
     {
         if (!OperatingSystem.IsMacOS() || shardCount <= 0)
@@ -129,24 +151,22 @@ internal sealed class MacH1InlineReactor
         }
 
         var reactor = new MacH1InlineReactor(server, endpoint, shardCount);
+        if (!reactor.TryBindListener(out var listener, out var boundPort))
+        {
+            return null;
+        }
+
+        reactor._listener = listener;
+        endpoint.AdoptPort(boundPort);
+
+        // Only the accepting shard registers the listener, because there is exactly one listener. Every shard gets its
+        // own queue, its wake event, and its intake event, so a handoff and a stop are delivered the same way.
         for (var i = 0; i < shardCount; i++)
         {
-            if (!reactor._shards[i].TryBind())
+            if (!reactor._shards[i].TryCreateQueue(ownsListener: i == reactor.AcceptShardIndex))
             {
-                // A partial bind must not leave the port half-owned: release every shard already bound.
-                for (var j = 0; j < i; j++)
-                {
-                    reactor._shards[j].CloseResources();
-                }
-
+                reactor.CloseResources();
                 return null;
-            }
-
-            if (i == 0)
-            {
-                // An ephemeral port is resolved by the first bind; every other shard reuses that exact port, or the
-                // listener would appear on N different ports instead of one.
-                endpoint.AdoptPort(reactor._shards[0].BoundPort);
             }
         }
 
@@ -158,9 +178,48 @@ internal sealed class MacH1InlineReactor
         return reactor;
     }
 
+    private int _listener = -1;
+
+    /// <summary>The shared listening descriptor, or <c>-1</c> once it has been closed for a drain.</summary>
+    internal int Listener => Volatile.Read(ref _listener);
+
     /// <summary>
-    ///     Closes every shard's listening socket so the reactor takes no new connections while the ones it already
-    ///     serves keep running. The shards are woken so this happens immediately rather than on the next client.
+    ///     Creates, binds, and listens on the one socket the whole reactor accepts from. Non-blocking is set here
+    ///     because a single readable report has to drain the whole backlog without a blocking accept.
+    /// </summary>
+    private bool TryBindListener(out int listener, out int boundPort)
+    {
+        listener = -1;
+        boundPort = 0;
+
+        var socket = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+        if (socket < 0)
+        {
+            return false;
+        }
+
+        // Reuse-address only: the reactor binds one socket, so a reuse-port group would put back the kernel accept
+        // steering this shape exists to avoid.
+        MacKqueueInterop.SetSocketOption(socket, MacKqueueInterop.SolSocket, MacKqueueInterop.SoReuseAddr, 1);
+        MacKqueueInterop.SetSocketOption(socket, MacKqueueInterop.SolSocket, MacKqueueInterop.SoNoSigPipe, 1);
+
+        var address = _endpoint.ListenAddress;
+        if (MacKqueueInterop.Bind(socket, ref address[0], MacKqueueInterop.SockAddrInBytes) != 0
+            || MacKqueueInterop.Listen(socket, 4096) != 0
+            || !MacKqueueInterop.SetNonBlocking(socket))
+        {
+            MacKqueueInterop.Close(socket);
+            return false;
+        }
+
+        boundPort = MacKqueueInterop.ReadBoundPort(socket);
+        listener = socket;
+        return true;
+    }
+
+    /// <summary>
+    ///     Closes the shared listening socket so the reactor takes no new connections while the ones it already serves
+    ///     keep running. The shards are woken so this happens immediately rather than on the next client.
     /// </summary>
     internal void BeginDrain()
     {
@@ -186,11 +245,83 @@ internal sealed class MacH1InlineReactor
         {
             shard.JoinThread();
         }
+
+        // The listener outlives every shard thread, so it is closed here once they can no longer be accepting on it.
+        CloseListener();
+    }
+
+    /// <summary>
+    ///     Closes the shared listener and detaches it, so a later drain or stop does not close a recycled descriptor
+    ///     number. Called by the accepting shard, and idempotent because the drain can arrive more than once.
+    /// </summary>
+    private void CloseListener()
+    {
+        var listener = Interlocked.Exchange(ref _listener, -1);
+        if (listener < 0)
+        {
+            return;
+        }
+
+        DrainAcceptBacklog(listener);
+        MacKqueueInterop.Close(listener);
+    }
+
+    /// <summary>
+    ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
+    ///     The quiet-window read and the orderly shutdown live in <see cref="H1InlineDrain" />, shared with Linux so
+    ///     the two hosts cannot refuse differently.
+    /// </summary>
+    private static void DrainAcceptBacklog(int listener) =>
+        H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
+
+    private void CloseResources()
+    {
+        CloseListener();
+        foreach (var shard in _shards)
+        {
+            shard.CloseResources();
+        }
+    }
+
+    /// <summary>
+    ///     Chooses the shard an accepted client belongs to: a strict round-robin over the shard array, so a steady
+    ///     stream of clients lands evenly however many shards are running and whichever one happens to be busy.
+    /// </summary>
+    internal int NextShardIndex()
+    {
+        var next = (uint)Interlocked.Increment(ref _nextShard);
+        return (int)(next % (uint)_shards.Length);
+    }
+
+    /// <summary>
+    ///     One shard, for a test that asserts the distribution, the intake, or the batching a running reactor produced.
+    ///     Never read from the hot path: the reactor's own code goes through the field.
+    /// </summary>
+    internal Shard ShardAt(int index) => _shards[index];
+
+    /// <summary>
+    ///     Reserves one shard slot for each processor, as <see cref="TryStart" /> does, without binding a listener. A test
+    ///     uses it to exercise the round-robin and the intake on a host where the port may already be in use.
+    /// </summary>
+    /// <param name="shardCount">How many shards to create.</param>
+    /// <param name="reactor">The reactor, or null when the host is not Darwin.</param>
+    /// <returns><see langword="true" /> when the shards exist.</returns>
+    internal static bool TryCreateForTest(ProxyServer server, MacH1InlineEndpoint endpoint, int shardCount,
+        out MacH1InlineReactor? reactor)
+    {
+        reactor = null;
+        if (!OperatingSystem.IsMacOS() || shardCount <= 0)
+        {
+            return false;
+        }
+
+        reactor = new MacH1InlineReactor(server, endpoint, shardCount);
+        return true;
     }
 
     /// <summary>
     ///     One shard's kernel objects and connections. Everything a shard touches runs on its own thread, so the
-    ///     connection table needs no lock.
+    ///     connection table needs no lock; the intake queue is the one structure another thread writes.
     /// </summary>
     internal sealed class Shard : IH1InlineKernel
     {
@@ -198,16 +329,31 @@ internal sealed class MacH1InlineReactor
         internal const int WaitSlots = 128;
 
         /// <summary>
-        ///     Safety deadline for a wait. A stop or a drain arrives through the wake event, so this only bounds how
-        ///     long a silent shard can sit before it re-reads server state.
+        ///     Interest changes one iteration may collect before submitting them. Sized so a full wait's worth of events
+        ///     fits with room for both sides of every connection; past it the shard submits early rather than growing.
         /// </summary>
-        internal const int WaitMilliseconds = 500;
+        internal const int MaxPendingChanges = 512;
+
+        /// <summary>
+        ///     How long a wait is bounded while overload protection is enabled. That is the one piece of drain state a
+        ///     sampler flips without waking the shards, and a shard that never re-read it would keep accepting under a
+        ///     critical overload. With the feature off — the shipped default — the wait has no deadline at all.
+        /// </summary>
+        internal const int OverloadPollMilliseconds = 50;
 
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
         private readonly MacH1InlineReactor _reactor;
         private readonly int _index;
         private readonly MacKevent[] _events = new MacKevent[WaitSlots];
+        private readonly MacKevent[] _changes = new MacKevent[MaxPendingChanges];
 
+        /// <summary>
+        ///     Clients the accepting shard has handed to this one, in acceptance order. Written by the accepting thread
+        ///     and drained by this shard's own thread, so it is a lock-free queue rather than the shard-local table.
+        /// </summary>
+        private readonly ConcurrentQueue<int> _intake = new();
+
+        private int _pendingChanges;
         private int _listener = -1;
         private int _queue = -1;
         private Thread? _thread;
@@ -219,6 +365,23 @@ internal sealed class MacH1InlineReactor
         }
 
         internal int BoundPort { get; private set; }
+
+        /// <summary>Clients waiting in this shard's intake queue, so a test can see the handoff landed.</summary>
+        internal int IntakeDepth => _intake.Count;
+
+        /// <summary>Connections this shard is currently relaying, so a test can see the distribution.</summary>
+        internal int ConnectionCount => _connections.Count;
+
+        /// <summary>
+        ///     Interest changes this shard has collected, and kernel submissions they were delivered in. A test asserts the
+        ///     second stays well below the first, which is what proves the batching is real rather than incidental.
+        /// </summary>
+        internal int InterestChanges => Volatile.Read(ref _interestChanges);
+
+        internal int ChangeSubmissions => Volatile.Read(ref _changeSubmissions);
+
+        private int _interestChanges;
+        private int _changeSubmissions;
 
         /// <inheritdoc />
         public bool WriteInterestIsOneShot => true;
@@ -233,44 +396,12 @@ internal sealed class MacH1InlineReactor
 
         public int RecvFlags => MacKqueueInterop.MsgDontWait;
 
-        internal bool TryBind()
-        {
-            var listener = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
-            if (listener < 0)
-            {
-                return false;
-            }
-
-            MacKqueueInterop.SetSocketOption(listener, MacKqueueInterop.SolSocket, MacKqueueInterop.SoReuseAddr, 1);
-            MacKqueueInterop.SetSocketOption(listener, MacKqueueInterop.SolSocket, MacKqueueInterop.SoReusePort, 1);
-            MacKqueueInterop.SetSocketOption(listener, MacKqueueInterop.SolSocket, MacKqueueInterop.SoNoSigPipe, 1);
-
-            var address = _reactor._endpoint.ListenAddress;
-            if (MacKqueueInterop.Bind(listener, ref address[0], MacKqueueInterop.SockAddrInBytes) != 0
-                || MacKqueueInterop.Listen(listener, 4096) != 0
-                || !TryCreateQueue(listener))
-            {
-                MacKqueueInterop.Close(listener);
-                return false;
-            }
-
-            // Non-blocking is what lets one readable report drain the whole backlog without a blocking accept.
-            SetNonBlocking(listener);
-            _listener = listener;
-
-            // An ephemeral bind (port 0) resolves here; the reactor then pins every other shard to this port.
-            BoundPort = MacKqueueInterop.ReadBoundPort(listener);
-            return true;
-        }
-
         /// <summary>
-        ///     Sets non-blocking on the listener. Delegated to the interop, which uses <c>ioctl(FIONBIO)</c>: Darwin's
-        ///     variadic <c>fcntl</c> silently fails to apply the flag through a fixed-arity import on arm64.
+        ///     Creates this shard's queue, its wake event, its intake event, and — for the accepting shard only — the
+        ///     shared listener registration.
         /// </summary>
-        private static void SetNonBlocking(int descriptor) => MacKqueueInterop.SetNonBlocking(descriptor);
-
-        /// <summary>Creates this shard's queue and registers the wake event and the listener on it.</summary>
-        private bool TryCreateQueue(int listener)
+        /// <param name="ownsListener">True for the one shard that accepts on the reactor's shared listener.</param>
+        internal bool TryCreateQueue(bool ownsListener)
         {
             var queue = MacKqueueInterop.Kqueue();
             if (queue < 0)
@@ -278,11 +409,27 @@ internal sealed class MacH1InlineReactor
                 return false;
             }
 
-            // The wake event is registered first so a stop cannot race a shard that is already accepting.
-            if (MacKqueueInterop.AddWake(queue) != 0 || MacKqueueInterop.AddRead(queue, listener) != 0)
+            // Both user events are registered first so a stop or a handoff cannot race a shard that is already waiting.
+            if (MacKqueueInterop.AddWake(queue) != 0 || MacKqueueInterop.AddIntake(queue) != 0)
             {
                 MacKqueueInterop.Close(queue);
                 return false;
+            }
+
+            if (ownsListener)
+            {
+                var listener = _reactor.Listener;
+                if (listener < 0 || MacKqueueInterop.AddRead(queue, listener) != 0)
+                {
+                    MacKqueueInterop.Close(queue);
+                    return false;
+                }
+
+                _listener = listener;
+
+                // The port is read from the shared listener once, so an ephemeral bind (port 0) is one port for the
+                // whole reactor rather than one per shard.
+                BoundPort = MacKqueueInterop.ReadBoundPort(listener);
             }
 
             _queue = queue;
@@ -310,7 +457,7 @@ internal sealed class MacH1InlineReactor
             }
         }
 
-        /// <summary>Signals the shard's wake event so a stop or a drain is seen without waiting for client traffic.</summary>
+        /// <summary>Signals this shard's wake event so a stop or a drain is seen without waiting for client traffic.</summary>
         internal void Wake()
         {
             var queue = _queue;
@@ -321,17 +468,25 @@ internal sealed class MacH1InlineReactor
         }
 
         /// <summary>
-        ///     Closes this shard's listening socket so it takes no new connections, leaving the connections it already
-        ///     serves untouched. Closing is deliberate: during a handover a successor process is listening on the same
-        ///     port, and closing hands new clients to it instead of swallowing them here.
-        ///     <para>
-        ///         Connections already sitting in the accept backlog are a separate matter. A socket closed with unread
-        ///         data still queued is aborted rather than finished, so Darwin answers each one with a reset. The shard
-        ///         drains and half-closes whatever it already queued, through the same refusal the Linux shard runs, so a
-        ///         client that connected just before the drain reads an empty response and a FIN.
-        ///     </para>
+        ///     Hands an accepted client to this shard: it joins the intake queue and the shard is triggered, so the
+        ///     client is served on this shard's own thread. Safe from the accepting shard's thread.
         /// </summary>
-        internal void CloseListenerForDrain()
+        /// <returns><see langword="false" /> when the shard has no queue to wake, so the caller can refuse instead.</returns>
+        internal bool Offer(int client)
+        {
+            var queue = _queue;
+            if (queue < 0)
+            {
+                return false;
+            }
+
+            _intake.Enqueue(client);
+            MacKqueueInterop.TriggerIntake(queue);
+            return true;
+        }
+
+        /// <summary>Closes the shared listener when this shard is the accepting one, leaving served pairs untouched.</summary>
+        private void CloseListenerForDrain()
         {
             var listener = _listener;
             if (listener < 0)
@@ -340,19 +495,11 @@ internal sealed class MacH1InlineReactor
             }
 
             // Detach before closing so a later event for this descriptor number cannot make the shard accept on a
-            // recycled one.
+            // recycled one, and drop the kernel filter first because a registration survives the close.
             _listener = -1;
-            DrainAcceptBacklog(listener);
-            MacKqueueInterop.Close(listener);
+            MacKqueueInterop.Remove(_queue, listener);
+            _reactor.CloseListener();
         }
-
-        /// <summary>
-        ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
-        ///     The quiet-window read and the orderly shutdown live in <see cref="H1InlineDrain" />, shared with Linux so
-        ///     the two hosts cannot refuse differently.
-        /// </summary>
-        private static void DrainAcceptBacklog(int listener) =>
-            H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
 
         /// <summary>
         ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real
@@ -395,13 +542,18 @@ internal sealed class MacH1InlineReactor
                     {
                         DispatchGuarded(in _events[i]);
                     }
+
+                    // One submission for every interest change the iteration produced. The relay reports what a side
+                    // needs and the shard decides when to ask the kernel, so a burst of exchanges costs one change
+                    // call rather than one per transition.
+                    FlushChanges();
                 }
             }
             catch (Exception)
             {
-                // A shard must never die with its listener still bound: SO_REUSEPORT keeps handing this shard new
-                // connections, and with no thread accepting them each client would wait until its own timeout. The
-                // cleanup below closes the listener, so the kernel sends those clients to a live shard instead.
+                // A shard must never die with its listener still bound: a shared listener keeps handing this shard new
+                // connections through the intake queue, and with no thread draining it each client would wait until its
+                // own timeout. The cleanup below closes the listener, so the kernel refuses those clients instead.
             }
 
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
@@ -419,23 +571,79 @@ internal sealed class MacH1InlineReactor
 
         private int WaitForEvents()
         {
-            var timeout = new MacTimespec
-            {
-                Seconds = WaitMilliseconds / 1000,
-                Nanoseconds = (nint)((WaitMilliseconds % 1000) * 1_000_000),
-            };
             // The events array is contiguous blittable memory, so a reference to its first element is the base the
             // kernel writes `ready` records into; nothing is copied and no pointer is taken in this file.
-            var ready = MacKqueueInterop.KeventWait(_queue, 0, 0,
-                ref MemoryMarshal.GetArrayDataReference(_events), _events.Length, ref timeout);
+            //
+            // The wait normally has no deadline: a stop, a drain, and a handoff all arrive as a user event, so a silent
+            // shard sleeps in the kernel instead of waking on a timer to re-read server state that has not changed.
+            // Overload protection is the one state change that flips without a wake — a sampler decides it on another
+            // thread — so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
+            var ready = _reactor.Server.OverloadProtectionEnabled
+                ? MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
+                    _events.Length, OverloadPollMilliseconds)
+                : MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
+                    _events.Length);
             if (ready > 0)
             {
                 return ready;
             }
 
-            // A deadline with nothing ready, or an interrupted wait, is ordinary; any other error is retried rather
-            // than spun on, because the shard cannot rebuild its queue without losing every connection on it.
+            // An interrupted wait is ordinary. A fatal queue error cannot be recovered from in place, because rebuilding
+            // the queue would drop every connection on it, so the shard returns to the wait and lets a stop end it.
             return 0;
+        }
+
+        /// <summary>
+        ///     Queues one interest change for the next submission. Nothing reaches the kernel until
+        ///     <see cref="FlushChanges" />, which is what makes a dispatch iteration cost one change call.
+        /// </summary>
+        private void Queue(in MacKevent change)
+        {
+            if (_pendingChanges == _changes.Length)
+            {
+                // The batch is full: submit what is collected so the ordering the relay expects is preserved, then
+                // start a new batch with this change.
+                FlushChanges();
+            }
+
+            _changes[_pendingChanges++] = change;
+            Interlocked.Increment(ref _interestChanges);
+        }
+
+        /// <summary>
+        ///     Submits every collected change in one <c>kevent</c> call. A submission the kernel refuses with
+        ///     <c>ENOENT</c> — a one-shot write filter that was already spent, or a filter for a descriptor that has
+        ///     gone — is retried one at a time, so one harmless miss cannot discard the rest of the batch. Any other
+        ///     error is left alone: the shard cannot repair its own queue, and dropping the connection here would turn
+        ///     a kernel-level condition into a client-visible reset.
+        /// </summary>
+        internal void FlushPendingChanges() => FlushChanges();
+
+        private void FlushChanges()
+        {
+            var count = _pendingChanges;
+            if (count == 0 || _queue < 0)
+            {
+                _pendingChanges = 0;
+                return;
+            }
+
+            _pendingChanges = 0;
+            Interlocked.Increment(ref _changeSubmissions);
+            if (MacKqueueInterop.Submit(_queue, ref MemoryMarshal.GetArrayDataReference(_changes), count) == 0)
+            {
+                return;
+            }
+
+            if (Marshal.GetLastPInvokeError() != MacKqueueInterop.NoEntry)
+            {
+                return;
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                MacKqueueInterop.Submit(_queue, ref _changes[i], 1);
+            }
         }
 
         internal void CloseResources()
@@ -448,10 +656,15 @@ internal sealed class MacH1InlineReactor
                 _queue = -1;
             }
 
-            if (_listener >= 0)
+            // The listener belongs to the reactor, which closes it once; only the registration here is this shard's.
+            _listener = -1;
+
+            // A client that was admitted but never dequeued is this shard's to release: it holds an admission slot and a
+            // descriptor, and the shard it was handed to no longer has a thread to serve it.
+            while (_intake.TryDequeue(out var stranded))
             {
-                MacKqueueInterop.Close(_listener);
-                _listener = -1;
+                MacKqueueInterop.Close(stranded);
+                _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
             }
         }
 
@@ -480,13 +693,7 @@ internal sealed class MacH1InlineReactor
         {
             if (entry.Filter == MacKqueueInterop.FilterUser)
             {
-                // A wake is also how a drain reaches a shard that has no traffic: without this the listener would stay
-                // open until the next client arrived, which is exactly the client a drain must not take.
-                if (_reactor.Server.IsDrainingNewConnections)
-                {
-                    CloseListenerForDrain();
-                }
-
+                DispatchUserEvent((int)entry.Ident);
                 return;
             }
 
@@ -500,6 +707,46 @@ internal sealed class MacH1InlineReactor
             if (_connections.TryGetValue(descriptor, out var connection))
             {
                 connection.OnEvent(descriptor, ToReady(entry));
+            }
+        }
+
+        /// <summary>
+        ///     Routes a user event: an intake trigger means clients are waiting in the queue, and a wake means the
+        ///     shard should re-read server state. A wake is also how a drain reaches a shard with no traffic, which is
+        ///     exactly the shard a drain must not leave accepting.
+        /// </summary>
+        private void DispatchUserEvent(int ident)
+        {
+            if (ident == MacKqueueInterop.IntakeIdent)
+            {
+                DrainIntake();
+                return;
+            }
+
+            if (ident != MacKqueueInterop.WakeIdent)
+            {
+                return;
+            }
+
+            if (_reactor.Server.IsDrainingNewConnections)
+            {
+                CloseListenerForDrain();
+            }
+        }
+
+        /// <summary>A draining server drains this shard's intake and closes the listener rather than taking more.</summary>
+        private void DrainIntake()
+        {
+            // A client that was admitted before the drain flip is still served, matching the Linux shard, where a
+            // connect that already reached the listener is relayed. Only new connects are refused.
+            while (_intake.TryDequeue(out var client))
+            {
+                StartConnection(client);
+            }
+
+            if (_reactor.Server.IsDrainingNewConnections)
+            {
+                CloseListenerForDrain();
             }
         }
 
@@ -526,20 +773,30 @@ internal sealed class MacH1InlineReactor
             return ready;
         }
 
+        /// <summary>
+        ///     Accepts everything the shared listener has queued and hands each client to a shard by round-robin. The
+        ///     accepting shard takes its own turn through the same queue, so a client can land here without a hop.
+        /// </summary>
         private void AcceptAll()
         {
             while (true)
             {
-                // A draining server must stop taking new connections, and it must not swallow them either: during a
-                // handover another process is already listening on the same port through SO_REUSEPORT, and accepting
-                // then closing would steal a connection the successor would have served.
+                // A draining server must stop taking new connections, and it must not swallow them either: closing the
+                // listener hands those clients to whoever is still listening, and when nobody is, the kernel refuses
+                // the connect outright — the refusal an orderly drain should produce.
                 if (_reactor.Server.IsDrainingNewConnections)
                 {
                     CloseListenerForDrain();
                     return;
                 }
 
-                var client = MacKqueueInterop.Accept(_listener, 0, 0);
+                var listener = _listener;
+                if (listener < 0)
+                {
+                    return;
+                }
+
+                var client = MacKqueueInterop.Accept(listener, 0, 0);
                 if (client < 0)
                 {
                     return;
@@ -561,18 +818,45 @@ internal sealed class MacH1InlineReactor
                 }
 
                 MacKqueueInterop.PrepareDescriptor(client);
-                var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client);
-                _connections[client] = connection;
-                if (!connection.Register())
+                var target = _reactor._shards[_reactor.NextShardIndex()];
+
+                // The accepting shard hands off even to itself: its queue is drained by the same loop, one intake event
+                // later, so accepting never waits behind a relay it could have started inline. That keeps accept latency
+                // independent of whatever the round-robin happens to pick while a large response is mid-write.
+                if (target.Offer(client))
                 {
-                    _connections.Remove(client);
-                    connection.Close();
+                    continue;
                 }
+
+                StartConnection(client);
+            }
+        }
+
+        /// <summary>Starts a relay for one already-admitted, already-prepared client on this shard's thread.</summary>
+        private void StartConnection(int client)
+        {
+            var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client);
+            _connections[client] = connection;
+            if (!connection.Register())
+            {
+                _connections.Remove(client);
+                connection.Close();
             }
         }
 
         /// <inheritdoc />
-        public bool RegisterRead(int descriptor) => MacKqueueInterop.AddRead(_queue, descriptor) == 0;
+        public bool RegisterRead(int descriptor)
+        {
+            // Submitted immediately rather than batched: this runs once per accepted client and once per origin dial, and
+            // the relay needs to know whether the kernel accepted the registration before it relies on it.
+            var queue = _queue;
+            if (queue < 0)
+            {
+                return false;
+            }
+
+            return MacKqueueInterop.AddRead(queue, descriptor) == 0;
+        }
 
         /// <inheritdoc />
         public void PrepareDescriptor(int descriptor) => MacKqueueInterop.PrepareDescriptor(descriptor);
@@ -581,24 +865,22 @@ internal sealed class MacH1InlineReactor
         /// <remarks>
         ///     Readability is already registered, so it is enabled or disabled rather than re-added. A writable signal is
         ///     added one-shot, which is idempotent in effect: after the kernel delivers and removes it, the relay's own
-        ///     interest recompute adds it again only if the write is still blocked. A delete for a filter the kernel
-        ///     already removed reports <c>ENOENT</c>, which is the desired end state and therefore not an error.
+        ///     interest recompute adds it again only if the write is still blocked.
         /// </remarks>
         public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted)
         {
-            var queue = _queue;
-            if (queue < 0)
+            if (_queue < 0)
             {
                 return false;
             }
 
-            if (MacKqueueInterop.SetReadEnabled(queue, descriptor, readEnabled) != 0
-                && Marshal.GetLastPInvokeError() != MacKqueueInterop.NoEntry)
+            Queue(MacKqueueInterop.ReadToggle(descriptor, readEnabled));
+            if (writeWanted)
             {
-                return false;
+                Queue(MacKqueueInterop.WriteArm(descriptor));
             }
 
-            return !writeWanted || MacKqueueInterop.AddWrite(queue, descriptor) == 0;
+            return true;
         }
 
         /// <inheritdoc />
@@ -608,8 +890,8 @@ internal sealed class MacH1InlineReactor
             {
                 _connections.Remove(client);
                 // A filter the kernel already holds survives the close and a descriptor number is reused immediately, so
-                // the event would arrive here for a descriptor the session path now owns. Deleting it first is what
-                // makes a handoff safe.
+                // the event would arrive here for a descriptor the session path now owns. Deleting it before the close
+                // is what makes a handoff safe, and the flush here is what puts the delete ahead of that close.
                 Release(client);
             }
 
@@ -621,7 +903,20 @@ internal sealed class MacH1InlineReactor
         }
 
         /// <inheritdoc />
-        public void Release(int descriptor) => MacKqueueInterop.Remove(_queue, descriptor);
+        public void Release(int descriptor)
+        {
+            if (descriptor < 0 || _queue < 0)
+            {
+                return;
+            }
+
+            Queue(MacKqueueInterop.Delete(descriptor, MacKqueueInterop.FilterRead));
+            Queue(MacKqueueInterop.Delete(descriptor, MacKqueueInterop.FilterWrite));
+
+            // A descriptor leaves the shard only through here, and the caller closes it immediately afterwards, so the
+            // deletes have to reach the kernel first.
+            FlushChanges();
+        }
 
         /// <inheritdoc />
         public void ShutdownWrite(int descriptor) => MacKqueueInterop.Shutdown(descriptor, MacKqueueInterop.ShutWr);
