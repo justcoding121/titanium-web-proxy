@@ -793,6 +793,167 @@ public class H1InlineReactorTests
             "a listener that now re-encrypts must go to the session path");
     }
 
+    /// <summary>
+    ///     A drain answers every client the kernel already queued with an orderly FIN. This is the refuse backlog path
+    ///     itself — accept, read to a quiet window, linger, half-close, close — driven through real descriptors, which is
+    ///     the only way the linger and half-close calls are exercised.
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task DrainingServer_AnswersAlreadyQueuedClientsWithAFinNotAReset()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // Connect first and send nothing, so each is sitting in the accept backlog when the drain closes the listener.
+        var queued = new List<TcpClient>();
+        for (var i = 0; i < 3; i++)
+        {
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            queued.Add(client);
+        }
+
+        // Give the kernel a moment to complete the handshakes so the backlog is non-empty.
+        await Task.Delay(50);
+        proxy.Server.StopAcceptingNewConnections();
+
+        var refused = 0;
+        foreach (var client in queued)
+        {
+            using (client)
+            {
+                try
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    // A FIN surfaces as a zero-byte read; a reset throws.
+                    if (await client.GetStream().ReadAsync(new byte[64], timeout.Token) == 0)
+                    {
+                        refused++;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Never answered at all: not a reset, but not the orderly refusal either.
+                }
+            }
+        }
+
+        Assert.AreEqual(queued.Count, refused,
+            "every client queued before the drain reads a FIN rather than a reset");
+        Assert.AreEqual(0, origin.RequestCount, "a refused client reaches no origin");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandOffAfterAServedExchangeReleasesTheOriginDescriptor()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // One relayed exchange dials an origin descriptor for the pair.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
+
+        // A chunked request on the same connection then has to hand off — with a live origin descriptor attached, which
+        // is the path that has to release it rather than leave it registered on the shard.
+        await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                                 "5\r\nhello\r\n0\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body),
+            "the session path answers the handed-off request after the inline exchange");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "the chunked request hands off even though the pair already owned an origin descriptor");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ARequestWhoseStagedHeadWouldOverflowTheBuffer_IsHandedOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The head itself is exactly the relay's buffer size, so it can still be peeked and scanned. The Host
+        // substitution for the forward target then makes the staged head longer than the buffer; only the edited length
+        // reveals that, so it is the overflow the raw length check cannot see. The relay must hand the connection over
+        // instead of copying past its staging buffer.
+        var filler = new string('x', 65_496);
+        var head = "GET /ping HTTP/1.1\r\nHost: h\r\nX-Pad: " + filler + "\r\n\r\n";
+        Assert.AreEqual(H1InlineConnection.ReadBufferBytes, head.Length,
+            "the test is only meaningful while the raw head exactly fills the relay buffer");
+        await WriteAsync(stream, head);
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a request whose staged head would not fit is handed to the session path");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges, "nothing is relayed inline");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Stop_HandsALiveClientAFINRatherThanAReset()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+
+        // A stop sweeps the shard. The sweep has to half-close each pair, so a client that is between requests reads a
+        // FIN instead of the reset an unread close would produce.
+        proxy.Dispose();
+
+        using var timeout2 = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var closedCleanly = false;
+        try
+        {
+            closedCleanly = await stream.ReadAsync(new byte[64], timeout2.Token) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException)
+        {
+            closedCleanly = false;
+        }
+
+        Assert.IsTrue(closedCleanly, "a stop closes a served client with a FIN");
+    }
+
     [TestMethod]
     public void RefuseBacklog_DrainsThenHalfClosesEachQueuedClient()
     {
