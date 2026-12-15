@@ -28,6 +28,22 @@ public class H1InlineReactorTests
 {
     private static bool IsLinux => OperatingSystem.IsLinux();
 
+    /// <summary>
+    ///     The reactor only starts on Linux, so a test asserting inline counters must not run elsewhere. Marking it
+    ///     inconclusive is honest: the behaviour is not "passing" on a host that never exercises it, and the CI unit
+    ///     job runs on Windows.
+    /// </summary>
+    private static bool RequireInlineHost()
+    {
+        if (IsLinux)
+        {
+            return true;
+        }
+
+        Assert.Inconclusive("The inline reactor only starts on Linux.");
+        return false;
+    }
+
     private static void ResetCounters()
     {
         H1InlineReactor.ResetCounters();
@@ -59,6 +75,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task KeepAlive_ServesSeveralExchangesOnOneInlineConnection()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -85,6 +106,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task ChunkedResponse_StreamsBodyAndTerminatesOnTheEmptyTrailerLine()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -113,6 +139,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task LargeResponse_StreamsPastTheReadBufferWithoutTruncation()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -141,6 +172,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task LargeResponse_ToASlowClient_ResumesOnWritableWithoutCorruption()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -183,6 +219,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task InterimResponse_IsForwardedBeforeTheFinalHead()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -212,6 +253,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task ChunkedRequest_IsHandedOffWithNothingConsumed()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -238,6 +284,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task SmugglingShapedRequest_IsRefusedInlineAndNeverReachesTheOriginAmbiguous()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -315,6 +366,11 @@ public class H1InlineReactorTests
     [Timeout(60_000)]
     public async Task HostHeader_IsRewrittenToTheForwardTargetLikeTheSessionPath()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
@@ -391,9 +447,78 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
-    [Timeout(60_000)]
+    public void HostBytesEqual_ComparesCaseInsensitivelyAndRejectsDifferentLengths()
+    {
+        // The Host substitution is skipped entirely when the request already carries the target value, so this
+        // comparison decides whether a copy happens at all. Host is case-insensitive (RFC 9110), so "Example.Test"
+        // must match "example.test"; a length difference must not be treated as a match.
+        Assert.IsTrue(H1FlatWireRelay.HostBytesEqual("example.test"u8, "EXAMPLE.TEST"u8));
+        Assert.IsTrue(H1FlatWireRelay.HostBytesEqual("127.0.0.1:8080"u8, "127.0.0.1:8080"u8));
+        Assert.IsFalse(H1FlatWireRelay.HostBytesEqual("example.test"u8, "example.tests"u8));
+        Assert.IsFalse(H1FlatWireRelay.HostBytesEqual("example.test"u8, "example.tes"u8));
+        Assert.IsFalse(H1FlatWireRelay.HostBytesEqual("a"u8, "b"u8));
+    }
+
+    [TestMethod]
+    public void SpliceHostValue_ReplacesOnlyTheValueAndKeepsTheRestOfTheHeadIntact()
+    {
+        // A length-changing substitution is the one case that cannot be written in place, so it copies through the
+        // staging buffer. Everything outside the Host value has to come out byte-identical or the request framing
+        // would break.
+        var message = "GET /path HTTP/1.1\r\nHost: old.example\r\nX-Keep: yes\r\n\r\n"u8.ToArray();
+        var hostOffset = "GET /path HTTP/1.1\r\nHost: ".Length;
+        var hostLength = "old.example".Length;
+        var replacement = "target.example:8080"u8.ToArray();
+
+        var destination = new byte[message.Length + replacement.Length + 32];
+        var written = H1FlatWireRelay.SpliceHostValue(destination, message, hostOffset, hostLength, replacement);
+
+        var result = Encoding.ASCII.GetString(destination, 0, written);
+        Assert.AreEqual("GET /path HTTP/1.1\r\nHost: target.example:8080\r\nX-Keep: yes\r\n\r\n", result);
+        Assert.AreEqual(message.Length - hostLength + replacement.Length, written);
+    }
+
+    [TestMethod]
+    public void InlineRelayLane_ComparesByValueSoARederivedLaneCannotFlapTheListener()
+    {
+        // The lane is recomputed per connection and its Host array is a fresh allocation each time, so a reference
+        // comparison would report "changed" on every connection and push every one of them to the session path.
+        var first = new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), "route", "cluster");
+        var same = new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), "route", "cluster");
+        var otherHost = new H1FlatWireRelay.InlineRelayLane("127.0.0.1:9090"u8.ToArray(), "route", "cluster");
+        var otherRoute = new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), "other", "cluster");
+        var noHost = new H1FlatWireRelay.InlineRelayLane(null, "route", "cluster");
+
+        Assert.IsTrue(first.SameBytesAs(same), "an identical lane is the same lane");
+        Assert.IsFalse(first.SameBytesAs(otherHost), "a different Host value changes the bytes");
+        Assert.IsFalse(first.SameBytesAs(otherRoute), "a different route changes the metric attribution");
+        Assert.IsFalse(noHost.SameBytesAs(first), "a missing Host override is not the same as one present");
+        Assert.IsTrue(new H1FlatWireRelay.InlineRelayLane(null, null, null).SameBytesAs(default),
+            "a lane with no override and no route equals the default lane");
+        Assert.IsFalse(noHost.SameBytesAs(default),
+            "a lane that names a route is not the default lane");
+    }
+
+    [TestMethod]
+    public void RecommendedShardCount_IsBoundedAndNeverZero()
+    {
+        // The shard count decides both the thread count and how many SO_REUSEPORT listeners share one port, so a zero
+        // or absurd value would be a startup failure rather than a slow path.
+        var count = H1InlineReactor.RecommendedShardCount();
+
+        Assert.IsTrue(count >= 1, $"a host must get at least one shard, saw {count}");
+        Assert.IsTrue(count <= H1InlineReactor.MaxShards,
+            $"the shard count is capped so an SMT host is not given one shard per logical CPU, saw {count}");
+    }
+
+    [TestMethod]
     public async Task PipelinedRequests_AreServedOneAtATimeWithoutLosingBytes()
     {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
         await using var origin = await InlineOrigin.Start();
         using var proxy = StartInline(origin.Port);
         ResetCounters();
