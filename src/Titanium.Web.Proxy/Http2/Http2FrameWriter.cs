@@ -119,10 +119,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     {
         if (disposed != 0)
         {
-            // A completion takes the buffer back rather than the pool: its owner is about to reuse it.
-            if (completion == null)
-                ArrayPool<byte>.Shared.Return(rented);
-            completion?.OnBatchWritten();
+            AbandonBatch(rented, completion);
             return;
         }
 
@@ -137,11 +134,21 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (!channel.Writer.TryWrite(new FrameItem(rented, offset, length, flushImmediately, completeBatch,
                 completion)))
         {
+            // The writer completed while this batch was being built (dispose raced the enqueue).
             Interlocked.Decrement(ref pendingFrames);
-            if (completion == null)
-                ArrayPool<byte>.Shared.Return(rented);
-            completion?.OnBatchWritten();
+            AbandonBatch(rented, completion);
         }
+    }
+
+    /// <summary>
+    ///     Drops a batch that will never be written. A batch with a completion keeps its buffer — its owner
+    ///     refills that exact slot on the callback — and a plain rent goes back to the shared pool.
+    /// </summary>
+    private static void AbandonBatch(byte[] rented, IBatchWriteCompletion? completion)
+    {
+        if (completion == null)
+            ArrayPool<byte>.Shared.Return(rented);
+        completion?.OnBatchWritten();
     }
 
     /// <summary>

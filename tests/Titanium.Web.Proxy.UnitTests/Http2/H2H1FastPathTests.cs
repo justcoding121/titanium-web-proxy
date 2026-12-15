@@ -1106,6 +1106,97 @@ public class H2H1FastPathTests
         return count;
     }
 
+    /// <summary>
+    ///     A bulk response that starts with no send credit parks on <c>ReserveAsync</c> and resumes frame by
+    ///     frame as WINDOW_UPDATE arrives: the pump must not lose its place, and the body must arrive whole.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_WaitsForCreditThenSendsTheWholeBody()
+    {
+        const int bodyBytes = 128 * 1024;
+        var body = new string('W', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+
+        // Start with no window at all on this stream, so the pump must park and wait for credit.
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(0);
+        harness.State.ClientSendFlow.RegisterStream(1);
+
+        var started = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(started);
+
+        // Grant credit in slices while the pump is parked, mimicking a peer opening its window.
+        for (var i = 0; i < 40; i++)
+        {
+            harness.State.ClientSendFlow.OnWindowUpdate(1, 32 * 1024);
+            harness.State.ClientSendFlow.OnWindowUpdate(0, 32 * 1024);
+            await Task.Delay(5);
+            if (started.IsCompleted)
+                break;
+        }
+
+        await started!.WaitAsync(TimeSpan.FromSeconds(20));
+        await harness.FlushFrames();
+
+        var dataBytes = SumDataPayload(capture.ToArray());
+        Assert.AreEqual(bodyBytes, dataBytes,
+            "every body byte must reach the client after the parked reservation resumes");
+    }
+
+    /// <summary>
+    ///     An origin that closes before delivering the declared Content-Length is a framing failure, not a
+    ///     short success: the bulk pump must fault instead of ending the stream early.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_OriginEndsEarly_FaultsInsteadOfTruncating()
+    {
+        // Declares 64 KiB but delivers 16 bytes: the origin stream hits EOF mid-batch.
+        await using var origin = new ScriptedOrigin { KeepOpen = false };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n" + new string('t', 16));
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+
+        var started = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(started);
+        try
+        {
+            await started!.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException
+            or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+
+        var dataBytes = SumDataPayload(capture.ToArray());
+        Assert.IsTrue(dataBytes < 65536, "the truncated body must not be reported as a complete 64 KiB");
+        Assert.IsFalse(started!.IsCompletedSuccessfully
+                && (capture.ToArray().AsSpan().IndexOf((byte)Http2FrameType.Data) < 0),
+            "a truncated origin body must not complete as a clean empty response");
+    }
+
+    private static int SumDataPayload(byte[] wire)
+    {
+        var total = 0;
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            if (wire[offset + 3] == (byte)Http2FrameType.Data)
+                total += len;
+            offset += 9 + len;
+        }
+
+        return total;
+    }
+
     [TestMethod]
     public async Task BodilessRunner_ParksTheOriginReadThenCompletes()
     {

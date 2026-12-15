@@ -179,20 +179,24 @@ public class Http2FramedRelayCommit5Tests
     {
         Assert.IsTrue(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: true, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true, headerTableSizesMatch: true));
+            responseDataCompressedRelay: true, downstreamTableSize: 0, upstreamTableSize: 0));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: true, forceStaticHpack: true, trailingMutationCount: 1,
-            responseDataCompressedRelay: true, headerTableSizesMatch: true));
+            responseDataCompressedRelay: true, downstreamTableSize: 0, upstreamTableSize: 0));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: true, endStream: true, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true, headerTableSizesMatch: true));
+            responseDataCompressedRelay: true, downstreamTableSize: 0, upstreamTableSize: 0));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: false, forceStaticHpack: true, trailingMutationCount: 0,
-            responseDataCompressedRelay: true, headerTableSizesMatch: true));
+            responseDataCompressedRelay: true, downstreamTableSize: 0, upstreamTableSize: 0));
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(
             isClient: false, endStream: true, forceStaticHpack: false, trailingMutationCount: 0,
-            responseDataCompressedRelay: true, headerTableSizesMatch: false),
+            responseDataCompressedRelay: true, downstreamTableSize: 4096, upstreamTableSize: 8192),
             "differing HPACK dynamic-table sizes desync the downstream decoder: never relay verbatim");
+        Assert.IsTrue(Http2TrailerRelay.ShouldRelayVerbatim(
+            isClient: false, endStream: true, forceStaticHpack: false, trailingMutationCount: 0,
+            responseDataCompressedRelay: true, downstreamTableSize: 8192, upstreamTableSize: 8192),
+            "identical dynamic-table capacities keep the downstream decoder in step");
     }
 
     [TestMethod]

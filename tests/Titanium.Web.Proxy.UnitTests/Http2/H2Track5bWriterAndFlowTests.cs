@@ -136,8 +136,7 @@ public class H2Track5bWriterAndFlowTests
     ///     that is not coming. DATA and HEADERS at or under the window do take it; control frames never do.
     /// </summary>
     [TestMethod]
-    public void ExtraCoalesceYields_StopsAtTheUnaryWindow()
-    {
+    public void ExtraCoalesceYields_StopsAtTheUnaryWindow()    {
         Assert.AreEqual(1, Http2FrameWriter.ExtraCoalesceYields(
             new ArraySegment<byte>(FrameOf(Http2FrameType.Data, Http2FrameWriter.SmallUnaryFrameBytes))));
         Assert.AreEqual(1, Http2FrameWriter.ExtraCoalesceYields(
@@ -207,6 +206,29 @@ public class H2Track5bWriterAndFlowTests
 
         Assert.AreEqual(1, flow.WaiterAllocations,
             "every suspended reservation must reuse the pooled node instead of allocating a new one");
+    }
+
+    /// <summary>
+    ///     A peer that stops sending WINDOW_UPDATE must not park the reservation forever: the wait is
+    ///     bounded, and an expired reservation surfaces as a timeout (the caller resets the stream) instead
+    ///     of a permanently suspended writer holding a pooled waiter node.
+    /// </summary>
+    [TestMethod]
+    public async Task ReserveAsync_CreditNeverArrives_TimesOutAndReleasesItsWaiter()
+    {
+        var flow = new Http2FlowController(TimeSpan.FromMilliseconds(60));
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(
+            async () => await flow.ReserveAsync(1, 100, CancellationToken.None));
+
+        // The abandoned node is not pooled, and a later credit event must still be usable.
+        flow.OnWindowUpdate(0, 1000);
+        flow.OnWindowUpdate(1, 1000);
+        var recovered = flow.ReserveAsync(1, 100, CancellationToken.None);
+        Assert.IsTrue(recovered.IsCompletedSuccessfully,
+            "credit recovered after the timeout must be usable by the next reservation");
     }
 
     /// <summary>
@@ -308,34 +330,34 @@ public class H2Track5bWriterAndFlowTests
     {
         Assert.IsTrue(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: true,
                 forceStaticHpack: true, trailingMutationCount: 0, responseDataCompressedRelay: true,
-                headerTableSizesMatch: false),
-            "a pinned static table makes the two legs interchangeable");
+                downstreamTableSize: 0, upstreamTableSize: 8192),
+            "a pinned static table makes the two legs interchangeable regardless of the advertised sizes");
 
         Assert.IsTrue(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: true,
                 forceStaticHpack: false, trailingMutationCount: 0, responseDataCompressedRelay: true,
-                headerTableSizesMatch: true),
+                downstreamTableSize: 4096, upstreamTableSize: 4096),
             "matching dynamic-table sizes keep the downstream decoder in step");
 
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: true,
                 forceStaticHpack: false, trailingMutationCount: 0, responseDataCompressedRelay: true,
-                headerTableSizesMatch: false),
+                downstreamTableSize: 4096, upstreamTableSize: 8192),
             "differing table sizes would desync the HPACK dynamic table: never relay verbatim");
 
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(isClient: true, endStream: true,
             forceStaticHpack: true, trailingMutationCount: 0, responseDataCompressedRelay: true,
-            headerTableSizesMatch: true), "request trailers are not relayed verbatim");
+            downstreamTableSize: 0, upstreamTableSize: 0), "request trailers are not relayed verbatim");
 
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: false,
             forceStaticHpack: true, trailingMutationCount: 0, responseDataCompressedRelay: true,
-            headerTableSizesMatch: true), "only the terminal block is trailers");
+            downstreamTableSize: 0, upstreamTableSize: 0), "only the terminal block is trailers");
 
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: true,
             forceStaticHpack: true, trailingMutationCount: 1, responseDataCompressedRelay: true,
-            headerTableSizesMatch: true), "a handler edit must be re-encoded");
+            downstreamTableSize: 0, upstreamTableSize: 0), "a handler edit must be re-encoded");
 
         Assert.IsFalse(Http2TrailerRelay.ShouldRelayVerbatim(isClient: false, endStream: true,
                 forceStaticHpack: true, trailingMutationCount: 0, responseDataCompressedRelay: false,
-                headerTableSizesMatch: true),
+                downstreamTableSize: 4096, upstreamTableSize: 4096),
             "the response HEADERS/DATA were decoded, so the wire block no longer matches downstream state");
     }
 
