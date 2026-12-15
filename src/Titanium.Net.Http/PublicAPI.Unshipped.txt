@@ -4,6 +4,8 @@ Titanium.Net.Http.TitaniumHttpHandler.AllowAutoRedirect.get -> bool
 Titanium.Net.Http.TitaniumHttpHandler.AllowAutoRedirect.set -> void
 Titanium.Net.Http.TitaniumHttpHandler.AllowManagedStackUnderFips.get -> bool
 Titanium.Net.Http.TitaniumHttpHandler.AllowManagedStackUnderFips.set -> void
+Titanium.Net.Http.TitaniumHttpHandler.AllowTlsResume.get -> bool
+Titanium.Net.Http.TitaniumHttpHandler.AllowTlsResume.set -> void
 Titanium.Net.Http.TitaniumHttpHandler.AutomaticDecompression.get -> System.Net.DecompressionMethods
 Titanium.Net.Http.TitaniumHttpHandler.AutomaticDecompression.set -> void
 Titanium.Net.Http.TitaniumHttpHandler.ConnectTimeout.get -> System.TimeSpan

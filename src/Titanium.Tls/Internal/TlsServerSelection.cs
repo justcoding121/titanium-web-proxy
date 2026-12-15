@@ -27,7 +27,13 @@ internal sealed class TlsServerSelection
 
     internal ushort[]? CipherSuites { get; init; }
 
-    internal bool PreferServerCipherOrder { get; init; }
+    /// <summary>
+    /// Orders the handshake by the list above rather than by what the client listed first. On by default:
+    /// RFC 8446 section 4.1.3 leaves the choice to the server, and a server that prefers its own order keeps
+    /// AES-128-GCM-SHA256 ahead of AES-256-GCM-SHA384 and ChaCha20 whatever order a client happens to send.
+    /// A caller that sets <see cref="CipherSuites"/> is expressing its own order, which this honors as well.
+    /// </summary>
+    internal bool PreferServerCipherOrder { get; init; } = true;
 
     internal ITicketProtector? Tickets { get; init; }
 }

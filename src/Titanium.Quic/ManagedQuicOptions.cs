@@ -146,13 +146,17 @@ public sealed class QuicEarlyDataSession : IDisposable
         set => _cache.RetainFirst = value;
     }
 
-    /// <summary>Releases the ticket keys.</summary>
-    public void Dispose() => Tickets.Dispose();
+    /// <summary>Releases the ticket keys and wipes any stored resumption secret.</summary>
+    public void Dispose()
+    {
+        Tickets.Dispose();
+        _cache.Dispose();
+    }
 
     internal void Apply(QuicConnectionCore core, ReadOnlySpan<byte> payload, bool fingerprintProfile) =>
         core.UseEarlyData(_cache, Tickets, Replay, payload, fingerprintProfile);
 
-    private sealed class FirstTicketCache : ITlsSessionCache
+    private sealed class FirstTicketCache : ITlsSessionCache, IDisposable
     {
         private readonly MemoryTlsSessionCache _inner = new();
 
@@ -176,6 +180,8 @@ public sealed class QuicEarlyDataSession : IDisposable
         }
 
         public void Forget(string serverName, string profileName) => _inner.Forget(serverName, profileName);
+
+        public void Dispose() => _inner.Dispose();
     }
 }
 

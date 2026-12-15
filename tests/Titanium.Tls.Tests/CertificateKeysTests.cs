@@ -25,8 +25,14 @@ public sealed class CertificateKeysTests
         CertificateKeys.ReturnEcdsa(certificate, key);
         using ECDsa verify = certificate.GetECDsaPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+
+        // The signer is leased for one handshake at a time, so the next borrow after a return still signs.
+        // Whether it is the same object depends on the host: a pooled import reuses a slot, while a handle
+        // that cannot be exported is shared.
         ECDsa again = CertificateKeys.BorrowEcdsa(certificate)!;
-        Assert.AreSame(key, again);
+        Assert.IsNotNull(again, "a returned signer must be handed out again");
+        byte[] second = again.SignData(Content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        Assert.IsTrue(verify.VerifyData(Content, second, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         CertificateKeys.ReturnEcdsa(certificate, again);
     }
 
@@ -53,7 +59,15 @@ public sealed class CertificateKeysTests
         byte[] signature = key.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
         using RSA verify = certificate.GetRSAPublicKey()!;
         Assert.IsTrue(verify.VerifyData(Content, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss));
-        Assert.AreSame(key, CertificateKeys.Rsa(certificate));
+
+        // The lease must survive a round trip through the pool: whatever the host does underneath (a pooled
+        // import, or one shared provider handle when the key cannot be exported), the next borrow still signs.
+        CertificateKeys.ReturnRsa(certificate, key);
+        RSA again = CertificateKeys.Rsa(certificate)!;
+        Assert.IsNotNull(again, "a returned signer must be handed out again");
+        byte[] second = again.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        Assert.IsTrue(verify.VerifyData(Content, second, HashAlgorithmName.SHA256, RSASignaturePadding.Pss));
+        CertificateKeys.ReturnRsa(certificate, again);
     }
 
     [TestMethod]
@@ -61,6 +75,35 @@ public sealed class CertificateKeysTests
     {
         using X509Certificate2 certificate = CreateEcdsa(exportable: true);
         Assert.IsNull(CertificateKeys.Rsa(certificate));
+    }
+
+    [TestMethod]
+    public void ACertificateWithoutAPrivateKeyLeasesNothing()
+    {
+        // A listener handed the wrong certificate answers a handshake with no signer at all rather than
+        // importing a public-only key.
+        using X509Certificate2 withKey = CreateEcdsa(exportable: true);
+        using X509Certificate2 withoutKey = X509CertificateLoader.LoadCertificate(withKey.Export(X509ContentType.Cert));
+        Assert.IsFalse(CertificateKeys.HasEcdsa(withoutKey));
+        Assert.IsNull(CertificateKeys.BorrowEcdsa(withoutKey));
+        Assert.IsNull(CertificateKeys.Rsa(withoutKey));
+        Assert.IsFalse(CertificateKeys.HasUsableRsaKey(withoutKey, TlsAlgorithmPolicy.Default));
+    }
+
+    [TestMethod]
+    public void HasUsableRsaKeyFollowsTheLeafsKeyTypeAndThePolicy()
+    {
+        using X509Certificate2 ecdsa = CreateEcdsa(exportable: true);
+        Assert.IsFalse(CertificateKeys.HasUsableRsaKey(ecdsa, TlsAlgorithmPolicy.Default), "an ECDSA leaf has no RSA signature");
+
+        using X509Certificate2 rsa = CreateRsa(exportable: true);
+        Assert.IsTrue(CertificateKeys.HasUsableRsaKey(rsa, TlsAlgorithmPolicy.Default));
+        Assert.IsFalse(CertificateKeys.HasEcdsa(rsa), "an RSA leaf has no ECDSA lease");
+
+        // The probe takes and releases a lease, so a later borrow still gets a usable signer.
+        RSA key = CertificateKeys.Rsa(rsa)!;
+        Assert.IsNotNull(key);
+        CertificateKeys.ReturnRsa(rsa, key);
     }
 
     // A keychain-backed P-256 signature costs about 5.7 ms on macOS and the same key held in process costs about 0.14 ms. The bound is far above the second

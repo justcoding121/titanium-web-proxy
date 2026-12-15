@@ -166,7 +166,10 @@ internal sealed partial class TlsEngine
 
     private int Tls12HelloCapacity(bool tls13)
     {
-        int variable = (tls13 ? _publicLength : 0) + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0);
+        // A dual-stack hello also carries the TLS 1.3 resumption extensions, so it reserves room for the
+        // ticket identity it presents.
+        int variable = (tls13 ? _publicLength : 0) + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0)
+            + (_ticketIdentity?.Length ?? 0);
         if (ApplicationProtocols is { Length: > 0 } protocols)
         {
             foreach (string protocol in protocols)
@@ -215,7 +218,7 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        return TryWriteTls12CommonExtensions(ref writer);
+        return TryWriteTls12CommonExtensions(ref writer, tls13);
     }
 
     private bool TryWriteTls12Groups(ref TlsWriter writer, bool tls13)
@@ -230,7 +233,7 @@ internal sealed partial class TlsEngine
             && WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures);
     }
 
-    private bool TryWriteTls12CommonExtensions(ref TlsWriter writer)
+    private bool TryWriteTls12CommonExtensions(ref TlsWriter writer, bool tls13)
     {
         if (!WriteOffered(ref writer, ExtensionType.EcPointFormats, [0x01, 0x00])
             || (!SuppressExtendedMasterSecret && !WriteOffered(ref writer, ExtensionType.ExtendedMasterSecret, []))
@@ -259,7 +262,27 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        return true;
+        return !tls13 || TryWriteTls12PskExtensions(ref writer);
+    }
+
+    /// <summary>
+    /// Writes the TLS 1.3 resumption extensions into a hello that also offers TLS 1.2, which is the shape a
+    /// browser sends and the shape <c>TitaniumHttpHandler</c> uses by default. A server that selects TLS 1.2
+    /// ignores unknown extensions (RFC 8446 section 4.2) and this hello offers no TLS 1.2 PSK suite, so the
+    /// extensions cannot be mistaken for the earlier PSK codepoints. <c>pre_shared_key</c> has to be the final
+    /// extension of the hello, which is why both are written last.
+    /// </summary>
+    /// <param name="writer">The hello being built.</param>
+    /// <returns>True when the extensions were written.</returns>
+    private bool TryWriteTls12PskExtensions(ref TlsWriter writer)
+    {
+        if ((_cache is not null || _psk is not null)
+            && !WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, PskDheKeyExchangeModes))
+        {
+            return false;
+        }
+
+        return _psk is null || WritePreSharedKey(ref writer);
     }
 
     private static bool SelectedTls13(ServerHelloView hello)
@@ -325,6 +348,14 @@ internal sealed partial class TlsEngine
         _tls12IvLength = ivLength;
         _tls12EcdsaSuite = ecdsa;
         _serverRandom = hello.Random.ToArray();
+        if (_psk is not null)
+        {
+            // The server chose TLS 1.2, so the ticket this hello offered cannot be used. Drop it rather than
+            // letting a TLS 1.3 secret sit in the engine for the life of a TLS 1.2 connection.
+            CryptographicOperations.ZeroMemory(_psk);
+            _psk = null;
+            _ticketIdentity = null;
+        }
         if (hash != HashAlgorithmName.SHA256)
         {
             _transcript!.Retarget(hash);
@@ -757,8 +788,7 @@ internal sealed partial class TlsEngine
     private bool TryChooseTls12Server(ClientHelloView hello, X509Certificate2 leaf, bool hasEcdsa, TlsOutput output, out Tls12ServerChoice choice)
     {
         choice = default;
-        RSA? rsa = hasEcdsa ? null : CertificateKeys.Rsa(leaf);
-        if (!hasEcdsa && (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize)))
+        if (!hasEcdsa && !CertificateKeys.HasUsableRsaKey(leaf, _algorithmPolicy))
         {
             Fail(output, AlertHandshakeFailure);
             return false;
@@ -1109,7 +1139,7 @@ internal sealed partial class TlsEngine
             }
         }
 
-        return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), offered, signedContent, out scheme, out signature, out alert);
+        return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), leaf, offered, signedContent, out scheme, out signature, out alert);
     }
 
     private bool TrySignTls12Ecdsa(ECDsa ecdsa, ushort cachedScheme, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
@@ -1134,53 +1164,65 @@ internal sealed partial class TlsEngine
         return true;
     }
 
-    private bool TrySignTls12Rsa(RSA? rsa, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySignTls12Rsa(RSA? rsa, X509Certificate2 leaf, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
     {
         scheme = 0;
         signature = [];
         alert = AlertHandshakeFailure;
-        if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize))
+        if (rsa is null)
         {
-            alert = AlertHandshakeFailure;
             return false;
         }
 
-        // PKCS#1 is what TLS 1.2 stacks select when the client offers it, and it signs
-        // several times faster than PSS on the platform CNG provider. PSS stays available.
-        ReadOnlySpan<ushort> preference = [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806];
-        foreach (ushort candidate in preference)
+        try
         {
-            if (OfferedScheme(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
+            if (rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize))
             {
-                scheme = candidate;
-                break;
+                alert = AlertHandshakeFailure;
+                return false;
             }
-        }
 
-        if (scheme == 0)
-        {
-            alert = AlertHandshakeFailure;
-            return false;
-        }
+            // PKCS#1 is what TLS 1.2 stacks select when the client offers it, and it signs
+            // several times faster than PSS on the platform CNG provider. PSS stays available.
+            ReadOnlySpan<ushort> preference = [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806];
+            foreach (ushort candidate in preference)
+            {
+                if (OfferedScheme(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
+                {
+                    scheme = candidate;
+                    break;
+                }
+            }
 
-        HashAlgorithmName rsaHash;
-        if (scheme is 0x0804 or 0x0401)
-        {
-            rsaHash = HashAlgorithmName.SHA256;
-        }
-        else if (scheme is 0x0805 or 0x0501)
-        {
-            rsaHash = HashAlgorithmName.SHA384;
-        }
-        else
-        {
-            rsaHash = HashAlgorithmName.SHA512;
-        }
+            if (scheme == 0)
+            {
+                alert = AlertHandshakeFailure;
+                return false;
+            }
 
-        RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-        signature = rsa.SignData(signedContent, rsaHash, padding);
-        alert = 0;
-        return true;
+            HashAlgorithmName rsaHash;
+            if (scheme is 0x0804 or 0x0401)
+            {
+                rsaHash = HashAlgorithmName.SHA256;
+            }
+            else if (scheme is 0x0805 or 0x0501)
+            {
+                rsaHash = HashAlgorithmName.SHA384;
+            }
+            else
+            {
+                rsaHash = HashAlgorithmName.SHA512;
+            }
+
+            RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
+            signature = rsa.SignData(signedContent, rsaHash, padding);
+            alert = 0;
+            return true;
+        }
+        finally
+        {
+            CertificateKeys.ReturnRsa(leaf, rsa);
+        }
     }
 
     private bool TrySelectTls12Cipher(ReadOnlySpan<byte> offered, bool ecdsa, out ushort cipher)

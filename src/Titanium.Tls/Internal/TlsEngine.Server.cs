@@ -44,8 +44,23 @@ internal sealed partial class TlsEngine
     /// </summary>
     internal NamedGroup NegotiatedGroup { get; private set; }
     private bool _resumed;
+    private TlsResumptionOutcome _resumptionOutcome;
 
     internal bool AcceptedResumption => _resumed;
+
+    /// <summary>
+    /// Why the resumption attempt ended the way it did, or <see cref="TlsResumptionOutcome.None"/> before a
+    /// ticket was considered. One enum write on a path that already unprotected a ticket or compared a
+    /// binder, so a diagnostic hook can tell "the client offered no ticket" from "the ticket was refused".
+    /// </summary>
+    internal TlsResumptionOutcome ResumptionOutcome => _resumptionOutcome;
+
+    /// <summary>
+    /// True when this ClientHello offered <c>psk_key_exchange_modes</c> including <c>psk_dhe_ke</c>. A ticket
+    /// is only usable by a client that can present it on a later handshake, so a server that never saw the
+    /// extension issues none (RFC 8446 section 4.6.1).
+    /// </summary>
+    private bool _clientOffersPskDheKe;
     private TlsCertificateCheck? _clientCheck;
 
     internal SslPolicyErrors ClientCertificateErrors => _clientCheck?.Errors ?? SslPolicyErrors.None;
@@ -171,6 +186,10 @@ internal sealed partial class TlsEngine
 
         _loggedRandom = hello.Random.ToArray();
         _clientOfferedEarly = TryExtension(hello.Extensions, ExtensionType.EarlyData, out _);
+        // RFC 8446 section 4.6.1: a client that cannot present a ticket later offers no
+        // psk_key_exchange_modes, so the server must not spend a NewSessionTicket on it. Recorded here,
+        // before the retry branch, because a HelloRetryRequest keeps the extension the first hello sent.
+        _clientOffersPskDheKe = OffersPskDheKe(hello.Extensions);
         if (_hrrSeen)
         {
             ContinueAfterRetry(message, hello, output);
@@ -410,70 +429,74 @@ internal sealed partial class TlsEngine
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(secret[..secretWritten]);
         InstallServerHandshakeKeys(hash, aead, keyLength, hashLength, transcriptHash);
-        byte[] ee = EncryptedExtensionsMessage(_selectedAlpn, DatagramTransport ? LocalTransportParameters : null, acceptEarly);
-        _transcript.Append(ee);
-        var flight = new System.Collections.Generic.List<byte>(ee.Length + 2048);
-        flight.AddRange(ee);
-        if (!_resumed && _selection!.RequestClientCertificate)
-        {
-            byte[] request = CertificateRequestMessage();
-            _transcript.Append(request);
-            flight.AddRange(request);
-            _certificateRequested = true;
-        }
 
-        if (!_resumed)
+        // One pooled slab carries the whole flight, so a handshake with a certificate chain costs one
+        // ArrayPool rent rather than one growing list plus one array per message. It is released in the
+        // finally below, which also covers the alert paths that return early.
+        var flight = new PooledBufferWriter();
+        try
         {
-            byte[] certificate = CertificateMessage(_selection!.Certificate);
-            _transcript.Append(certificate);
+            int at = flight.WrittenCount;
+            WriteEncryptedExtensions(flight, _selectedAlpn, DatagramTransport ? LocalTransportParameters : null, acceptEarly);
+            _transcript.Append(flight.WrittenSpan[at..]);
+            if (!_resumed && _selection!.RequestClientCertificate)
+            {
+                at = flight.WrittenCount;
+                flight.Write(CertificateRequestMessage);
+                _transcript.Append(flight.WrittenSpan[at..]);
+                _certificateRequested = true;
+            }
+
+            if (!_resumed)
+            {
+                at = flight.WrittenCount;
+                flight.Write(CertificateMessage(_selection!.Certificate));
+                _transcript.Append(flight.WrittenSpan[at..]);
+                _transcript.CurrentHash(transcriptHash);
+                if (!TrySign(hello, _selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
+                {
+                    Fail(output, signAlert);
+                    return;
+                }
+
+                at = flight.WrittenCount;
+                WriteCertificateVerify(flight, scheme, signature);
+                _transcript.Append(flight.WrittenSpan[at..]);
+            }
+
             _transcript.CurrentHash(transcriptHash);
-        if (!TrySign(hello, _selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
+            Span<byte> finishedKey = stackalloc byte[48];
+            Span<byte> verifyData = stackalloc byte[48];
+            TlsKeySchedule.FinishedKey(hash, _serverHandshakeSecret!.Span, finishedKey[..hashLength]);
+            Mac(hash, finishedKey[..hashLength], transcriptHash[..hashLength], verifyData[..hashLength]);
+            // Stryker disable once statement: the temporary is not read after the bytes are copied
+            CryptographicOperations.ZeroMemory(finishedKey);
+            at = flight.WrittenCount;
+            WriteFinished(flight, verifyData[..hashLength]);
+            _transcript.Append(flight.WrittenSpan[at..]);
+            _transcript.CurrentHash(transcriptHash);
+            _schedule.AdvanceToMaster();
+            _clientApplication = new SecretBuffer(hashLength);
+            _serverApplication = new SecretBuffer(hashLength);
+            _exporter?.Dispose();
+            _exporter = new SecretBuffer(hashLength);
+            _schedule.ApplicationTrafficSecret(true, transcriptHash[..hashLength], _clientApplication.Span);
+            _schedule.ApplicationTrafficSecret(false, transcriptHash[..hashLength], _serverApplication.Span);
+            _schedule.ExporterMaster(transcriptHash[..hashLength], _exporter.Span);
+            EmitRecord(output, 0, serverHello);
+            if (_sessionId!.Length > 0)
+            {
+                output.AddBytes(ChangeCipherSpecRecord);
+            }
+
+            EmitRecord(output, 2, flight.WrittenSpan);
+            _alertsEncrypted = true;
+            State = _certificateRequested ? TlsEngineState.WaitClientCertificate : TlsEngineState.WaitFinished;
+        }
+        finally
         {
-            Fail(output, signAlert);
-            return;
+            flight.Release();
         }
-
-            byte[] verify = CertificateVerifyMessage(scheme, signature);
-            _transcript.Append(verify);
-            flight.AddRange(certificate);
-            flight.AddRange(verify);
-        }
-
-        _transcript.CurrentHash(transcriptHash);
-        Span<byte> finishedKey = stackalloc byte[48];
-        Span<byte> verifyData = stackalloc byte[48];
-        TlsKeySchedule.FinishedKey(hash, _serverHandshakeSecret!.Span, finishedKey[..hashLength]);
-        Mac(hash, finishedKey[..hashLength], transcriptHash[..hashLength], verifyData[..hashLength]);
-        // Stryker disable once statement: the temporary is not read after the bytes are copied
-        CryptographicOperations.ZeroMemory(finishedKey);
-        var finished = new byte[4 + hashLength];
-        finished[0] = (byte)HandshakeType.Finished;
-        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        finished[1] = (byte)(hashLength >> 16);
-        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        finished[2] = (byte)(hashLength >> 8);
-        finished[3] = (byte)hashLength;
-        verifyData[..hashLength].CopyTo(finished.AsSpan(4));
-        _transcript.Append(finished);
-        flight.AddRange(finished);
-        _transcript.CurrentHash(transcriptHash);
-        _schedule.AdvanceToMaster();
-        _clientApplication = new SecretBuffer(hashLength);
-        _serverApplication = new SecretBuffer(hashLength);
-        _exporter?.Dispose();
-        _exporter = new SecretBuffer(hashLength);
-        _schedule.ApplicationTrafficSecret(true, transcriptHash[..hashLength], _clientApplication.Span);
-        _schedule.ApplicationTrafficSecret(false, transcriptHash[..hashLength], _serverApplication.Span);
-        _schedule.ExporterMaster(transcriptHash[..hashLength], _exporter.Span);
-        EmitRecord(output, 0, serverHello);
-        if (_sessionId!.Length > 0)
-        {
-            output.AddBytes([20, 3, 3, 0, 1, 1]);
-        }
-
-        EmitRecord(output, 2, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(flight));
-        _alertsEncrypted = true;
-        State = _certificateRequested ? TlsEngineState.WaitClientCertificate : TlsEngineState.WaitFinished;
     }
 
     private void OnClientCertificate(int bodyLength, TlsOutput output)
@@ -619,7 +642,7 @@ internal sealed partial class TlsEngine
         _resumptionMaster = new SecretBuffer(hashLength);
         _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
         InstallApplicationKeys();
-        if (_selection?.Tickets is not null)
+        if (_selection?.Tickets is not null && _clientOffersPskDheKe)
         {
             SendTicket(hash, output);
         }
@@ -775,16 +798,29 @@ internal sealed partial class TlsEngine
         }
 
         RSA? rsa = CertificateKeys.Rsa(leaf);
-        if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize) || !OfferedScheme(offered, 0x0804))
+        if (rsa is null)
         {
             alert = AlertHandshakeFailure;
             return false;
         }
 
-        scheme = 0x0804;
-        signature = rsa.SignData(signedContent, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
-        alert = 0;
-        return true;
+        try
+        {
+            if (rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize) || !OfferedScheme(offered, 0x0804))
+            {
+                alert = AlertHandshakeFailure;
+                return false;
+            }
+
+            scheme = 0x0804;
+            signature = rsa.SignData(signedContent, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+            alert = 0;
+            return true;
+        }
+        finally
+        {
+            CertificateKeys.ReturnRsa(leaf, rsa);
+        }
     }
 
     private bool TryAcceptTicket(ClientHelloView hello, byte[] message, out byte[]? psk, out byte alert)
@@ -792,25 +828,51 @@ internal sealed partial class TlsEngine
         psk = null;
         alert = 0;
         _resumed = false;
+        _resumptionOutcome = TlsResumptionOutcome.None;
         // A requested client certificate is not stored in the ticket. Resuming would skip CertificateRequest.
         if (_selection?.RequestClientCertificate == true)
         {
+            _resumptionOutcome = TlsResumptionOutcome.ClientCertificateRequested;
             return false;
         }
 
-        if (_selection?.Tickets is null || !TryExtension(hello.Extensions, ExtensionType.PreSharedKey, out ReadOnlySpan<byte> body))
+        if (_selection?.Tickets is null)
         {
+            _resumptionOutcome = TlsResumptionOutcome.NoTicketProtector;
             return false;
         }
 
-        if (!TryPskKeyExchange(hello.Extensions, out bool dhe, out alert) ||
-            !TryReadFirstTicket(body, out ReadOnlySpan<byte> identity, out ReadOnlySpan<byte> binder, out int binderTail, out alert))
+        if (!TryExtension(hello.Extensions, ExtensionType.PreSharedKey, out ReadOnlySpan<byte> body))
         {
+            _resumptionOutcome = TlsResumptionOutcome.NoPskExtension;
+            return false;
+        }
+
+        // RFC 8446 section 4.2.9: pre_shared_key without psk_key_exchange_modes is missing_extension, and a
+        // client that sends it cannot be resumed whatever its ticket says.
+        if (!TryExtension(hello.Extensions, ExtensionType.PskKeyExchangeModes, out _))
+        {
+            _resumptionOutcome = TlsResumptionOutcome.NoDheKeyExchange;
+            alert = AlertMissingExtension;
+            return false;
+        }
+
+        if (!TryPskKeyExchange(hello.Extensions, out bool dhe, out alert))
+        {
+            // The extension is present but unreadable, so the mode list the client meant cannot be known.
+            _resumptionOutcome = TlsResumptionOutcome.MalformedExtension;
             return false;
         }
 
         if (!dhe)
         {
+            _resumptionOutcome = TlsResumptionOutcome.NoDheKeyExchange;
+            return false;
+        }
+
+        if (!TryReadFirstTicket(body, out ReadOnlySpan<byte> identity, out ReadOnlySpan<byte> binder, out int binderTail, out alert))
+        {
+            _resumptionOutcome = TlsResumptionOutcome.MalformedExtension;
             return false;
         }
 
@@ -819,6 +881,7 @@ internal sealed partial class TlsEngine
         {
             if (!_selection.Tickets.TryUnprotect(identity, plain, out int plainLength) || !TryReadTicket(plain[..plainLength], out TicketView ticket))
             {
+                _resumptionOutcome = TlsResumptionOutcome.TicketInvalid;
                 return false;
             }
 
@@ -826,7 +889,9 @@ internal sealed partial class TlsEngine
             int hashLength = TlsHkdf.HashLength(hash);
             if (binder.Length != hashLength)
             {
+                // A binder of the wrong length for the negotiated suite is a client bug, not a stale ticket.
                 alert = AlertIllegalParameter;
+                _resumptionOutcome = TlsResumptionOutcome.MalformedExtension;
                 return false;
             }
 
@@ -855,17 +920,20 @@ internal sealed partial class TlsEngine
             bool binderMatches = CryptographicOperations.FixedTimeEquals(expected[..hashLength], binder);
             if (!acceptable)
             {
+                _resumptionOutcome = TlsResumptionOutcome.MetadataMismatch;
                 return false;
             }
 
             if (!binderMatches)
             {
                 alert = AlertDecryptError;
+                _resumptionOutcome = TlsResumptionOutcome.BinderMismatch;
                 return false;
             }
 
             psk = ticket.Psk.ToArray();
             _resumed = true;
+            _resumptionOutcome = TlsResumptionOutcome.Resumed;
             _ticketMaxEarlyData = ticket.MaxEarlyData;
             _ticketExpires = ticket.Issued + ticket.Lifetime;
             _resumedIdentity = identity.ToArray();
@@ -1292,15 +1360,44 @@ internal sealed partial class TlsEngine
             return false;
         }
 
+        dhe = PskModesIncludeDhe(body);
+        return true;
+    }
+
+    /// <summary>
+    /// True when the ClientHello carries a well-formed <c>psk_key_exchange_modes</c> naming
+    /// <c>psk_dhe_ke</c>. A malformed extension answers false rather than failing the handshake here: a
+    /// client that sent one is refusing a ticket, which is what the resumption path already reports.
+    /// </summary>
+    /// <param name="extensions">The ClientHello extension block.</param>
+    /// <returns>True when the offer is present, well formed, and includes <c>psk_dhe_ke</c>.</returns>
+    private static bool OffersPskDheKe(ReadOnlySpan<byte> extensions)
+    {
+        if (!TryExtension(extensions, ExtensionType.PskKeyExchangeModes, out ReadOnlySpan<byte> body)
+            || body.IsEmpty
+            || body.Length != 1 + body[0])
+        {
+            return false;
+        }
+
+        return PskModesIncludeDhe(body);
+    }
+
+    /// <summary>Scans a validated modes vector for <c>psk_dhe_ke</c> (1).</summary>
+    /// <param name="body">The modes vector, whose first byte is the count.</param>
+    /// <returns>True when the vector names <c>psk_dhe_ke</c>.</returns>
+    private static bool PskModesIncludeDhe(ReadOnlySpan<byte> body)
+    {
+        int count = body[0];
         for (int i = 0; i < count; i++)
         {
             if (body[1 + i] == 1)
             {
-                dhe = true;
+                return true;
             }
         }
 
-        return true;
+        return false;
     }
 
     private static bool TryReadFirstTicket(ReadOnlySpan<byte> body, out ReadOnlySpan<byte> identity, out ReadOnlySpan<byte> binder, out int binderTail, out byte alert)
@@ -1692,57 +1789,123 @@ internal sealed partial class TlsEngine
         EarlyDataLacksForwardSecrecy = true;
     }
 
-    private static byte[] EncryptedExtensionsMessage(string? alpn, byte[]? transportParameters, bool acceptEarly)
+    /// <summary>
+    /// Writes the <c>EncryptedExtensions</c> message into the flight buffer. Extensions are written straight
+    /// into the destination and the two length prefixes are patched afterwards, so the message costs no
+    /// intermediate list or array.
+    /// </summary>
+    /// <param name="flight">The buffer the server flight is being assembled in.</param>
+    /// <param name="alpn">The selected protocol, or null when none was agreed.</param>
+    /// <param name="transportParameters">QUIC transport parameters, or null on TCP.</param>
+    /// <param name="acceptEarly">True when this handshake accepted 0-RTT.</param>
+    private static void WriteEncryptedExtensions(PooledBufferWriter flight, string? alpn, byte[]? transportParameters, bool acceptEarly)
     {
-        var extensions = new System.Collections.Generic.List<byte>();
+        int start = flight.WrittenCount;
+        flight.Write([(byte)HandshakeType.EncryptedExtensions, 0, 0, 0, 0, 0]);
         if (alpn is not null)
         {
-            byte[] name = System.Text.Encoding.ASCII.GetBytes(alpn);
-            var body = new byte[2 + 1 + name.Length];
-            body[1] = (byte)(1 + name.Length);
-            body[2] = (byte)name.Length;
-            name.CopyTo(body.AsSpan(3));
-            AddExtension(extensions, ExtensionType.ApplicationLayerProtocolNegotiation, body);
+            WriteAlpnExtension(flight, System.Text.Encoding.ASCII.GetBytes(alpn));
         }
 
         if (transportParameters is not null)
         {
-            AddExtension(extensions, ExtensionType.QuicTransportParameters, transportParameters);
+            WriteExtension(flight, ExtensionType.QuicTransportParameters, transportParameters);
         }
 
         if (acceptEarly)
         {
-            AddExtension(extensions, ExtensionType.EarlyData, []);
+            WriteExtension(flight, ExtensionType.EarlyData, []);
         }
 
-        if (extensions.Count == 0)
-        {
-            return [8, 0, 0, 2, 0, 0];
-        }
-
-        var message = new System.Collections.Generic.List<byte> { 8, 0, 0, 0 };
-        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        message.Add((byte)(extensions.Count >> 8));
-        message.Add((byte)extensions.Count);
-        message.AddRange(extensions);
-        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        message[1] = (byte)((message.Count - 4) >> 16);
-        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
-        message[2] = (byte)((message.Count - 4) >> 8);
-        message[3] = (byte)(message.Count - 4);
-        return message.ToArray();
+        WriteHandshakeLengths(flight, start, extensionLengthAt: 0);
     }
 
-    private static byte[] CertificateRequestMessage()
+    private static void WriteCertificateVerify(PooledBufferWriter flight, ushort scheme, byte[] signature)
     {
-        return
-        [
-            13, 0, 0, 13,
-            0,
-            0, 10,
-            0, 13, 0, 6, 0, 4, 4, 3, 8, 4,
-        ];
+        int start = flight.WrittenCount;
+        Span<byte> header = stackalloc byte[8];
+        header[0] = (byte)HandshakeType.CertificateVerify;
+        header[4] = (byte)(scheme >> 8);
+        header[5] = (byte)scheme;
+        header[6] = (byte)(signature.Length >> 8);
+        header[7] = (byte)signature.Length;
+        flight.Write(header);
+        flight.Write(signature);
+        WriteHandshakeLengths(flight, start, extensionLengthAt: -1);
     }
+
+    private static void WriteFinished(PooledBufferWriter flight, ReadOnlySpan<byte> verifyData)
+    {
+        int start = flight.WrittenCount;
+        Span<byte> header = stackalloc byte[4];
+        header[0] = (byte)HandshakeType.Finished;
+        flight.Write(header);
+        flight.Write(verifyData);
+        WriteHandshakeLengths(flight, start, extensionLengthAt: -1);
+    }
+
+    /// <summary>
+    /// Patches a handshake message's 24-bit body length, and the 16-bit extension length when the message
+    /// carries one. Both are written after the body so neither needs a size computed up front.
+    /// </summary>
+    /// <param name="flight">The buffer holding the message.</param>
+    /// <param name="start">The offset the message began at.</param>
+    /// <param name="extensionLengthAt">The body offset of the 16-bit extension length, or -1 when there is none.</param>
+    private static void WriteHandshakeLengths(PooledBufferWriter flight, int start, int extensionLengthAt)
+    {
+        int body = flight.WrittenCount - start - 4;
+        Span<byte> message = flight.MutableWrittenSpan;
+        // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
+        message[start + 1] = (byte)(body >> 16);
+        message[start + 2] = (byte)(body >> 8);
+        message[start + 3] = (byte)body;
+        if (extensionLengthAt < 0)
+        {
+            return;
+        }
+
+        int extensions = body - extensionLengthAt - 2;
+        message[start + 4 + extensionLengthAt] = (byte)(extensions >> 8);
+        message[start + 4 + extensionLengthAt + 1] = (byte)extensions;
+    }
+
+    private static void WriteExtension(PooledBufferWriter flight, ushort type, ReadOnlySpan<byte> body)
+    {
+        Span<byte> header = stackalloc byte[4];
+        header[0] = (byte)(type >> 8);
+        header[1] = (byte)type;
+        header[2] = (byte)(body.Length >> 8);
+        header[3] = (byte)body.Length;
+        flight.Write(header);
+        flight.Write(body);
+    }
+
+    /// <summary>Writes the ALPN extension, which carries a one-entry protocol list inside its body.</summary>
+    /// <param name="flight">The buffer the flight is being assembled in.</param>
+    /// <param name="name">The selected protocol name.</param>
+    private static void WriteAlpnExtension(PooledBufferWriter flight, ReadOnlySpan<byte> name)
+    {
+        int listLength = 1 + name.Length;
+        int bodyLength = 2 + listLength;
+        Span<byte> header = stackalloc byte[7];
+        header[0] = (byte)(ExtensionType.ApplicationLayerProtocolNegotiation >> 8);
+        header[1] = (byte)ExtensionType.ApplicationLayerProtocolNegotiation;
+        header[2] = (byte)(bodyLength >> 8);
+        header[3] = (byte)bodyLength;
+        header[4] = (byte)(listLength >> 8);
+        header[5] = (byte)listLength;
+        header[6] = (byte)name.Length;
+        flight.Write(header);
+        flight.Write(name);
+    }
+
+    private static ReadOnlySpan<byte> CertificateRequestMessage =>
+    [
+        13, 0, 0, 13,
+        0,
+        0, 10,
+        0, 13, 0, 6, 0, 4, 4, 3, 8, 4,
+    ];
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> CertificateMessages = new();
 
@@ -2012,19 +2175,24 @@ internal static class CertificateKeys
     internal enum EcdsaLeaseKind : byte
     {
         Shared = 0,
-        PerThread = 1,
-        Pooled = 2,
+        Pooled = 1,
     }
 
-    /// <summary>Windows imports a bounded signer pool. macOS keeps one key per thread. Other hosts share the handle.</summary>
-    internal static EcdsaLeaseKind ChooseEcdsaLease(bool windows, bool macOs)
-    {
-        if (windows)
-            return EcdsaLeaseKind.Pooled;
-        if (macOs)
-            return EcdsaLeaseKind.PerThread;
-        return EcdsaLeaseKind.Shared;
-    }
+    /// <summary>
+    /// Windows imports a bounded signer pool, because an NCrypt handle cannot sign on two threads at once.
+    /// The same is true of a macOS keychain item, which costs about 5.8 ms for P-256 and 18 ms for RSA 2048
+    /// on every import, so both hosts import a bounded pool once and reuse it. Other hosts share the
+    /// provider handle, which serializes safely there.
+    /// </summary>
+    internal static EcdsaLeaseKind ChooseEcdsaLease(bool windows, bool macOs) =>
+        windows || macOs ? EcdsaLeaseKind.Pooled : EcdsaLeaseKind.Shared;
+
+    /// <summary>
+    /// How many imported signers one certificate keeps. One slot per core would pay a key import per reactor
+    /// thread on a wide host for no extra concurrency: a signature holds its handle for tens of microseconds,
+    /// so eight slots already exceed what a handshake burst can use.
+    /// </summary>
+    internal static int SignerSlots => SlotPool<ECDsa>.Normalize(Math.Min(Environment.ProcessorCount, 8));
 
     internal static bool HasEcdsa(X509Certificate2 certificate) =>
         EcdsaKeys.GetValue(certificate, CreateEcdsa).HasKey;
@@ -2049,6 +2217,38 @@ internal static class CertificateKeys
         return RsaKeys.GetValue(certificate, CreateRsa).Lease();
     }
 
+    internal static void ReturnRsa(X509Certificate2 certificate, RSA key)
+    {
+        if (RsaKeys.TryGetValue(certificate, out KeyLease<RSA>? lease))
+            lease.Return(key);
+    }
+
+    /// <summary>
+    /// True when the certificate carries an RSA key this policy can sign with. The probe takes a lease for
+    /// the length of one key-size read and returns it, so a certificate that will sign many handshakes pays
+    /// no import for the check.
+    /// </summary>
+    /// <param name="certificate">The certificate to test.</param>
+    /// <param name="policy">The algorithm policy the handshake runs under.</param>
+    /// <returns>True when an RSA signature is available.</returns>
+    internal static bool HasUsableRsaKey(X509Certificate2 certificate, TlsAlgorithmPolicy policy)
+    {
+        RSA? key = Rsa(certificate);
+        if (key is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return key.KeySize >= 2048 && TlsAlgorithmSet.AllowsRsa(policy, key.KeySize);
+        }
+        finally
+        {
+            ReturnRsa(certificate, key);
+        }
+    }
+
     /// <summary>
     /// The SHA-256 digest of the certificate's DER encoding, which is what a session ticket stores to bind
     /// itself to one leaf. Hashed once per certificate rather than once per ticket, because
@@ -2062,8 +2262,8 @@ internal static class CertificateKeys
 
     // A certificate private key is a provider handle, and one handle cannot sign on two threads.
     // On macOS that handle is a keychain item (about 5.8 ms for P-256 and 18 ms for RSA 2048).
-    // On Windows it is an NCrypt key. An exportable key is imported into at most one signer per
-    // core. A key that cannot be exported stays on its original handle. The curve scheme is read
+    // On Windows it is an NCrypt key. An exportable key is imported into a bounded pool of signers
+    // and reused. A key that cannot be exported stays on its original handle. The curve scheme is read
     // once here so a handshake never exports the key again.
     private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
     {
@@ -2084,13 +2284,8 @@ internal static class CertificateKeys
         {
             ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
             key.Dispose();
-            if (kind == EcdsaLeaseKind.Pooled)
-            {
-                int slots = SlotPool<ECDsa>.Normalize(Environment.ProcessorCount);
-                return KeyLease<ECDsa>.Pooled(() => ECDsa.Create(parameters), slots, scheme);
-            }
-
-            return KeyLease<ECDsa>.PerThread(() => ECDsa.Create(parameters), scheme);
+            int slots = SignerSlots;
+            return KeyLease<ECDsa>.Pooled(() => ECDsa.Create(parameters), slots, scheme);
         }
         catch (CryptographicException)
         {
@@ -2134,7 +2329,11 @@ internal static class CertificateKeys
         {
             RSAParameters parameters = key.ExportParameters(includePrivateParameters: true);
             key.Dispose();
-            return KeyLease<RSA>.PerThread(() => RSA.Create(parameters));
+            // An RSA import is the expensive half of the pair on both hosts: about 18 ms on a macOS keychain,
+            // and an NCrypt import on Windows. A ThreadLocal paid that on every new thread-pool thread and
+            // never released the handle, so the pool is what a burst of handshakes shares instead.
+            int slots = SignerSlots;
+            return KeyLease<RSA>.Pooled(() => RSA.Create(parameters), slots, scheme: 0);
         }
         catch (CryptographicException)
         {
@@ -2142,110 +2341,210 @@ internal static class CertificateKeys
         }
     }
 
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "The lease lives as long as the certificate and the per-thread keys stay with the thread pool.")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "The lease lives exactly as long as the certificate and is released by the slot pool; there is no owner to call Dispose.")]
     private sealed class KeyLease<T> where T : class, IDisposable
     {
-        private readonly ThreadLocal<T>? _local;
         private readonly T? _shared;
         private readonly SlotPool<T>? _pool;
 
-        private KeyLease(Func<T>? perThread, T? shared, SlotPool<T>? pool, ushort scheme, bool hasKey)
+        private KeyLease(T? shared, SlotPool<T>? pool, ushort scheme, bool hasKey)
         {
             _shared = shared;
             _pool = pool;
             Scheme = scheme;
             HasKey = hasKey;
-            if (perThread is not null)
-                _local = new ThreadLocal<T>(perThread);
         }
 
         internal ushort Scheme { get; }
 
         internal bool HasKey { get; }
 
-        internal static KeyLease<T> None { get; } = new(null, null, null, 0, false);
+        internal static KeyLease<T> None { get; } = new(null, null, 0, false);
 
-        internal static KeyLease<T> Shared(T key, ushort scheme = 0) => new(null, key, null, scheme, true);
-
-        internal static KeyLease<T> PerThread(Func<T> create, ushort scheme = 0) => new(create, null, null, scheme, true);
+        internal static KeyLease<T> Shared(T key, ushort scheme = 0) => new(key, null, scheme, true);
 
         internal static KeyLease<T> Pooled(Func<T> create, int slots, ushort scheme) =>
-            new(null, null, new SlotPool<T>(create, slots), scheme, true);
+            new(null, new SlotPool<T>(create, slots), scheme, true);
 
-        internal T? Lease()
-        {
-            if (_shared is not null)
-                return _shared;
-            if (_pool is not null)
-                return _pool.Borrow();
-            return _local?.Value;
-        }
+        internal T? Lease() => _shared ?? _pool?.Borrow();
 
         internal void Return(T key) => _pool?.Return(key);
     }
 }
 
 /// <summary>
-/// At most <c>slots</c> signers. One slot is leased to one caller at a time, because one CNG
-/// handle cannot sign on two threads. Idle slots are created on first use and then reused.
+/// At most <c>slots</c> signers. One slot is leased to one caller at a time, because one NCrypt or
+/// Keychain handle cannot sign on two threads. Idle slots are created on first use and then reused.
 /// </summary>
-internal sealed class SlotPool<T> where T : class, IDisposable
+/// <remarks>
+///     A caller that finds every slot busy parks on a semaphore instead of spinning: a burst of handshakes
+///     on a four-vCPU host would otherwise burn its whole CPU budget in a spin loop and starve the signature
+///     it is waiting for. If the wait is exhausted, the caller imports a signer of its own for that one
+///     handshake and <see cref="Return"/> disposes it, so a lost lease degrades into a slower handshake
+///     rather than a hang.
+/// </remarks>
+internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
 {
+    /// <summary>How long a caller waits for a free slot before importing one of its own.</summary>
+    internal static readonly TimeSpan DefaultSaturationWait = TimeSpan.FromSeconds(2);
+
     private readonly Func<T> _create;
     private readonly T?[] _slots;
-    private readonly int[] _held;
+    private readonly bool[] _held;
+    private readonly int[] _free;
+    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _available;
+    private int _freeCount;
+    private bool _disposed;
 
     internal SlotPool(Func<T> create, int slots)
     {
+        ArgumentNullException.ThrowIfNull(create);
         _create = create;
         _slots = new T[Normalize(slots)];
-        _held = new int[_slots.Length];
+        _held = new bool[_slots.Length];
+        _free = new int[_slots.Length];
+        for (var i = 0; i < _free.Length; i++)
+        {
+            _free[i] = i;
+        }
+
+        _freeCount = _free.Length;
+        _available = new SemaphoreSlim(_free.Length, _free.Length);
     }
 
     internal static int Normalize(int slots) => slots < 1 ? 1 : slots;
 
-    internal bool TryBorrow(out T? item)
+    /// <summary>
+    /// How long <see cref="Borrow"/> waits for a free slot before importing a signer of its own. Settable so a
+    /// test can prove the saturation path without waiting out the production budget.
+    /// </summary>
+    internal TimeSpan SaturationWait { get; set; } = DefaultSaturationWait;
+
+    /// <summary>How many slots the pool holds, whether or not they have been created.</summary>
+    internal int Capacity => _slots.Length;
+
+    /// <summary>How many slots are idle right now. A test reads it to see a return land.</summary>
+    internal int IdleCount
     {
-        for (var i = 0; i < _slots.Length; i++)
+        get
         {
-            if (Interlocked.CompareExchange(ref _held[i], 1, 0) == 0)
+            lock (_gate)
             {
-                item = Slot(i);
-                return true;
+                return _freeCount;
             }
         }
+    }
 
+    internal bool TryBorrow(out T? item)
+    {
         item = null;
-        return false;
+        if (Volatile.Read(ref _disposed) || !_available.Wait(0))
+        {
+            return false;
+        }
+
+        item = Take();
+        return true;
     }
 
     internal T Borrow()
     {
-        var spin = new SpinWait();
-        while (true)
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+        // A wait long enough that a burst of handshakes drains normally instead of importing per caller, and
+        // short enough that a lost lease costs about one signature rather than hanging the handshake.
+        if (_available.Wait(SaturationWait))
         {
-            if (TryBorrow(out T? item) && item is not null)
-                return item;
-            spin.SpinOnce();
+            return Take();
         }
+
+        // The pool stayed saturated for a whole signature budget, which means a lease was lost rather than
+        // contended. Import one signer for this handshake instead of waiting forever.
+        return _create();
     }
 
     internal void Return(T item)
     {
-        for (var i = 0; i < _slots.Length; i++)
+        ArgumentNullException.ThrowIfNull(item);
+        bool released = false;
+        bool pooled = false;
+        lock (_gate)
         {
-            if (!ReferenceEquals(_slots[i], item))
-                continue;
-            Volatile.Write(ref _held[i], 0);
+            for (var i = 0; i < _slots.Length; i++)
+            {
+                if (!ReferenceEquals(_slots[i], item))
+                {
+                    continue;
+                }
+
+                // A signer the pool still holds is never disposed here: a duplicate return is ignored, and
+                // only a signer imported under saturation belongs to the caller.
+                pooled = true;
+                if (_held[i])
+                {
+                    _held[i] = false;
+                    _free[_freeCount++] = i;
+                    released = true;
+                }
+
+                break;
+            }
+        }
+
+        if (released && !Volatile.Read(ref _disposed))
+        {
+            _available.Release();
             return;
         }
+
+        if (!pooled)
+        {
+            item.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            for (var i = 0; i < _slots.Length; i++)
+            {
+                _slots[i]?.Dispose();
+                _slots[i] = null;
+            }
+
+            _freeCount = 0;
+        }
+
+        _available.Dispose();
+    }
+
+    private T Take()
+    {
+        int index;
+        lock (_gate)
+        {
+            index = _free[--_freeCount];
+            _held[index] = true;
+        }
+
+        return Slot(index);
     }
 
     private T Slot(int index)
     {
         T? existing = _slots[index];
         if (existing is not null)
+        {
             return existing;
+        }
 
         T created = _create();
         T? prior = Interlocked.CompareExchange(ref _slots[index], created, null);

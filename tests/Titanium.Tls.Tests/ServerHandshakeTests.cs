@@ -355,14 +355,18 @@ public sealed class ServerHandshakeTests
     }
 
     [TestMethod]
-    public void ClientCipherOrderIsHonoredUnlessTheServerPrefersItsOwn()
+    public void TheServerPreferenceOrdersTheCipherUnlessTheClientOrderIsForced()
     {
         byte[] hello = ScriptedHello([0x1303, 0x1301], alpn: null);
         using X509Certificate2 certificate = Certificate();
-        byte[] clientFirst = Answer(hello, new TlsServerSelection { Certificate = certificate });
-        Assert.AreEqual(0x1303, Cipher(clientFirst));
-        byte[] serverFirst = Answer(hello, new TlsServerSelection { Certificate = certificate, PreferServerCipherOrder = true, CipherSuites = [0x1301, 0x1303] });
+        // The default is the server's own order, so AES-128-GCM-SHA256 wins even though the client listed
+        // ChaCha20 first: RFC 8446 section 4.1.3 leaves the choice to the server.
+        byte[] serverFirst = Answer(hello, new TlsServerSelection { Certificate = certificate });
         Assert.AreEqual(0x1301, Cipher(serverFirst));
+        byte[] explicitOrder = Answer(hello, new TlsServerSelection { Certificate = certificate, CipherSuites = [0x1303, 0x1301] });
+        Assert.AreEqual(0x1303, Cipher(explicitOrder), "an explicit CipherSuites list is the server's order too");
+        byte[] clientOrder = Answer(hello, new TlsServerSelection { Certificate = certificate, CipherSuites = [0x1301, 0x1303], PreferServerCipherOrder = false });
+        Assert.AreEqual(0x1303, Cipher(clientOrder), "only an explicit opt-out honors the client order");
     }
 
     [TestMethod]

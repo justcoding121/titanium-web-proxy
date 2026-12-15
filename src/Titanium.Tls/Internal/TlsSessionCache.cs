@@ -70,7 +70,12 @@ internal interface ITlsSessionCache
 }
 
 /// <summary>Bounded in-memory tickets, keyed by server name and profile name.</summary>
-internal sealed class MemoryTlsSessionCache : ITlsSessionCache
+/// <remarks>
+///     The cache holds the resumption PSK for every entry, so disposing it wipes each one. A handler owns its
+///     cache for its own lifetime and releases it with the handler, which keeps a ticket secret from outliving
+///     the client that could present it.
+/// </remarks>
+internal sealed class MemoryTlsSessionCache : ITlsSessionCache, IDisposable
 {
     internal const int Capacity = 32;
 
@@ -85,33 +90,44 @@ internal sealed class MemoryTlsSessionCache : ITlsSessionCache
     private readonly Dictionary<string, TlsResumptionTicket> _items = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
     private readonly System.Threading.Lock _gate = new();
+    private bool _disposed;
 
     public bool TryGet(string serverName, string profileName, long nowUnixSeconds, out TlsResumptionTicket ticket)
     {
         string key = Key(serverName, profileName);
         lock (_gate)
         {
-            if (!_items.TryGetValue(key, out ticket!))
+            ticket = null!;
+            if (_disposed || !_items.TryGetValue(key, out TlsResumptionTicket? found))
             {
                 return false;
             }
 
-            if (ticket.LifetimeSeconds == 0 || nowUnixSeconds > ticket.IssuedUnixSeconds + ticket.LifetimeSeconds)
+            if (found.LifetimeSeconds == 0 || nowUnixSeconds > found.IssuedUnixSeconds + found.LifetimeSeconds)
             {
-                ticket.Clear();
+                found.Clear();
                 _items.Remove(key);
                 return false;
             }
 
+            ticket = found;
             return true;
         }
     }
 
     public void Store(string serverName, string profileName, TlsResumptionTicket ticket)
     {
+        ArgumentNullException.ThrowIfNull(ticket);
         string key = Key(serverName, profileName);
         lock (_gate)
         {
+            if (_disposed)
+            {
+                // A handshake that finished after its handler went away has nowhere to keep the ticket.
+                ticket.Clear();
+                return;
+            }
+
             if (_items.TryGetValue(key, out TlsResumptionTicket? previous))
             {
                 previous.Clear();
@@ -141,6 +157,27 @@ internal sealed class MemoryTlsSessionCache : ITlsSessionCache
             {
                 evicted.Clear();
             }
+        }
+    }
+
+    /// <summary>Wipes every stored resumption secret. A later <see cref="TryGet"/> misses.</summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            foreach (TlsResumptionTicket ticket in _items.Values)
+            {
+                ticket.Clear();
+            }
+
+            _items.Clear();
+            _order.Clear();
         }
     }
 

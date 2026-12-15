@@ -12,6 +12,12 @@ namespace Titanium.Tls;
 ///     slab per thread and a bounded shared stack behind that, the same shape as
 ///     <see cref="InboundBufferPool"/>: an uncontended rent or return touches no lock at all, which is what a
 ///     burst of concurrent handshakes needs from a structure this small.
+///     <para>
+///         A slab is an ordinary heap array rather than a pinned one. These secrets are short lived: the pool
+///         hands the same forty-eight bytes back and forth for the life of the process, so pinning them would
+///         park a growing set of objects on the pinned object heap for no benefit — nothing here needs a
+///         stable address.
+///     </para>
 /// </remarks>
 internal static class SecretBufferPool
 {
@@ -47,7 +53,9 @@ internal static class SecretBufferPool
             }
         }
 
-        return GC.AllocateArray<byte>(SlabLength, pinned: true);
+        // A plain heap array, not GC.AllocateArray(pinned: true): these secrets are short lived and never
+        // need a stable address, so pinning them would only grow the pinned object heap.
+        return new byte[SlabLength];
     }
 
     internal static void Return(byte[] slab)
