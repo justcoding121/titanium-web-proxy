@@ -135,6 +135,15 @@ public sealed class CertificateManager : IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> sslCertificateContextFailures = new();
 
+    /// <summary>
+    ///     The SHA-1 thumbprint of each leaf, remembered for that certificate instance's life.
+    ///     <see cref="X509Certificate.Thumbprint" /> re-hashes the whole DER encoding on every read, and both
+    ///     <see cref="ConfigureServerCertificate" /> and <see cref="CreateSslCertificateContext" /> read it once per
+    ///     handshake to key the two caches above. Keyed by reference, so a reloaded PKCS#12 with the same thumbprint is a
+    ///     different entry and the context-reuse check still compares the certificate instance it pins.
+    /// </summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, string> leafThumbprints = new();
+
     private int sslCertificateContextFailureLogged;
 
     private volatile bool ocspStapling;
@@ -670,20 +679,32 @@ public sealed class CertificateManager : IDisposable
 
     /// <summary>
     ///     Fast first-visit MITM for modern TLS clients (browsers, current HttpClient):
-    ///     <see cref="CertificateEngine.BouncyCastleFast" />, ECDSA P-256 leaves, and
-    ///     <see cref="SaveFakeCertificates" /> enabled. The root CA stays RSA.
+    ///     <see cref="CertificateEngine.BouncyCastleFast" />, ECDSA P-256 leaves, and optionally
+    ///     <see cref="SaveFakeCertificates" />. The root CA stays RSA.
     ///     <para>
     ///         Library <see cref="Options.ProxyProfile.Balanced" /> still defaults to RSA-2048 leaves for
     ///         widest compatibility. Call this from Inspector, CLI, and desktop MITM hosts where clients
     ///         are known to accept ECDSA server certificates — RSA leaf generation is the dominant
     ///         cold-start cost when a page hits many not-yet-seen hosts (often ~1 s per host).
     ///     </para>
+    ///     <para>
+    ///         Persistence is opt-in. Writing a leaf means exporting the whole PKCS#12 and writing it to disk on the
+    ///         mint, then reading that file back on the next run for the same host; a proxy that mints leaves for a
+    ///         long tail of hostnames pays both halves for a cache it will never consult again in its own lifetime.
+    ///         A process that restarts often and revisits the same hosts (the Inspector, a browser MITM session
+    ///         resumed tomorrow) is the case the disk cache exists for, so it asks for it.
+    ///     </para>
     /// </summary>
-    public void ApplyFastColdStartLeafSettings()
+    /// <param name="persistLeaves">
+    ///     True to keep <see cref="SaveFakeCertificates" /> on so generated leaves are written through
+    ///     <see cref="CertificateStorage" /> and reloaded on a later run. False (the default) keeps leaves in memory only,
+    ///     which is what a long-running proxy wants: no PKCS#12 export per mint and no per-host file to reload.
+    /// </param>
+    public void ApplyFastColdStartLeafSettings(bool persistLeaves = false)
     {
         CertificateEngine = CertificateEngine.BouncyCastleFast;
         LeafCertificateKeyAlgorithm = CertificateKeyAlgorithm.EcdsaP256;
-        SaveFakeCertificates = true;
+        SaveFakeCertificates = persistLeaves;
     }
 
     /// <summary>
@@ -1413,9 +1434,48 @@ public sealed class CertificateManager : IDisposable
     ///         different in-memory/session root (integration tests, or a second proxy instance).
     ///     </para>
     /// </summary>
-    internal System.Net.Security.SslStreamCertificateContext CreateSslCertificateContext(X509Certificate2 leaf)
+    internal System.Net.Security.SslStreamCertificateContext CreateSslCertificateContext(X509Certificate2 leaf) =>
+        CreateSslCertificateContext(leaf, LeafThumbprint(leaf));
+
+    /// <summary>
+    ///     The thumbprint of <paramref name="leaf" />, read once per certificate instance. Reading
+    ///     <see cref="X509Certificate.Thumbprint" /> hashes the whole DER encoding every time, and a handshake used to
+    ///     read it twice (once here and once in <see cref="ConfigureServerCertificate" />) just to build one cache key.
+    /// </summary>
+    /// <param name="leaf">The leaf being presented to a client.</param>
+    /// <returns>The thumbprint, or <see langword="null" /> when the native handle is already gone.</returns>
+    internal string? LeafThumbprint(X509Certificate2 leaf)
     {
-        var key = leaf.Thumbprint;
+        if (leafThumbprints.TryGetValue(leaf, out string? cached))
+        {
+            // An empty entry records a leaf whose handle was already gone when it was first read, so a disposed leaf does
+            // not pay a throwing hash attempt on every later handshake that still holds it.
+            return cached.Length == 0 ? null : cached;
+        }
+
+        string? thumbprint = TryReadThumbprint(leaf);
+        leafThumbprints.AddOrUpdate(leaf, thumbprint ?? string.Empty);
+        return thumbprint;
+    }
+
+    private static string? TryReadThumbprint(X509Certificate2 leaf)
+    {
+        try
+        {
+            return leaf.Thumbprint;
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    private System.Net.Security.SslStreamCertificateContext CreateSslCertificateContext(X509Certificate2 leaf, string? key)
+    {
         if (key != null && sslCertificateContexts.TryGetValue(key, out var cached))
         {
             // Same thumbprint can be a freshly loaded PKCS#12 after the previous X509Certificate2
@@ -1453,11 +1513,11 @@ public sealed class CertificateManager : IDisposable
     internal void ConfigureServerCertificate(System.Net.Security.SslServerAuthenticationOptions options,
         X509Certificate2 leaf)
     {
-        var key = leaf.Thumbprint;
+        var key = LeafThumbprint(leaf);
         if (key == null || !sslCertificateContextFailures.ContainsKey(key))
             try
             {
-                options.ServerCertificateContext = CreateSslCertificateContext(leaf);
+                options.ServerCertificateContext = CreateSslCertificateContext(leaf, key);
                 return;
             }
             catch (CryptographicException ex)

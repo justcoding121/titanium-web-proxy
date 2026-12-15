@@ -206,13 +206,36 @@ public sealed class SignerSlotPoolTests
     }
 
     [TestMethod]
-    public void AnImportedSignerPoolIsBoundedToEightAndTheSharedHandleIsNot()
+    public void AnImportedSignerPoolIsBoundedToThirtyTwoAndTheSharedHandleIsNot()
     {
         Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Pooled, CertificateKeys.ChooseEcdsaLease(windows: true, macOs: false));
         Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Pooled, CertificateKeys.ChooseEcdsaLease(windows: false, macOs: true));
         Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Shared, CertificateKeys.ChooseEcdsaLease(windows: false, macOs: false));
         Assert.AreEqual(CertificateKeys.EcdsaLeaseKind.Pooled, CertificateKeys.ChooseEcdsaLease(windows: true, macOs: true));
-        Assert.IsTrue(CertificateKeys.SignerSlots is >= 1 and <= 8, CertificateKeys.SignerSlots.ToString());
+        Assert.IsTrue(CertificateKeys.SignerSlots is >= 4 and <= 32, CertificateKeys.SignerSlots.ToString());
+    }
+
+    [TestMethod]
+    [DataRow(1, 4)]
+    [DataRow(2, 8)]
+    [DataRow(4, 16)]
+    [DataRow(8, 32)]
+    [DataRow(16, 32)]
+    [DataRow(128, 32)]
+    public void SignerSlotsFollowTheHandshakeConcurrencyCeiling(int processors, int expected)
+    {
+        // Bug class: the pool was sized to min(cores, 8), which on an eight-vCPU host is half the 32 handshakes the crypto
+        // policy admits at once. Every queued handshake then paid a fresh CNG key import. The size now follows that
+        // ceiling, floored at four so a one- or two-vCPU host is not narrower than a single handshake flight, and capped
+        // at 32 so a very wide host does not import a key per admitted handshake.
+        Assert.AreEqual(expected, CertificateKeys.SignerSlotsFor(processors));
+    }
+
+    [TestMethod]
+    public void SignerSlotsRejectANonPositiveProcessorCount()
+    {
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => CertificateKeys.SignerSlotsFor(0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => CertificateKeys.SignerSlotsFor(-1));
     }
 
     [TestMethod]
@@ -244,27 +267,63 @@ public sealed class SignerSlotPoolTests
     }
 
     [TestMethod]
-    public void ABorrowThatNeverGetsASlotImportsOneAndTheReturnDisposesIt()
+    public void ASaturatedPoolWaitsForAReleasedSlotInsteadOfImportingOne()
     {
-        // Saturation is proved without waiting out the production budget: a zero-length wait is the
-        // state a caller reaches only when a lease was lost rather than contended.
+        // Bug class: a saturated pool fell through to a fresh CNG key import for the handshake that lost the race, which
+        // on Windows is about 1 ms of provider work per queued handshake. The fix is that a waiter takes the slot the
+        // completing handshake returns, so a burst of 64 handshakes against one slot imports exactly one signer.
         var created = 0;
         using var pool = new SlotPool<Token>(() =>
         {
             created++;
             return new Token();
-        }, 1) { SaturationWait = TimeSpan.Zero };
+        }, 1);
 
         Assert.IsTrue(pool.TryBorrow(out Token? held));
-        var stray = pool.Borrow();
-        Assert.AreEqual(2, created, "a saturated pool imports one signer rather than blocking");
-        Assert.AreNotSame(held, stray);
+        Assert.AreEqual(1, created, "the first borrow creates the pool's only signer");
 
-        pool.Return(stray);
-        Assert.IsTrue(stray.Disposed, "a signer imported under saturation belongs to its handshake");
-        Assert.AreEqual(0, pool.IdleCount, "the stray signer must not take a pool slot");
+        Token? taken = null;
+        var waiter = new Thread(() => taken = pool.Borrow());
+        waiter.Start();
+        Assert.IsFalse(waiter.Join(TimeSpan.FromMilliseconds(200)), "the waiter must park while the slot is held");
+
         pool.Return(held!);
+        Assert.IsTrue(waiter.Join(TimeSpan.FromSeconds(10)), "a released slot must wake the waiter");
+
+        Assert.AreSame(held, taken, "the waiter must take the slot that was handed back");
+        Assert.AreEqual(1, created, "a saturated pool must not import a signer of its own");
+        Assert.AreEqual(0, pool.IdleCount, "the waiting borrow holds the slot now");
+        pool.Return(taken!);
         Assert.AreEqual(1, pool.IdleCount);
+        Assert.IsFalse(held!.Disposed, "a leased pool signer is never disposed by a return");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public void ABorrowThatNeverGetsASlotReportsALostLeaseInsteadOfImporting()
+    {
+        // A lease that is never returned leaves the pool permanently saturated. The caller is told, because importing a
+        // private signer would hide the leak behind a cost that looks like ordinary handshake work.
+        var created = 0;
+        using var pool = new SlotPool<Token>(() =>
+        {
+            created++;
+            return new Token();
+        }, 1) { SaturationWait = TimeSpan.FromMilliseconds(50) };
+
+        Assert.IsTrue(pool.TryBorrow(out Token? held));
+        Assert.AreEqual(1, created);
+
+        Assert.ThrowsExactly<TimeoutException>(() => pool.Borrow());
+        Assert.AreEqual(1, created, "a wait that runs out must not import a signer");
+
+        // The slot is still usable once the lost lease comes back.
+        pool.Return(held!);
+        Token again = pool.Borrow();
+        Assert.AreSame(held, again);
+        Assert.AreEqual(1, created);
+        Assert.AreEqual(0, pool.IdleCount);
+        pool.Return(again);
     }
 
     [TestMethod]
