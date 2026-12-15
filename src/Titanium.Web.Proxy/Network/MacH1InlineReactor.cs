@@ -388,9 +388,6 @@ internal sealed class MacH1InlineReactor
 
         private int _startedConnections;
 
-        /// <summary>Connections this shard is currently relaying.</summary>
-        internal int ConnectionCount => _connections.Count;
-
         /// <summary>
         ///     Interest changes this shard has collected, and kernel submissions they were delivered in. A test asserts the
         ///     second stays well below the first, which is what proves the batching is real rather than incidental.

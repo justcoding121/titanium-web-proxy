@@ -1112,6 +1112,155 @@ public class MacH1InlineReactorTests
         }
     }
 
+    /// <summary>
+    ///     The timed wait is the one path overload protection takes: it flips stop-accepting from a sampler thread without
+    ///     a wake, so the shard has to come back and re-read that state on its own. Nothing pending must therefore
+    ///     return promptly rather than block forever, which a null deadline would do.
+    /// </summary>
+    [TestMethod]
+    public void TimedWait_ReturnsPromptlyWithNothingPending()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        try
+        {
+            var events = new MacKevent[4];
+            var started = Environment.TickCount64;
+            var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 50);
+            var elapsed = Environment.TickCount64 - started;
+
+            Assert.AreEqual(0, ready, "nothing was registered, so nothing is ready");
+            Assert.IsTrue(elapsed >= 20, $"the wait must actually wait, elapsed {elapsed}ms");
+            Assert.IsTrue(elapsed < 5_000, $"the wait must honour its deadline, elapsed {elapsed}ms");
+        }
+        finally
+        {
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     A batch of changes submitted in one call has to take effect exactly as the same changes submitted one at a
+    ///     time would: this registers a read filter through <c>Submit</c> and proves the kernel answers for it, which is
+    ///     the property that makes batching safe rather than merely faster.
+    /// </summary>
+    [TestMethod]
+    public void Submit_BatchAppliesEveryChangeToTheKernel()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        var listener = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+        Assert.IsTrue(listener >= 0);
+        var client = -1;
+        try
+        {
+            var address = new byte[MacKqueueInterop.SockAddrInBytes];
+            MacKqueueInterop.WriteAddress(address, IPAddress.Loopback, 0);
+            Assert.AreEqual(0, MacKqueueInterop.Bind(listener, ref address[0], MacKqueueInterop.SockAddrInBytes));
+            Assert.AreEqual(0, MacKqueueInterop.Listen(listener, 16));
+
+            var changes = new[]
+            {
+                MacKqueueInterop.ReadToggle(listener, enabled: true),
+                MacKqueueInterop.Delete(listener, MacKqueueInterop.FilterWrite),
+            };
+
+            Assert.AreEqual(0, MacKqueueInterop.Submit(queue, ref changes[0], changes.Length),
+                "a batch the kernel accepts reports zero");
+
+            client = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.AreEqual(0, MacKqueueInterop.Connect(client, ref address[0], MacKqueueInterop.SockAddrInBytes),
+                "an ephemeral loopback listener is connectable");
+
+            var events = new MacKevent[4];
+            var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 2_000);
+            Assert.IsTrue(ready > 0, "the read filter the batch registered must report the pending connect");
+            Assert.AreEqual((nuint)listener, events[0].Ident);
+        }
+        finally
+        {
+            if (client >= 0)
+            {
+                MacKqueueInterop.Close(client);
+            }
+
+            MacKqueueInterop.Close(listener);
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     A batch whose changes the kernel cannot all apply answers <c>ENOENT</c>, and the shard retries one at a time so
+    ///     one spent one-shot filter cannot discard the rest. This drives that retry with a deliberately absent filter.
+    /// </summary>
+    [TestMethod]
+    public void Submit_AnAbsentFilterReportsNoEntrySoTheShardCanRetryIndividually()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        try
+        {
+            var descriptor = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(descriptor >= 0);
+            try
+            {
+                // Deleting a write filter that was never armed: the kernel's answer is the ENOENT the shard tolerates.
+                var changes = new[] { MacKqueueInterop.Delete(descriptor, MacKqueueInterop.FilterWrite) };
+                var result = MacKqueueInterop.Submit(queue, ref changes[0], changes.Length);
+                Assert.AreEqual(-1, result, "the batch is refused as a whole");
+                Assert.AreEqual(MacKqueueInterop.NoEntry, Marshal.GetLastPInvokeError(),
+                    "and the reason is a filter that is not there, which the per-change retry treats as done");
+            }
+            finally
+            {
+                MacKqueueInterop.Close(descriptor);
+            }
+        }
+        finally
+        {
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     An impossible shard count reserves nothing, so a caller that computed zero from a host report gets a refusal
+    ///     instead of a reactor with no shards that would accept through a listener nobody drains.
+    /// </summary>
+    [TestMethod]
+    public void TryCreateForTest_RefusesANonPositiveShardCount()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsFalse(MacH1InlineReactor.TryCreateForTest(server, endpoint, 0, out var none));
+        Assert.IsNull(none, "no reactor is produced for an impossible count");
+        Assert.IsFalse(MacH1InlineReactor.TryCreateForTest(server, endpoint, -3, out var negative));
+        Assert.IsNull(negative);
+    }
+
     private static bool RequireMacHost()
     {
         if (IsMac)
