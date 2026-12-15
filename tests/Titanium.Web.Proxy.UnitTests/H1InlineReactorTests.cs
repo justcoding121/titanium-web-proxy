@@ -985,6 +985,33 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginThatClosesBeforeAnswering_IsRetriedOnceForAGet()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The origin accepts the request and closes without answering. A GET is idempotent, so the relay replaces the
+        // descriptor and replays, and the client sees the second attempt's response on the same connection.
+        await WriteAsync(stream, "GET /fin-once HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+
+        Assert.AreEqual(200, response.Status, "the retried request is answered");
+        Assert.AreEqual("replayed", Encoding.ASCII.GetString(response.Body));
+        Assert.AreEqual(2, origin.RequestCount, "the request reached the origin twice: once lost, once served");
+    }
+
+    [TestMethod]
     public void ClassifySend_CoversEveryOutcomeTheRelayBranchesOn()
     {
         // These are the decisions that were previously inline in the hot path and unreachable by any real traffic.
@@ -2493,6 +2520,7 @@ public class H1InlineReactorTests
         private readonly Task _loop;
         private int _requestCount;
         private int _postCount;
+        private int _finTaken;
 
         /// <summary>The connection currently held open for the next keep-alive request, if any.</summary>
         private TcpClient? Idle { get; set; }
@@ -2823,6 +2851,19 @@ public class H1InlineReactorTests
 
                         big.Append("\r\n");
                         await WriteAsync(stream, big.ToString());
+                        continue;
+                    }
+
+                    if (path == "/fin-once")
+                    {
+                        // Close gracefully (FIN, not RST) without answering, exactly once. A well-behaved client of a
+                        // pooled origin retries an idempotent request on a fresh connection.
+                        if (Interlocked.Exchange(ref _finTaken, 1) == 0)
+                        {
+                            return;
+                        }
+
+                        await WriteAsync(stream, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreplayed");
                         continue;
                     }
 
