@@ -20,6 +20,12 @@ public sealed class TlsStream : Stream
     private const string ShutdownWrite = "Write operations are not allowed after the channel was shutdown.";
 
     private readonly Stream _inner;
+
+    /// <summary>The transport this stream seals records onto.</summary>
+    internal Stream Inner => _inner;
+
+    private int _ciphertextBatchRents;
+    private bool _ciphertextBatchOutstanding;
     private readonly bool _batchWrites;
     private readonly bool _leaveInnerOpen;
     private readonly TlsStreamOptions _options;
@@ -48,6 +54,16 @@ public sealed class TlsStream : Stream
 
     /// <summary>Plaintext that seals into one transport write on TLS 1.3.</summary>
     internal const int Tls13BatchPlaintext = RecordsPerTransportWrite * Tls13BatchedPlaintext;
+
+    /// <summary>
+    ///     Times a ciphertext batch was rented. One rent per <c>Write</c> that needs batching; the batch
+    ///     goes straight back to <see cref="ArrayPool{T}.Shared" /> when the write completes, so no
+    ///     connection holds a 64 KiB slab between writes.
+    /// </summary>
+    internal int CiphertextSlabRents => _ciphertextBatchRents;
+
+    /// <summary>True while this connection holds a ciphertext batch. Always false between writes.</summary>
+    internal bool CiphertextBatchOutstanding => _ciphertextBatchOutstanding;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;
     private TlsEngine? _engine;
@@ -766,13 +782,13 @@ public sealed class TlsStream : Stream
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        byte[] batch = RentCiphertextBatch();
         int used = 0;
+        int plainCap = BatchedPlaintext();
+        int overhead = BatchedOverhead();
+        ReadOnlyMemory<byte> rest = buffer;
         try
         {
-            int plainCap = BatchedPlaintext();
-            int overhead = BatchedOverhead();
-            ReadOnlyMemory<byte> rest = buffer;
             while (rest.Length > 0)
             {
                 if (KeyUpdatePending())
@@ -795,8 +811,32 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
+            ReturnCiphertextBatch(batch);
         }
+    }
+
+    /// <summary>
+    ///     Rents one 64 KiB ciphertext batch for a single <c>Write</c>. The batch is returned to the
+    ///     shared pool as soon as that write completes, so a connection that bulk-writes once and then
+    ///     idles — or one of many connections each writing one body — never holds a slab between
+    ///     writes. The buffer is not cleared on return: it only ever holds sealed records.
+    /// </summary>
+    private byte[] RentCiphertextBatch()
+    {
+        _ciphertextBatchRents++;
+        _ciphertextBatchOutstanding = true;
+        return ArrayPool<byte>.Shared.Rent(BatchCapacity);
+    }
+
+    /// <summary>
+    /// Returns a ciphertext slab to the shared pool without clearing it. The bytes are sealed TLS
+    /// records — public wire material with no plaintext and no key material in them — so wiping
+    /// 64 KiB per batch would cost a memset per write and buy nothing.
+    /// </summary>
+    private void ReturnCiphertextBatch(byte[] batch)
+    {
+        _ciphertextBatchOutstanding = false;
+        ArrayPool<byte>.Shared.Return(batch, clearArray: false);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -1739,13 +1779,13 @@ public sealed class TlsStream : Stream
     /// </summary>
     private void WriteBatchedLocked(ReadOnlySpan<byte> buffer)
     {
-        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        byte[] batch = RentCiphertextBatch();
         int used = 0;
+        int plainCap = BatchedPlaintext();
+        int overhead = BatchedOverhead();
+        ReadOnlySpan<byte> rest = buffer;
         try
         {
-            int plainCap = BatchedPlaintext();
-            int overhead = BatchedOverhead();
-            ReadOnlySpan<byte> rest = buffer;
             while (rest.Length > 0)
             {
                 if (KeyUpdatePending())
@@ -1768,7 +1808,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
+            ReturnCiphertextBatch(batch);
         }
     }
 

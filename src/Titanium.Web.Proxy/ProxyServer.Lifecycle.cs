@@ -541,6 +541,10 @@ public partial class ProxyServer : IDisposable
 
             DisposeConnectionResources();
             DisposeOwnedLoggerFactory();
+
+            // Tickets a managed listener issued cannot validate once the proxy that issued them is
+            // gone, so the protector's keys are released with it.
+            Interlocked.Exchange(ref _serverSessionTickets, null)?.Dispose();
         }
 
         disposed = true;

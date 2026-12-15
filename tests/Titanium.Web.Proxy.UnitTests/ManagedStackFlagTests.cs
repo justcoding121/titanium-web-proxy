@@ -276,6 +276,77 @@ public sealed class ManagedStackFlagTests
     }
 
     [TestMethod]
+    public void ManagedServerHandshakesIssueASessionTicketSoAClientCanResume()
+    {
+        // The listener's managed TLS 1.3 server never issued NewSessionTicket before this: the ticket
+        // protector was null, so no client could ever resume and every request paid a full handshake.
+        using var proxy = new ProxyServer(false, false, false);
+        Assert.IsTrue(proxy.UseManagedTlsStack);
+        TlsStreamOptions? options = proxy.ManagedTlsOptions();
+
+        Assert.IsNotNull(options);
+        Assert.IsNotNull(options.Tickets);
+        Assert.AreSame(options.Tickets, proxy.ManagedTlsOptions()?.Tickets);
+        Assert.AreNotSame(options, proxy.ManagedTlsOptions());
+    }
+
+    [TestMethod]
+    public void TheTicketProtectorIsNotCreatedForAProxyThatOnlyDialsOut()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        Assert.IsNull(ServerTicketsField(proxy));
+
+        _ = proxy.ManagedTlsOptions();
+        Assert.IsNotNull(ServerTicketsField(proxy));
+
+        // A second read reuses the one protector, so tickets cross listeners in this process.
+        _ = proxy.ManagedTlsOptions();
+        Assert.AreSame(
+            ServerTicketsField(proxy),
+            proxy.ManagedTlsOptions()?.Tickets);
+    }
+
+    [TestMethod]
+    public void ConcurrentFirstHandshakesConvergeOnOneTicketProtector()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        object?[] seen = new object?[64];
+
+        // Two listeners completing their first handshake at the same moment must end up sharing one
+        // protector, so a ticket issued by either validates on the other.
+        System.Threading.Tasks.Parallel.For(0, seen.Length, i => seen[i] = proxy.ManagedTlsOptions()?.Tickets);
+
+        object first = seen[0]!;
+        Assert.IsNotNull(first);
+        foreach (object? candidate in seen)
+        {
+            Assert.AreSame(first, candidate);
+        }
+    }
+
+    [TestMethod]
+    public void TheTicketProtectorIsReleasedWithTheProxy()
+    {
+        var proxy = new ProxyServer(false, false, false);
+        Titanium.Tls.ITicketProtector tickets = proxy.ManagedTlsOptions()!.Tickets!;
+        byte[] token = tickets.Protect([1, 2, 3, 4]);
+        byte[] plain = new byte[16];
+        Assert.IsTrue(tickets.TryUnprotect(token, plain, out _), "A live protector must accept its own ticket.");
+
+        // Dispose is the release path for a proxy that was never started; StopAsync only applies to a
+        // running proxy and throws by design otherwise, which is covered by its own guard.
+        proxy.Dispose();
+
+        // Neither key survived, so a ticket issued by this proxy can never validate again.
+        Assert.IsFalse(tickets.TryUnprotect(token, plain, out _));
+    }
+
+    private static object? ServerTicketsField(ProxyServer proxy) =>
+        typeof(ProxyServer)
+            .GetField("_serverSessionTickets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(proxy);
+
+    [TestMethod]
     public async Task TheFipsOverrideFreezesAfterStart()
     {
         using var proxy = new ProxyServer(false, false, false);

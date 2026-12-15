@@ -37,6 +37,35 @@ public sealed class WebSocketFlatPathTests
         await using var destination = new MemoryStream();
         await http.CopyToNoTapAsync(destination, CancellationToken.None);
         CollectionAssert.AreEqual(payload, destination.ToArray());
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
+        Assert.IsFalse(http.TryPrepareFill(out _));
+    }
+
+    [TestMethod]
+    public async Task CopyToNoTap_SmallEchoBufferStillCarriesALargerPayload()
+    {
+        byte[] payload = new byte[20 * 1024];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)i;
+        await using var source = new MemoryStream(payload);
+        await using var destination = new MemoryStream();
+        await source.CopyToNoTapAsync(destination, CancellationToken.None, TcpHelper.WebSocketEchoBytes);
+        CollectionAssert.AreEqual(payload, destination.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ReleaseIdleParseBuffer_KeepsUnreadBytesAndReturnsOnce()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        await using var transport = new MemoryStream(new byte[] { 1, 2, 3, 4 });
+        await using var http = new HttpStream(proxy, transport, proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(http.TryPrepareFill(out Memory<byte> window));
+        int filled = await transport.ReadAsync(window);
+        http.CommitDirectFill(filled);
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
+        http.ConsumeUnread(http.UnreadCount);
+        Assert.IsTrue(http.ReleaseIdleParseBuffer());
+        Assert.IsFalse(http.ReleaseIdleParseBuffer());
     }
 
     [TestMethod]
@@ -52,6 +81,26 @@ public sealed class WebSocketFlatPathTests
         await using var plain = new PlainFlushStream();
         await source.CopyToNoTapAsync(plain, CancellationToken.None);
         Assert.IsTrue(plain.Flushes > 0);
+    }
+
+    [TestMethod]
+    public async Task CopyToNoTap_ClampsTheBufferSizeToTheSupportedRange()
+    {
+        byte[] payload = new byte[300];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)i;
+
+        // A zero or negative request still copies everything: the window is clamped up to one byte.
+        await using var zeroSource = new MemoryStream(payload);
+        await using var zeroDestination = new MemoryStream();
+        await zeroSource.CopyToNoTapAsync(zeroDestination, CancellationToken.None, bufferBytes: 0);
+        CollectionAssert.AreEqual(payload, zeroDestination.ToArray());
+
+        // A request above the cap is clamped down to 64 KiB rather than rented as asked.
+        await using var hugeSource = new MemoryStream(payload);
+        await using var hugeDestination = new MemoryStream();
+        await hugeSource.CopyToNoTapAsync(hugeDestination, CancellationToken.None, bufferBytes: 1_000_000);
+        CollectionAssert.AreEqual(payload, hugeDestination.ToArray());
     }
 
     [TestMethod]

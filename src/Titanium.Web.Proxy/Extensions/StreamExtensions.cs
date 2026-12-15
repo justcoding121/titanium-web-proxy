@@ -107,16 +107,27 @@ internal static class StreamExtensions
     ///     Buffered unread bytes are written first, then each direction is one <see cref="Stream.ReadAsync"/> and one
     ///     <see cref="Stream.WriteAsync"/> on the underlying transport. The buffer is at least 16 KiB.
     /// </summary>
-    internal static async ValueTask CopyToNoTapAsync(this Stream input, Stream output, CancellationToken cancellationToken)
+    internal static ValueTask CopyToNoTapAsync(this Stream input, Stream output, CancellationToken cancellationToken) =>
+        CopyToNoTapAsync(input, output, cancellationToken, bufferBytes: 16 * 1024);
+
+    internal static async ValueTask CopyToNoTapAsync(this Stream input, Stream output, CancellationToken cancellationToken, int bufferBytes)
     {
+        if (bufferBytes < 1)
+            bufferBytes = 1;
+        else if (bufferBytes > 65536)
+            bufferBytes = 65536;
+
         Stream source = input;
         Stream destination = output;
+        HttpStream? releasedDestination = null;
         if (destination is HttpStream httpDestination)
         {
             await httpDestination.FlushHeldHeadersAsync(cancellationToken).ConfigureAwait(false);
             destination = httpDestination.Transport;
+            releasedDestination = httpDestination;
         }
 
+        HttpStream? releasedSource = null;
         if (source is HttpStream httpSource)
         {
             var unread = httpSource.UnreadCount;
@@ -127,9 +138,14 @@ internal static class StreamExtensions
             }
 
             source = httpSource.Transport;
+            releasedSource = httpSource;
         }
 
-        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        releasedDestination?.ReleaseIdleParseBuffer();
+        releasedSource?.ReleaseIdleParseBuffer();
+
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+        var window = buffer.Length < bufferBytes ? buffer.Length : bufferBytes;
         try
         {
             while (true)
@@ -137,7 +153,7 @@ internal static class StreamExtensions
                 int bytesRead;
                 try
                 {
-                    var readVt = source.ReadAsync(buffer.AsMemory(), cancellationToken);
+                    var readVt = source.ReadAsync(buffer.AsMemory(0, window), cancellationToken);
                     bytesRead = readVt.IsCompletedSuccessfully
                         ? readVt.Result
                         : await readVt.ConfigureAwait(false);

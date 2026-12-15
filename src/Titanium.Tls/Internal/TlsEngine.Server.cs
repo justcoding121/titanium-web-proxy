@@ -37,6 +37,12 @@ internal sealed partial class TlsEngine
     private ClientHelloLayout _firstHelloLayout;
     private byte[]? _sessionId;
     private ushort _requestedGroup;
+
+    /// <summary>
+    ///     The named group this server settled on for key exchange, or 0 before the ClientHello is
+    ///     accepted. Exposed so a test can assert which group won without parsing the ServerHello.
+    /// </summary>
+    internal NamedGroup NegotiatedGroup { get; private set; }
     private bool _resumed;
 
     internal bool AcceptedResumption => _resumed;
@@ -383,6 +389,7 @@ internal sealed partial class TlsEngine
 
     private void EmitFlight(ClientHelloView hello, ushort group, byte[] clientShare, HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, TlsOutput output)
     {
+        NegotiatedGroup = (NamedGroup)group;
         bool acceptEarly = DecideEarlyData();
         Span<byte> serverShare = stackalloc byte[1216];
         Span<byte> secret = stackalloc byte[64];
@@ -745,29 +752,26 @@ internal sealed partial class TlsEngine
         "TLS 1.3, server CertificateVerify"u8.CopyTo(content[64..]);
         hash[..hashLength].CopyTo(content[(64 + 34)..]);
         ReadOnlySpan<byte> signedContent = content[..(64 + 34 + hashLength)];
-        ECDsa? ecdsa = CertificateKeys.Ecdsa(leaf);
+        ECDsa? ecdsa = CertificateKeys.BorrowEcdsa(leaf);
         if (ecdsa is not null)
         {
-            ECParameters parameters = ecdsa.ExportParameters(false);
-            string? oid = parameters.Curve.Oid.Value;
-            if (oid == "1.2.840.10045.3.1.7")
+            try
             {
-                scheme = 0x0403;
-            }
-            else if (oid == "1.3.132.0.34")
-            {
-                scheme = 0x0503;
-            }
+                scheme = CertificateKeys.EcdsaScheme(leaf);
+                if (scheme is not (0x0403 or 0x0503) || !OfferedScheme(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
+                {
+                    alert = AlertHandshakeFailure;
+                    return false;
+                }
 
-            if (scheme == 0 || !OfferedScheme(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
-            {
-                alert = AlertHandshakeFailure;
-                return false;
+                signature = ecdsa.SignData(signedContent, scheme == 0x0403 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
+                alert = 0;
+                return true;
             }
-
-            signature = ecdsa.SignData(signedContent, scheme == 0x0403 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
-            alert = 0;
-            return true;
+            finally
+            {
+                CertificateKeys.ReturnEcdsa(leaf, ecdsa);
+            }
         }
 
         RSA? rsa = CertificateKeys.Rsa(leaf);
@@ -950,6 +954,9 @@ internal sealed partial class TlsEngine
         group = 0;
         share = null;
         NamedGroup[] preference = _selection!.Groups ?? DefaultGroups;
+
+        var shared = new System.Collections.Generic.List<NamedGroup>(preference.Length);
+        var sharedBytes = new System.Collections.Generic.List<byte[]?>(preference.Length);
         foreach (NamedGroup candidate in preference)
         {
             if (!TlsAlgorithmSet.AllowsGroup(_algorithmPolicy, (ushort)candidate))
@@ -957,12 +964,22 @@ internal sealed partial class TlsEngine
                 continue;
             }
 
-            if (TryKeyShare(hello.Extensions, (ushort)candidate, out byte[]? found) && found is not null && Advertised(hello.Extensions, (ushort)candidate))
+            if (!TryKeyShare(hello.Extensions, (ushort)candidate, out byte[]? found) || found is null
+                || !Advertised(hello.Extensions, (ushort)candidate))
             {
-                group = (ushort)candidate;
-                share = found;
-                return true;
+                continue;
             }
+
+            shared.Add(candidate);
+            sharedBytes.Add(found);
+        }
+
+        int? picked = SelectSharedGroup(shared);
+        if (picked.HasValue)
+        {
+            group = (ushort)shared[picked.Value];
+            share = sharedBytes[picked.Value];
+            return true;
         }
 
         if (_hrrSeen)
@@ -985,6 +1002,45 @@ internal sealed partial class TlsEngine
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     Picks the index of the group to use among those the client already shared, or null when it
+    ///     shared none. Preference order decides, with one deliberate exception.
+    ///     <para>
+    ///         The NIST curves go through the platform provider: on Windows that is a CNG key import plus
+    ///         a CNG agreement per handshake (measured near 1.5 ms for P-256), while pure X25519 is a
+    ///         managed agreement at roughly 80 µs on every OS. So when the client shared both a NIST
+    ///         point and an X25519 point, X25519 wins: the same classical security for a fraction of the
+    ///         cost. A post-quantum hybrid keeps its place, because its security argument is not the
+    ///         X25519 half.
+    ///     </para>
+    ///     <para>
+    ///         A group the client did not share would cost a HelloRetryRequest round trip on top of the
+    ///         agreement, which is why only shared groups are considered here.
+    ///     </para>
+    /// </summary>
+    internal static int? SelectSharedGroup(System.Collections.Generic.IReadOnlyList<NamedGroup> shared)
+    {
+        if (shared.Count == 0)
+        {
+            return null;
+        }
+
+        if (shared[0] is not (NamedGroup.Secp256r1 or NamedGroup.Secp384r1))
+        {
+            return 0;
+        }
+
+        for (var i = 1; i < shared.Count; i++)
+        {
+            if (shared[i] == NamedGroup.X25519)
+            {
+                return i;
+            }
+        }
+
+        return 0;
     }
 
     private bool TrySelectAlpn(ReadOnlySpan<byte> extensions, out byte alert)
@@ -1953,9 +2009,39 @@ internal static class CertificateKeys
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<RSA>> RsaKeys = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> LeafHashes = new();
 
-    internal static ECDsa? Ecdsa(X509Certificate2 certificate)
+    internal enum EcdsaLeaseKind : byte
     {
-        return EcdsaKeys.GetValue(certificate, CreateEcdsa).Lease();
+        Shared = 0,
+        PerThread = 1,
+        Pooled = 2,
+    }
+
+    /// <summary>Windows imports a bounded signer pool. macOS keeps one key per thread. Other hosts share the handle.</summary>
+    internal static EcdsaLeaseKind ChooseEcdsaLease(bool windows, bool macOs)
+    {
+        if (windows)
+            return EcdsaLeaseKind.Pooled;
+        if (macOs)
+            return EcdsaLeaseKind.PerThread;
+        return EcdsaLeaseKind.Shared;
+    }
+
+    internal static bool HasEcdsa(X509Certificate2 certificate) =>
+        EcdsaKeys.GetValue(certificate, CreateEcdsa).HasKey;
+
+    internal static ushort EcdsaScheme(X509Certificate2 certificate) =>
+        EcdsaKeys.GetValue(certificate, CreateEcdsa).Scheme;
+
+    internal static ECDsa? BorrowEcdsa(X509Certificate2 certificate)
+    {
+        KeyLease<ECDsa> lease = EcdsaKeys.GetValue(certificate, CreateEcdsa);
+        return lease.HasKey ? lease.Lease() : null;
+    }
+
+    internal static void ReturnEcdsa(X509Certificate2 certificate, ECDsa key)
+    {
+        if (EcdsaKeys.TryGetValue(certificate, out KeyLease<ECDsa>? lease))
+            lease.Return(key);
     }
 
     internal static RSA? Rsa(X509Certificate2 certificate)
@@ -1976,8 +2062,9 @@ internal static class CertificateKeys
 
     // A certificate private key is a provider handle, and one handle cannot sign on two threads.
     // On macOS that handle is a keychain item (about 5.8 ms for P-256 and 18 ms for RSA 2048).
-    // On Windows it is an NCrypt key. An exportable key is imported once per thread as key material
-    // the process holds. A key that cannot be exported stays on its original handle.
+    // On Windows it is an NCrypt key. An exportable key is imported into at most one signer per
+    // core. A key that cannot be exported stays on its original handle. The curve scheme is read
+    // once here so a handshake never exports the key again.
     private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
     {
         ECDsa? key = certificate.GetECDsaPrivateKey();
@@ -1986,20 +2073,47 @@ internal static class CertificateKeys
             return KeyLease<ECDsa>.None;
         }
 
-        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
+        ushort scheme = SchemeOf(key);
+        EcdsaLeaseKind kind = ChooseEcdsaLease(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
+        if (kind == EcdsaLeaseKind.Shared)
         {
-            return KeyLease<ECDsa>.Shared(key);
+            return KeyLease<ECDsa>.Shared(key, scheme);
         }
 
         try
         {
             ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
             key.Dispose();
-            return KeyLease<ECDsa>.PerThread(() => ECDsa.Create(parameters));
+            if (kind == EcdsaLeaseKind.Pooled)
+            {
+                int slots = SlotPool<ECDsa>.Normalize(Environment.ProcessorCount);
+                return KeyLease<ECDsa>.Pooled(() => ECDsa.Create(parameters), slots, scheme);
+            }
+
+            return KeyLease<ECDsa>.PerThread(() => ECDsa.Create(parameters), scheme);
         }
         catch (CryptographicException)
         {
-            return KeyLease<ECDsa>.Shared(key);
+            return KeyLease<ECDsa>.Shared(key, scheme);
+        }
+    }
+
+    private static ushort SchemeOf(ECDsa key)
+    {
+        try
+        {
+            string? oid = key.ExportParameters(false).Curve.Oid.Value;
+            return oid switch
+            {
+                "1.2.840.10045.3.1.7" => 0x0403,
+                "1.3.132.0.34" => 0x0503,
+                "1.3.132.0.35" => 0x0603,
+                _ => (ushort)0,
+            };
+        }
+        catch (CryptographicException)
+        {
+            return 0;
         }
     }
 
@@ -2033,30 +2147,114 @@ internal static class CertificateKeys
     {
         private readonly ThreadLocal<T>? _local;
         private readonly T? _shared;
+        private readonly SlotPool<T>? _pool;
 
-        private KeyLease(Func<T>? create, T? shared)
+        private KeyLease(Func<T>? perThread, T? shared, SlotPool<T>? pool, ushort scheme, bool hasKey)
         {
             _shared = shared;
-            if (create is not null)
-            {
-                _local = new ThreadLocal<T>(create);
-            }
+            _pool = pool;
+            Scheme = scheme;
+            HasKey = hasKey;
+            if (perThread is not null)
+                _local = new ThreadLocal<T>(perThread);
         }
 
-        internal static KeyLease<T> None { get; } = new(null, null);
+        internal ushort Scheme { get; }
 
-        internal static KeyLease<T> Shared(T key) => new(null, key);
+        internal bool HasKey { get; }
 
-        internal static KeyLease<T> PerThread(Func<T> create) => new(create, null);
+        internal static KeyLease<T> None { get; } = new(null, null, null, 0, false);
+
+        internal static KeyLease<T> Shared(T key, ushort scheme = 0) => new(null, key, null, scheme, true);
+
+        internal static KeyLease<T> PerThread(Func<T> create, ushort scheme = 0) => new(create, null, null, scheme, true);
+
+        internal static KeyLease<T> Pooled(Func<T> create, int slots, ushort scheme) =>
+            new(null, null, new SlotPool<T>(create, slots), scheme, true);
 
         internal T? Lease()
         {
             if (_shared is not null)
-            {
                 return _shared;
-            }
-
+            if (_pool is not null)
+                return _pool.Borrow();
             return _local?.Value;
         }
+
+        internal void Return(T key) => _pool?.Return(key);
+    }
+}
+
+/// <summary>
+/// At most <c>slots</c> signers. One slot is leased to one caller at a time, because one CNG
+/// handle cannot sign on two threads. Idle slots are created on first use and then reused.
+/// </summary>
+internal sealed class SlotPool<T> where T : class, IDisposable
+{
+    private readonly Func<T> _create;
+    private readonly T?[] _slots;
+    private readonly int[] _held;
+
+    internal SlotPool(Func<T> create, int slots)
+    {
+        _create = create;
+        _slots = new T[Normalize(slots)];
+        _held = new int[_slots.Length];
+    }
+
+    internal static int Normalize(int slots) => slots < 1 ? 1 : slots;
+
+    internal bool TryBorrow(out T? item)
+    {
+        for (var i = 0; i < _slots.Length; i++)
+        {
+            if (Interlocked.CompareExchange(ref _held[i], 1, 0) == 0)
+            {
+                item = Slot(i);
+                return true;
+            }
+        }
+
+        item = null;
+        return false;
+    }
+
+    internal T Borrow()
+    {
+        var spin = new SpinWait();
+        while (true)
+        {
+            if (TryBorrow(out T? item) && item is not null)
+                return item;
+            spin.SpinOnce();
+        }
+    }
+
+    internal void Return(T item)
+    {
+        for (var i = 0; i < _slots.Length; i++)
+        {
+            if (!ReferenceEquals(_slots[i], item))
+                continue;
+            Volatile.Write(ref _held[i], 0);
+            return;
+        }
+    }
+
+    private T Slot(int index)
+    {
+        T? existing = _slots[index];
+        if (existing is not null)
+            return existing;
+
+        T created = _create();
+        T? prior = Interlocked.CompareExchange(ref _slots[index], created, null);
+        if (prior is not null)
+        {
+            created.Dispose();
+            return prior;
+        }
+
+        return created;
     }
 }

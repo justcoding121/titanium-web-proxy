@@ -45,6 +45,20 @@ internal struct H1FlatRequestHead
     public bool IsChunked;
     public bool HasConnection;
     public bool ConnectionKeepAlive;
+
+    /// <summary>The <c>Connection</c> field named <c>upgrade</c>.</summary>
+    public bool HasUpgrade;
+
+    /// <summary>The <c>Upgrade</c> field named <c>websocket</c>, and <c>Connection: upgrade</c> asked for it.</summary>
+    public bool UpgradeWebSocket;
+
+    /// <summary>
+    ///     A WebSocket upgrade the flat relay carries itself: the 101 and the tunnelled frames are
+    ///     relayed raw, with no interception handler in the way (a registered handler blocks the relay
+    ///     before it starts).
+    /// </summary>
+    public readonly bool IsWebSocketUpgrade => HasUpgrade && UpgradeWebSocket;
+
     public int HostValueOffset;
     public int HostValueLength;
     public int HopCount;
@@ -396,7 +410,13 @@ internal static partial class H1FlatWireRelay
             }
             else if (NameIs(name, "upgrade"u8))
             {
-                return false;
+                // A WebSocket upgrade is relayed raw on this path, but only when websocket is the whole
+                // of the Upgrade field. Any other protocol named alongside it (h2c is the notable one)
+                // is a switch this relay does not carry, because the session path owns that handshake
+                // object graph.
+                if (!IsOnlyToken(value, "websocket"u8))
+                    return false;
+                head.UpgradeWebSocket = true;
             }
             else if (NameIs(name, "expect"u8))
             {
@@ -429,6 +449,11 @@ internal static partial class H1FlatWireRelay
         {
             head.ContentLength = length;
         }
+
+        // A Connection: upgrade token with no Upgrade field (or a non-WebSocket one, already rejected
+        // above) is not a shape this relay carries; leave it to the session path.
+        if (head.HasUpgrade && !head.UpgradeWebSocket)
+            return false;
 
         head.HeaderCount = headerCount;
         return true;
@@ -524,7 +549,12 @@ internal static partial class H1FlatWireRelay
             }
 
             if (NameIs(token, "upgrade"u8))
-                return false;
+            {
+                // The token is only meaningful together with an Upgrade header, which decides whether
+                // this is a protocol switch the relay can carry (see TryWalkRequestHeaders).
+                head.HasUpgrade = true;
+                continue;
+            }
 
             if (!RememberHop(token, value, data, lineOffset, ref head))
                 return false;
@@ -741,6 +771,31 @@ internal static partial class H1FlatWireRelay
         return false;
     }
 
+    /// <summary>
+    ///     True when <paramref name="value"/> names <paramref name="token"/> and nothing else. A protocol
+    ///     switch is only this relay's to carry when it is the single item in the field: an Upgrade naming
+    ///     h2c as well needs the session path, even if websocket is present too.
+    /// </summary>
+    private static bool IsOnlyToken(ReadOnlySpan<byte> value, ReadOnlySpan<byte> token)
+    {
+        var seen = false;
+        var start = 0;
+        for (var i = 0; i <= value.Length; i++)
+        {
+            if (i != value.Length && value[i] != (byte)',')
+                continue;
+            var candidate = TrimOws(value.Slice(start, i - start));
+            start = i + 1;
+            if (candidate.IsEmpty)
+                continue;
+            if (!NameIs(candidate, token))
+                return false;
+            seen = true;
+        }
+
+        return seen;
+    }
+
     private static bool IsToken(byte value)
     {
         if ((uint)(value - (byte)'0') <= 9 || (uint)(value - (byte)'A') <= 25 || (uint)(value - (byte)'a') <= 25)
@@ -855,7 +910,7 @@ internal static partial class H1FlatWireRelay
         return true;
     }
 
-    private static bool NeedsRequestRewrite(in H1FlatRequestHead head, in H1FlatRewrite rewrite) =>
+    internal static bool NeedsRequestRewrite(in H1FlatRequestHead head, in H1FlatRewrite rewrite) =>
         rewrite.ToOriginForm || rewrite.AbsolutePrefix != null || rewrite.HostOverride != null
         || rewrite.HostOverrideBytes != null
         || rewrite.ProxyAuthorizationValue != null || rewrite.StripConnection || rewrite.StripProxyHeaders

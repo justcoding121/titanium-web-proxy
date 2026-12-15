@@ -2802,7 +2802,10 @@ internal static class RampOrchestrator
             new("twp-reverse-http1-tls-nc-resume", ProbeMode.ReverseHttp1Tls, null, tinyResume),
             new("twp-reverse-http1-tls12-ka-tiny", ProbeMode.ReverseHttp1Tls, null, tinyKa12),
             new("twp-reverse-http1-tls12-nc-tiny", ProbeMode.ReverseHttp1Tls, null, tinyNc12),
-            new("twp-reverse-http10-close", ProbeMode.ReverseHttp1, null, tiny10Close),
+            // The shipped CLI daemon, not the embedded host: a standalone reverse-proxy peer row must
+            // measure the shipping binary and its shipping defaults, the same way every other
+            // standalone reverse-proxy row does.
+            new("twp-cli-reverse-http10-close", ProbeMode.TwpCliReverseHttp1, null, tiny10Close),
             new("twp-reverse-http1-tls-ka-256k", ProbeMode.ReverseHttp1Tls, null, largeKa),
             // The TLS 1.2 and close-after-response rows need a same-wire peer, or the row has no
             // ratio at all. YARP honors TWP_RPS_TLS12 for its listener and serves `Connection: close`

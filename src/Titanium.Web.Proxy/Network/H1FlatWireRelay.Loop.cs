@@ -890,6 +890,18 @@ internal static partial class H1FlatWireRelay
                         return H1FlatLoopResult.Closed;
                     }
 
+                    if (response.Kind == H1FlatHeadKind.Ready && head.IsWebSocketUpgrade && response.StatusCode == 101)
+                    {
+                        var tunnel = origin;
+                        origin = null;
+                        await RelayWebSocketTunnelAsync(
+                            client, tunnel, response, responsePatch, prefix, cancellationToken).ConfigureAwait(false);
+                        _ = server.TcpConnectionFactory.Release(tunnel, true);
+                        NoteFlatExchange(server, 101, nameof(Abstractions.Diagnostics.ForwarderError.None),
+                            accessStarted, prefix, response.HeadLength, client, head, hop, clientCache.ClientIp);
+                        return H1FlatLoopResult.Closed;
+                    }
+
                     if (response.Kind == H1FlatHeadKind.Ready && IsFastFinalResponse(head, response, origin.Stream.UnreadCount))
                     {
                         var responseLength = FastResponseLength(head, response);
@@ -1690,6 +1702,7 @@ internal static partial class H1FlatWireRelay
                 await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
                     .ConfigureAwait(false);
                 origin.ConsumeUnread(head.HeadLength);
+                origin.ReleaseIdleParseBuffer();
                 return new OriginOutcome { Kind = OriginReadKind.Ready, Head = head, CloseClient = true };
             }
 
@@ -2003,6 +2016,84 @@ internal static partial class H1FlatWireRelay
         {
         }
     }
+
+    /// <summary>
+    /// Relays a <c>101 Switching Protocols</c> and then copies frames both ways until either peer
+    /// closes. The origin socket is never pooled — a tunnelled connection has no message boundary to
+    /// return to — and the client connection is closed by the caller.
+    /// <para>
+    /// Any bytes the origin buffered past its response head, and any request bytes still unread on the
+    /// client stream, are forwarded before the raw copy starts so no frame is lost at the switch.
+    /// </para>
+    /// </summary>
+    private static async Task RelayWebSocketTunnelAsync(
+        HttpClientStream client,
+        TcpServerConnection origin,
+        H1FlatResponseHead response,
+        Http.HeaderWirePatch responsePatch,
+        int requestPrefix,
+        CancellationToken cancellationToken)
+    {
+        client.ConsumeUnread(requestPrefix);
+
+        ReadOnlyMemory<byte> responseHead = origin.Stream.UnreadMemory.Slice(0, response.HeadLength);
+        if (responsePatch.IsEmpty)
+        {
+            await client.Transport.WriteAsync(responseHead, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await WritePatchedResponseAsync(client.Transport, responseHead, response.HeadLength, 0, responsePatch,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        origin.Stream.ConsumeUnread(response.HeadLength);
+
+        // Bytes the origin already sent past the 101 head belong to the tunnel.
+        var originStream = origin.Stream;
+        if (originStream.UnreadCount > 0)
+        {
+            await client.Transport.WriteAsync(originStream.UnreadMemory.Slice(0, originStream.UnreadCount), cancellationToken)
+                .ConfigureAwait(false);
+            originStream.ConsumeUnread(originStream.UnreadCount);
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task clientToOrigin = client.CopyToNoTapAsync(origin.Stream.Transport, linked.Token, WebSocketTunnelBytes).AsTask();
+        Task originToClient = originStream.Transport.CopyToNoTapAsync(client.Transport, linked.Token, WebSocketTunnelBytes).AsTask();
+        try
+        {
+            // Whichever direction ends first, carry its EOF across instead of just cancelling the other
+            // pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it can
+            // observe the close is a half-close on the socket it is reading from. Cancelling both pumps
+            // alone leaves the peer waiting for an end that is never signalled.
+            Task first = await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
+            Stream peer = first == clientToOrigin ? origin.Stream.Transport : client.Transport;
+            await ProxyServer.TryHalfCloseWriteAsync(peer).ConfigureAwait(false);
+
+            // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
+            // transport fault observed here rather than unobserved on a returned task.
+            await Task.WhenAll(clientToOrigin, originToClient)
+                .WaitAsync(TunnelDrainTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsTransportFault(ex) || ex is OperationCanceledException or TimeoutException)
+        {
+            // Either peer closing ends the tunnel; the caller closes the client connection next. A peer
+            // that ignores the FIN reaches this through the bounded wait instead of pinning the tunnel.
+        }
+        finally
+        {
+            // Idempotent, so this runs unconditionally rather than behind a guard that the normal
+            // path would leave unexercised.
+            await linked.CancelAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Copy buffer for a tunnelled WebSocket. A frame is small, so 16 KiB keeps latency low.</summary>
+    private const int WebSocketTunnelBytes = 16 * 1024;
+
+    /// <summary>How long the surviving pump may run after its peer was half-closed.</summary>
+    private static readonly TimeSpan TunnelDrainTimeout = TimeSpan.FromSeconds(5);
 
     private static bool IsStreamStop(Exception ex) =>
         ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException
@@ -3079,16 +3170,26 @@ internal static partial class H1FlatWireRelay
         return AuthorityParser.TryParse(text, 80, out host, out port) && host.Length > 0;
     }
 
-    private static H1FlatRewrite BaseRewrite(ProxyServer server, H1FlatRequestHead head, H1FlatModeKind mode)
+    internal static H1FlatRewrite BaseRewrite(ProxyServer server, H1FlatRequestHead head, H1FlatModeKind mode)
     {
         var rewrite = new H1FlatRewrite();
         if (mode == H1FlatModeKind.Transparent)
         {
-            rewrite.StripConnection = head.HasConnection && !(head.IsHttp10 && head.ConnectionKeepAlive);
-            rewrite.StripHopByHop = rewrite.StripConnection;
+            // A WebSocket upgrade must reach the origin with its own handshake fields intact: stripping
+            // `Connection` or the hop-by-hop `Upgrade` token would turn it into an ordinary GET.
+            if (!head.IsWebSocketUpgrade)
+            {
+                rewrite.StripConnection = head.HasConnection && !(head.IsHttp10 && head.ConnectionKeepAlive);
+                rewrite.StripHopByHop = rewrite.StripConnection;
+            }
         }
 
-        if (server.OriginHttpVersionPolicy == OriginHttpVersionPolicy.NormalizeToHttp11 && head.IsHttp10)
+        // An HTTP/1.0 client must not force a fresh origin connection per request when the policy says
+        // the origin declaration is HTTP/1.1: the client still gets its own version and close
+        // semantics, while the origin connection stays persistent and poolable. A WebSocket upgrade
+        // already declares HTTP/1.1 by definition, so it is never rewritten.
+        if (server.OriginHttpVersionPolicy == OriginHttpVersionPolicy.NormalizeToHttp11 && head.IsHttp10
+            && !head.IsWebSocketUpgrade)
         {
             rewrite.ForceHttp11 = true;
             rewrite.AddKeepAlive = !head.HasConnection;

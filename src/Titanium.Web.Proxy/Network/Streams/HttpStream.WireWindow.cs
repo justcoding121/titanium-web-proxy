@@ -55,6 +55,25 @@ internal partial class HttpStream
         Available += count;
     }
 
+    /// <summary>
+    /// Returns the HTTP parse buffer once a raw tunnel no longer reads through it.
+    /// A buffer that still holds unread bytes stays rented.
+    /// </summary>
+    internal bool ReleaseIdleParseBuffer()
+    {
+        if (!ownsStreamBuffer || streamBuffer.Length == 0 || Available != 0)
+            return false;
+
+        if (Interlocked.Exchange(ref _parseBufferReleased, 1) != 0)
+            return false;
+
+        byte[] buffer = streamBuffer;
+        streamBuffer = Array.Empty<byte>();
+        bufferPos = 0;
+        bufferPool.ReturnBuffer(buffer);
+        return true;
+    }
+
     internal void ConsumeUnread(int count)
     {
         if (count <= 0)

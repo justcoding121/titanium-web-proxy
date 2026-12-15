@@ -155,6 +155,7 @@ internal static class RunCommand
         proxy.CertificateManager.ApplyFastColdStartLeafSettings();
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, loaded.Config);
         ApplyManagedStackOverride(proxy, managedStackOverride);
         ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         using var geoIpHost = new GeoIpResolverHost();
@@ -797,6 +798,7 @@ internal static class RunCommand
 
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, loaded.Config);
         ApplyManagedStackOverride(proxy, managedStackOverride);
         ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         if (loaded.Config.Plus?.Enabled == true)

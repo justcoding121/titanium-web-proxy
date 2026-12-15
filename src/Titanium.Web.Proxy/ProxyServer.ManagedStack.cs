@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
@@ -268,7 +269,38 @@ public partial class ProxyServer
         {
             AllowManagedStackUnderFips = _allowManagedStackUnderFips,
             FingerprintProfile = ManagedFingerprintProfile(),
+            Tickets = ServerSessionTickets,
         };
+    }
+
+    private MemoryTicketProtector? _serverSessionTickets;
+
+    /// <summary>
+    ///     The ticket protector a managed <em>server</em> handshake uses to issue TLS 1.3 session
+    ///     tickets. Without it the engine never sends <c>NewSessionTicket</c>, so no client — a browser,
+    ///     an <c>HttpClient</c> pool, or the load probe — can ever resume against this listener, and
+    ///     every request pays a full handshake.
+    ///     <para>
+    ///         One protector per process so tickets issued by any listener validate on any other, which
+    ///         is what a client rotating connections across listeners expects. It is created lazily on
+    ///         the first managed server handshake (never for a proxy that only dials out) and disposed
+    ///         with the proxy. Key rotation is the protector's own 24-hour window.
+    ///     </para>
+    /// </summary>
+    private MemoryTicketProtector ServerSessionTickets =>
+        Interlocked.CompareExchange(ref _serverSessionTickets, null, null) ?? CreateServerSessionTickets();
+
+    private MemoryTicketProtector CreateServerSessionTickets()
+    {
+        var created = new MemoryTicketProtector();
+        MemoryTicketProtector? prior = Interlocked.CompareExchange(ref _serverSessionTickets, created, null);
+        if (prior is not null)
+        {
+            created.Dispose();
+            return prior;
+        }
+
+        return created;
     }
 
     /// <summary>

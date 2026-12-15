@@ -277,6 +277,18 @@ public sealed class ManagedAesGcmTests
     }
 
     [TestMethod]
+    public void PlatformPrefersManaged_IncludesWindowsWhenAesAndCarrylessMultiplyExist()
+    {
+        Assert.IsTrue(ManagedAesGcm.PlatformPrefersManaged(linux: true, macOs: false, windows: false, aesNi: false, pclmulqdq: false));
+        Assert.IsTrue(ManagedAesGcm.PlatformPrefersManaged(linux: false, macOs: true, windows: false, aesNi: false, pclmulqdq: false));
+        Assert.IsTrue(ManagedAesGcm.PlatformPrefersManaged(linux: false, macOs: false, windows: true, aesNi: true, pclmulqdq: true));
+        Assert.IsFalse(ManagedAesGcm.PlatformPrefersManaged(linux: false, macOs: false, windows: true, aesNi: true, pclmulqdq: false));
+        Assert.IsFalse(ManagedAesGcm.PlatformPrefersManaged(linux: false, macOs: false, windows: true, aesNi: false, pclmulqdq: true));
+        Assert.IsFalse(ManagedAesGcm.PlatformPrefersManaged(linux: false, macOs: false, windows: false, aesNi: true, pclmulqdq: true));
+        Assert.IsFalse(ManagedAesGcm.PolicyAllows(supported: true, switchValue: null, fipsEnabled: true, managedByDefault: ManagedAesGcm.PlatformPrefersManaged(false, false, true, true, true)));
+    }
+
+    [TestMethod]
     public void FipsAndDisabledPolicyFallBackToThePlatformCipher()
     {
         Assert.IsFalse(ManagedAesGcm.PolicyAllows(supported: true, "1", fipsEnabled: true, managedByDefault: true));

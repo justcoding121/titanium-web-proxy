@@ -61,7 +61,9 @@ internal static class ComparisonGroup
             ["yarp-reverse-http1-tls12-ka-tiny"] = "h1tls12-h1c-ka-tiny",
             ["yarp-reverse-http1-tls12-nc-tiny"] = "h1tls12-h1c-nc-tiny",
             // HTTP/1.0 close-after-response is its own wire: the connection never returns to the pool.
-            ["twp-reverse-http10-close"] = "h10-h1c-close",
+            // The Titanium side is the shipped CLI daemon, matching every other standalone
+            // reverse-proxy row, so the row measures the shipping binary and its shipping defaults.
+            ["twp-cli-reverse-http10-close"] = "h10-h1c-close",
             ["yarp-reverse-http10-close"] = "h10-h1c-close",
             // The shipped CLI on the resumption row: PSK reuse is a listener property, so the daemon
             // has to be measured on the same wire as the library.

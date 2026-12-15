@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
@@ -531,6 +532,15 @@ public class Http2BodyWriterAndOriginSettingsTests
 
         Assert.AreEqual(0, Http2Helper.PlanDataBatch(16384, 256 * 1024, 100).Payload);
         Assert.AreEqual(0, Http2Helper.PlanDataBatch(16384, 0, 65535).Payload);
+
+        int aligned = Http2Helper.TlsAlignedDataFrame(16384);
+        Assert.AreEqual(TlsStream.Tls13BatchedPlaintext - 9, aligned);
+        var tlsBatch = Http2Helper.PlanDataBatch(aligned, 256 * 1024, 1024 * 1024);
+        Assert.AreEqual(aligned * 4, tlsBatch.Payload);
+        Assert.AreEqual(Http2Helper.DataBatchWireBytes, tlsBatch.Wire);
+        Assert.IsTrue(tlsBatch.Wire <= 65536);
+        Assert.AreEqual(8192, Http2Helper.TlsAlignedDataFrame(8192));
+        Assert.AreEqual(aligned, Http2Helper.TlsAlignedDataFrame(0));
     }
 
     [TestMethod]
