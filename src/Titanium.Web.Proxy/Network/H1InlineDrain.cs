@@ -76,17 +76,23 @@ internal static class H1InlineDrain
             ? MacH1InlineReactor.Shard.CreateDrainAbi(listener)
             : H1InlineReactor.Shard.CreateDrainAbi(listener);
 
+    /// <summary>The longest a single drain spends refusing an already-queued backlog, across all its clients.</summary>
+    internal static readonly TimeSpan TotalBudget = TimeSpan.FromMilliseconds(250);
+
     /// <summary>
     ///     Accepts and refuses everything already queued on <c>listener</c>. Best effort: a failure here only costs the
     ///     one client that was about to be refused anyway, and it must never propagate into a shard thread.
     /// </summary>
     /// <param name="abi">The platform's accept/receive/shutdown/close/linger calls.</param>
-    /// <param name="quietWindow">How long to keep reading after the first empty read.</param>
+    /// <param name="quietWindow">How long one refusal waits for a late-arriving request before it gives up on that client.</param>
     internal static void RefuseBacklog(in H1InlineDrainAbi abi, TimeSpan quietWindow)
     {
+        var window = Math.Max((long)quietWindow.TotalMilliseconds, 0);
+
         // Bounded so a client that keeps streaming cannot hold the drain open indefinitely: a listener close has to
         // finish, and the server's own drain deadline is the budget that must not be spent here.
-        var deadline = Environment.TickCount64 + (long)Math.Max(quietWindow.TotalMilliseconds, 0);
+        var budget = Math.Max((long)TotalBudget.TotalMilliseconds, window);
+        var overallDeadline = Environment.TickCount64 + budget;
         while (true)
         {
             var client = abi.Accept();
@@ -95,7 +101,17 @@ internal static class H1InlineDrain
                 return;
             }
 
-            DiscardOne(in abi, client, deadline);
+            // Each client gets its own quiet window. Sharing one deadline across the backlog meant every client after the
+            // first was refused with its window already spent — its request went unread and the close aborted it, which
+            // the client observes as a reset rather than the orderly FIN the drain promises.
+            DiscardOne(in abi, client, window);
+
+            if (Environment.TickCount64 >= overallDeadline)
+            {
+                // The remaining clients keep whatever the kernel does with an unread backlog on close. Refusing them
+                // without a window would be worse than leaving them, because it would reset them.
+                return;
+            }
         }
     }
 
@@ -103,13 +119,13 @@ internal static class H1InlineDrain
     ///     Reads one refused client's bytes until it goes quiet, shuts the write side, and closes. A client whose request
     ///     arrives after the drain flip therefore sees an empty response and a FIN rather than a reset.
     /// </summary>
-    private static void DiscardOne(in H1InlineDrainAbi abi, int client, long deadline)
+    private static void DiscardOne(in H1InlineDrainAbi abi, int client, long window)
     {
         try
         {
             // Reading first is what keeps the close from aborting: an unread receive queue is the condition the kernel
             // treats as "reset this peer".
-            DrainUntilQuiet(in abi, client, deadline);
+            DrainUntilQuiet(in abi, client, window);
 
             // A linger of one second makes the close below wait for the FIN to leave rather than discarding it, which is
             // the difference between "refused" and "reset" for a client whose read is racing the close.
@@ -129,16 +145,21 @@ internal static class H1InlineDrain
     }
 
     /// <summary>
-    ///     Reads until one full quiet window passes with nothing to read, or the deadline arrives. A non-blocking
-    ///     descriptor reports <c>EAGAIN</c> for "nothing yet", which is the signal to wait rather than to close.
+    ///     Reads until one full quiet window passes with nothing new arriving, or the descriptor reaches EOF. A
+    ///     non-blocking descriptor reports <c>EAGAIN</c> for "nothing yet", which is the signal to wait rather than to
+    ///     close.
     /// </summary>
-    private static void DrainUntilQuiet(in H1InlineDrainAbi abi, int client, long deadline)
+    private static void DrainUntilQuiet(in H1InlineDrainAbi abi, int client, long window)
     {
-        while (Environment.TickCount64 < deadline)
+        // Measured from the last byte that arrived, not from the start of the drain: a client that is still sending has
+        // not gone quiet, and a client that has sent everything goes quiet immediately rather than burning the window.
+        var lastProgress = Environment.TickCount64;
+        while (Environment.TickCount64 - lastProgress < window)
         {
             var read = abi.Receive(client);
             if (read > 0)
             {
+                lastProgress = Environment.TickCount64;
                 continue;
             }
 

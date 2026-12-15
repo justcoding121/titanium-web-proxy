@@ -992,6 +992,43 @@ public class H1InlineReactorTests
         Assert.IsTrue(closedCleanly, "a stop closes a served client with a FIN");
     }
 
+    /// <summary>
+    ///     Every queued client gets its own quiet window. Sharing one deadline across the backlog is a real bug: the
+    ///     first client's wait consumed the window, so every later client was closed with its request still unread and
+    ///     the kernel aborted it — the client then saw a reset instead of the FIN the drain promises. This drives two
+    ///     clients through the shared refusal and asserts each one is drained before it is closed.
+    /// </summary>
+    [TestMethod]
+    public void RefuseBacklog_GivesEveryQueuedClientItsOwnQuietWindow()
+    {
+        var accepted = new Queue<int>(new[] { 41, 42 });
+        var closed = new List<int>();
+        var drains = new Dictionary<int, int>();
+        var shut = new List<int>();
+
+        H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            accept: () => accepted.Count > 0 ? accepted.Dequeue() : -1,
+            receive: client =>
+            {
+                // Each client reports EAGAIN until its window expires, so a shared window would cut the second client's
+                // drain to zero iterations.
+                drains.TryGetValue(client, out var count);
+                drains[client] = count + 1;
+                return -1;
+            },
+            shutdownWrite: shut.Add,
+            close: closed.Add,
+            setLinger: (_, _) => true), TimeSpan.FromMilliseconds(8));
+
+        CollectionAssert.AreEqual(new[] { 41, 42 }, shut.ToArray(), "both clients get a FIN");
+        Assert.AreEqual(2, drains.Count, "both clients were drained");
+        foreach (var drain in drains)
+        {
+            Assert.IsTrue(drain.Value > 1,
+                $"client {drain.Key} was drained for {drain.Value} iteration(s), so its window was already spent");
+        }
+    }
+
     [TestMethod]
     public void RefuseBacklog_DrainsThenHalfClosesEachQueuedClient()
     {
