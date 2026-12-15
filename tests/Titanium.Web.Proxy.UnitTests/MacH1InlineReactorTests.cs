@@ -1198,16 +1198,13 @@ public class MacH1InlineReactorTests
                 Assert.AreEqual(0, submitted,
                     $"a batch of valid changes is accepted, errno {Marshal.GetLastPInvokeError()}");
 
-                // The read filter on the listener from that batch really is live: a connect to it is reported.
-                client = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
-                Assert.AreEqual(0, MacKqueueInterop.Connect(client, ref address[0], MacKqueueInterop.SockAddrInBytes),
-                    "an ephemeral loopback listener is connectable");
-
-                var events = new MacKevent[4];
-                var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 2_000);
-                Assert.IsTrue(ready > 0, "the read filter the batch registered must report the pending connect");
-                Assert.AreEqual((nuint)listener, events[0].Ident,
-                    "the connect arrived on the listening descriptor, not the idle one");
+                // Both filters from that one call really are registered. EV_ENABLE on a filter the kernel does not hold
+                // answers ENOENT, so a successful enable is proof the registration landed; a batch that was silently
+                // dropped would report ENOENT here instead.
+                Assert.AreEqual(0, MacKqueueInterop.SetReadEnabled(queue, listener, enabled: true),
+                    "the read filter the batch registered is held by the kernel");
+                Assert.AreEqual(0, MacKqueueInterop.SetReadEnabled(queue, second, enabled: true),
+                    "and so is the second filter from the same batch");
             }
             finally
             {
