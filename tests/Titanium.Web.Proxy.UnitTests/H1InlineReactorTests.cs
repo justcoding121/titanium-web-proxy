@@ -816,6 +816,19 @@ public class H1InlineReactorTests
         H1InlineNative.WriteLoopback(address, 0);
         Assert.AreEqual(0, H1InlineNative.Bind(listener, address, H1InlineNative.SockAddrInBytes));
         Assert.AreEqual(0, H1InlineNative.Listen(listener, 64));
+
+        // The refusal ends when an accept reports nothing pending, so the listener must be non-blocking — exactly as a
+        // shard's listener is. A blocking listener here would turn the final accept into an indefinite wait. Darwin's
+        // fcntl is variadic and unreliable through a fixed-arity import, so each host uses its own call.
+        if (OperatingSystem.IsMacOS())
+        {
+            MacKqueueInterop.SetNonBlocking(listener);
+        }
+        else
+        {
+            H1InlineNative.PrepareDescriptor(listener);
+        }
+
         var port = H1InlineNative.BoundPort(listener);
         Assert.IsTrue(port > 0, "the ephemeral port must resolve");
 
