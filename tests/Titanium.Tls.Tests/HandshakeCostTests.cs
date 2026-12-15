@@ -1,6 +1,8 @@
 #pragma warning disable TWP001
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -407,6 +409,165 @@ public sealed class HandshakeCostTests
         Assert.IsFalse(cache.TryGet("localhost", "tls", 1_000, out _));
     }
 
+    [TestMethod]
+    public void APooledLeaseCanBeForcedOnAHostThatSharesItsHandle()
+    {
+        // The pooled shape is what Windows and macOS use, and it cannot be reached from the platform check on a Linux
+        // runner. Naming the shape proves the export-import path builds a working pool, that a lease signs, and that the
+        // returned signer is the one handed out again.
+        using var leaf = EcdsaCertificate();
+        var keys = new CertificateKeys.CertificateKeySet(leaf, CertificateKeys.EcdsaLeaseKind.Pooled, poolRsa: true);
+        Assert.IsTrue(keys.Ecdsa.HasKey);
+        Assert.AreEqual((ushort)0x0403, keys.Ecdsa.Scheme);
+
+        ECDsa pooled = keys.Ecdsa.Lease()!;
+        byte[] content = [4, 5, 6];
+        byte[] signature = pooled.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        using (ECDsa verify = leaf.GetECDsaPublicKey()!)
+        {
+            Assert.IsTrue(verify.VerifyData(content, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        }
+
+        keys.Ecdsa.Return(pooled);
+        Assert.IsTrue(ReferenceEquals(pooled, keys.Ecdsa.Lease()),
+            "a pooled lease hands its one idle slot straight back");
+        keys.Ecdsa.Return(pooled);
+    }
+
+    [TestMethod]
+    public void AnRsaKeyCanBeForcedIntoAPoolToo()
+    {
+        using var leaf = RsaCertificate();
+        var keys = new CertificateKeys.CertificateKeySet(leaf, CertificateKeys.EcdsaLeaseKind.Shared, poolRsa: true);
+        Assert.IsFalse(keys.Ecdsa.HasKey);
+        Assert.IsTrue(keys.Rsa.HasKey);
+
+        RSA pooled = keys.Rsa.Lease()!;
+        byte[] content = [7, 8, 9];
+        byte[] signature = pooled.SignData(content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        using (RSA verify = leaf.GetRSAPublicKey()!)
+        {
+            Assert.IsTrue(verify.VerifyData(content, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss));
+        }
+
+        keys.Rsa.Return(pooled);
+        Assert.IsTrue(ReferenceEquals(pooled, keys.Rsa.Lease()));
+        keys.Rsa.Return(pooled);
+    }
+
+    [TestMethod]
+    public void ASharedLeaseHandsOutTheSameSignerAndDisposesNothing()
+    {
+        using var leaf = EcdsaCertificate();
+        var keys = new CertificateKeys.CertificateKeySet(leaf, CertificateKeys.EcdsaLeaseKind.Shared, poolRsa: false);
+        ECDsa first = keys.Ecdsa.Lease()!;
+        ECDsa second = keys.Ecdsa.Lease()!;
+        Assert.IsTrue(ReferenceEquals(first, second), "a shared handle is the same signer for every caller");
+        keys.Ecdsa.Return(first);
+        keys.Ecdsa.Return(second);
+        Assert.IsTrue(ReferenceEquals(first, keys.Ecdsa.Lease()));
+        keys.Ecdsa.Return(first);
+    }
+
+    [TestMethod]
+    public void AKeylessLeaseHandsOutNothing()
+    {
+        // A listener handed a public-only certificate answers a handshake with no signer rather than importing one.
+        using var withKey = EcdsaCertificate();
+        using var withoutKey = X509CertificateLoader.LoadCertificate(withKey.Export(X509ContentType.Cert));
+
+        var keys = new CertificateKeys.CertificateKeySet(withoutKey, CertificateKeys.EcdsaLeaseKind.Pooled, poolRsa: true);
+        Assert.IsFalse(keys.Ecdsa.HasKey);
+        Assert.IsFalse(keys.Rsa.HasKey);
+        Assert.IsNull(keys.Ecdsa.Lease());
+        Assert.IsNull(keys.Rsa.Lease());
+    }
+
+    [TestMethod]
+    public void AHandshakeWithAPublicOnlyLeafFailsAsAHandshake()
+    {
+        using var withKey = EcdsaCertificate();
+        using var withoutKey = X509CertificateLoader.LoadCertificate(withKey.Export(X509ContentType.Cert));
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = withoutKey }, output);
+
+        Assert.AreEqual(TlsEngineState.Closed, server.State);
+        Assert.AreEqual((byte)40, output.Bytes[6], "a leaf with no signer is a handshake_failure alert");
+    }
+
+    [TestMethod]
+    public void AnRsaLeafHandshakeSignsWithPss()
+    {
+        // The RSA fallback is the other half of the single-lease path, and it is the branch a policy that forbids P-256
+        // takes. A leaf that resumes under it must reach Connected with a ticket.
+        using var leaf = RsaCertificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = 1_000 };
+        var cache = new MemoryTlsSessionCache();
+
+        using Resumed handshake = Run(leaf, tickets, cache, 1_000, 1_000);
+        Assert.AreEqual(TlsEngineState.Connected, handshake.Server.State, handshake.Server.State.ToString());
+        Assert.AreEqual(1, handshake.Server.IssuedTicketCount);
+    }
+
+    [TestMethod]
+    public void ACurveTheTlsSchemeSetCannotSignFailsTheHandshake()
+    {
+        // P-521 has no TLS 1.3 signature scheme in this library's set, so a leaf on it must fail the handshake rather than
+        // sign under a scheme that was never offered.
+        using var leaf = EcdsaCertificate(curve: ECCurve.NamedCurves.nistP521);
+        Assert.AreEqual((ushort)0x0603, CertificateKeys.EcdsaScheme(leaf));
+
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = leaf }, output);
+
+        Assert.AreEqual(TlsEngineState.Closed, server.State);
+        Assert.AreEqual((byte)40, output.Bytes[6], "an unsupported curve is handshake_failure");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public void AnExhaustedLeaseReportsNoSignerInsteadOfImportingOne()
+    {
+        // Bug class: a saturated pool imported a private signer for the handshake that lost the race, which on Windows is
+        // a CNG key import hidden inside what looked like ordinary handshake work. The pool now waits and then reports a
+        // lost lease, which the sign path turns into a failed handshake rather than a silent import.
+        using var leaf = EcdsaCertificate();
+        var keys = new CertificateKeys.CertificateKeySet(leaf, CertificateKeys.EcdsaLeaseKind.Pooled, poolRsa: false);
+
+        var pool = (SlotPool<ECDsa>)typeof(CertificateKeys.KeyLease<ECDsa>)
+            .GetField("_pool", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(keys.Ecdsa)!;
+        pool.SaturationWait = TimeSpan.FromMilliseconds(50);
+
+        var held = new List<ECDsa>();
+        for (int i = 0; i < pool.Capacity; i++)
+        {
+            held.Add(keys.Ecdsa.Lease()!);
+        }
+
+        Assert.AreEqual(pool.Capacity, held.Count);
+        Assert.IsNull(keys.Ecdsa.Lease(),
+            "an exhausted lease reports no signer, so the handshake fails instead of paying a private key import");
+
+        // Returning one slot makes the lease usable again.
+        keys.Ecdsa.Return(held[0]);
+        ECDsa recovered = keys.Ecdsa.Lease()!;
+        Assert.IsTrue(ReferenceEquals(held[0], recovered));
+        keys.Ecdsa.Return(recovered);
+        foreach (ECDsa signer in held.Skip(1))
+        {
+            keys.Ecdsa.Return(signer);
+        }
+    }
+
     private static byte[] Random(int count)
     {
         byte[] buffer = new byte[count];
@@ -418,9 +579,9 @@ public sealed class HandshakeCostTests
         return buffer;
     }
 
-    private static X509Certificate2 EcdsaCertificate(string commonName = "localhost")
+    private static X509Certificate2 EcdsaCertificate(string commonName = "localhost", ECCurve? curve = null)
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(curve ?? ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN={commonName}", key, HashAlgorithmName.SHA256);
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);

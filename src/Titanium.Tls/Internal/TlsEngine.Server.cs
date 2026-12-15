@@ -817,21 +817,11 @@ internal sealed partial class TlsEngine
                 return false;
             }
 
-            ECDsa signer;
-            try
-            {
-                signer = keys.Ecdsa.Lease()!;
-            }
-            catch (TimeoutException)
-            {
-                // The pool stayed saturated past the wait budget, so a lease was lost. A handshake that cannot
-                // sign fails as one rather than surfacing a pool fault to the caller.
-                alert = AlertHandshakeFailure;
-                return false;
-            }
-
+            ECDsa? signer = keys.Ecdsa.Lease();
             if (signer is null)
             {
+                // The pool stayed saturated past its wait budget, so a lease was lost. A handshake that cannot sign
+                // fails as one rather than surfacing a pool fault to the caller.
                 alert = AlertHandshakeFailure;
                 return false;
             }
@@ -855,17 +845,7 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        RSA rsa;
-        try
-        {
-            rsa = keys.Rsa.Lease()!;
-        }
-        catch (TimeoutException)
-        {
-            alert = AlertHandshakeFailure;
-            return false;
-        }
-
+        RSA? rsa = keys.Rsa.Lease();
         if (rsa is null)
         {
             alert = AlertHandshakeFailure;
@@ -2372,9 +2352,23 @@ internal static class CertificateKeys
     internal sealed class CertificateKeySet
     {
         internal CertificateKeySet(X509Certificate2 certificate)
+            : this(certificate, ChooseEcdsaLease(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS()),
+                poolRsa: OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
         {
-            Ecdsa = CreateEcdsa(certificate);
-            Rsa = CreateRsa(certificate);
+        }
+
+        /// <summary>
+        ///     Resolves the set with the lease shapes a caller names. A host picks them from the platform, which is what
+        ///     decides whether a private key may be exported and imported into a pool; a test names them so the pooled path
+        ///     can be proved on a host that shares its provider handle.
+        /// </summary>
+        /// <param name="certificate">The leaf being presented.</param>
+        /// <param name="ecdsaLease">Whether the ECDSA signer is imported into a pool or shared on its own handle.</param>
+        /// <param name="poolRsa">Whether the RSA signer is imported into a pool or shared on its own handle.</param>
+        internal CertificateKeySet(X509Certificate2 certificate, EcdsaLeaseKind ecdsaLease, bool poolRsa)
+        {
+            Ecdsa = CreateEcdsa(certificate, ecdsaLease);
+            Rsa = CreateRsa(certificate, poolRsa);
             LeafHash = SHA256.HashData(certificate.RawData);
         }
 
@@ -2387,7 +2381,7 @@ internal static class CertificateKeys
         /// <summary>The SHA-256 digest of the leaf's DER encoding, as the ticket cache entry.</summary>
         internal byte[] LeafHash { get; }
 
-        private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
+        private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate, EcdsaLeaseKind leaseKind)
         {
             ECDsa? key = certificate.GetECDsaPrivateKey();
             if (key is null)
@@ -2396,12 +2390,21 @@ internal static class CertificateKeys
             }
 
             ushort scheme = SchemeOf(key);
-            EcdsaLeaseKind kind = ChooseEcdsaLease(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
-            if (kind == EcdsaLeaseKind.Shared)
+            if (leaseKind == EcdsaLeaseKind.Shared)
             {
                 return KeyLease<ECDsa>.Shared(key, scheme);
             }
 
+            return PoolEcdsa(key, scheme);
+        }
+
+        /// <summary>
+        ///     Imports the key into a bounded pool of exported signers, falling back to the original handle when the key
+        ///     cannot be exported. The key is disposed on the pooled path because the pool owns the copies from then on, and
+        ///     kept on the fallback path because it becomes the shared signer.
+        /// </summary>
+        private static KeyLease<ECDsa> PoolEcdsa(ECDsa key, ushort scheme)
+        {
             try
             {
                 ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
@@ -2415,7 +2418,7 @@ internal static class CertificateKeys
             }
         }
 
-        private static KeyLease<RSA> CreateRsa(X509Certificate2 certificate)
+        private static KeyLease<RSA> CreateRsa(X509Certificate2 certificate, bool poolRsa)
         {
             RSA? key = certificate.GetRSAPrivateKey();
             if (key is null)
@@ -2423,18 +2426,20 @@ internal static class CertificateKeys
                 return KeyLease<RSA>.None;
             }
 
-            if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
-            {
-                return KeyLease<RSA>.Shared(key);
-            }
+            return poolRsa ? PoolRsa(key) : KeyLease<RSA>.Shared(key);
+        }
 
+        /// <summary>
+        ///     Imports the RSA key into a bounded pool of exported signers. An RSA import is the expensive half of the pair on
+        ///     both hosts: about 18 ms on a macOS keychain, and an NCrypt import on Windows. A ThreadLocal paid that on every
+        ///     new thread-pool thread and never released the handle, so the pool is what a burst of handshakes shares instead.
+        /// </summary>
+        private static KeyLease<RSA> PoolRsa(RSA key)
+        {
             try
             {
                 RSAParameters parameters = key.ExportParameters(includePrivateParameters: true);
                 key.Dispose();
-                // An RSA import is the expensive half of the pair on both hosts: about 18 ms on a macOS keychain,
-                // and an NCrypt import on Windows. A ThreadLocal paid that on every new thread-pool thread and
-                // never released the handle, so the pool is what a burst of handshakes shares instead.
                 int slots = SignerSlots;
                 return KeyLease<RSA>.Pooled(() => RSA.Create(parameters), slots, scheme: 0);
             }
@@ -2470,7 +2475,31 @@ internal static class CertificateKeys
         internal static KeyLease<T> Pooled(Func<T> create, int slots, ushort scheme) =>
             new(null, new SlotPool<T>(create, slots), scheme, true);
 
-        internal T? Lease() => _shared ?? _pool?.Borrow();
+        /// <summary>
+        /// The signer to sign with, or <see langword="null" /> when there is none. A pool that stayed saturated past its
+        /// wait budget has lost a lease, which is a failing handshake rather than an exception on the sign path.
+        /// </summary>
+        internal T? Lease()
+        {
+            if (_shared is not null)
+            {
+                return _shared;
+            }
+
+            if (_pool is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return _pool.Borrow();
+            }
+            catch (TimeoutException)
+            {
+                return null;
+            }
+        }
 
         internal void Return(T key) => _pool?.Return(key);
     }

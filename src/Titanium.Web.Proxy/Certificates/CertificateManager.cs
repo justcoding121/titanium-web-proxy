@@ -1447,12 +1447,22 @@ public sealed class CertificateManager : IDisposable
     internal string? LeafThumbprint(X509Certificate2 leaf)
     {
         if (leafThumbprints.TryGetValue(leaf, out string? cached))
-            return cached;
+        {
+            // An empty entry records a leaf whose handle was already gone when it was first read, so a disposed leaf does
+            // not pay a throwing hash attempt on every later handshake that still holds it.
+            return cached.Length == 0 ? null : cached;
+        }
 
-        string? thumbprint;
+        string? thumbprint = TryReadThumbprint(leaf);
+        leafThumbprints.AddOrUpdate(leaf, thumbprint ?? string.Empty);
+        return thumbprint;
+    }
+
+    private static string? TryReadThumbprint(X509Certificate2 leaf)
+    {
         try
         {
-            thumbprint = leaf.Thumbprint;
+            return leaf.Thumbprint;
         }
         catch (CryptographicException)
         {
@@ -1462,11 +1472,7 @@ public sealed class CertificateManager : IDisposable
         {
             return null;
         }
-
-        if (thumbprint is not null)
-            leafThumbprints.AddOrUpdate(leaf, thumbprint);
-
-        return thumbprint;    }
+    }
 
     private System.Net.Security.SslStreamCertificateContext CreateSslCertificateContext(X509Certificate2 leaf, string? key)
     {
