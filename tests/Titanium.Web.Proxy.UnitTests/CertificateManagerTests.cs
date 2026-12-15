@@ -170,7 +170,7 @@ namespace Titanium.Web.Proxy.UnitTests
         }
 
         [TestMethod]
-        public void ApplyFastColdStartLeafSettings_Sets_Ecdsa_FastEngine_And_DiskCache()
+        public void ApplyFastColdStartLeafSettings_Sets_Ecdsa_FastEngine_AndKeepsLeavesInMemoryByDefault()
         {
             using var mgr = new CertificateManager(IsolatedTestCa.NewRootName(), IsolatedTestCa.Issuer, false, false, false, NullLogger.Instance);
             Assert.AreEqual(CertificateKeyAlgorithm.Rsa2048, mgr.LeafCertificateKeyAlgorithm);
@@ -180,7 +180,25 @@ namespace Titanium.Web.Proxy.UnitTests
 
             Assert.AreEqual(CertificateEngine.BouncyCastleFast, mgr.CertificateEngine);
             Assert.AreEqual(CertificateKeyAlgorithm.EcdsaP256, mgr.LeafCertificateKeyAlgorithm);
+            Assert.IsFalse(mgr.SaveFakeCertificates, "a long-running proxy keeps leaves in memory: no PKCS#12 export per mint");
+        }
+
+        [TestMethod]
+        public void ApplyFastColdStartLeafSettings_PersistsLeavesOnlyWhenAsked()
+        {
+            // Bug class: the fast cold-start preset forced SaveFakeCertificates on, so every minted leaf was exported as a
+            // PKCS#12 and written to disk, and the next run read it back — the CLI paid that for a long-tail hostname it
+            // would never see again. Persistence is now opt-in for the hosts that restart and revisit the same hosts.
+            using var mgr = new CertificateManager(IsolatedTestCa.NewRootName(), IsolatedTestCa.Issuer, false, false, false, NullLogger.Instance);
+
+            mgr.ApplyFastColdStartLeafSettings(persistLeaves: true);
             Assert.IsTrue(mgr.SaveFakeCertificates);
+            Assert.AreEqual(CertificateEngine.BouncyCastleFast, mgr.CertificateEngine);
+            Assert.AreEqual(CertificateKeyAlgorithm.EcdsaP256, mgr.LeafCertificateKeyAlgorithm);
+
+            // Asking again without persistence turns it back off rather than being sticky.
+            mgr.ApplyFastColdStartLeafSettings();
+            Assert.IsFalse(mgr.SaveFakeCertificates);
         }
 
         /// <summary>

@@ -12,6 +12,12 @@ internal sealed class TranscriptStore : IDisposable
 {
     internal const int MaxTranscriptBytes = 256 * 1024;
 
+    /// <summary>
+    /// The largest joined transcript that is hashed on the stack instead of through the shared array pool. A PSK
+    /// binder covers the ClientHello, which is a few hundred bytes, so the join a resume needs never leaves the stack.
+    /// </summary>
+    internal const int StackJoinBytes = 8 * 1024;
+
     private const int InitialBytes = 4096;
 
     private HashAlgorithmName _hash;
@@ -87,17 +93,31 @@ internal sealed class TranscriptStore : IDisposable
             throw new InvalidOperationException("Handshake transcript exceeded 256 KiB.");
         }
 
-        byte[] rented = ArrayPool<byte>.Shared.Rent(_length + extra.Length);
+        int total = _length + extra.Length;
+
+        // The joined bytes are public handshake messages, so the copy needs no clear on return. A binder check that
+        // zeroed and returned a full-transcript rental cleared 256 KiB to hash it, which is the whole cost of the
+        // hash it was preparing for. A ClientHello-sized transcript, which is what a binder covers, is joined on the
+        // stack instead of leaving for the shared pool at all.
+        if (total <= StackJoinBytes)
+        {
+            Span<byte> joined = stackalloc byte[total];
+            _buffer.AsSpan(0, _length).CopyTo(joined);
+            extra.CopyTo(joined[_length..]);
+            Hash(joined, destination);
+            return;
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(total);
         try
         {
             _buffer.AsSpan(0, _length).CopyTo(rented);
             extra.CopyTo(rented.AsSpan(_length));
-            Hash(rented.AsSpan(0, _length + extra.Length), destination);
+            Hash(rented.AsSpan(0, total), destination);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(rented.AsSpan(0, _length + extra.Length));
-            ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 

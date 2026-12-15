@@ -12,6 +12,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Quic;
 
@@ -251,6 +252,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             tracked[i].Queue?.Close();
             tracked[i].Session.Dispose();
+        }
+
+        // Nothing reads this listener's socket now, so the batch slabs the offload pool is holding idle go back before
+        // the process keeps them pinned for a listener that will never drain again.
+        if (OperatingSystem.IsLinux())
+        {
+            UdpOffloadBatch.ReleaseIdleBatches();
         }
 
         _stop.Dispose();

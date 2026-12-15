@@ -484,7 +484,7 @@ public partial class ProxyServer
                     if (copySession != openSession)
                     {
                         copySession.Dispose();
-                        copySession.CancellationTokenSource.Dispose();
+                        ReturnSessionCancellation(copySession.CancellationTokenSource);
                     }
                 }
             }
@@ -546,7 +546,7 @@ public partial class ProxyServer
 
             if (openSession != null)
             {
-                openSession.CancellationTokenSource.Dispose();
+                ReturnSessionCancellation(openSession.CancellationTokenSource);
                 openSession.Dispose();
             }
         }
@@ -822,7 +822,7 @@ public partial class ProxyServer
 
             if (openSession != null)
             {
-                openSession.CancellationTokenSource.Dispose();
+                ReturnSessionCancellation(openSession.CancellationTokenSource);
                 openSession.Dispose();
             }
         }
@@ -887,7 +887,10 @@ public partial class ProxyServer
     {
         var nullStream = new HttpClientStream(this, clientStream.Connection, Stream.Null, BufferPool,
             CancellationToken.None, rentReadBuffer: false);
-        var stubCts = new CancellationTokenSource();
+        // Rented from the session pool rather than constructed: this cold session is created once per origin dial on the
+        // terminate-lite path, and the pool is what keeps a resume burst from paying one CancellationTokenSource
+        // registration list per connection.
+        var stubCts = RentSessionCancellation();
         return new SessionEventArgs(this, endPoint, nullStream, null, stubCts)
         {
             IsFastPath = true

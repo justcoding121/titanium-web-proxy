@@ -236,10 +236,18 @@ internal static class UdpOffloadBatch
     /// <summary>
     /// Takes the storage for <see cref="TryReceive(Socket, LinuxUdp.ReceiveBatch, int)"/> from a process-wide pool. The caller owns it until
     /// <see cref="ReturnReceiveBatch"/>. Each slot is its own 64 KiB buffer, so the batch is not one large-object allocation.
+    /// <para>
+    ///     A batch is one pinned 2 MiB of slabs (32 x 64 KiB), so the pool is bounded well below the number of sockets a process
+    ///     may hold: it only ever needs to cover the readers that are draining at the same instant, and a batch is created on
+    ///     first use rather than up front. An idle HTTP/3 listener that received a burst and then went quiet used to keep every
+    ///     batch it had ever borrowed, which is where tens of MiB of pinned memory survived with no traffic to justify it.
+    ///     <see cref="ReleaseIdleBatches"/> is what a stopping listener calls to hand the slabs back.
+    /// </para>
     /// </summary>
-    internal static LinuxUdp.ReceiveBatch RentReceiveBatch()
+    internal static LinuxUdp.ReceiveBatch RentReceiveBatch(int liveReaders = MaxPooledBatches)
     {
-        for (int i = 0; i < Pool.Length; i++)
+        int slots = Math.Clamp(liveReaders, 1, MaxPooledBatches);
+        for (int i = 0; i < slots; i++)
         {
             LinuxUdp.ReceiveBatch? held = Volatile.Read(ref Pool[i]);
             if (held is not null && Interlocked.CompareExchange(ref Pool[i], null, held) == held)
@@ -265,8 +273,48 @@ internal static class UdpOffloadBatch
         // Every slot holds an idle batch already, which is more than a process has sockets reading at once; this one is left to the collector.
     }
 
+    /// <summary>
+    /// Drops every idle batch, so the pinned slabs behind them are collected. A listener calls this once it stops reading:
+    /// without it an HTTP/3 listener that saw a burst kept up to the whole pool pinned for the life of the process.
+    /// </summary>
+    /// <returns>How many idle batches were dropped.</returns>
+    internal static int ReleaseIdleBatches()
+    {
+        int released = 0;
+        for (int i = 0; i < Pool.Length; i++)
+        {
+            LinuxUdp.ReceiveBatch? held = Volatile.Read(ref Pool[i]);
+            if (held is not null && Interlocked.CompareExchange(ref Pool[i], null, held) == held)
+            {
+                held.Clear();
+                released++;
+            }
+        }
+
+        return released;
+    }
+
+    /// <summary>The most batches the pool keeps idle. One batch is 32 pinned 64 KiB slabs, so this is the pool's memory ceiling.</summary>
+    internal const int MaxPooledBatches = 8;
+
+    /// <summary>How many batches the pool currently holds idle. A test reads it to see a return land and a release drop them.</summary>
+    internal static int PooledBatchCount
+    {
+        get
+        {
+            int count = 0;
+            for (int i = 0; i < Pool.Length; i++)
+            {
+                if (Volatile.Read(ref Pool[i]) is not null)
+                    count++;
+            }
+
+            return count;
+        }
+    }
+
     // A fixed set of slots, not a ConcurrentStack, because a stack allocates a node for every push and a batch goes back after each read.
-    private static readonly LinuxUdp.ReceiveBatch?[] Pool = new LinuxUdp.ReceiveBatch?[32];
+    private static readonly LinuxUdp.ReceiveBatch?[] Pool = new LinuxUdp.ReceiveBatch?[MaxPooledBatches];
 
     /// <summary>True when the kernel takes <c>UDP_GRO</c> and the probe saw a coalescing read cut its datagrams correctly.</summary>
     internal static bool GroSupported => IsEnabled && (_gro || _gro6) && OperatingSystem.IsLinux();

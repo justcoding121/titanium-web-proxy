@@ -30,7 +30,7 @@ Titanium.Web.Proxy.Network.CertificateManager.RootCertificateValidDays.get -> in
 Titanium.Web.Proxy.Network.CertificateManager.RootCertificateValidDays.set -> void
 Titanium.Web.Proxy.Network.CertificateManager.RootCertificateWasReplacedDueToExpiry.get -> bool
 static readonly Titanium.Web.Proxy.Network.CertificateManager.LeafRenewalMargin -> System.TimeSpan
-Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings() -> void
+Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings(bool persistLeaves = false) -> void
 static Titanium.Web.Proxy.Network.DefaultCertificateDiskCache.GetSharedLeafCertificateDirectory() -> string!
 static Titanium.Web.Proxy.Network.CertificateManager.LeafRsaKeyPairBufferSize.get -> int
 static Titanium.Web.Proxy.Network.CertificateManager.LeafRsaKeyPairBufferSize.set -> void

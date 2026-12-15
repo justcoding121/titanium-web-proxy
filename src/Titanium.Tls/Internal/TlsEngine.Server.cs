@@ -56,6 +56,14 @@ internal sealed partial class TlsEngine
     internal TlsResumptionOutcome ResumptionOutcome => _resumptionOutcome;
 
     /// <summary>
+    ///     How many <c>NewSessionTicket</c> messages this server sent. A test reads it to prove that a resumed handshake
+    ///     with a long-lived ticket does not re-issue one, and that a full handshake or a nearly-expired ticket does.
+    /// </summary>
+    internal int IssuedTicketCount => _issuedTicketCount;
+
+    private int _issuedTicketCount;
+
+    /// <summary>
     /// True when this ClientHello offered <c>psk_key_exchange_modes</c> including <c>psk_dhe_ke</c>. A ticket
     /// is only usable by a client that can present it on a later handshake, so a server that never saw the
     /// extension issues none (RFC 8446 section 4.6.1).
@@ -642,14 +650,35 @@ internal sealed partial class TlsEngine
         _resumptionMaster = new SecretBuffer(hashLength);
         _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
         InstallApplicationKeys();
-        if (_selection?.Tickets is not null && _clientOffersPskDheKe)
+        if (_selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket())
         {
             SendTicket(hash, output);
         }
-
         State = TlsEngineState.Connected;
         _endOfRecord = true;
         output.AddEvent(TlsEventKind.HandshakeCompleted);
+    }
+
+    /// <summary>
+    /// Whether this handshake must carry a fresh <c>NewSessionTicket</c>.
+    /// <para>
+    ///     A resumed handshake already holds a ticket the client can present again. Issuing another one costs a
+    ///     resumption-PSK derivation, a ticket encryption and a post-handshake record, and it replaces on the client a
+    ///     ticket that was still good for more than half its lifetime. Skipping it keeps the shorter resume path short
+    ///     without ever leaving a client with a nearly-expired ticket: once the presented ticket is inside its last half
+    ///     lifetime the re-issue always runs, which is also what re-anchors the client's ticket.
+    /// </para>
+    /// </summary>
+    /// <returns>False only for a resume whose presented ticket still has more than half its lifetime left.</returns>
+    private bool ShouldIssueTicket()
+    {
+        if (!_resumed)
+        {
+            return true;
+        }
+
+        long remaining = _ticketExpires - Now();
+        return remaining <= _presentedTicketLifetime / 2;
     }
 
     private void InstallServerHandshakeKeys(HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, int hashLength, ReadOnlySpan<byte> transcriptHash)
@@ -775,29 +804,68 @@ internal sealed partial class TlsEngine
         "TLS 1.3, server CertificateVerify"u8.CopyTo(content[64..]);
         hash[..hashLength].CopyTo(content[(64 + 34)..]);
         ReadOnlySpan<byte> signedContent = content[..(64 + 34 + hashLength)];
-        ECDsa? ecdsa = CertificateKeys.BorrowEcdsa(leaf);
-        if (ecdsa is not null)
+
+        // One table probe resolves the curve scheme, the ECDSA signer and the RSA fallback for this leaf.
+        // Asking each fact separately re-entered the same conditional weak table once per fact per handshake.
+        CertificateKeys.CertificateKeySet keys = CertificateKeys.Lease(leaf);
+        if (keys.Ecdsa.HasKey)
         {
+            ushort ecdsaScheme = keys.Ecdsa.Scheme;
+            if (ecdsaScheme is not (0x0403 or 0x0503) || !OfferedScheme(offered, ecdsaScheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, ecdsaScheme))
+            {
+                alert = AlertHandshakeFailure;
+                return false;
+            }
+
+            ECDsa signer;
             try
             {
-                scheme = CertificateKeys.EcdsaScheme(leaf);
-                if (scheme is not (0x0403 or 0x0503) || !OfferedScheme(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
-                {
-                    alert = AlertHandshakeFailure;
-                    return false;
-                }
+                signer = keys.Ecdsa.Lease()!;
+            }
+            catch (TimeoutException)
+            {
+                // The pool stayed saturated past the wait budget, so a lease was lost. A handshake that cannot
+                // sign fails as one rather than surfacing a pool fault to the caller.
+                alert = AlertHandshakeFailure;
+                return false;
+            }
 
-                signature = ecdsa.SignData(signedContent, scheme == 0x0403 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
+            if (signer is null)
+            {
+                alert = AlertHandshakeFailure;
+                return false;
+            }
+
+            try
+            {
+                scheme = ecdsaScheme;
+                signature = signer.SignData(signedContent, ecdsaScheme == 0x0403 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
                 alert = 0;
                 return true;
             }
             finally
             {
-                CertificateKeys.ReturnEcdsa(leaf, ecdsa);
+                keys.Ecdsa.Return(signer);
             }
         }
 
-        RSA? rsa = CertificateKeys.Rsa(leaf);
+        if (!keys.Rsa.HasKey)
+        {
+            alert = AlertHandshakeFailure;
+            return false;
+        }
+
+        RSA rsa;
+        try
+        {
+            rsa = keys.Rsa.Lease()!;
+        }
+        catch (TimeoutException)
+        {
+            alert = AlertHandshakeFailure;
+            return false;
+        }
+
         if (rsa is null)
         {
             alert = AlertHandshakeFailure;
@@ -819,7 +887,7 @@ internal sealed partial class TlsEngine
         }
         finally
         {
-            CertificateKeys.ReturnRsa(leaf, rsa);
+            keys.Rsa.Return(rsa);
         }
     }
 
@@ -936,6 +1004,7 @@ internal sealed partial class TlsEngine
             _resumptionOutcome = TlsResumptionOutcome.Resumed;
             _ticketMaxEarlyData = ticket.MaxEarlyData;
             _ticketExpires = ticket.Issued + ticket.Lifetime;
+            _presentedTicketLifetime = ticket.Lifetime;
             _resumedIdentity = identity.ToArray();
             return true;
         }
@@ -948,6 +1017,7 @@ internal sealed partial class TlsEngine
 
     private void SendTicket(HashAlgorithmName hash, TlsOutput output)
     {
+        _issuedTicketCount++;
         var nonce = new byte[8];
         _entropy.Fill(nonce);
         var psk = new byte[TlsHkdf.HashLength(hash)];
@@ -2168,9 +2238,7 @@ internal sealed partial class TlsEngine
 
 internal static class CertificateKeys
 {
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<ECDsa>> EcdsaKeys = new();
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<RSA>> RsaKeys = new();
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> LeafHashes = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, CertificateKeySet> KeySets = new();
 
     internal enum EcdsaLeaseKind : byte
     {
@@ -2188,40 +2256,53 @@ internal static class CertificateKeys
         windows || macOs ? EcdsaLeaseKind.Pooled : EcdsaLeaseKind.Shared;
 
     /// <summary>
-    /// How many imported signers one certificate keeps. One slot per core would pay a key import per reactor
-    /// thread on a wide host for no extra concurrency: a signature holds its handle for tens of microseconds,
-    /// so eight slots already exceed what a handshake burst can use.
+    /// How many imported signers one certificate keeps. Sized to the handshake concurrency the crypto policy
+    /// admits rather than to the core count: a signature holds its handle for tens of microseconds, so a pool
+    /// narrower than the handshakes that may run at once saturates on a burst and every queued handshake waits
+    /// out a slice of the budget. A saturated pool is now waited on rather than worked around, so this number
+    /// is what keeps the wait short instead of turning a burst into a queue of key imports.
     /// </summary>
-    internal static int SignerSlots => SlotPool<ECDsa>.Normalize(Math.Min(Environment.ProcessorCount, 8));
+    internal static int SignerSlots => SignerSlotsFor(Environment.ProcessorCount);
 
-    internal static bool HasEcdsa(X509Certificate2 certificate) =>
-        EcdsaKeys.GetValue(certificate, CreateEcdsa).HasKey;
+    /// <summary>
+    /// Slots for a host of <paramref name="processorCount" /> cores: the handshake concurrency ceiling the
+    /// crypto policy admits, capped so a very wide host does not import a key per admitted handshake.
+    /// </summary>
+    /// <param name="processorCount">The host's logical processor count.</param>
+    /// <returns>Between four and thirty-two signer slots.</returns>
+    internal static int SignerSlotsFor(int processorCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processorCount);
+        int concurrency = CryptoExecutionPolicy.HandshakeConcurrencyLimit(processorCount);
+        return SlotPool<ECDsa>.Normalize(Math.Min(32, Math.Max(4, concurrency)));
+    }
 
-    internal static ushort EcdsaScheme(X509Certificate2 certificate) =>
-        EcdsaKeys.GetValue(certificate, CreateEcdsa).Scheme;
+    /// <summary>
+    /// Resolves every cached signer fact for one leaf in a single table probe, so a handshake asks for the
+    /// curve scheme, the ECDSA signer and the RSA fallback at one lookup rather than one probe each.
+    /// </summary>
+    /// <param name="certificate">The leaf being presented.</param>
+    /// <returns>The leaf's cached signer facts.</returns>
+    internal static CertificateKeySet Lease(X509Certificate2 certificate) =>
+        KeySets.GetValue(certificate, static cert => new CertificateKeySet(cert));
+
+    private static CertificateKeySet Resolve(X509Certificate2 certificate) => Lease(certificate);
+
+    internal static bool HasEcdsa(X509Certificate2 certificate) => Resolve(certificate).Ecdsa.HasKey;
+
+    internal static ushort EcdsaScheme(X509Certificate2 certificate) => Resolve(certificate).Ecdsa.Scheme;
 
     internal static ECDsa? BorrowEcdsa(X509Certificate2 certificate)
     {
-        KeyLease<ECDsa> lease = EcdsaKeys.GetValue(certificate, CreateEcdsa);
-        return lease.HasKey ? lease.Lease() : null;
+        KeyLease<ECDsa> ecdsa = Resolve(certificate).Ecdsa;
+        return ecdsa.HasKey ? ecdsa.Lease() : null;
     }
 
-    internal static void ReturnEcdsa(X509Certificate2 certificate, ECDsa key)
-    {
-        if (EcdsaKeys.TryGetValue(certificate, out KeyLease<ECDsa>? lease))
-            lease.Return(key);
-    }
+    internal static void ReturnEcdsa(X509Certificate2 certificate, ECDsa key) => Resolve(certificate).Ecdsa.Return(key);
 
-    internal static RSA? Rsa(X509Certificate2 certificate)
-    {
-        return RsaKeys.GetValue(certificate, CreateRsa).Lease();
-    }
+    internal static RSA? Rsa(X509Certificate2 certificate) => Resolve(certificate).Rsa.Lease();
 
-    internal static void ReturnRsa(X509Certificate2 certificate, RSA key)
-    {
-        if (RsaKeys.TryGetValue(certificate, out KeyLease<RSA>? lease))
-            lease.Return(key);
-    }
+    internal static void ReturnRsa(X509Certificate2 certificate, RSA key) => Resolve(certificate).Rsa.Return(key);
 
     /// <summary>
     /// True when the certificate carries an RSA key this policy can sign with. The probe takes a lease for
@@ -2255,43 +2336,7 @@ internal static class CertificateKeys
     /// <see cref="X509Certificate2.RawData"/> hands out a fresh copy of the encoding on every read. The
     /// returned array is the cache entry: callers read it and never write to it.
     /// </summary>
-    internal static byte[] LeafHash(X509Certificate2 certificate)
-    {
-        return LeafHashes.GetValue(certificate, static cert => SHA256.HashData(cert.RawData));
-    }
-
-    // A certificate private key is a provider handle, and one handle cannot sign on two threads.
-    // On macOS that handle is a keychain item (about 5.8 ms for P-256 and 18 ms for RSA 2048).
-    // On Windows it is an NCrypt key. An exportable key is imported into a bounded pool of signers
-    // and reused. A key that cannot be exported stays on its original handle. The curve scheme is read
-    // once here so a handshake never exports the key again.
-    private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
-    {
-        ECDsa? key = certificate.GetECDsaPrivateKey();
-        if (key is null)
-        {
-            return KeyLease<ECDsa>.None;
-        }
-
-        ushort scheme = SchemeOf(key);
-        EcdsaLeaseKind kind = ChooseEcdsaLease(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
-        if (kind == EcdsaLeaseKind.Shared)
-        {
-            return KeyLease<ECDsa>.Shared(key, scheme);
-        }
-
-        try
-        {
-            ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
-            key.Dispose();
-            int slots = SignerSlots;
-            return KeyLease<ECDsa>.Pooled(() => ECDsa.Create(parameters), slots, scheme);
-        }
-        catch (CryptographicException)
-        {
-            return KeyLease<ECDsa>.Shared(key, scheme);
-        }
-    }
+    internal static byte[] LeafHash(X509Certificate2 certificate) => Resolve(certificate).LeafHash;
 
     private static ushort SchemeOf(ECDsa key)
     {
@@ -2312,37 +2357,96 @@ internal static class CertificateKeys
         }
     }
 
-    private static KeyLease<RSA> CreateRsa(X509Certificate2 certificate)
+    /// <summary>
+    /// Every cached fact about one leaf's private keys, resolved once and kept for the certificate's life:
+    /// the ECDSA signer lease with its curve scheme, the RSA fallback lease, and the DER digest a ticket binds
+    /// itself to. A handshake reads all of it through one table probe.
+    /// </summary>
+    /// <remarks>
+    /// A certificate private key is a provider handle, and one handle cannot sign on two threads.
+    /// On macOS that handle is a keychain item (about 5.8 ms for P-256 and 18 ms for RSA 2048).
+    /// On Windows it is an NCrypt key. An exportable key is imported into a bounded pool of signers
+    /// and reused. A key that cannot be exported stays on its original handle. The curve scheme is read
+    /// once here so a handshake never exports the key again.
+    /// </remarks>
+    internal sealed class CertificateKeySet
     {
-        RSA? key = certificate.GetRSAPrivateKey();
-        if (key is null)
+        internal CertificateKeySet(X509Certificate2 certificate)
         {
-            return KeyLease<RSA>.None;
+            Ecdsa = CreateEcdsa(certificate);
+            Rsa = CreateRsa(certificate);
+            LeafHash = SHA256.HashData(certificate.RawData);
         }
 
-        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
+        /// <summary>The leaf's ECDSA signer lease, or a lease with no key when it presents an RSA key.</summary>
+        internal KeyLease<ECDsa> Ecdsa { get; }
+
+        /// <summary>The leaf's RSA signer lease, or a lease with no key when it presents an ECDSA key.</summary>
+        internal KeyLease<RSA> Rsa { get; }
+
+        /// <summary>The SHA-256 digest of the leaf's DER encoding, as the ticket cache entry.</summary>
+        internal byte[] LeafHash { get; }
+
+        private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
         {
-            return KeyLease<RSA>.Shared(key);
+            ECDsa? key = certificate.GetECDsaPrivateKey();
+            if (key is null)
+            {
+                return KeyLease<ECDsa>.None;
+            }
+
+            ushort scheme = SchemeOf(key);
+            EcdsaLeaseKind kind = ChooseEcdsaLease(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
+            if (kind == EcdsaLeaseKind.Shared)
+            {
+                return KeyLease<ECDsa>.Shared(key, scheme);
+            }
+
+            try
+            {
+                ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
+                key.Dispose();
+                int slots = SignerSlots;
+                return KeyLease<ECDsa>.Pooled(() => ECDsa.Create(parameters), slots, scheme);
+            }
+            catch (CryptographicException)
+            {
+                return KeyLease<ECDsa>.Shared(key, scheme);
+            }
         }
 
-        try
+        private static KeyLease<RSA> CreateRsa(X509Certificate2 certificate)
         {
-            RSAParameters parameters = key.ExportParameters(includePrivateParameters: true);
-            key.Dispose();
-            // An RSA import is the expensive half of the pair on both hosts: about 18 ms on a macOS keychain,
-            // and an NCrypt import on Windows. A ThreadLocal paid that on every new thread-pool thread and
-            // never released the handle, so the pool is what a burst of handshakes shares instead.
-            int slots = SignerSlots;
-            return KeyLease<RSA>.Pooled(() => RSA.Create(parameters), slots, scheme: 0);
-        }
-        catch (CryptographicException)
-        {
-            return KeyLease<RSA>.Shared(key);
+            RSA? key = certificate.GetRSAPrivateKey();
+            if (key is null)
+            {
+                return KeyLease<RSA>.None;
+            }
+
+            if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
+            {
+                return KeyLease<RSA>.Shared(key);
+            }
+
+            try
+            {
+                RSAParameters parameters = key.ExportParameters(includePrivateParameters: true);
+                key.Dispose();
+                // An RSA import is the expensive half of the pair on both hosts: about 18 ms on a macOS keychain,
+                // and an NCrypt import on Windows. A ThreadLocal paid that on every new thread-pool thread and
+                // never released the handle, so the pool is what a burst of handshakes shares instead.
+                int slots = SignerSlots;
+                return KeyLease<RSA>.Pooled(() => RSA.Create(parameters), slots, scheme: 0);
+            }
+            catch (CryptographicException)
+            {
+                return KeyLease<RSA>.Shared(key);
+            }
         }
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "The lease lives exactly as long as the certificate and is released by the slot pool; there is no owner to call Dispose.")]
-    private sealed class KeyLease<T> where T : class, IDisposable
+    internal sealed class KeyLease<T> where T : class, IDisposable
     {
         private readonly T? _shared;
         private readonly SlotPool<T>? _pool;
@@ -2379,13 +2483,22 @@ internal static class CertificateKeys
 /// <remarks>
 ///     A caller that finds every slot busy parks on a semaphore instead of spinning: a burst of handshakes
 ///     on a four-vCPU host would otherwise burn its whole CPU budget in a spin loop and starve the signature
-///     it is waiting for. If the wait is exhausted, the caller imports a signer of its own for that one
-///     handshake and <see cref="Return"/> disposes it, so a lost lease degrades into a slower handshake
-///     rather than a hang.
+///     it is waiting for. The wait is bounded by <see cref="SaturationWait" /> and never falls through to an
+///     import of the caller's own: a fresh <c>RSA.Create</c> or <c>ECDsa.Create</c> from exported parameters
+///     is a CNG key import on Windows (about 1 ms for RSA 2048) and the single largest cost a saturated
+///     handshake can pay, while the slot a completing handshake returns costs a few microseconds to take.
+///     The pool is sized to the handshake concurrency the crypto policy admits, so saturation is a burst
+///     that drains rather than a steady state; a wait that runs out means a lease was lost, which is
+///     reported as <see cref="TimeoutException" /> rather than absorbed by a key import.
 /// </remarks>
 internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
 {
-    /// <summary>How long a caller waits for a free slot before importing one of its own.</summary>
+    /// <summary>
+    /// How long a caller waits for a free slot before it reports a lost lease. Long enough that a burst
+    /// drains (a signature holds its handle for tens of microseconds), short enough that a broken pool does
+    /// not stall the handshake for the caller's whole budget. Settable so a test proves the wait path
+    /// without waiting out the production budget.
+    /// </summary>
     internal static readonly TimeSpan DefaultSaturationWait = TimeSpan.FromSeconds(2);
 
     private readonly Func<T> _create;
@@ -2416,8 +2529,8 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
     internal static int Normalize(int slots) => slots < 1 ? 1 : slots;
 
     /// <summary>
-    /// How long <see cref="Borrow"/> waits for a free slot before importing a signer of its own. Settable so a
-    /// test can prove the saturation path without waiting out the production budget.
+    /// How long <see cref="Borrow"/> waits for a free slot before it reports a lost lease. Settable so a test
+    /// can prove the wait path without waiting out the production budget.
     /// </summary>
     internal TimeSpan SaturationWait { get; set; } = DefaultSaturationWait;
 
@@ -2448,20 +2561,31 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Takes a signer, waiting for the slot another handshake holds. Never imports a signer of its own: every
+    /// caller shares the pool's bounded set of already-imported handles.
+    /// </summary>
+    /// <returns>A signer the caller must give back with <see cref="Return" />.</returns>
+    /// <exception cref="ObjectDisposedException">The pool was disposed before a slot became free.</exception>
+    /// <exception cref="TimeoutException">
+    ///     No slot became free within <see cref="SaturationWait" />, which means a lease was lost.
+    /// </exception>
     internal T Borrow()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
-        // A wait long enough that a burst of handshakes drains normally instead of importing per caller, and
-        // short enough that a lost lease costs about one signature rather than hanging the handshake.
-        if (_available.Wait(SaturationWait))
+        if (!_available.Wait(SaturationWait))
         {
-            return Take();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            throw new TimeoutException(
+                $"No signer slot became free within {SaturationWait.TotalMilliseconds:F0} ms: the pool holds {_slots.Length} and a lease was not returned.");
         }
 
-        // The pool stayed saturated for a whole signature budget, which means a lease was lost rather than
-        // contended. Import one signer for this handshake instead of waiting forever.
-        return _create();
+        // The pool may have been disposed while this caller was parked, which would hand out a signer that
+        // Dispose already released.
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+        return Take();
     }
 
     internal void Return(T item)
