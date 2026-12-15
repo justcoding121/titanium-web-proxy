@@ -1081,6 +1081,13 @@ jobs:
         # tests that execute the Linux-only Inspector code; the Windows-only coverage jobs
         # cannot measure it, which is why SonarCloud scored those new lines at 0%.
         dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --collect:"Code Coverage" --results-directory coverage/linux-extra --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher|FullyQualifiedName~LinuxSessionProbe|FullyQualifiedName~LinuxAppRelocation|FullyQualifiedName~LinuxAppImage|FullyQualifiedName~PackageUninstall|FullyQualifiedName~DesktopUninstall|FullyQualifiedName~MacDockCleanup"
+    # Inline HTTP/1 reactor coverage from Linux. The reactor only starts on Linux (SO_REUSEPORT shards over epoll),
+    # so the Windows unit jobs report these paths at 0% and the changed-line gate would fail on code it cannot
+    # reach. Collecting here keeps the gate honest instead of lowering it.
+    - name: Inline H1 reactor tests with coverage
+      if: runner.os == 'Linux'
+      run: |
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~H1InlineReactorTests"
     # Inspector unit coverage from Linux. The coverage job downloads every coverage-* artifact
     # and merges them, so this makes the Linux-only code measurable instead of reported at 0%.
     - name: Upload Inspector Linux coverage

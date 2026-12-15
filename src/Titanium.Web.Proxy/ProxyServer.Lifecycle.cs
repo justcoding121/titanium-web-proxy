@@ -390,12 +390,22 @@ public partial class ProxyServer : IDisposable
     ///     The CLI calls this from the SIGTERM path when there is no pre-stop delay so new
     ///     connections are closed without a response before <see cref="DrainAsync" /> is scheduled.
     /// </summary>
-    public void StopAcceptingNewConnections() => _stopAccepting = true;
+    public void StopAcceptingNewConnections()
+    {
+        _stopAccepting = true;
+        BeginInlineDrain();
+    }
 
     /// <summary>Stops admitting clients, waits for in-flight work, then stops.</summary>
     public async Task DrainAsync(TimeSpan timeout)
     {
         _stopAccepting = true;
+
+        // The inline shards own their own listening sockets, so they have to be told to close them or they would keep
+        // serving new clients for the whole drain — and during a handover they would take connections the successor
+        // process is already listening for.
+        BeginInlineDrain();
+
         if (!ProxyRunning)
         {
             return;
@@ -472,6 +482,10 @@ public partial class ProxyServer : IDisposable
         ProxyRunning = false;
 
         if (cancelSessions) CancelActiveSessions();
+
+        // Join the inline H1 shard threads before the endpoints go away so every descriptor it owns is closed
+        // while the server is still coherent.
+        StopInlineReactor();
 
         foreach (var endPoint in ProxyEndPoints)
         {
