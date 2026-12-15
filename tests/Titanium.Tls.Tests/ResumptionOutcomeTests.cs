@@ -42,6 +42,34 @@ public sealed class ResumptionOutcomeTests
     }
 
     [TestMethod]
+    public void ADualStackHelloAlsoOffersPskDheKeSoAPooledClientCanResume()
+    {
+        // TitaniumHttpHandler leaves EnabledSslProtocols at None, so the hello offers TLS 1.2 as well. A client
+        // in that shape must still offer psk_key_exchange_modes, or it can never be issued a ticket and no
+        // pooled connection could ever resume.
+        using var cache = new MemoryTlsSessionCache();
+        using var dual = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache)
+        {
+            EnabledProtocols = System.Security.Authentication.SslProtocols.None,
+        };
+        var output = new TlsOutput();
+        dual.Advance([], out _, output);
+        byte[] hello = output.Bytes.ToArray();
+        Assert.IsTrue(HasExtension(hello, ExtensionType.SupportedVersions), "a dual-stack hello offers both versions");
+        Assert.IsTrue(HasExtension(hello, ExtensionType.PskKeyExchangeModes), "and it still asks to resume");
+
+        using var legacy = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache)
+        {
+            EnabledProtocols = System.Security.Authentication.SslProtocols.Tls12,
+        };
+        var legacyOutput = new TlsOutput();
+        legacy.Advance([], out _, legacyOutput);
+        Assert.IsFalse(
+            HasExtension(legacyOutput.Bytes.ToArray(), ExtensionType.PskKeyExchangeModes),
+            "a TLS 1.2-only hello has no TLS 1.3 resumption to offer");
+    }
+
+    [TestMethod]
     public void TheServerRecordsResumedOnTheSecondHandshake()
     {
         using X509Certificate2 leaf = ServerHandshakeTests.Certificate();

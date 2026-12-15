@@ -166,7 +166,10 @@ internal sealed partial class TlsEngine
 
     private int Tls12HelloCapacity(bool tls13)
     {
-        int variable = (tls13 ? _publicLength : 0) + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0);
+        // A dual-stack hello also carries the TLS 1.3 resumption extensions, so it reserves room for the
+        // ticket identity it presents.
+        int variable = (tls13 ? _publicLength : 0) + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0)
+            + (_ticketIdentity?.Length ?? 0);
         if (ApplicationProtocols is { Length: > 0 } protocols)
         {
             foreach (string protocol in protocols)
@@ -215,7 +218,7 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        return TryWriteTls12CommonExtensions(ref writer);
+        return TryWriteTls12CommonExtensions(ref writer, tls13);
     }
 
     private bool TryWriteTls12Groups(ref TlsWriter writer, bool tls13)
@@ -230,7 +233,7 @@ internal sealed partial class TlsEngine
             && WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures);
     }
 
-    private bool TryWriteTls12CommonExtensions(ref TlsWriter writer)
+    private bool TryWriteTls12CommonExtensions(ref TlsWriter writer, bool tls13)
     {
         if (!WriteOffered(ref writer, ExtensionType.EcPointFormats, [0x01, 0x00])
             || (!SuppressExtendedMasterSecret && !WriteOffered(ref writer, ExtensionType.ExtendedMasterSecret, []))
@@ -259,7 +262,27 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        return true;
+        return !tls13 || TryWriteTls12PskExtensions(ref writer);
+    }
+
+    /// <summary>
+    /// Writes the TLS 1.3 resumption extensions into a hello that also offers TLS 1.2, which is the shape a
+    /// browser sends and the shape <c>TitaniumHttpHandler</c> uses by default. A server that selects TLS 1.2
+    /// ignores unknown extensions (RFC 8446 section 4.2) and this hello offers no TLS 1.2 PSK suite, so the
+    /// extensions cannot be mistaken for the earlier PSK codepoints. <c>pre_shared_key</c> has to be the final
+    /// extension of the hello, which is why both are written last.
+    /// </summary>
+    /// <param name="writer">The hello being built.</param>
+    /// <returns>True when the extensions were written.</returns>
+    private bool TryWriteTls12PskExtensions(ref TlsWriter writer)
+    {
+        if ((_cache is not null || _psk is not null)
+            && !WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, PskDheKeyExchangeModes))
+        {
+            return false;
+        }
+
+        return _psk is null || WritePreSharedKey(ref writer);
     }
 
     private static bool SelectedTls13(ServerHelloView hello)
