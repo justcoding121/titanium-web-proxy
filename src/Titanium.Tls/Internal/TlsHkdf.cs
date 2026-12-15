@@ -11,6 +11,40 @@ internal static class TlsHkdf
 {
     private static ReadOnlySpan<byte> LabelPrefix => "tls13 "u8;
 
+    // Transcript-Hash of an empty message, which RFC 8446 section 7.1 feeds to every "derived" step.
+    // A handshake asks for it four times, so it is stored rather than hashed again each time.
+    private static ReadOnlySpan<byte> EmptySha256 =>
+    [
+        0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
+        0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55,
+    ];
+
+    private static ReadOnlySpan<byte> EmptySha384 =>
+    [
+        0x38, 0xB0, 0x60, 0xA7, 0x51, 0xAC, 0x96, 0x38, 0x4C, 0xD9, 0x32, 0x7E, 0xB1, 0xB1, 0xE3, 0x6A,
+        0x21, 0xFD, 0xB7, 0x11, 0x14, 0xBE, 0x07, 0x43, 0x4C, 0x0C, 0xC7, 0xBF, 0x63, 0xF6, 0xE1, 0xDA,
+        0x27, 0x4E, 0xDE, 0xBF, 0xE7, 0x6F, 0x65, 0xFB, 0xD5, 0x1A, 0xD2, 0xF1, 0x48, 0x98, 0xB9, 0x5B,
+    ];
+
+    /// <summary>
+    /// The stored transcript hash of the empty string for <paramref name="hash"/>, one hash length long.
+    /// Callers copy it; the span refers to a static buffer and must not be written.
+    /// </summary>
+    internal static ReadOnlySpan<byte> EmptyHash(HashAlgorithmName hash)
+    {
+        if (hash == HashAlgorithmName.SHA256)
+        {
+            return EmptySha256;
+        }
+
+        if (hash == HashAlgorithmName.SHA384)
+        {
+            return EmptySha384;
+        }
+
+        throw new ArgumentException("TLS 1.3 uses SHA-256 or SHA-384.", nameof(hash));
+    }
+
     internal static int HashLength(HashAlgorithmName hash)
     {
         if (hash == HashAlgorithmName.SHA256)

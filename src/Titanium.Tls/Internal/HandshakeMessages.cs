@@ -61,6 +61,33 @@ internal readonly ref struct ClientHelloView
     }
 }
 
+/// <summary>
+/// Where each ClientHello variable-length field sits inside the message it was parsed from. The legacy
+/// version and the random are fixed-size, so the four vector lengths and the presence of an extension block
+/// are all a second pass needs.
+/// </summary>
+internal readonly struct ClientHelloLayout
+{
+    internal ClientHelloLayout(int sessionIdLength, int cipherSuitesLength, int compressionLength, int extensionsLength, bool hasExtensions)
+    {
+        SessionIdLength = sessionIdLength;
+        CipherSuitesLength = cipherSuitesLength;
+        CompressionLength = compressionLength;
+        ExtensionsLength = extensionsLength;
+        HasExtensions = hasExtensions;
+    }
+
+    internal int SessionIdLength { get; }
+
+    internal int CipherSuitesLength { get; }
+
+    internal int CompressionLength { get; }
+
+    internal int ExtensionsLength { get; }
+
+    internal bool HasExtensions { get; }
+}
+
 internal readonly ref struct ServerHelloView
 {
     internal ServerHelloView(
@@ -168,7 +195,19 @@ internal static class HandshakeMessages
 
     internal static bool TryReadClientHello(ReadOnlySpan<byte> message, out ClientHelloView view, out HandshakeAlert alert)
     {
+        return TryReadClientHello(message, out view, out _, out alert);
+    }
+
+    /// <summary>
+    ///     Parses and validates the ClientHello once, and reports where each field sits inside
+    ///     <paramref name="message"/>. The server handshake keeps the layout so a later step
+    ///     (<see cref="TryFromLayout"/>) reads the same fields again without parsing or re-validating the
+    ///     extension block.
+    /// </summary>
+    internal static bool TryReadClientHello(ReadOnlySpan<byte> message, out ClientHelloView view, out ClientHelloLayout layout, out HandshakeAlert alert)
+    {
         view = default;
+        layout = default;
         if (!TryBody(message, HandshakeType.ClientHello, out ReadOnlySpan<byte> body, out alert))
         {
             return false;
@@ -208,6 +247,63 @@ internal static class HandshakeMessages
         }
 
         view = new ClientHelloView(version, random, sessionId, ciphers, compression, extensions, hasExtensions);
+        layout = new ClientHelloLayout(
+            sessionId.Length,
+            ciphers.Length,
+            compression.Length,
+            hasExtensions ? extensions.Length : 0,
+            hasExtensions);
+        return true;
+    }
+
+    /// <summary>
+    /// Rebuilds the view from a message this process already parsed, using only the recorded field lengths.
+    /// Nothing is re-validated: the caller holds a layout that a successful
+    /// <see cref="TryReadClientHello(ReadOnlySpan{byte}, out ClientHelloView, out ClientHelloLayout, out HandshakeAlert)"/>
+    /// produced for these exact bytes. The server uses it after it has accepted the hello, so the second pass
+    /// over the same bytes costs four length reads instead of a full field and extension parse.
+    /// </summary>
+    /// <returns>False when the message no longer fits the recorded layout.</returns>
+    internal static bool TryFromLayout(ReadOnlySpan<byte> message, in ClientHelloLayout layout, out ClientHelloView view)
+    {
+        view = default;
+        if (message.Length < HandshakeFraming.HeaderLength)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> body = message[HandshakeFraming.HeaderLength..];
+        int at = 0;
+        if (body.Length < 2 + 32 + 1 + layout.SessionIdLength + 2 + layout.CipherSuitesLength + 1 + layout.CompressionLength)
+        {
+            return false;
+        }
+
+        ushort version = (ushort)((body[at] << 8) | body[at + 1]);
+        ReadOnlySpan<byte> random = body.Slice(at + 2, 32);
+        at += 2 + 32;
+        ReadOnlySpan<byte> sessionId = body.Slice(at + 1, layout.SessionIdLength);
+        at += 1 + layout.SessionIdLength;
+        ReadOnlySpan<byte> ciphers = body.Slice(at + 2, layout.CipherSuitesLength);
+        at += 2 + layout.CipherSuitesLength;
+        ReadOnlySpan<byte> compression = body.Slice(at + 1, layout.CompressionLength);
+        at += 1 + layout.CompressionLength;
+        ReadOnlySpan<byte> extensions = default;
+        if (layout.HasExtensions)
+        {
+            if (body.Length != at + 2 + layout.ExtensionsLength)
+            {
+                return false;
+            }
+
+            extensions = body.Slice(at + 2, layout.ExtensionsLength);
+        }
+        else if (body.Length != at)
+        {
+            return false;
+        }
+
+        view = new ClientHelloView(version, random, sessionId, ciphers, compression, extensions, layout.HasExtensions);
         return true;
     }
 

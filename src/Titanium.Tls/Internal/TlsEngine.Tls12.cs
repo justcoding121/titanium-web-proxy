@@ -853,7 +853,7 @@ internal sealed partial class TlsEngine
         ushort scheme = 0;
         byte[] signature;
         byte signAlert = AlertHandshakeFailure;
-        if (_loggedRandom is null || !TrySignTls12(leaf, _loggedRandom, random, parameters[..parameterLength], out scheme, out signature, out signAlert))
+        if (_loggedRandom is null || !TrySignTls12(hello, leaf, _loggedRandom, random, parameters[..parameterLength], out scheme, out signature, out signAlert))
         {
             Fail(output, signAlert);
             return;
@@ -1069,6 +1069,7 @@ internal sealed partial class TlsEngine
     }
 
     private bool TrySignTls12(
+        ClientHelloView hello,
         X509Certificate2 leaf,
         ReadOnlySpan<byte> clientRandom,
         ReadOnlySpan<byte> serverRandom,
@@ -1080,7 +1081,7 @@ internal sealed partial class TlsEngine
         scheme = 0;
         signature = [];
         alert = AlertHandshakeFailure;
-        if (!TryOfferedSchemes(_firstHello!, out ushort[] offered, out alert))
+        if (!TryOfferedSchemes(hello.Extensions, out ReadOnlySpan<byte> offered, out alert))
         {
             return false;
         }
@@ -1105,7 +1106,7 @@ internal sealed partial class TlsEngine
         return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), offered, signedContent, out scheme, out signature, out alert);
     }
 
-    private bool TrySignTls12Ecdsa(ECDsa ecdsa, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySignTls12Ecdsa(ECDsa ecdsa, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
     {
         scheme = 0;
         signature = [];
@@ -1118,7 +1119,7 @@ internal sealed partial class TlsEngine
             "1.3.132.0.35" => 0x0603,
             _ => (ushort)0,
         };
-        if (scheme == 0 || !Contains(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
+        if (scheme == 0 || !OfferedScheme(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
         {
             alert = AlertHandshakeFailure;
             return false;
@@ -1135,7 +1136,7 @@ internal sealed partial class TlsEngine
         return true;
     }
 
-    private bool TrySignTls12Rsa(RSA? rsa, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySignTls12Rsa(RSA? rsa, ReadOnlySpan<byte> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
     {
         scheme = 0;
         signature = [];
@@ -1151,7 +1152,7 @@ internal sealed partial class TlsEngine
         ReadOnlySpan<ushort> preference = [0x0401, 0x0501, 0x0601, 0x0804, 0x0805, 0x0806];
         foreach (ushort candidate in preference)
         {
-            if (Contains(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
+            if (OfferedScheme(offered, candidate) && TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, candidate))
             {
                 scheme = candidate;
                 break;

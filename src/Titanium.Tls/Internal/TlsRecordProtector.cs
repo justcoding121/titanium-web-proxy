@@ -51,10 +51,11 @@ internal sealed class TlsRecordProtector : IDisposable
     internal const int Tls12ExplicitNonceLength = 8;
     internal const int Tls12MaxRecordLength = HeaderLength + Tls12ExplicitNonceLength + MaxPlaintext + TagLength;
 
-    private readonly ManagedAesGcm? _managed;
-    private readonly ManagedAesGcm? _trailer;
-    private readonly AesGcm? _aes;
-    private readonly ChaCha20Poly1305? _chacha;
+    private readonly TlsAeadSuite _suite;
+    private ManagedAesGcm? _managed;
+    private ManagedAesGcm? _trailer;
+    private AesGcm? _aes;
+    private ChaCha20Poly1305? _chacha;
     private readonly byte[] _iv;
     private readonly ulong _keyUpdateAfter;
     private ulong _sequence;
@@ -64,7 +65,7 @@ internal sealed class TlsRecordProtector : IDisposable
     // True when a full-size record here is worth a platform call: the managed cipher is in use, and the CPU has the 512-bit
     // AES and carry-less-multiply instructions the platform library selects for a wide record. Read once at construction so a
     // record pays no CPUID.
-    private readonly bool _bulkEligible;
+    private bool _bulkEligible;
 
     // The platform cipher for a full-size record, and null until one arrives. A connection that only ever carries small records
     // never builds it, so it pays neither the instance nor the key schedule behind it; a bulk connection pays both once.
@@ -83,37 +84,111 @@ internal sealed class TlsRecordProtector : IDisposable
             throw new ArgumentException("AEAD key length does not match the suite.", nameof(key));
         }
 
+        _suite = suite;
         _iv = new byte[12];
         iv.CopyTo(_iv);
         _keyUpdateAfter = keyUpdateAfter;
-        if (suite == TlsAeadSuite.ChaCha20Poly1305)
-        {
-            _chacha = new ChaCha20Poly1305(key);
-        }
-        else
-        {
-            (_managed, _aes) = OpenAes(key);
-            if (_managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
-                _trailer = ManagedAesGcm.Create(key);
-            _bulkEligible = _managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
-        }
+        Open(key, withTrailer: true);
     }
 
     private TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool tls12)
     {
+        _suite = suite;
         _isTls12 = tls12;
         _keyUpdateAfter = ulong.MaxValue;
         _iv = new byte[iv.Length];
         iv.CopyTo(_iv);
-        if (suite == TlsAeadSuite.ChaCha20Poly1305)
+        Open(key, withTrailer: false);
+    }
+
+    /// <summary>
+    ///     Replaces the traffic key and IV in place and resets the record sequence, so a step that changes keys
+    ///     (TLS 1.3 drops its handshake keys for application keys) keeps the protector instead of building two
+    ///     more. The retired ciphers are disposed first, so the old and new keys are never live at once.
+    /// </summary>
+    /// <param name="key">The new AEAD key, one cipher's length for this protector's suite.</param>
+    /// <param name="iv">The new 12-byte IV. The sequence number restarts at zero against it.</param>
+    internal void Rekey(ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_isTls12)
         {
-            _chacha = new ChaCha20Poly1305(key);
+            throw new InvalidOperationException("A TLS 1.2 protector keeps its key for the life of the connection.");
+        }
+
+        if (iv.Length != 12)
+        {
+            throw new ArgumentException("TLS 1.3 nonces start from a 12-byte IV.", nameof(iv));
+        }
+
+        int expected = _suite == TlsAeadSuite.Aes128Gcm ? 16 : 32;
+        if (key.Length != expected)
+        {
+            throw new ArgumentException("AEAD key length does not match the suite.", nameof(key));
+        }
+
+        // The new ciphers are built before anything is retired, so a failed build leaves the old key usable.
+        ManagedAesGcm? managed = null;
+        ManagedAesGcm? trailer = null;
+        AesGcm? platform = null;
+        ChaCha20Poly1305? chacha = null;
+        bool bulkEligible = false;
+        if (_suite == TlsAeadSuite.ChaCha20Poly1305)
+        {
+            chacha = new ChaCha20Poly1305(key);
         }
         else
         {
-            (_managed, _aes) = OpenAes(key);
-            _bulkEligible = _managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
+            (managed, platform) = OpenAes(key);
+            if (managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+            {
+                trailer = ManagedAesGcm.Create(key);
+            }
+
+            bulkEligible = managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
         }
+
+        Release();
+        _managed = managed;
+        _trailer = trailer;
+        _aes = platform;
+        _chacha = chacha;
+        _bulkEligible = bulkEligible;
+        iv.CopyTo(_iv);
+        _sequence = 0;
+    }
+
+    /// <summary>Builds the ciphers over <paramref name="key"/> and stores them on this protector.</summary>
+    private void Open(ReadOnlySpan<byte> key, bool withTrailer)
+    {
+        if (_suite == TlsAeadSuite.ChaCha20Poly1305)
+        {
+            _chacha = new ChaCha20Poly1305(key);
+            return;
+        }
+
+        (_managed, _aes) = OpenAes(key);
+        if (withTrailer && _managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+        {
+            _trailer = ManagedAesGcm.Create(key);
+        }
+
+        _bulkEligible = _managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
+    }
+
+    /// <summary>Disposes every cipher this protector holds and clears the derived state that depended on them.</summary>
+    private void Release()
+    {
+        _managed?.Dispose();
+        _managed = null;
+        _trailer?.Dispose();
+        _trailer = null;
+        _aes?.Dispose();
+        _aes = null;
+        _chacha?.Dispose();
+        _chacha = null;
+        Interlocked.Exchange(ref _bulk, null)?.Dispose();
+        _bulkEligible = false;
     }
 
     internal static TlsRecordProtector CreateTls12(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
@@ -136,6 +211,9 @@ internal sealed class TlsRecordProtector : IDisposable
     internal ulong Sequence => _sequence;
 
     internal bool IsTls12 => _isTls12;
+
+    /// <summary>The AEAD suite this protector was built for.</summary>
+    internal TlsAeadSuite Suite => _suite;
 
     internal void SetSequence(ulong sequence) => _sequence = sequence;
 
@@ -535,11 +613,7 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         _disposed = true;
-        _managed?.Dispose();
-        _trailer?.Dispose();
-        _aes?.Dispose();
-        Interlocked.Exchange(ref _bulk, null)?.Dispose();
-        _chacha?.Dispose();
+        Release();
         CryptographicOperations.ZeroMemory(_iv);
     }
 

@@ -213,7 +213,7 @@ internal sealed class TlsKeySchedule : IDisposable
         Span<byte> emptyHash = stackalloc byte[hashLength];
         Span<byte> derived = stackalloc byte[hashLength];
         Span<byte> contextHash = stackalloc byte[hashLength];
-        TlsHkdf.Hash(hash, ReadOnlySpan<byte>.Empty, emptyHash);
+        TlsHkdf.EmptyHash(hash).CopyTo(emptyHash);
         TlsHkdf.DeriveSecret(hash, exporterMaster, label, emptyHash, derived);
         TlsHkdf.Hash(hash, context, contextHash);
         TlsHkdf.ExpandLabel(hash, derived, "exporter"u8, contextHash, output);
@@ -272,6 +272,6 @@ internal sealed class TlsKeySchedule : IDisposable
 
     private void HashEmpty(Span<byte> destination)
     {
-        TlsHkdf.Hash(_hash, ReadOnlySpan<byte>.Empty, destination);
+        TlsHkdf.EmptyHash(_hash).CopyTo(destination);
     }
 }
