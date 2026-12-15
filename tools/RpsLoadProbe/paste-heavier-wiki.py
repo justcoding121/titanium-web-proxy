@@ -820,9 +820,9 @@ def main() -> None:
         else:
             mpos = block.find("**macOS**")
             block = replace_table_at(block, block.find("| Arm |", mpos), mac_table)
-    remeasure = block.find("Re-measured @")
+    remeasured_at = block.find("Re-measured @")
     win_heading = block.find("\n\n**Windows**")
-    if sat_win and sat_lin and remeasure > 0 and win_heading > remeasure:
+    if sat_win and sat_lin and remeasured_at > 0 and win_heading > remeasured_at:
         def peer_aside(os_name: str, data: dict) -> str:
             bits = []
             for label, arm in (
@@ -842,7 +842,7 @@ def main() -> None:
             + peer_aside("Linux", lin["saturation"])
             + peer_aside("macOS", mac["saturation"])
         )
-        block = block[:remeasure] + para + "\n" + block[win_heading + 2 :]
+        block = block[:remeasured_at] + para + "\n" + block[win_heading + 2 :]
     text = text[:c] + block + text[how:]
 
     def patch_heavier(heading: str, new_hdr: str, new_table: str) -> None:
@@ -878,16 +878,18 @@ def main() -> None:
         tbl = text.find(m.group(1), i)
         text = replace_table_at(text, tbl, new_table)
 
-    patch_heavier(
-        "### Windows — heavier reverse GET (64 KiB / 256 KiB)",
-        f"Median of **3** repeats on `windows-latest` @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s. **RPS cells** include `(MiB / CPU%)` footprints.\n\n{WIN_NO_HAPROXY_ENVOY_NOTE}",
-        bodies_table(win["bodies"], True, os_key="windows-latest"),
-    )
-    patch_heavier(
-        "### Linux — heavier reverse GET (64 KiB / 256 KiB)",
-        f"Median of **3** repeats @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s.\n",
-        bodies_table(lin["bodies"], False, os_key="ubuntu-26.04"),
-    )
+    if has_os(runs["bodies"], "windows-latest"):
+        patch_heavier(
+            "### Windows — heavier reverse GET (64 KiB / 256 KiB)",
+            f"Median of **3** repeats on `windows-latest` @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s. **RPS cells** include `(MiB / CPU%)` footprints.\n\n{WIN_NO_HAPROXY_ENVOY_NOTE}",
+            bodies_table(win["bodies"], True, os_key="windows-latest"),
+        )
+    if has_os(runs["bodies"], "ubuntu-26.04"):
+        patch_heavier(
+            "### Linux — heavier reverse GET (64 KiB / 256 KiB)",
+            f"Median of **3** repeats @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s.\n",
+            bodies_table(lin["bodies"], False, os_key="ubuntu-26.04"),
+        )
     if has_os(runs["post"], "windows-latest"):
         patch_heavier(
             "### Windows — POST 64 KiB request + 64 KiB response",
