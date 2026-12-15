@@ -794,60 +794,100 @@ public class H1InlineReactorTests
     }
 
     /// <summary>
-    ///     A drain answers every client the kernel already queued with an orderly FIN. This is the refuse backlog path
-    ///     itself — accept, read to a quiet window, linger, half-close, close — driven through real descriptors, which is
-    ///     the only way the linger and half-close calls are exercised.
+    ///     The refusal a draining shard performs on a client the kernel already queued, driven through this host's real
+    ///     <c>accept</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> calls. A bare close on an accepted socket with unread
+    ///     bytes queued aborts it, which the client sees as a reset; the refusal has to read it quiet and half-close it so
+    ///     the client reads an empty response and a FIN.
     /// </summary>
     [TestMethod]
     [Timeout(60_000)]
-    public async Task DrainingServer_AnswersAlreadyQueuedClientsWithAFinNotAReset()
+    public async Task RefusalAnswersAQueuedClientWithAFinOverRealDescriptors()
     {
         if (!RequireInlineHost())
         {
             return;
         }
 
-        await using var origin = await InlineOrigin.Start();
-        using var proxy = StartInline(origin.Port);
-        ResetCounters();
+        // A raw listening socket owned here rather than by a reactor, so the clients are provably still in its backlog
+        // when the refusal runs.
+        var listener = H1InlineNative.Socket(H1InlineNative.AfInet, H1InlineNative.SockStream, 0);
+        Assert.IsTrue(listener >= 0, "a listening socket must be creatable");
+        var address = new byte[H1InlineNative.SockAddrInBytes];
+        H1InlineNative.WriteLoopback(address, 0);
+        Assert.AreEqual(0, H1InlineNative.Bind(listener, address, H1InlineNative.SockAddrInBytes));
+        Assert.AreEqual(0, H1InlineNative.Listen(listener, 64));
+        var port = H1InlineNative.BoundPort(listener);
+        Assert.IsTrue(port > 0, "the ephemeral port must resolve");
 
-        // Connect first and send nothing, so each is sitting in the accept backlog when the drain closes the listener.
         var queued = new List<TcpClient>();
-        for (var i = 0; i < 3; i++)
+        try
         {
-            var client = new TcpClient();
-            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
-            queued.Add(client);
-        }
-
-        // Give the kernel a moment to complete the handshakes so the backlog is non-empty.
-        await Task.Delay(50);
-        proxy.Server.StopAcceptingNewConnections();
-
-        var refused = 0;
-        foreach (var client in queued)
-        {
-            using (client)
+            for (var i = 0; i < 2; i++)
             {
-                try
+                var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                // Queue a request too, so the refusal has bytes it must read before closing.
+                await client.GetStream().WriteAsync("GET /after HTTP/1.1\r\nHost: h\r\n\r\n"u8.ToArray());
+                await client.GetStream().FlushAsync();
+                queued.Add(client);
+            }
+
+            // Let the kernel complete both handshakes so they are queued before the refusal drains the backlog.
+            await Task.Delay(150);
+
+            H1InlineDrain.RefuseBacklog(H1InlineReactor.Shard.CreateDrainAbi(listener),
+                H1InlineDrain.QuietWindow);
+
+            foreach (var client in queued)
+            {
+                using (client)
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    // A FIN surfaces as a zero-byte read; a reset throws.
-                    if (await client.GetStream().ReadAsync(new byte[64], timeout.Token) == 0)
-                    {
-                        refused++;
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // Never answered at all: not a reset, but not the orderly refusal either.
+                    // A FIN surfaces as a zero-byte read; a reset throws an IOException.
+                    Assert.AreEqual(0, await client.GetStream().ReadAsync(new byte[64], timeout.Token),
+                        "a refused client reads an empty response and then a FIN");
                 }
             }
         }
+        finally
+        {
+            foreach (var client in queued)
+            {
+                client.Dispose();
+            }
 
-        Assert.AreEqual(queued.Count, refused,
-            "every client queued before the drain reads a FIN rather than a reset");
-        Assert.AreEqual(0, origin.RequestCount, "a refused client reaches no origin");
+            _ = H1InlineNative.Shutdown(listener, H1InlineNative.ShutWr);
+            LinuxEpollNative.Close(listener);
+        }
+    }
+
+    /// <summary>
+    ///     The staged-head bound: a request can fit the relay's read buffer exactly and still overflow its staging buffer
+    ///     once the lane's Host substitution is applied, so the edited length — not the raw one — has to be what is
+    ///     bounded. Asserted directly because a missing check would copy past the buffer rather than fail visibly.
+    /// </summary>
+    [TestMethod]
+    public void OriginHeadLength_ReportsTheEditedSizeTheStagingBufferMustHold()
+    {
+        // "Host: h" — the client's value is one byte, so a substitution is measured against that.
+        var raw = "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+        var message = Encoding.ASCII.GetBytes(raw);
+        var head = H1FlatWireRelay.TryScanRequestHead(message);
+        Assert.AreEqual(1, head.HostValueLength);
+
+        // Removing the Connection line shrinks the head by exactly that line's length.
+        var stripped = H1InlineOriginHead.Length(head, message.Length, default, stripConnection: true);
+        Assert.AreEqual(message.Length - head.ConnectionLineLength, stripped);
+
+        // A four-byte Host grows the head by three, a one-byte Host leaves it unchanged.
+        Assert.AreEqual(stripped + 3, H1InlineOriginHead.Length(head, message.Length, "1234"u8.ToArray(), true));
+        Assert.AreEqual(stripped, H1InlineOriginHead.Length(head, message.Length, "z"u8.ToArray(), true));
+
+        // A shorter value shrinks it: the value cannot go below one byte, but the arithmetic must still hold.
+        var wide = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: a-very-long-forward-target:8080\r\n\r\n");
+        var wideHead = H1FlatWireRelay.TryScanRequestHead(wide);
+        Assert.AreEqual(wide.Length - wideHead.HostValueLength + 1,
+            H1InlineOriginHead.Length(wideHead, wide.Length, "z"u8.ToArray(), stripConnection: false));
     }
 
     [TestMethod]

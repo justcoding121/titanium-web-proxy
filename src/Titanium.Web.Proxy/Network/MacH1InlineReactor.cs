@@ -351,16 +351,24 @@ internal sealed class MacH1InlineReactor
         ///     The quiet-window read and the orderly shutdown live in <see cref="H1InlineDrain" />, shared with Linux so
         ///     the two hosts cannot refuse differently.
         /// </summary>
-        private static void DrainAcceptBacklog(int listener)
+        private static void DrainAcceptBacklog(int listener) =>
+            H1InlineDrain.RefuseBacklog(CreateDrainAbi(listener), H1InlineDrain.QuietWindow);
+
+        /// <summary>
+        ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real
+        ///     <c>accept</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> sequence against a genuinely queued client,
+        ///     rather than only through the shared decision with fake descriptors.
+        /// </summary>
+        internal static H1InlineDrainAbi CreateDrainAbi(int listener)
         {
             var sink = new byte[H1InlineDrain.SinkBytes];
-            H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            return new H1InlineDrainAbi(
                 accept: () => MacKqueueInterop.Accept(listener, 0, 0),
                 receive: client => (int)MacKqueueInterop.Recv(client, ref MemoryMarshal.GetArrayDataReference(sink),
                     (nuint)sink.Length, MacKqueueInterop.MsgDontWait),
                 shutdownWrite: client => MacKqueueInterop.Shutdown(client, MacKqueueInterop.ShutWr),
                 close: client => _ = MacKqueueInterop.Close(client),
-                setLinger: MacKqueueInterop.SetLinger), H1InlineDrain.QuietWindow);
+                setLinger: MacKqueueInterop.SetLinger);
         }
 
         private void Loop()

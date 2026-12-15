@@ -424,10 +424,18 @@ internal sealed class H1InlineReactor
         ///     the two hosts cannot refuse differently. Best effort: a failure here only costs the one client that was
         ///     about to be refused anyway.
         /// </summary>
-        private static void DrainAcceptBacklog(int listener)
+        private static void DrainAcceptBacklog(int listener) =>
+            H1InlineDrain.RefuseBacklog(CreateDrainAbi(listener), H1InlineDrain.QuietWindow);
+
+        /// <summary>
+        ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real
+        ///     <c>accept4</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> sequence against a genuinely queued client,
+        ///     rather than only through the shared decision with fake descriptors.
+        /// </summary>
+        internal static H1InlineDrainAbi CreateDrainAbi(int listener)
         {
             var sink = new byte[H1InlineDrain.SinkBytes];
-            H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            return new H1InlineDrainAbi(
                 accept: () =>
                 {
                     Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
@@ -437,7 +445,7 @@ internal sealed class H1InlineReactor
                 receive: client => (int)H1InlineNative.Recv(client, sink, LinuxEpollNative.MsgDontWait),
                 shutdownWrite: client => H1InlineNative.Shutdown(client, H1InlineNative.ShutWr),
                 close: client => _ = LinuxEpollNative.Close(client),
-                setLinger: SetLinger), H1InlineDrain.QuietWindow);
+                setLinger: SetLinger);
         }
 
         /// <summary>Sets <c>SO_LINGER</c> on a descriptor, for the close paths that must not reset a peer.</summary>
