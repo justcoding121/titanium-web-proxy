@@ -329,7 +329,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         ReleaseStreamCreditWaitersIfRaised();
         if (!_pathProbeDone)
         {
-            _pathProbeBytes += datagram.Length;
             AdvancePathMtu();
         }
     }
@@ -689,13 +688,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private bool _pathProbeCapped;
 
-    // The search waits for a connection that moves data. A handshake that closes, or a few small exchanges, never pays for a probe.
-    private long _pathProbeBytes;
-
-    private const long PathProbeAfterBytes = 32 * 1024;
-
     private bool _pathProbeDone;
 
+    /// <summary>
+    /// Starts the path-MTU search as soon as the handshake is confirmed. Waiting for a byte count on the connection made the
+    /// first probe land after a 64 KiB response had already left at 1200 bytes, so a short or medium connection never saw a
+    /// larger datagram at all. RFC 8899 still governs the fallback: a lost probe puts the path back at the 1200-byte base.
+    /// </summary>
     private void AdvancePathMtu()
     {
         if (_pathProbeLimit < 0)
@@ -709,7 +708,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             return;
         }
 
-        if (!_core.HandshakeComplete || _pathProbeBytes < PathProbeAfterBytes)
+        // A probe needs 1-RTT keys on both sides, which is what confirmation means. Probing on handshake completion alone
+        // spends a datagram before the client has the server's Finished.
+        if (!_core.HandshakeConfirmed)
         {
             return;
         }
@@ -1442,7 +1443,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     queued = _core.SendStreamOwned(streamId, taken, ownedLength);
                 }
 
-                _pathProbeBytes += queued;
                 if (queued != (ownedLength > 0 ? ownedLength : data.Length) && !_core.StreamSendBlocked)
                 {
                     throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
@@ -1499,7 +1499,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
                 }
 
-                _pathProbeBytes += queued;
                 if (queued != data.Length && !_core.StreamSendBlocked)
                 {
                     throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
@@ -1566,7 +1565,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                             queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
                         }
 
-                        _pathProbeBytes += queued;
                         if (queued != data.Length && !_core.StreamSendBlocked)
                         {
                             throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
@@ -2137,7 +2135,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     {
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         int queued = _core.QueueOutgoing(streamId, data, completeWrites);
-        _pathProbeBytes += queued;
         if (data.Length > 0 && queued != data.Length && !_core.StreamSendBlocked)
         {
             throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");

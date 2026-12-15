@@ -248,6 +248,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool HandshakeComplete => _engine?.State == TlsEngineState.Connected;
 
+    /// <summary>
+    /// True once the handshake is confirmed (RFC 9001 section 4.1.2): a server when its TLS handshake completes, a client
+    /// when the peer's <c>HANDSHAKE_DONE</c> arrives. A path-MTU probe needs 1-RTT keys in both directions, so it waits for this.
+    /// </summary>
+    internal bool HandshakeConfirmed => _loss.HandshakeConfirmed;
+
     internal byte? ReceivedStreamByte { get; private set; }
 
     internal bool CorruptNextHandshakePayload { get; set; }

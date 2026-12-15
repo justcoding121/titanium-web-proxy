@@ -269,6 +269,10 @@ internal sealed partial class QuicConnectionCore
     // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
     private int _prepared = -1;
 
+    // RFC 9002 section 7.7 send pacing. It refuses a data packet whose tokens are not there yet and publishes the
+    // time they will be; the connection loop wakes on that deadline and drains again.
+    private readonly QuicPacer _pacer = new();
+
     // One flight of ciphertext per connection. 64 KiB stays on the small-object heap;
     // the previous 128 KiB rent landed on the large-object heap for every bulk connection.
     internal const int FlightCapacity = 64 * 1024;
@@ -294,6 +298,8 @@ internal sealed partial class QuicConnectionCore
         Consider(_idleDeadline, ref soonest);
         Consider(_keepAliveDeadline, ref soonest);
         Consider(AckDeadline, ref soonest);
+        // A packet the pacer withheld becomes sendable when its tokens are back, and the loop must wake for it.
+        Consider(_pacer.NextSend, ref soonest);
         return soonest;
     }
 
@@ -578,6 +584,11 @@ internal sealed partial class QuicConnectionCore
 
     internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
 
+    /// <summary>True once an acknowledgement has given a round-trip sample. Send pacing has no rate before that.</summary>
+    internal bool HasRoundTripSample => _loss.HasRoundTripSample;
+
+    /// <summary>Test hook. When the pacing bucket will admit the next withheld packet, or null when nothing is held back.</summary>
+    internal DateTimeOffset? PacerNextSendForTest => _pacer.NextSend;
     /// <summary>Moves the clock forward for work the application starts between datagrams, so an acknowledgement it carries reports the time it waited.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void ObserveTime(DateTimeOffset now)
@@ -589,6 +600,9 @@ internal sealed partial class QuicConnectionCore
     }
 
     internal long CongestionWindow => _loss.CongestionWindow;
+
+    /// <summary>The controller's floor, so a test can judge the pacing guard without reaching through loss recovery.</summary>
+    internal long MinimumWindow => _loss.Controller.MinimumWindow;
 
     internal long BytesInFlight => _loss.BytesInFlight;
 
@@ -633,14 +647,33 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HasPendingTransmit()
     {
-        return _stagedCount > 0 || _flow.HasReady() || _controlLength > 0 || _applicationAckQueued;
+        if (_flow.HasReady() || _controlLength > 0 || _applicationAckQueued)
+        {
+            return true;
+        }
+
+        if (_stagedCount == 0)
+        {
+            return false;
+        }
+
+        // A staged ACK-only or probe packet is never paced, so it can still leave. Data the bucket is holding cannot go
+        // before its deadline, and reporting it as pending would buy a pool turn per packet for a delay the loop must
+        // instead spend waiting.
+        return _stagedExemptCount > 0 || !PacerHolds;
     }
+
+    /// <summary>True while the pacing bucket is holding the staged data until its deadline.</summary>
+    private bool PacerHolds => _pacer.NextSend is DateTimeOffset due && due > _now;
 
     /// <summary>One clock reading and one pass over ready stream bytes for a whole drain.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void PrepareTransmit(DateTimeOffset now)
     {
         _now = now;
+        // Each drain states its own pacing verdict. A deadline left from a previous drain would keep the loop waking on a
+        // packet that this drain already sent or that nothing staged.
+        _pacer.ClearPending();
         if (ClosedByStatelessReset || IdleTimedOut)
         {
             return;
@@ -771,6 +804,8 @@ internal sealed partial class QuicConnectionCore
             if (!staged.Pmtu && !staged.Exempt)
             {
                 NoteAckElicitingSend();
+                // The bucket pays for every packet that counts against the window, so the next one waits its turn.
+                _pacer.OnSent(staged.Length, _now);
             }
         }
     }
@@ -898,6 +933,15 @@ internal sealed partial class QuicConnectionCore
         {
             // Data packets are emitted in FIFO order: once the head eligible data packet is blocked by
             // congestion control, no later data packet may overtake it.
+            return -1;
+        }
+
+        // RFC 9002 section 7.7: a window's worth of packets leaves spread over one round trip, not as one
+        // queue-building burst, so a lossy path does not see a whole window dropped at once. The pacer
+        // bypasses itself on loopback, before the first round-trip sample, and at a handshake-sized window.
+        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.HasRoundTripSample,
+                _loss.CongestionWindow, _loss.Controller.MinimumWindow, _loss.Controller.InSlowStart))
+        {
             return -1;
         }
 
