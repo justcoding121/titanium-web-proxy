@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Web.Proxy.Network;
@@ -28,6 +29,19 @@ internal sealed class H1InlineReactor
     internal static long Exchanges => Volatile.Read(ref H1InlineCounters.Exchanges);
 
     internal static long Handoffs => Volatile.Read(ref H1InlineCounters.Handoffs);
+
+    /// <summary>
+    ///     True while a pair on this reactor owes a response. Shared storage with the Darwin reactor, so a drain asks
+    ///     the same question whichever backend is running.
+    /// </summary>
+    internal static bool HasInFlightExchange => Volatile.Read(ref H1InlineCounters.InFlightExchanges) > 0;
+
+    /// <summary>
+    ///     Waits for the responses already in flight, then reports whether they finished. A drain uses this instead of
+    ///     the connection count because an idle keep-alive connection owes nothing and must not burn the deadline.
+    /// </summary>
+    internal static Task<bool> BeginInlineDrainAndAwaitQuiescence(TimeSpan timeout) =>
+        ProxyServer.BeginInlineDrainAndAwaitQuiescence(timeout);
 
     internal static void ResetCounters()
     {
@@ -406,30 +420,44 @@ internal sealed class H1InlineReactor
 
         /// <summary>
         ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
-        ///     Best effort: a failure here only costs the one client that was about to be refused anyway.
+        ///     The quiet-window read and the orderly shutdown live in <see cref="H1InlineDrain" />, shared with Darwin so
+        ///     the two hosts cannot refuse differently. Best effort: a failure here only costs the one client that was
+        ///     about to be refused anyway.
         /// </summary>
-        private static void DrainAcceptBacklog(int listener)
+        private static void DrainAcceptBacklog(int listener) =>
+            H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
+
+        /// <summary>
+        ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real
+        ///     <c>accept4</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> sequence against a genuinely queued client,
+        ///     rather than only through the shared decision with fake descriptors.
+        /// </summary>
+        internal static H1InlineDrainAbi CreateDrainAbi(int listener)
         {
-            Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
-            Span<byte> sink = stackalloc byte[512];
-            while (true)
-            {
-                var length = H1InlineNative.SockAddrInBytes;
-                var client = H1InlineNative.Accept4(listener, address, ref length, H1InlineNative.ONonBlock);
-                if (client < 0)
+            var sink = new byte[H1InlineDrain.SinkBytes];
+            return new H1InlineDrainAbi(
+                accept: () =>
                 {
-                    return;
-                }
+                    Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+                    var length = H1InlineNative.SockAddrInBytes;
+                    return H1InlineNative.Accept4(listener, address, ref length, H1InlineNative.ONonBlock);
+                },
+                receive: client => (int)H1InlineNative.Recv(client, sink, LinuxEpollNative.MsgDontWait),
+                shutdownWrite: client => H1InlineNative.Shutdown(client, H1InlineNative.ShutWr),
+                close: client => _ = LinuxEpollNative.Close(client),
+                setLinger: SetLinger);
+        }
 
-                // Discard the client's bytes first: reading before the close is what stops Linux turning it into a
-                // reset. Then shut the write side so the peer sees an empty response and an orderly FIN.
-                while (H1InlineNative.Recv(client, sink, LinuxEpollNative.MsgDontWait) > 0)
-                {
-                }
-
-                H1InlineNative.Shutdown(client, H1InlineNative.ShutWr);
-                LinuxEpollNative.Close(client);
-            }
+        /// <summary>Sets <c>SO_LINGER</c> on a descriptor, for the close paths that must not reset a peer.</summary>
+        private static bool SetLinger(int descriptor, int seconds)
+        {
+            // struct linger { int l_onoff; int l_linger; } — a graceful close waits up to the given seconds for the
+            // peer to take what was already written instead of discarding it.
+            Span<int> option = stackalloc int[2];
+            option[0] = 1;
+            option[1] = seconds;
+            return H1InlineNative.SetSockOpt(descriptor, H1InlineNative.SolSocket, H1InlineNative.SoLinger,
+                ref option[0], sizeof(int) * 2) == 0;
         }
 
         private void Loop()
@@ -459,7 +487,10 @@ internal sealed class H1InlineReactor
 
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
-                connection.Close();
+                // A shutdown sweep is what a stop after a drain deadline reaches, so the pairs it closes get the same
+                // orderly FIN a drain gives them: a client that is mid-request reads an empty response rather than a
+                // reset, which is the difference between "the server stopped" and "the connection broke".
+                connection.ShutdownGracefully();
             }
 
             _connections.Clear();
@@ -686,6 +717,33 @@ internal sealed class H1InlineReactor
                 _connections.Remove(origin);
                 LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, origin, 0, 0);
             }
+        }
+
+        /// <summary>
+        ///     Removes one descriptor from this shard's <c>epoll</c> set without closing it, for a descriptor that is
+        ///     leaving the shard — a handed-off client, or an origin dialled fresh. <c>ENOENT</c> and <c>EINVAL</c> both
+        ///     mean the kernel has no such entry, which is the state this call wants, so neither is a failure.
+        /// </summary>
+        internal void ReleaseDescriptor(int descriptor)
+        {
+            if (descriptor < 0 || _epoll < 0)
+            {
+                return;
+            }
+
+            if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, descriptor, 0, 0) == 0)
+            {
+                return;
+            }
+
+            var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            if (error is 0 or H1InlineNative.Enoent or H1InlineNative.Einval)
+            {
+                return;
+            }
+
+            // Any other errno describes a descriptor this set never owned. There is nothing left to undo, and throwing
+            // here would take the shard thread down for a condition the caller cannot act on.
         }
 
         /// <summary>

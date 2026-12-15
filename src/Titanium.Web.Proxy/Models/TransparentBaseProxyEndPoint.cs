@@ -196,6 +196,12 @@ public abstract class TransparentBaseProxyEndPoint : ProxyEndPoint
 
     internal abstract bool HasBeforeSslAuthenticateHandlers { get; }
 
+    /// <summary>
+    ///     True when the endpoint runs a per-request authenticate callback on its cleartext leg. The inline relay has
+    ///     no seam to invoke one, so a listener that carries a callback has to keep the session path.
+    /// </summary>
+    internal abstract bool HasBeforeHttpAuthenticateHandlers { get; }
+
     internal abstract Task InvokeBeforeSslAuthenticate(ProxyServer proxyServer,
         BeforeSslAuthenticateEventArgs connectArgs, ILogger logger);
 

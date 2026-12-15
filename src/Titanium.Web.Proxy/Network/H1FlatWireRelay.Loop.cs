@@ -367,7 +367,17 @@ internal static partial class H1FlatWireRelay
     /// </param>
     /// <param name="RouteId">Route the lane is bound to, for the request metric. Null when unowned.</param>
     /// <param name="ClusterId">Cluster the lane is bound to, for the request metric. Null when unowned.</param>
-    internal readonly record struct InlineRelayLane(byte[]? HostOverrideBytes, string? RouteId, string? ClusterId)
+    /// <param name="OriginHttps">
+    ///     True when the session path would re-encrypt to the origin. The inline reactor dials and writes cleartext, so
+    ///     a lane with this set is never relaid: it is refused rather than served as plaintext to a TLS origin.
+    /// </param>
+    /// <param name="StripsCloseConnection">
+    ///     True when the session path removes the client's <c>Connection</c> header before dialing the origin, which is
+    ///     the cleartext-forward shape. The relay reproduces that one line removal itself, so an HTTP/1.0 close request
+    ///     stays on the fast path instead of paying a session handoff.
+    /// </param>
+    internal readonly record struct InlineRelayLane(byte[]? HostOverrideBytes, string? RouteId, string? ClusterId,
+        bool OriginHttps = false, bool StripsCloseConnection = false)
     {
         /// <summary>
         ///     True when both lanes would put the same bytes on the wire and report the same route, which is the only
@@ -377,6 +387,8 @@ internal static partial class H1FlatWireRelay
         internal bool SameBytesAs(in InlineRelayLane other) =>
             string.Equals(RouteId, other.RouteId, StringComparison.Ordinal)
             && string.Equals(ClusterId, other.ClusterId, StringComparison.Ordinal)
+            && OriginHttps == other.OriginHttps
+            && StripsCloseConnection == other.StripsCloseConnection
             && HostOverrideBytes.AsSpan().SequenceEqual(other.HostOverrideBytes);
     }
 
@@ -399,7 +411,12 @@ internal static partial class H1FlatWireRelay
         out InlineRelayLane laneInfo)
     {
         laneInfo = default;
-        if (!TryBeginTransparent(server, endPoint, originIsHttps: false, out var lane))
+
+        // The origin scheme comes from the listener, exactly as the asynchronous relay derives it. Passing a hardcoded
+        // cleartext here described a lane the session path would never serve: a re-encrypting listener was judged
+        // eligible, and the reactor then dialled a TLS origin in plaintext.
+        var originIsHttps = !endPoint.ForwardCleartext;
+        if (!TryBeginTransparent(server, endPoint, originIsHttps, out var lane))
         {
             return false;
         }
@@ -417,8 +434,16 @@ internal static partial class H1FlatWireRelay
             return false;
         }
 
-        laneInfo = new InlineRelayLane(lane.HostOverrideBytes, lane.RouteId, lane.ClusterId);
-        return true;
+        // A cleartext forward listener is the one shape whose only rewrite is a Host substitution plus the removal of
+        // the client's Connection header. The relay reproduces that removal byte for byte, so an HTTP/1.0 close request
+        // keeps the fast path instead of paying a session handoff for a single line.
+        laneInfo = new InlineRelayLane(lane.HostOverrideBytes, lane.RouteId, lane.ClusterId,
+            OriginHttps: lane.Destination.OriginHttps,
+            StripsCloseConnection: endPoint.ForwardCleartext);
+
+        // Belt and braces with the scheme above: whatever produced this lane, a re-encrypting origin cannot be relayed by
+        // a reactor that only ever dials and writes cleartext. The lane is still reported so a caller can see why.
+        return !lane.Destination.OriginHttps;
     }
 
     /// <summary>

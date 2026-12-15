@@ -63,7 +63,7 @@ internal sealed class MacH1InlineEndpoint
     /// </summary>
     internal bool LaneStillApplies()
     {
-        if (Owner.HasInlineBlockingFeature)
+        if (Owner.HasInlineBlockingFeature || Owner.InlineListenerBlocked(_endPoint))
         {
             return false;
         }
@@ -74,6 +74,12 @@ internal sealed class MacH1InlineEndpoint
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
+        // Defence in depth: a lane that re-encrypts to the origin cannot be produced by this cleartext dial.
+        if (Lane.OriginHttps)
+        {
+            return -1;
+        }
+
         var origin = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
         if (origin < 0)
         {

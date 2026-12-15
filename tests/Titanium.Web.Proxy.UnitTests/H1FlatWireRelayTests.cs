@@ -1227,6 +1227,180 @@ public class H1FlatWireRelayTests
     private static H1FlatRequestHead Scan(string raw) =>
         H1FlatWireRelay.TryScanRequestHead(Encoding.ASCII.GetBytes(raw));
 
+    /// <summary>
+    ///     The scanner records where the client's <c>Connection</c> line sits, because a cleartext relay removes exactly
+    ///     that line to reproduce the session path. A wrong offset would delete head bytes or leave the header behind, and
+    ///     neither shows up in a passing response.
+    /// </summary>
+    [TestMethod]
+    public void Scanner_RecordsTheConnectionLineExtent()
+    {
+        const string raw = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nX-A: 1\r\n\r\n";
+        var head = Scan(raw);
+        Assert.AreEqual(1, head.ConnectionLineCount);
+        Assert.IsTrue(head.ConnectionLineOffset > 0);
+
+        var line = raw.Substring(head.ConnectionLineOffset, head.ConnectionLineLength);
+        Assert.AreEqual("Connection: close\r\n", line, "the recorded extent is the whole line including its CRLF");
+
+        var none = Scan("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(0, none.ConnectionLineCount);
+        Assert.AreEqual(-1, none.ConnectionLineOffset, "a head with no Connection header records no extent");
+
+        var duplicate = Scan("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nConnection: close\r\n\r\n");
+        Assert.AreEqual(2, duplicate.ConnectionLineCount,
+            "a duplicate is counted, so a caller can refuse a head it would only half-remove");
+        Assert.AreEqual("Connection: close\r\n",
+            "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nConnection: close\r\n\r\n"
+                .Substring(duplicate.ConnectionLineOffset, duplicate.ConnectionLineLength));
+    }
+
+    /// <summary>
+    ///     The origin-head builder is what makes a relayed request byte-identical to the session path's, so it is
+    ///     asserted directly over every combination it can be given rather than inferred from a passing exchange.
+    /// </summary>
+    [TestMethod]
+    public void InlineOriginHead_LeavesARequestThatNeedsNoEditByteIdentical()
+    {
+        var raw = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\n\r\nbody");
+        var head = H1FlatWireRelay.TryScanRequestHead(raw);
+        Assert.AreEqual(raw.Length, H1InlineOriginHead.Length(head, raw.Length, default, stripConnection: false),
+            "with no edit the length is the request length");
+
+        var destination = new byte[raw.Length];
+        var written = H1InlineOriginHead.Write(destination, raw, head, default, stripConnection: false);
+        Assert.AreEqual(raw.Length, written);
+        CollectionAssert.AreEqual(raw, destination);
+    }
+
+    [TestMethod]
+    public void InlineOriginHead_RemovesOnlyTheConnectionLine()
+    {
+        var raw = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\nX-A: 1\r\n\r\n");
+        var head = H1FlatWireRelay.TryScanRequestHead(raw);
+
+        var expected = "GET /a HTTP/1.1\r\nHost: h\r\nX-A: 1\r\n\r\n";
+        var expectedBytes = Encoding.ASCII.GetBytes(expected);
+        Assert.AreEqual(expectedBytes.Length,
+            H1InlineOriginHead.Length(head, raw.Length, default, stripConnection: true));
+
+        var destination = new byte[expectedBytes.Length];
+        var written = H1InlineOriginHead.Write(destination, raw, head, default, stripConnection: true);
+        Assert.AreEqual(expectedBytes.Length, written);
+        Assert.AreEqual(expected, Encoding.ASCII.GetString(destination, 0, written));
+    }
+
+    [TestMethod]
+    public void InlineOriginHead_SubstitutesAHostValueOfAnyLength()
+    {
+        const string raw = "GET /a HTTP/1.1\r\nHost: short\r\n\r\nbody";
+        var message = Encoding.ASCII.GetBytes(raw);
+        var head = H1FlatWireRelay.TryScanRequestHead(message);
+
+        foreach (var replacement in new[] { "s", "short", "a-much-longer-forward-target:8443" })
+        {
+            var bytes = Encoding.ASCII.GetBytes(replacement);
+            var expected = raw.Replace("Host: short", "Host: " + replacement, StringComparison.Ordinal);
+            var expectedBytes = Encoding.ASCII.GetBytes(expected);
+
+            Assert.AreEqual(expectedBytes.Length, H1InlineOriginHead.Length(head, message.Length, bytes, false),
+                $"length for '{replacement}'");
+
+            var destination = new byte[expectedBytes.Length];
+            var written = H1InlineOriginHead.Write(destination, message, head, bytes, false);
+            Assert.AreEqual(expectedBytes.Length, written, $"written for '{replacement}'");
+            Assert.AreEqual(expected, Encoding.ASCII.GetString(destination, 0, written), $"bytes for '{replacement}'");
+        }
+    }
+
+    /// <summary>
+    ///     Both edits at once is the shape an HTTP/1.0 close request to a forward target produces, and it is the one the
+    ///     churn workload sends on every request. One forward pass has to apply both without shifting the other edit.
+    /// </summary>
+    [TestMethod]
+    public void InlineOriginHead_AppliesBothEditsInOnePass()
+    {
+        const string raw = "GET /a HTTP/1.0\r\nHost: short\r\nConnection: close\r\n\r\nbody";
+        var message = Encoding.ASCII.GetBytes(raw);
+        var head = H1FlatWireRelay.TryScanRequestHead(message);
+        var host = "127.0.0.1:8080"u8.ToArray();
+
+        const string expected = "GET /a HTTP/1.0\r\nHost: 127.0.0.1:8080\r\n\r\nbody";
+        var expectedBytes = Encoding.ASCII.GetBytes(expected);
+        Assert.AreEqual(expectedBytes.Length, H1InlineOriginHead.Length(head, message.Length, host, true));
+
+        var destination = new byte[expectedBytes.Length];
+        var written = H1InlineOriginHead.Write(destination, message, head, host, true);
+        Assert.AreEqual(expectedBytes.Length, written);
+        Assert.AreEqual(expected, Encoding.ASCII.GetString(destination, 0, written));
+    }
+
+    /// <summary>
+    ///     A Connection line that comes before the Host line puts the two edits in the opposite order, which is the case
+    ///     a single forward pass can get wrong by advancing to the wrong offset.
+    /// </summary>
+    [TestMethod]
+    public void InlineOriginHead_HandlesConnectionBeforeHost()
+    {
+        const string raw = "GET /a HTTP/1.1\r\nConnection: close\r\nHost: short\r\nX-B: 2\r\n\r\n";
+        var message = Encoding.ASCII.GetBytes(raw);
+        var head = H1FlatWireRelay.TryScanRequestHead(message);
+        var host = "forward.test:9000"u8.ToArray();
+
+        const string expected = "GET /a HTTP/1.1\r\nHost: forward.test:9000\r\nX-B: 2\r\n\r\n";
+        var expectedBytes = Encoding.ASCII.GetBytes(expected);
+
+        var destination = new byte[expectedBytes.Length];
+        var written = H1InlineOriginHead.Write(destination, message, head, host, true);
+        Assert.AreEqual(expectedBytes.Length, written);
+        Assert.AreEqual(expected, Encoding.ASCII.GetString(destination, 0, written));
+    }
+
+    /// <summary>
+    ///     A cleartext forward listener's lane is the only shape whose Connection removal the relay reproduces, and a
+    ///     re-encrypting listener must never be reported as an inline lane at all.
+    /// </summary>
+    [TestMethod]
+    public void TryGetInlineRelayLane_ReportsTheCleartextShapeAndVetoesAReencryptingOrigin()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H1FlatWireRelay.TryGetInlineRelayLane(server, cleartext, out var lane));
+        Assert.IsFalse(lane.OriginHttps, "a cleartext forward listener relays to a cleartext origin");
+        Assert.IsTrue(lane.StripsCloseConnection,
+            "a cleartext forward listener is the shape whose Connection removal the relay reproduces");
+
+        // The re-encrypting shape: refused outright rather than described as a cleartext lane.
+        var reencrypt = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsFalse(H1FlatWireRelay.TryGetInlineRelayLane(server, reencrypt, out var refused));
+        Assert.IsTrue(refused.OriginHttps, "a refused lane still reports the origin scheme it described");
+    }
+
+    [TestMethod]
+    public void InlineRelayLane_SameBytesAsComparesTheOriginSchemeAndTheCloseEdit()
+    {
+        var host = "127.0.0.1:8080"u8.ToArray();
+        var plain = new H1FlatWireRelay.InlineRelayLane(host, null, null);
+        Assert.IsTrue(plain.SameBytesAs(new H1FlatWireRelay.InlineRelayLane(host, null, null)));
+
+        Assert.IsFalse(plain.SameBytesAs(new H1FlatWireRelay.InlineRelayLane(host, null, null, OriginHttps: true)),
+            "an origin scheme change alters the bytes, so the lane no longer applies");
+        Assert.IsFalse(plain.SameBytesAs(new H1FlatWireRelay.InlineRelayLane(host, null, null,
+                StripsCloseConnection: true)),
+            "a change in the close-header edit alters the bytes, so the lane no longer applies");
+    }
+
     [TestMethod]
     public void MethodToken_ReusesCommonVerbs()
     {

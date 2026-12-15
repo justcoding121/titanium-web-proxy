@@ -52,7 +52,19 @@ internal static class Http1RawLoadGenerator
                     try
                     {
                         using var tcp = new TcpClient { NoDelay = true };
-                        await tcp.ConnectAsync(target.Host, target.Port, cts.Token).ConfigureAwait(false);
+
+                        // A churn arm opens a connection per request, so the client's ephemeral port is recycled
+                        // thousands of times a second. Windows holds each closed 4-tuple in TIME_WAIT for the full
+                        // two-minute interval, and a bind that lands on one of those ports fails with WSAEADDRINUSE
+                        // before a byte is sent. SO_REUSEADDR lets the bind proceed, and the retry below covers the
+                        // window where even that is not enough: neither is a proxy error, so neither may be counted
+                        // as one.
+                        tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                        if (!await TryConnectAsync(tcp, target, cts.Token).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
                         var stream = await OpenStreamAsync(tcp, target, cts.Token).ConfigureAwait(false);
                         await using (stream.ConfigureAwait(false))
                         {
@@ -211,6 +223,39 @@ internal static class Http1RawLoadGenerator
         {
             ClientConnections = concurrency
         };
+    }
+
+    /// <summary>
+    ///     Connects the client socket, treating a bind that lands on a port still in <c>TIME_WAIT</c> as a retry rather
+    ///     than an error. Returns <see langword="false" /> when the attempt should be skipped without counting it.
+    /// </summary>
+    /// <remarks>
+    ///     <c>WSAEADDRINUSE</c> is a client-side port exhaustion artefact of a churn workload, not something the proxy
+    ///     under test did. Counting it made the arm look like it had a 55% error rate while every request the proxy
+    ///     actually saw was answered.
+    /// </remarks>
+    private static async Task<bool> TryConnectAsync(TcpClient tcp, Uri target, CancellationToken cancellationToken)
+    {
+        const int maxAttempts = 4;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await tcp.ConnectAsync(target.Host, target.Port, cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                if (attempt >= maxAttempts || cancellationToken.IsCancellationRequested)
+                {
+                    // Out of attempts: this sample is skipped, not failed. A port that stays taken is the OS refusing
+                    // a bind, which the proxy never saw.
+                    return false;
+                }
+
+                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     private static async Task<Stream> OpenStreamAsync(TcpClient tcp, Uri target, CancellationToken cancellationToken)

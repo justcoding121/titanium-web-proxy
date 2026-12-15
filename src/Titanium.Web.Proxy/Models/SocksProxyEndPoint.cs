@@ -105,6 +105,13 @@ public class SocksProxyEndPoint : TransparentBaseProxyEndPoint
 
     internal override bool HasBeforeSslAuthenticateHandlers => BeforeSslAuthenticate != null;
 
+    /// <summary>
+    ///     This endpoint has no per-request authenticate callback of its own: its
+    ///     <see cref="InvokeBeforeHttpAuthenticate" /> completes immediately, so nothing can be skipped by the inline
+    ///     relay.
+    /// </summary>
+    internal override bool HasBeforeHttpAuthenticateHandlers => false;
+
     internal override async Task InvokeBeforeSslAuthenticate(ProxyServer proxyServer,
         BeforeSslAuthenticateEventArgs connectArgs, ILogger logger)
     {

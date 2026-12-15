@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -34,6 +35,19 @@ internal sealed class MacH1InlineReactor
     internal static long Exchanges => Volatile.Read(ref H1InlineCounters.Exchanges);
 
     internal static long Handoffs => Volatile.Read(ref H1InlineCounters.Handoffs);
+
+    /// <summary>
+    ///     True while a pair on this reactor owes a response. Shared storage with the Linux reactor, so a drain asks the
+    ///     same question whichever backend is running.
+    /// </summary>
+    internal static bool HasInFlightExchange => Volatile.Read(ref H1InlineCounters.InFlightExchanges) > 0;
+
+    /// <summary>
+    ///     Waits for the responses already in flight, then reports whether they finished. A drain uses this instead of
+    ///     the connection count because an idle keep-alive connection owes nothing and must not burn the deadline.
+    /// </summary>
+    internal static Task<bool> BeginInlineDrainAndAwaitQuiescence(TimeSpan timeout) =>
+        ProxyServer.BeginInlineDrainAndAwaitQuiescence(timeout);
 
     /// <summary>Shard threads that are currently running, so a stop can be shown to have joined them.</summary>
     internal static int RunningThreads => Volatile.Read(ref H1InlineCounters.RunningThreads);
@@ -310,6 +324,12 @@ internal sealed class MacH1InlineReactor
         ///     Closes this shard's listening socket so it takes no new connections, leaving the connections it already
         ///     serves untouched. Closing is deliberate: during a handover a successor process is listening on the same
         ///     port, and closing hands new clients to it instead of swallowing them here.
+        ///     <para>
+        ///         Connections already sitting in the accept backlog are a separate matter. A socket closed with unread
+        ///         data still queued is aborted rather than finished, so Darwin answers each one with a reset. The shard
+        ///         drains and half-closes whatever it already queued, through the same refusal the Linux shard runs, so a
+        ///         client that connected just before the drain reads an empty response and a FIN.
+        ///     </para>
         /// </summary>
         internal void CloseListenerForDrain()
         {
@@ -319,10 +339,49 @@ internal sealed class MacH1InlineReactor
                 return;
             }
 
-            // Closing the descriptor removes its filters, so a later event for this number cannot make the shard
-            // accept on a recycled one.
+            // Detach before closing so a later event for this descriptor number cannot make the shard accept on a
+            // recycled one.
             _listener = -1;
+            DrainAcceptBacklog(listener);
             MacKqueueInterop.Close(listener);
+        }
+
+        /// <summary>
+        ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
+        ///     The quiet-window read and the orderly shutdown live in <see cref="H1InlineDrain" />, shared with Linux so
+        ///     the two hosts cannot refuse differently.
+        /// </summary>
+        private static void DrainAcceptBacklog(int listener) =>
+            H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
+
+        /// <summary>
+        ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real
+        ///     <c>accept</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> sequence against a genuinely queued client,
+        ///     rather than only through the shared decision with fake descriptors.
+        /// </summary>
+        internal static H1InlineDrainAbi CreateDrainAbi(int listener)
+        {
+            var sink = new byte[H1InlineDrain.SinkBytes];
+            return new H1InlineDrainAbi(
+                accept: () =>
+                {
+                    var client = MacKqueueInterop.Accept(listener, 0, 0);
+                    // Darwin's accept does not inherit the listener's non-blocking flag the way Linux's
+                    // accept4(O_NONBLOCK) does, so the refused descriptor is made non-blocking here. Without this the
+                    // shared refusal would be draining a blocking descriptor on one host and a non-blocking one on the
+                    // other, and the quiet-window read would then mean something different on each.
+                    if (client >= 0)
+                    {
+                        MacKqueueInterop.SetNonBlocking(client);
+                    }
+
+                    return client;
+                },
+                receive: client => (int)MacKqueueInterop.Recv(client, ref MemoryMarshal.GetArrayDataReference(sink),
+                    (nuint)sink.Length, MacKqueueInterop.MsgDontWait),
+                shutdownWrite: client => MacKqueueInterop.Shutdown(client, MacKqueueInterop.ShutWr),
+                close: client => _ = MacKqueueInterop.Close(client),
+                setLinger: MacKqueueInterop.SetLinger);
         }
 
         private void Loop()
@@ -347,7 +406,10 @@ internal sealed class MacH1InlineReactor
 
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
-                connection.Close();
+                // A shutdown sweep is what a stop after a drain deadline reaches, so the pairs it closes get the same
+                // orderly FIN a drain gives them: a client that is mid-request reads an empty response rather than a
+                // reset, which is the difference between "the server stopped" and "the connection broke".
+                connection.ShutdownGracefully();
             }
 
             _connections.Clear();
@@ -545,13 +607,24 @@ internal sealed class MacH1InlineReactor
             if (client >= 0)
             {
                 _connections.Remove(client);
+                // A filter the kernel already holds survives the close and a descriptor number is reused immediately, so
+                // the event would arrive here for a descriptor the session path now owns. Deleting it first is what
+                // makes a handoff safe.
+                Release(client);
             }
 
             if (origin >= 0)
             {
                 _connections.Remove(origin);
+                Release(origin);
             }
         }
+
+        /// <inheritdoc />
+        public void Release(int descriptor) => MacKqueueInterop.Remove(_queue, descriptor);
+
+        /// <inheritdoc />
+        public void ShutdownWrite(int descriptor) => MacKqueueInterop.Shutdown(descriptor, MacKqueueInterop.ShutWr);
 
         /// <summary>
         ///     Re-keys a connection that dialed a replacement origin descriptor, so a later event for the new

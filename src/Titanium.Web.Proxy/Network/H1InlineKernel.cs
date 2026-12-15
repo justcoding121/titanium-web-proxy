@@ -90,6 +90,17 @@ internal interface IH1InlineKernel
     /// <summary>Removes both descriptor entries for a connection, so a later event cannot resolve to it.</summary>
     void Detach(H1InlineConnection connection, int client, int origin);
 
+    /// <summary>
+    ///     Drops the kernel's own registration for a descriptor that is about to leave this shard's ownership, such as a
+    ///     client handed to the session path or an origin dialled fresh. Closing the descriptor is not enough on Darwin,
+    ///     where a filter survives the close and a recycled descriptor number would then be reported to this shard
+    ///     instead of to its new owner. Idempotent: releasing a descriptor that is already gone is not an error.
+    /// </summary>
+    void Release(int descriptor);
+
+    /// <summary>Shuts the descriptor's write side so the peer reads an orderly FIN rather than a reset.</summary>
+    void ShutdownWrite(int descriptor);
+
     /// <summary>Re-keys a connection after it dialed a replacement origin descriptor.</summary>
     void Attach(H1InlineConnection connection, int client, int origin);
 
@@ -145,6 +156,13 @@ internal static class H1InlineCounters
 
     /// <summary>Shard threads currently running, so a stop can be shown to have joined them.</summary>
     internal static int RunningThreads;
+
+    /// <summary>
+    ///     Exchanges that have a request outstanding — the responses a drain must let finish before it closes the pairs
+    ///     it owns. Live accounting rather than a statistic, so it is deliberately not reset with the counters: a drain
+    ///     that cleared it would believe an in-flight response had already finished.
+    /// </summary>
+    internal static int InFlightExchanges;
 
     internal static void Reset()
     {

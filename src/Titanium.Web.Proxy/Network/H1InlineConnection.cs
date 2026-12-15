@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Net.Sockets;
 using System.Threading;
 using Titanium.Web.Proxy.Diagnostics;
 
@@ -116,11 +118,25 @@ internal sealed class H1InlineConnection
     private bool _requestPending;
 
     /// <summary>
+    ///     True when this request's <c>Connection</c> header has to be removed before it reaches the origin, which is
+    ///     what <see cref="H1FlatWireRelay.BaseRewrite" /> decides for the session path. Recorded per request because the
+    ///     decision depends on the request's version and Connection value, not only on the lane: an HTTP/1.0
+    ///     <c>Connection: keep-alive</c> request keeps that header, while <c>close</c> loses it.
+    /// </summary>
+    private bool _stripConnectionForOrigin;
+
+    /// <summary>
     ///     True when the current request was a HEAD, whose response never carries a body regardless of the
     ///     Content-Length it advertises. Without this the relay would wait for a body the origin will not send.
     /// </summary>
     private bool _requestIsHead;
     private int _released;
+
+    /// <summary>
+    ///     True once this pair has contributed to <see cref="H1InlineCounters.InFlightExchanges" />, so the decrement
+    ///     happens exactly once however the exchange ends — completed, failed, dropped, or swept by a shutdown.
+    /// </summary>
+    private int _inFlightCounted;
 
     // Readability stays registered on both descriptors for the life of the connection, so a keep-alive exchange issues
     // no registration change at all: the interest genuinely does not change between "request in flight" and "waiting
@@ -245,6 +261,7 @@ internal sealed class H1InlineConnection
     internal void Close()
     {
         RecordExchange();
+        SettleInFlight();
         if (_client >= 0)
         {
             _kernel.Close(_client);
@@ -263,6 +280,58 @@ internal sealed class H1InlineConnection
         {
             _server.ReleaseInlineClient(_target.EndPoint);
         }
+    }
+
+    /// <summary>
+    ///     Closes this pair the way a drain or a shutdown must: whatever the client already sent is read first, so the
+    ///     close cannot abort the socket into a reset, then the write side is half-closed so the peer reads an empty
+    ///     response and an orderly FIN. A pair whose response is still outstanding keeps the bytes it already queued for
+    ///     the client before the FIN.
+    /// </summary>
+    /// <remarks>
+    ///     Bounded on purpose: a client that keeps streaming cannot hold a shutdown open. The window is the same one
+    ///     <see cref="H1InlineDrain" /> uses for a queued accept, so both refusal paths behave alike.
+    /// </remarks>
+    internal void ShutdownGracefully()
+    {
+        if (_client >= 0)
+        {
+            try
+            {
+                // Flush anything already queued for the client first: those bytes are part of a response the drain
+                // promised to let finish, and a FIN in front of them would truncate it.
+                if (_toClientLength > _toClientOffset)
+                {
+                    FlushToClient();
+                }
+
+                var deadline = Environment.TickCount64 + (long)H1InlineDrain.QuietWindow.TotalMilliseconds;
+                while (Environment.TickCount64 < deadline)
+                {
+                    var result = _kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags);
+                    if (result.Count > 0)
+                    {
+                        continue;
+                    }
+
+                    if (result.Count == 0)
+                    {
+                        // A clean EOF: there is nothing a reset could lose.
+                        break;
+                    }
+
+                    Thread.Sleep(1);
+                }
+
+                _kernel.ShutdownWrite(_client);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+                // The peer is already gone; the close below is still the right end state.
+            }
+        }
+
+        Drop();
     }
 
     internal void OnEvent(int descriptor, H1InlineReady ready)
@@ -549,11 +618,27 @@ internal sealed class H1InlineConnection
         // Exactly one rewrite implementation decides whether the head can leave verbatim. With no Connection
         // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
         var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
-        if (rewrite.StripConnection || rewrite.StripHopByHop || rewrite.ForceHttp11 || rewrite.AddKeepAlive)
+
+        // The lane's one permitted edit is the removal of the client's Connection header, which is exactly what the
+        // session path does for a cleartext forward listener. It is reproduced byte for byte in
+        // BuildRequestForOrigin, so an HTTP/1.0 close request stays here instead of paying a session handoff for a
+        // single line. A Connection field that also names hop-by-hop headers is a different edit — those headers have
+        // to disappear too — so that shape still hands off.
+        var stripsConnection = rewrite.StripConnection
+                               && _target.Lane.StripsCloseConnection
+                               && head.HopCount == 0;
+        if ((rewrite.StripConnection && !stripsConnection)
+            || (rewrite.StripHopByHop && head.HopCount > 0)
+            || rewrite.ForceHttp11
+            || rewrite.AddKeepAlive)
         {
             HandOff(H1InlineHandoffReason.RequiresRewrite);
             return false;
         }
+
+        // Remembered for the build below: the session path strips Connection only when BaseRewrite says so, which is a
+        // per-request decision (an HTTP/1.0 keep-alive request keeps the header, a close request loses it).
+        _stripConnectionForOrigin = stripsConnection;
 
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
         if (total > peeked)
@@ -565,7 +650,33 @@ internal sealed class H1InlineConnection
             return false;
         }
 
+        // The staged head is the request minus its Connection line, plus the lane's Host value. A Host override longer
+        // than the client's own value can grow the head past the staging buffer even when the request itself fits, so
+        // the edited length is what is bounded here rather than the raw one.
+        var stagedHost = EffectiveHostOverride(head);
+        if (H1InlineOriginHead.Length(head, total, stagedHost, stripsConnection) > ReadBufferBytes)
+        {
+            HandOff(H1InlineHandoffReason.BodyTooLarge);
+            return false;
+        }
+
         return true;
+    }
+
+    /// <summary>
+    ///     The lane's Host value when it actually differs from the client's, or an empty span when the request already
+    ///     carries the target. The substitution is what makes the relayed head byte-identical to the session path's; a
+    ///     request that already matches costs nothing.
+    /// </summary>
+    private ReadOnlySpan<byte> EffectiveHostOverride(in H1FlatRequestHead head)
+    {
+        if (_target.Lane.HostOverrideBytes is not { Length: > 0 } hostOverride || head.HostValueOffset < 0)
+        {
+            return default;
+        }
+
+        var actual = _clientRead.AsSpan(head.HostValueOffset, head.HostValueLength);
+        return H1FlatWireRelay.HostBytesEqual(actual, hostOverride) ? default : hostOverride;
     }
 
     private bool IsAsteriskTarget(in H1FlatRequestHead head, int peeked) =>
@@ -611,6 +722,7 @@ internal sealed class H1InlineConnection
         _responseBytes = 0;
         _responseStatus = 0;
         _exchangeRecorded = false;
+        MarkInFlight();
         _toOriginBuffer = BuildRequestForOrigin(head, total, out var sendLength);
         _toOriginLength = sendLength;
         _toOriginOffset = 0;
@@ -644,32 +756,38 @@ internal sealed class H1InlineConnection
         _origin = -1;
         _originInterest = 0;
         _kernel.Detach(this, client: -1, origin: stale);
+
+        // The replacement dial gets a fresh number, and a filter the kernel still holds for the stale one would be
+        // reported to this shard after that number is reused. Releasing explicitly is what keeps the redial clean.
+        _kernel.Release(stale);
         _kernel.Close(stale);
     }
 
     private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength)
     {
         sendLength = length;
-        if (_target.Lane.HostOverrideBytes is not { Length: > 0 } hostOverride || head.HostValueOffset < 0)
+        var hostOverride = EffectiveHostOverride(head);
+
+        // The client's Connection header is removed exactly as the session path removes it for a cleartext forward
+        // listener. Without this an HTTP/1.0 close request could only be served by handing the connection off, which
+        // is the one shape the churn workload sends on every request.
+        var stripConnection = _stripConnectionForOrigin && head.ConnectionLineOffset >= 0;
+        if (hostOverride.IsEmpty && !stripConnection)
         {
             return _clientRead;
         }
 
-        var message = _clientRead.AsSpan(0, length);
-        var actual = message.Slice(head.HostValueOffset, head.HostValueLength);
-        if (H1FlatWireRelay.HostBytesEqual(actual, hostOverride))
-        {
-            return _clientRead;
-        }
-
-        if (actual.Length == hostOverride.Length)
+        // An equal-length Host substitution with nothing to remove is applied in place: that preserves the head
+        // length, every later offset, and the single-send shape.
+        if (!hostOverride.IsEmpty && !stripConnection && head.HostValueLength == hostOverride.Length)
         {
             hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
             return _clientRead;
         }
 
-        sendLength = H1FlatWireRelay.SpliceHostValue(_originWrite, message, head.HostValueOffset,
-            head.HostValueLength, hostOverride);
+        var message = _clientRead.AsSpan(0, length);
+        sendLength = H1InlineOriginHead.Length(head, length, hostOverride, stripConnection);
+        H1InlineOriginHead.Write(_originWrite.AsSpan(0, sendLength), message, head, hostOverride, stripConnection);
         return _originWrite;
     }
 
@@ -1152,6 +1270,34 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
+    ///     Counts this pair as carrying a request, so a drain can see that a response is still owed. Incremented exactly
+    ///     once per pair however many requests it serves: the drain closes a pair, not an exchange, and a keep-alive
+    ///     connection between requests holds nothing that a close would lose.
+    /// </summary>
+    private void MarkInFlight()
+    {
+        if (Interlocked.Exchange(ref _inFlightCounted, 1) == 0)
+        {
+            Interlocked.Increment(ref H1InlineCounters.InFlightExchanges);
+        }
+    }
+
+    /// <summary>Releases the in-flight contribution exactly once, whichever path ended the pair.</summary>
+    private void SettleInFlight()
+    {
+        if (Interlocked.Exchange(ref _inFlightCounted, 0) != 0)
+        {
+            Interlocked.Decrement(ref H1InlineCounters.InFlightExchanges);
+        }
+    }
+
+    /// <summary>
+    ///     True while a request on this pair has no complete response yet. An idle keep-alive connection is not holding
+    ///     anything back, so a drain can close it immediately instead of spending its whole deadline on it.
+    /// </summary>
+    internal bool HasInFlightExchange => Volatile.Read(ref _inFlightCounted) != 0;
+
+    /// <summary>
     ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here — normal
     ///     completion, the 502 fallback, and the shard's shutdown sweep — so a connection that ends early is still
     ///     attributed, and one that never relayed a request records nothing at all.
@@ -1187,6 +1333,7 @@ internal sealed class H1InlineConnection
         if (stale >= 0)
         {
             _kernel.Detach(this, client: -1, origin: stale);
+            _kernel.Release(stale);
             _kernel.Close(stale);
         }
 
@@ -1241,6 +1388,11 @@ internal sealed class H1InlineConnection
 
         // Same accounting the asynchronous relay writes, so an inline listener does not silently lose its requests.
         RecordExchange();
+
+        // The response the pair owed has been delivered, so it no longer holds a drain open. A keep-alive connection
+        // between requests is closed immediately by a drain rather than waited on, which is what stops an idle client
+        // from consuming the whole drain deadline.
+        SettleInFlight();
 
         if (_clientCloseAfter)
         {
@@ -1382,7 +1534,25 @@ internal sealed class H1InlineConnection
         _kernel.Detach(this, client, origin);
         if (origin >= 0)
         {
+            // The origin pair is finished with, so its registration goes with it before the descriptor is closed.
+            _kernel.Release(origin);
             _kernel.Close(origin);
+        }
+
+        // The client outlives this shard: the session path now owns the descriptor. Its registration has to go first,
+        // because a filter the kernel already holds survives the close and the next descriptor to take that number —
+        // possibly the session path's own — would have its readiness delivered to this shard instead.
+        if (client >= 0)
+        {
+            _kernel.Release(client);
+        }
+
+        // The admission slot passes to the session handler, which releases it when it returns. Only the inline share of
+        // the count moves, so a drain stops treating this connection as inline work without ever decrementing the
+        // global cap twice — and marking it released here keeps a later Close from doing so as well.
+        if (Interlocked.Exchange(ref _released, 1) == 0)
+        {
+            ProxyServer.TransferInlineAdmissionToSessionPath(_server);
         }
 
         _server.QueueInlineHandOff(_target.EndPoint, client, reason);

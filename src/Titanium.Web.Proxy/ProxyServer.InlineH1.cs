@@ -21,6 +21,9 @@ public partial class ProxyServer
     private readonly ConcurrentQueue<(H1InlineEndpoint EndPoint, int Descriptor, H1InlineHandoffReason Reason)>
         inlineHandOffs = new();
 
+    /// <summary>Inline pairs holding an admission slot, so a drain can exclude them from the handler wait.</summary>
+    private int inlineAdmittedConnections;
+
     private Network.H1InlineReactor? inlineReactor;
 
     /// <summary>
@@ -52,7 +55,24 @@ public partial class ProxyServer
         || ProxyAuthenticationRequired
         || LiteAccessLogSink != null
         || UpStreamHttpProxy != null
-        || UpStreamHttpsProxy != null;
+        || UpStreamHttpsProxy != null
+        // The relay builds a cleartext HTTP/1 request head and nothing else, so an origin HTTP/2 preference on the
+        // server means the session path owns every exchange. Without this a listener started with HTTP/2 enabled
+        // relayed plaintext to an origin that expected h2, and the client waited for a response that never came.
+        || EnableHttp2;
+
+    /// <summary>
+    ///     True when this listener's own configuration puts it outside the inline relay. These conditions live on the
+    ///     endpoint rather than the server, and each can change after the listener starts, so <see cref="HasInlineBlockingFeature" />
+    ///     is not enough to re-check one connection later.
+    /// </summary>
+    /// <param name="endPoint">The listener the inline reactor would serve.</param>
+    internal bool InlineListenerBlocked(TransparentBaseProxyEndPoint endPoint) =>
+        // A re-encrypting listener needs a TLS leg to the origin, which this cleartext dial does not build.
+        !endPoint.ForwardCleartext
+        // A per-request authenticate callback has no seam here, so a listener carrying one keeps the session path.
+        || endPoint.HasBeforeSslAuthenticateHandlers
+        || endPoint.HasBeforeHttpAuthenticateHandlers;
 
     /// <summary>Header-count gate shared with the async relay, so the inline path enforces the same limit.</summary>
     internal bool InlineHeaderCountExceeded(int headerCount)
@@ -62,7 +82,40 @@ public partial class ProxyServer
         return mode == Options.PolicyMode.Enforce && (uint)headerCount > (uint)limit;
     }
 
-    internal bool TryAdmitInlineClient(ProxyEndPoint endPoint) => TryAdmitClientConnection(endPoint);
+    internal bool TryAdmitInlineClient(ProxyEndPoint endPoint)
+    {
+        if (!TryAdmitClientConnection(endPoint))
+        {
+            return false;
+        }
+
+        // Counted separately so a drain can tell an inline pair from a session handler. Admission still goes through the
+        // one global counter — the cap must be shared — but the drain wait must not treat an idle keep-alive pair as
+        // work that has to finish before the server may stop.
+        Interlocked.Increment(ref inlineAdmittedConnections);
+        return true;
+    }
+
+    internal void ReleaseInlineClient(ProxyEndPoint endPoint)
+    {
+        Interlocked.Decrement(ref inlineAdmittedConnections);
+        ReleaseClientConnection(endPoint);
+    }
+
+    /// <summary>
+    ///     Inline pairs currently holding an admission slot. Subtracted from the global admission count by
+    ///     <c>ClientHandlersRunning</c>, because an inline pair is drained by its own in-flight accounting instead.
+    /// </summary>
+    internal int InlineAdmittedConnectionCount => Volatile.Read(ref inlineAdmittedConnections);
+
+    /// <summary>
+    ///     Gives up the inline side of an admission slot while the session path takes over the connection. The global
+    ///     count keeps the slot — the session handler now owns it and releases it when it returns — but the pair is no
+    ///     longer an inline one, so a drain must not keep excluding it.
+    /// </summary>
+    internal static void TransferInlineAdmissionToSessionPath(ProxyServer server) =>
+        Interlocked.Decrement(ref server.inlineAdmittedConnections);
+
 
     /// <summary>
     ///     True once the server has been asked to stop accepting new connections, for an orderly drain or a stop. The
@@ -70,8 +123,6 @@ public partial class ProxyServer
     ///     keep serving brand-new clients while the session path was refusing them.
     /// </summary>
     internal bool IsDrainingNewConnections => !ProxyRunning || _stopAccepting || ShouldOverloadStopAccepting;
-
-    internal void ReleaseInlineClient(ProxyEndPoint endPoint) => ReleaseClientConnection(endPoint);
 
     /// <summary>
     ///     Takes ownership of a descriptor the inline reactor declined. The connection is dispatched on the same
@@ -136,6 +187,35 @@ public partial class ProxyServer
     {
         inlineReactor?.BeginDrain();
         macInlineReactor?.BeginDrain();
+    }
+
+    /// <summary>
+    ///     True while an inline pair still owes a response. An idle keep-alive connection contributes nothing, so this
+    ///     is what tells a drain whether there is real work left rather than merely connections left.
+    /// </summary>
+    internal static bool HasInFlightInlineExchange =>
+        Volatile.Read(ref Network.H1InlineCounters.InFlightExchanges) > 0;
+
+    /// <summary>
+    ///     Waits for the inline pairs that owe a response to finish, then reports whether they did.
+    ///     <para>
+    ///         This is the drain's own accounting, and it exists because the connection count alone cannot tell a busy
+    ///         pair from an idle keep-alive one. Waiting on the count made every idle client burn the whole timeout and
+    ///         then be reset when the shard stopped; waiting on the in-flight count lets a drain finish as soon as the
+    ///         responses it promised have been delivered, which is the only thing it is actually protecting.
+    ///     </para>
+    /// </summary>
+    /// <param name="timeout">How long the responses already in flight may take.</param>
+    /// <returns><see langword="true" /> when nothing is in flight any more, including when nothing ever was.</returns>
+    internal static async Task<bool> BeginInlineDrainAndAwaitQuiescence(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (HasInFlightInlineExchange && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        return !HasInFlightInlineExchange;
     }
 
     internal void StopInlineReactor()
