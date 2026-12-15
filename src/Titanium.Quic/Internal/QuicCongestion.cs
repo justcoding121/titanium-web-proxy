@@ -12,6 +12,12 @@ internal interface ICongestionController
 
     long MinimumWindow { get; }
 
+    /// <summary>
+    /// True while the window is still under the slow-start threshold. Send pacing takes its gain from this: a slow
+    /// start opens the window as fast as the path will take it, congestion avoidance only probes for headroom.
+    /// </summary>
+    bool InSlowStart { get; }
+
     void OnSent(int bytes);
 
     void OnAcked(int bytes, DateTimeOffset sent, DateTimeOffset now, bool grow);
@@ -43,6 +49,8 @@ internal sealed class QuicNewReno : ICongestionController
     public long BytesInFlight { get; private set; }
 
     public long MinimumWindow => MinimumWindowBytes;
+
+    public bool InSlowStart => CongestionWindow < SlowStartThreshold;
 
     private long SlowStartThreshold { get; set; }
 
@@ -168,6 +176,8 @@ internal sealed class QuicCubic : ICongestionController
     public long BytesInFlight { get; private set; }
 
     public long MinimumWindow => MinimumWindowBytes;
+
+    public bool InSlowStart => CongestionWindow < SlowStartThreshold;
 
     private long SlowStartThreshold { get; set; }
 

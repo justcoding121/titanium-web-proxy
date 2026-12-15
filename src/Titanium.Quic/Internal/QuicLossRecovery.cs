@@ -140,6 +140,9 @@ internal sealed class QuicLossRecovery
 
     internal TimeSpan SmoothedRtt => _smoothed;
 
+    /// <summary>True once an acknowledgement has produced a round-trip sample. Send pacing has no rate before that.</summary>
+    internal bool HasRoundTripSample => _hasSample;
+
     internal long CongestionWindow => _controller.CongestionWindow;
 
     internal long BytesInFlight => _controller.BytesInFlight;
