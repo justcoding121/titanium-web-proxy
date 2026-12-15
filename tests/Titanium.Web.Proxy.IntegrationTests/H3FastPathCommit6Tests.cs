@@ -435,6 +435,109 @@ public class H3FastPathCommit6Tests
         }
     }
 
+    /// <summary>
+    ///     Bug class: <c>ForwardOverTcpAsync</c> eager-buffers a known-length response up to 64 KiB by
+    ///     finishing the upload first, so an origin that answers after the first 8 KiB of a 64 KiB
+    ///     upload left the client waiting for response headers it had not yet earned — the exchange
+    ///     became half-duplex and the early-response / duplex arms stalled instead of streaming.
+    ///     The response must start arriving while the client is still uploading.
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task H3ToH1_KnownContentLength64K_OriginAnswersAfter8KiB_StreamsTheResponseDuringUpload()
+    {
+        RequireQuic();
+        using var suite = new TestSuite();
+        var server = suite.GetServer();
+        var uploadComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = 0;
+        server.HandleRequest(async ctx =>
+        {
+            if (ctx.Request.Path == "/next")
+            {
+                await ctx.Response.WriteAsync("next");
+                return;
+            }
+
+            var buf = new byte[8192];
+            var got = 0;
+            while (got < 8192)
+            {
+                var n = await ctx.Request.Body.ReadAsync(buf.AsMemory(0, 8192 - got), ctx.RequestAborted);
+                if (n == 0)
+                    break;
+                got += n;
+            }
+
+            // Answer while the client still owes ~56 KiB: a bridge that drains the request first
+            // never reaches this write until the client has given up waiting.
+            ctx.Response.ContentLength = 4;
+            await ctx.Response.WriteAsync("pong");
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+
+            try
+            {
+                while (true)
+                {
+                    var n = await ctx.Request.Body.ReadAsync(buf, ctx.RequestAborted);
+                    if (n == 0)
+                        break;
+                    got += n;
+                }
+
+                seen = got;
+            }
+            finally
+            {
+                uploadComplete.TrySetResult();
+            }
+        });
+
+        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var payload = new byte[65536];
+            payload.AsSpan().Fill((byte)'Q');
+            payload[0] = (byte)'A';
+            payload[^1] = (byte)'Z';
+
+            // The helper only sends the remaining 56 KiB after the origin's response headers
+            // arrive, so a half-duplex bridge deadlocks here instead of streaming.
+            QuicHttp3Response response;
+            using (var early = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+            {
+                try
+                {
+                    response = await client.SendContentLengthEarlyPostAsync(
+                        $"localhost:{server.HttpsListeningPort}", "/early-known", payload, 8192,
+                        early.Token);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException
+                    or System.Net.Quic.QuicException)
+                {
+                    Assert.Fail("The origin response did not arrive while the client was still "
+                                + $"uploading: {ex.GetType().Name}");
+                    return;
+                }
+            }
+
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("pong", response.TextBody);
+            await uploadComplete.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(65536, seen, "the whole upload must still reach the origin");
+
+            var next = await client.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/next");
+            Assert.AreEqual(200, next.StatusCode, next.TextBody);
+            Assert.AreEqual("next", next.TextBody);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
     [TestMethod]
     [Timeout(60_000)]
     public async Task ContentLengthBoundary_16384StaysSessionless_16385UsesTheSessionPath()
