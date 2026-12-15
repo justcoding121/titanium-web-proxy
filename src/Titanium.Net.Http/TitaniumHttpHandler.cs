@@ -896,6 +896,9 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     /// <summary>The resumption cache this handler holds, or null before its first managed handshake.</summary>
     internal MemoryTlsSessionCache? SessionsForTest => Volatile.Read(ref _sessions);
 
+    /// <summary>The resumption cache a handshake would use, creating the handler's cache on first call.</summary>
+    internal MemoryTlsSessionCache? ResolveSessionsForTest() => Sessions;
+
     private static bool IsProxyEndpoint(DnsEndPoint endpoint, Uri origin)
     {
         if (endpoint.Port != origin.Port)

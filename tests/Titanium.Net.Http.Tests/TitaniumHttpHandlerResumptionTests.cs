@@ -77,17 +77,17 @@ public sealed class TitaniumHttpHandlerResumptionTests
         TitaniumHttpHandler handler = Handler();
         try
         {
-            MemoryTlsSessionCache? cache = handler.SessionsForTest;
-            Assert.IsNull(cache, "a handler that has not spoken TLS yet holds no cache");
+            Assert.IsNull(handler.SessionsForTest, "a handler that has not spoken TLS yet holds no cache");
 
-            cache = handler.SessionsForTest;
+            MemoryTlsSessionCache cache = handler.ResolveSessionsForTest()!;
             Assert.IsNotNull(cache);
-            Assert.AreSame(cache, handler.SessionsForTest, "one cache per handler, created once");
+            Assert.AreSame(cache, handler.ResolveSessionsForTest(), "one cache per handler, created once");
+            Assert.AreSame(cache, handler.SessionsForTest, "and the handler keeps the one it made");
 
             handler.AllowTlsResume = false;
-            Assert.IsNull(handler.SessionsForTest, "resumption off means no cache at all");
+            Assert.IsNull(handler.ResolveSessionsForTest(), "resumption off means no cache is handed to a handshake");
             handler.AllowTlsResume = true;
-            Assert.AreSame(cache, handler.SessionsForTest, "turning it back on reuses the cache it already made");
+            Assert.AreSame(cache, handler.ResolveSessionsForTest(), "turning it back on reuses the cache it already made");
         }
         finally
         {
@@ -95,6 +95,7 @@ public sealed class TitaniumHttpHandlerResumptionTests
         }
 
         Assert.IsNull(handler.SessionsForTest, "disposing the handler releases its cache");
+        Assert.IsNull(handler.ResolveSessionsForTest(), "and a disposed handler never hands out another");
     }
 
     [TestMethod]

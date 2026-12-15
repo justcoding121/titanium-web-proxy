@@ -5,15 +5,18 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace Titanium.Tls.Tests;
 
 /// <summary>
-///     Ticket issuance and PSK acceptance, told apart by the reason the server recorded. The client here is
-///     the engine, so a case can hand the server a hello it has edited: an extension removed, a mode list
-///     trimmed, a binder flipped.
+///     Ticket issuance and PSK acceptance, told apart by the reason the server recorded. The client is the
+///     engine, and the cases that need a different offer shape set the engine's test knob rather than editing
+///     a built hello, so the transcript stays consistent and the handshake can actually complete.
 /// </summary>
 [TestClass]
 [DoNotParallelize]
 public sealed class ResumptionOutcomeTests
 {
     private const long Clock = 1_000;
+
+    /// <summary>A well-formed <c>psk_key_exchange_modes</c> body naming only <c>psk_ke</c>.</summary>
+    private static readonly byte[] PskKeOnly = [0x01, 0x00];
 
     [TestMethod]
     public void AClientWithACacheOffersPskDheKeAndOneWithoutItOffersNothing()
@@ -44,8 +47,8 @@ public sealed class ResumptionOutcomeTests
     [TestMethod]
     public void ADualStackHelloAlsoOffersPskDheKeSoAPooledClientCanResume()
     {
-        // TitaniumHttpHandler leaves EnabledSslProtocols at None, so the hello offers TLS 1.2 as well. A client
-        // in that shape must still offer psk_key_exchange_modes, or it can never be issued a ticket and no
+        // TitaniumHttpHandler leaves EnabledSslProtocols at None, so its hello offers TLS 1.2 as well. A client
+        // in that shape must still offer psk_key_exchange_modes, or it could never be issued a ticket and no
         // pooled connection could ever resume.
         using var cache = new MemoryTlsSessionCache();
         using var dual = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache)
@@ -85,6 +88,7 @@ public sealed class ResumptionOutcomeTests
         using Exchange second = Run(leaf, tickets, cache, Clock + 1);
         Assert.AreEqual(TlsResumptionOutcome.Resumed, second.Server.ResumptionOutcome);
         Assert.IsTrue(second.Server.AcceptedResumption);
+        Assert.AreEqual(TlsEngineState.Connected, second.Client.State);
     }
 
     [TestMethod]
@@ -121,10 +125,11 @@ public sealed class ResumptionOutcomeTests
         }
 
         // A ticket in hand, but the client offers only psk_ke: the DHE key exchange is what keeps a resumed
-        // handshake forward secret, so this server refuses the ticket and falls back.
-        using Exchange trimmed = Run(leaf, tickets, cache, Clock + 1, hello => ReplaceExtension(hello, ExtensionType.PskKeyExchangeModes, [0x01, 0x00]));
+        // handshake forward secret, so this server refuses the ticket and falls back to a full handshake.
+        using Exchange trimmed = Run(leaf, tickets, cache, Clock + 1, pskModes: PskKeOnly);
         Assert.AreEqual(TlsResumptionOutcome.NoDheKeyExchange, trimmed.Server.ResumptionOutcome);
         Assert.AreEqual(TlsEngineState.Connected, trimmed.Server.State, "a refused ticket falls back to a full handshake");
+        Assert.IsFalse(trimmed.Server.AcceptedResumption);
 
         // The fallback issues a fresh ticket, so the handshake after it resumes again.
         using Exchange recovered = Run(leaf, tickets, cache, Clock + 2);
@@ -132,7 +137,7 @@ public sealed class ResumptionOutcomeTests
     }
 
     [TestMethod]
-    public void APreSharedKeyWithoutAModeListIsMissingExtension()
+    public void AClientThatOffersNoModeListAtAllRecordsNoPskExtension()
     {
         using X509Certificate2 leaf = ServerHandshakeTests.Certificate();
         using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
@@ -142,12 +147,39 @@ public sealed class ResumptionOutcomeTests
             Assert.IsTrue(primed.TicketIssued);
         }
 
-        // RFC 8446 section 4.2.9: pre_shared_key without psk_key_exchange_modes is missing_extension, so this
-        // hello is refused outright rather than quietly resumed.
-        using Exchange stripped = Run(leaf, tickets, cache, Clock + 1, hello => RemoveExtension(hello, ExtensionType.PskKeyExchangeModes));
-        Assert.AreEqual(TlsResumptionOutcome.NoDheKeyExchange, stripped.Server.ResumptionOutcome);
-        Assert.AreEqual((byte)109, stripped.Server.LastLocalAlert, "a missing mode list is missing_extension");
-        Assert.AreEqual(TlsEngineState.Closed, stripped.Server.State);
+        // A ticket in hand and no mode list: the client cannot present the ticket, so it offers neither
+        // extension and the server sees an ordinary full handshake.
+        using Exchange stripped = Run(leaf, tickets, cache, Clock + 1, pskModes: []);
+        Assert.AreEqual(TlsResumptionOutcome.NoPskExtension, stripped.Server.ResumptionOutcome);
+        Assert.AreEqual(TlsEngineState.Connected, stripped.Server.State);
+        Assert.IsFalse(stripped.Server.AcceptedResumption);
+    }
+
+    [TestMethod]
+    public void AHelloCarryingPreSharedKeyWithoutAModeListIsMissingExtension()
+    {
+        // The engine's own client never builds this shape, so it is built here by removing the modes extension
+        // from a hello that still carries pre_shared_key. RFC 8446 section 4.2.9 makes that missing_extension.
+        using X509Certificate2 leaf = ServerHandshakeTests.Certificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
+        using var cache = new MemoryTlsSessionCache();
+        using (Exchange primed = Run(leaf, tickets, cache, Clock))
+        {
+            Assert.IsTrue(primed.TicketIssued);
+        }
+
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = Clock + 1 };
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        byte[] hello = WithoutExtension(output.Bytes.ToArray(), ExtensionType.PskKeyExchangeModes);
+        Assert.IsTrue(HasExtension(hello, ExtensionType.PreSharedKey), "the hello still carries pre_shared_key");
+
+        using var server = new TlsEngine(TlsRole.Server) { UnixTimeSeconds = Clock + 1 };
+        server.Advance(hello, out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = leaf, Tickets = tickets }, output);
+        Assert.AreEqual(TlsResumptionOutcome.NoDheKeyExchange, server.ResumptionOutcome);
+        Assert.AreEqual((byte)109, server.LastLocalAlert, "a pre_shared_key with no mode list is missing_extension");
+        Assert.AreEqual(TlsEngineState.Closed, server.State);
     }
 
     [TestMethod]
@@ -162,7 +194,7 @@ public sealed class ResumptionOutcomeTests
         }
 
         // A count that disagrees with the body length is a decode error, not a mode the server rejects.
-        using Exchange broken = Run(leaf, tickets, cache, Clock + 1, hello => ReplaceExtension(hello, ExtensionType.PskKeyExchangeModes, [0x03, 0x01]));
+        using Exchange broken = Run(leaf, tickets, cache, Clock + 1, pskModes: [0x03, 0x01]);
         Assert.AreEqual(TlsResumptionOutcome.MalformedExtension, broken.Server.ResumptionOutcome);
         Assert.AreEqual((byte)HandshakeAlert.DecodeError, broken.Server.LastLocalAlert);
     }
@@ -213,20 +245,10 @@ public sealed class ResumptionOutcomeTests
             Assert.IsTrue(primed.TicketIssued);
         }
 
-        // The last byte of the hello is inside the binder, and the binder MAC covers the transcript with the
-        // binder excluded, so flipping it leaves a well-formed extension the server unwraps but cannot verify.
-        using Exchange flipped = Run(
-            leaf,
-            tickets,
-            cache,
-            Clock + 1,
-            hello =>
-            {
-                hello[^1] ^= 0xFF;
-                return hello;
-            });
+        using Exchange flipped = Run(leaf, tickets, cache, Clock + 1, editBinder: true);
         Assert.AreEqual(TlsResumptionOutcome.BinderMismatch, flipped.Server.ResumptionOutcome);
         Assert.AreEqual((byte)51, flipped.Server.LastLocalAlert, "a binder mismatch is decrypt_error");
+        Assert.AreEqual(TlsEngineState.Closed, flipped.Server.State);
     }
 
     [TestMethod]
@@ -252,24 +274,22 @@ public sealed class ResumptionOutcomeTests
                 RequestClientCertificate = true,
             });
         Assert.AreEqual(TlsResumptionOutcome.ClientCertificateRequested, request.Server.ResumptionOutcome);
-        Assert.IsFalse(request.Server.AcceptedResumption, "a ticket does not carry a client certificate, so resuming would skip the request");
+        Assert.IsFalse(
+            request.Server.AcceptedResumption,
+            "a ticket does not carry a client certificate, so resuming would skip CertificateRequest");
+        Assert.AreEqual(TlsEngineState.WaitClientCertificate, request.Server.State);
     }
 
     [TestMethod]
-    public void AClientThatDroppedItsModeListIsSentNoTicket()
+    public void AClientThatOfferedNoModesIsSentNoTicket()
     {
         using X509Certificate2 leaf = ServerHandshakeTests.Certificate();
         using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
         using var cache = new MemoryTlsSessionCache();
 
-        // A fresh cache still offers psk_key_exchange_modes, and this edit removes it, which is the shape of a
-        // peer that cannot present a ticket later. The server completes the handshake and issues nothing.
-        using Exchange exchange = Run(
-            leaf,
-            tickets,
-            cache,
-            Clock,
-            hello => RemoveExtension(hello, ExtensionType.PskKeyExchangeModes));
+        // A fresh cache would normally offer the modes; suppressing them models a peer that cannot present a
+        // ticket on a later handshake. The server completes the handshake and spends no ticket on it.
+        using Exchange exchange = Run(leaf, tickets, cache, Clock, pskModes: []);
         Assert.AreEqual(TlsEngineState.Connected, exchange.Server.State);
         Assert.IsFalse(exchange.TicketIssued, "no NewSessionTicket may be spent on a client that could not use it");
         Assert.IsFalse(cache.TryGet("localhost", "tls", Clock, out _), "nothing was stored, so the cache stays empty");
@@ -292,17 +312,25 @@ public sealed class ResumptionOutcomeTests
         MemoryTicketProtector? tickets,
         MemoryTlsSessionCache? cache,
         long clock,
-        Func<byte[], byte[]>? editHello = null,
+        byte[]? pskModes = null,
+        bool editBinder = false,
         Func<TlsServerSelection>? selection = null)
     {
         TlsEngine client = new(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = clock };
+        if (pskModes is not null)
+        {
+            client.PskModesOffer = pskModes;
+        }
+
         TlsEngine server = new(TlsRole.Server) { UnixTimeSeconds = clock };
         var output = new TlsOutput();
         client.Advance([], out _, output);
         byte[] hello = output.Bytes.ToArray();
-        if (editHello is not null)
+        if (editBinder)
         {
-            hello = editHello(hello);
+            // The binder MAC covers the transcript with the binder excluded, so a flipped final byte leaves a
+            // hello the server parses and unwraps but cannot verify.
+            hello[^1] ^= 0xFF;
         }
 
         server.Advance(hello, out _, output);
@@ -344,6 +372,30 @@ public sealed class ResumptionOutcomeTests
 
     private static bool HasExtension(byte[] record, ushort type) => TryFindExtension(record, type, out _, out _);
 
+    /// <summary>Removes one extension from a one-record ClientHello and repairs every enclosing length.</summary>
+    private static byte[] WithoutExtension(byte[] record, ushort type)
+    {
+        Assert.IsTrue(TryFindExtension(record, type, out int bodyAt, out int bodyLength), "the extension to remove is present");
+        int at = bodyAt - 4;
+        int remove = 4 + bodyLength;
+        var next = new byte[record.Length - remove];
+        record.AsSpan(0, at).CopyTo(next);
+        record.AsSpan(at + remove).CopyTo(next.AsSpan(at));
+
+        int recordLength = next.Length - TlsRecordProtector.HeaderLength;
+        next[3] = (byte)(recordLength >> 8);
+        next[4] = (byte)recordLength;
+        int handshakeLength = recordLength - HandshakeFraming.HeaderLength;
+        next[TlsRecordProtector.HeaderLength + 1] = (byte)(handshakeLength >> 16);
+        next[TlsRecordProtector.HeaderLength + 2] = (byte)(handshakeLength >> 8);
+        next[TlsRecordProtector.HeaderLength + 3] = (byte)handshakeLength;
+        int extensionsAt = at - 2;
+        int extensions = next.Length - (extensionsAt + 2);
+        next[extensionsAt] = (byte)(extensions >> 8);
+        next[extensionsAt + 1] = (byte)extensions;
+        return next;
+    }
+
     private static ReadOnlySpan<byte> ExtensionBody(byte[] record, ushort type)
     {
         Assert.IsTrue(TryFindExtension(record, type, out int at, out int length), "the extension is present");
@@ -383,54 +435,7 @@ public sealed class ResumptionOutcomeTests
         return false;
     }
 
-    private static byte[] RemoveExtension(byte[] record, ushort type)
-    {
-        Assert.IsTrue(TryFindExtension(record, type, out int bodyAt, out int bodyLength), "the extension to remove is present");
-        int at = bodyAt - 4;
-        int remove = 4 + bodyLength;
-        var next = new byte[record.Length - remove];
-        record.AsSpan(0, at).CopyTo(next);
-        record.AsSpan(at + remove).CopyTo(next.AsSpan(at));
-        return FixLengths(next);
-    }
-
-    private static byte[] ReplaceExtension(byte[] record, ushort type, byte[] body)
-    {
-        Assert.IsTrue(TryFindExtension(record, type, out int bodyAt, out int bodyLength), "the extension to replace is present");
-        int at = bodyAt - 4;
-        int old = 4 + bodyLength;
-        int added = 4 + body.Length;
-        var next = new byte[record.Length - old + added];
-        record.AsSpan(0, at).CopyTo(next);
-        next[at] = (byte)(type >> 8);
-        next[at + 1] = (byte)type;
-        next[at + 2] = (byte)(body.Length >> 8);
-        next[at + 3] = (byte)body.Length;
-        body.CopyTo(next.AsSpan(at + 4));
-        record.AsSpan(at + old).CopyTo(next.AsSpan(at + added));
-        return FixLengths(next);
-    }
-
-    /// <summary>Repairs the record and handshake lengths after an edit, then the extension length.</summary>
-    private static byte[] FixLengths(byte[] record)
-    {
-        int recordLength = record.Length - TlsRecordProtector.HeaderLength;
-        record[3] = (byte)(recordLength >> 8);
-        record[4] = (byte)recordLength;
-        int handshakeLength = recordLength - HandshakeFraming.HeaderLength;
-        record[TlsRecordProtector.HeaderLength + 1] = (byte)(handshakeLength >> 16);
-        record[TlsRecordProtector.HeaderLength + 2] = (byte)(handshakeLength >> 8);
-        record[TlsRecordProtector.HeaderLength + 3] = (byte)handshakeLength;
-        Assert.IsTrue(TryGetExtensionBlock(record, out int start, out _), "the edited hello still has an extension block");
-        // The block always runs to the end of the hello, so its length is read from the record rather than from
-        // the field an edit just invalidated.
-        int extensions = record.Length - start;
-        record[start - 2] = (byte)(extensions >> 8);
-        record[start - 1] = (byte)extensions;
-        return record;
-    }
-
-    /// <summary>Finds where the extension block of a one-record ClientHello starts.</summary>
+    /// <summary>Finds the extension block of a one-record ClientHello.</summary>
     private static bool TryGetExtensionBlock(byte[] record, out int start, out int end)
     {
         start = 0;
@@ -459,9 +464,10 @@ public sealed class ResumptionOutcomeTests
             return false;
         }
 
+        int length = (record[at] << 8) | record[at + 1];
         start = at + 2;
-        end = record.Length;
-        return end >= start;
+        end = start + length;
+        return end <= record.Length;
     }
 
     private sealed class Exchange(TlsEngine client, TlsEngine server, bool ticketIssued) : IDisposable

@@ -24,6 +24,16 @@ internal sealed partial class TlsEngine
     /// </summary>
     private static ReadOnlySpan<byte> PskDheKeyExchangeModes => [0x01, 0x01];
 
+    /// <summary>
+    /// Test switch. Overrides the <c>psk_key_exchange_modes</c> body this client offers, so a case can model a
+    /// peer that offers only <c>psk_ke</c> or that offers no mode list at all. An empty array omits the
+    /// extension; null keeps <see cref="PskDheKeyExchangeModes"/>.
+    /// </summary>
+    internal byte[]? PskModesOffer { get; set; }
+
+    /// <summary>The modes body this hello writes, honoring <see cref="PskModesOffer"/>.</summary>
+    private ReadOnlySpan<byte> OfferedPskModes => PskModesOffer is null ? PskDheKeyExchangeModes : PskModesOffer;
+
     // RFC 9849 section 5: both the ECHHelloRetryRequest confirmation and the random value a server
     // sends when it did not decrypt the outer hello are exactly eight bytes.
     private const int EchHelloRetryConfirmationLength = 8;
@@ -222,9 +232,9 @@ internal sealed partial class TlsEngine
         }
 
         // The binder covers the hello up to the binder itself. A dual-stack hello carries the same
-        // pre_shared_key a TLS 1.3-selecting server may accept, but a TLS 1.2-only hello carries no PSK
-        // extension at all, so patching it would write over the last extension's bytes.
-        if (_psk is not null && OffersTls13)
+        // pre_shared_key a TLS 1.3-selecting server may accept, but a hello with no PSK extension carries
+        // nothing to patch, so writing there would overwrite the last extension's bytes.
+        if (_psk is not null && OffersTls13 && !OfferedPskModes.IsEmpty)
         {
             PatchBinder(hello);
         }
@@ -1557,12 +1567,13 @@ internal sealed partial class TlsEngine
         // first handshake without this extension can never be resumed. It has to precede pre_shared_key,
         // which is required to be the final extension of the hello.
         if ((_cache is not null || _psk is not null)
-            && !WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, PskDheKeyExchangeModes))
+            && !OfferedPskModes.IsEmpty
+            && !WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, OfferedPskModes))
         {
             return false;
         }
 
-        if (_psk is not null && !WritePreSharedKey(ref writer))
+        if (_psk is not null && !OfferedPskModes.IsEmpty && !WritePreSharedKey(ref writer))
         {
             return false;
         }
