@@ -855,6 +855,74 @@ public class H1InlineReactorTests
         Assert.AreEqual(2, acceptedCalls, "an empty backlog ends the loop rather than spinning");
     }
 
+    /// <summary>
+    ///     A client that has connected but whose request has not landed yet reports <c>EAGAIN</c>, not a byte count. That is
+    ///     the case the quiet window exists for: closing on the first empty read would reset exactly the client the
+    ///     drain is trying to refuse politely. The window bounds the wait, and the refusal still ends with a FIN.
+    /// </summary>
+    [TestMethod]
+    public void RefuseBacklog_WaitsOutTheQuietWindowOnAnInFlightRequest()
+    {
+        var closed = new List<int>();
+        var shut = new List<int>();
+        var accepts = 0;
+        var receives = 0;
+
+        H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            accept: () =>
+            {
+                // One client only, so the second accept ends the loop after that client's window.
+                accepts++;
+                return accepts == 1 ? 21 : -1;
+            },
+            receive: _ =>
+            {
+                receives++;
+                // Every read reports "nothing yet", which is EAGAIN. Only the deadline can end this.
+                return -1;
+            },
+            shutdownWrite: shut.Add,
+            close: closed.Add,
+            setLinger: (_, _) => true), TimeSpan.FromMilliseconds(2));
+
+        CollectionAssert.AreEqual(new[] { 21 }, shut.ToArray(),
+            "a client whose request is still in flight is still half-closed rather than reset");
+        CollectionAssert.AreEqual(new[] { 21 }, closed.ToArray());
+        Assert.IsTrue(receives > 1,
+            "the quiet window re-read the descriptor instead of closing on the first empty read");
+    }
+
+    /// <summary>
+    ///     A descriptor that is already gone when the refusal reaches it must not abandon the rest of the backlog: the
+    ///     remaining clients still have to be refused, and the failure belongs to one client only.
+    /// </summary>
+    [TestMethod]
+    public void RefuseBacklog_ContinuesAfterADescriptorThatIsAlreadyGone()
+    {
+        var accepted = new Queue<int>(new[] { 31, 32 });
+        var closed = new List<int>();
+        var shut = new List<int>();
+
+        H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            accept: () => accepted.Count > 0 ? accepted.Dequeue() : -1,
+            receive: _ => 0,
+            shutdownWrite: client =>
+            {
+                shut.Add(client);
+                if (client == 31)
+                {
+                    // The first descriptor is already gone by the time the FIN is attempted.
+                    throw new System.IO.IOException("descriptor closed");
+                }
+            },
+            close: closed.Add,
+            setLinger: (_, _) => true), TimeSpan.FromMilliseconds(1));
+
+        CollectionAssert.AreEqual(new[] { 31, 32 }, shut.ToArray(), "both clients were attempted");
+        CollectionAssert.AreEqual(new[] { 31, 32 }, closed.ToArray(),
+            "a failed half-close still closes its descriptor and does not skip the rest of the backlog");
+    }
+
     [TestMethod]
     public void ReleaseClassification_TreatsAnAbsentEntryAsSuccess()
     {
