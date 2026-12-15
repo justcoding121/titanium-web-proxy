@@ -809,28 +809,15 @@ public class H1InlineReactorTests
         }
 
         // A raw listening socket owned here rather than by a reactor, so the clients are provably still in its backlog
-        // when the refusal runs.
-        var listener = H1InlineNative.Socket(H1InlineNative.AfInet, H1InlineNative.SockStream, 0);
-        Assert.IsTrue(listener >= 0, "a listening socket must be creatable");
-        var address = new byte[H1InlineNative.SockAddrInBytes];
-        H1InlineNative.WriteLoopback(address, 0);
-        Assert.AreEqual(0, H1InlineNative.Bind(listener, address, H1InlineNative.SockAddrInBytes));
-        Assert.AreEqual(0, H1InlineNative.Listen(listener, 64));
-
-        // The refusal ends when an accept reports nothing pending, so the listener must be non-blocking — exactly as a
-        // shard's listener is. A blocking listener here would turn the final accept into an indefinite wait. Darwin's
-        // fcntl is variadic and unreliable through a fixed-arity import, so each host uses its own call.
-        if (OperatingSystem.IsMacOS())
-        {
-            MacKqueueInterop.SetNonBlocking(listener);
-        }
-        else
-        {
-            H1InlineNative.PrepareDescriptor(listener);
-        }
-
-        var port = H1InlineNative.BoundPort(listener);
-        Assert.IsTrue(port > 0, "the ephemeral port must resolve");
+        // when the refusal runs. The socket is bound through the platform's own stack and only the refusal calls go
+        // through each host's ABI, so the test exercises the real accept/recv/shutdown/linger sequence on either host.
+        var squatter = new TcpListener(IPAddress.Loopback, 0);
+        squatter.Start();
+        var port = ((IPEndPoint)squatter.LocalEndpoint).Port;
+        // The refusal ends when an accept reports nothing pending, so the listener has to be non-blocking — exactly as
+        // a shard's listener is. A blocking listener here would turn the final accept into an indefinite wait.
+        squatter.Server.Blocking = false;
+        var listener = (int)squatter.Server.Handle;
 
         var queued = new List<TcpClient>();
         try
@@ -848,8 +835,7 @@ public class H1InlineReactorTests
             // Let the kernel complete both handshakes so they are queued before the refusal drains the backlog.
             await Task.Delay(150);
 
-            H1InlineDrain.RefuseBacklog(H1InlineReactor.Shard.CreateDrainAbi(listener),
-                H1InlineDrain.QuietWindow);
+            H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
 
             foreach (var client in queued)
             {
@@ -869,8 +855,7 @@ public class H1InlineReactorTests
                 client.Dispose();
             }
 
-            _ = H1InlineNative.Shutdown(listener, H1InlineNative.ShutWr);
-            LinuxEpollNative.Close(listener);
+            squatter.Stop();
         }
     }
 

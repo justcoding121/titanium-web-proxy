@@ -425,7 +425,7 @@ internal sealed class H1InlineReactor
         ///     about to be refused anyway.
         /// </summary>
         private static void DrainAcceptBacklog(int listener) =>
-            H1InlineDrain.RefuseBacklog(CreateDrainAbi(listener), H1InlineDrain.QuietWindow);
+            H1InlineDrain.RefuseBacklog(H1InlineDrain.PlatformAbi(listener), H1InlineDrain.QuietWindow);
 
         /// <summary>
         ///     This host's refusal calls over one listening descriptor. Exposed so a test can drive the real

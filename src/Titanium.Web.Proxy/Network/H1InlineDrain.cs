@@ -63,6 +63,20 @@ internal static class H1InlineDrain
     internal const int SinkBytes = 512;
 
     /// <summary>
+    ///     The refusal calls for whatever host this is running on, over one listening descriptor.
+    ///     <para>
+    ///         This is the only place the two hosts are chosen between for a refusal, so a test can drive the real
+    ///         <c>accept</c>/<c>recv</c>/<c>shutdown</c>/<c>SO_LINGER</c> sequence for the host it runs on rather than a
+    ///         hand-built approximation — which is how a Darwin run once asked <c>libc</c> for <c>accept4</c> and threw
+    ///         <c>EntryPointNotFoundException</c>.
+    ///     </para>
+    /// </summary>
+    internal static H1InlineDrainAbi PlatformAbi(int listener) =>
+        OperatingSystem.IsMacOS()
+            ? MacH1InlineReactor.Shard.CreateDrainAbi(listener)
+            : H1InlineReactor.Shard.CreateDrainAbi(listener);
+
+    /// <summary>
     ///     Accepts and refuses everything already queued on <c>listener</c>. Best effort: a failure here only costs the
     ///     one client that was about to be refused anyway, and it must never propagate into a shard thread.
     /// </summary>
