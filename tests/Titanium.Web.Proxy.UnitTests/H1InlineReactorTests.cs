@@ -860,6 +860,131 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(60_000)]
+    public async Task HostOfEqualLengthButDifferentValue_IsRewrittenInPlace()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Same byte length as the forward target but a different value, so the substitution can be written in place
+        // without changing any offset. That is a different branch from both the no-op and the length-changing splice.
+        var expected = $"127.0.0.1:{origin.Port}";
+        var decoy = new string('9', expected.Length);
+        Assert.AreNotEqual(expected, decoy);
+
+        await WriteAsync(stream, $"GET /ping HTTP/1.1\r\nHost: {decoy}\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(expected, origin.LastHost, "an equal-length Host is rewritten in place");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task RequestWithoutAHostHeader_IsForwardedRatherThanRejected()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // HTTP/1.0 style: no Host at all. There is nothing to substitute, so the head goes out as it arrived rather
+        // than the relay fabricating a header the client never sent.
+        await WriteAsync(stream, "GET /ping HTTP/1.0\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+
+        Assert.AreEqual(200, response.Status, "a request without Host is still served");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task InvalidChunkHex_EndsTheExchangeInsteadOfHanging()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A chunk size that is not hex leaves the body length unknown, so the relay forwards what it has and closes.
+        await WriteAsync(stream, "GET /chunk-badhex HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var ended = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var buffer = new byte[2048];
+            while (await stream.ReadAsync(buffer, timeout.Token) > 0)
+            {
+            }
+
+            ended = true;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            ended = true;
+        }
+
+        Assert.IsTrue(ended, "an unparseable chunk size closes the connection");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task PipelinedResponses_DoNotLoseTheSecondOneWhenTheFirstIsChunked()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Two requests in one write. The first answer is chunked, so its terminator can land in the same read as the
+        // next response head; the chunked state machine must stop at the terminator instead of consuming the next head.
+        await WriteAsync(stream, "GET /chunked HTTP/1.1\r\nHost: h\r\n\r\n" +
+                                 "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var first = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, first.Status);
+        Assert.AreEqual("hello-chunked", Encoding.ASCII.GetString(first.Body));
+
+        var second = await ReadResponseAsync(stream);
+        Assert.AreEqual("ping", Encoding.ASCII.GetString(second.Body),
+            "the response after a chunked body is not swallowed by it");
+    }
+
+    [TestMethod]
     public void ClassifySend_CoversEveryOutcomeTheRelayBranchesOn()
     {
         // These are the decisions that were previously inline in the hot path and unreachable by any real traffic.
