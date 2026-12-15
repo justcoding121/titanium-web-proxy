@@ -929,6 +929,11 @@ public class MacH1InlineReactorTests
     ///     accepting shard enqueues and signals, and the owning shard drains on its own thread, so a client cannot be
     ///     served by the wrong shard's connection table.
     /// </summary>
+    /// <summary>
+    ///     A handoff has to reach the shard it names and only that shard. This asserts the queue's own state, which is
+    ///     plain memory and needs no Darwin host: a shard that never created its queue refuses the handoff rather than
+    ///     dropping the client on the floor.
+    /// </summary>
     [TestMethod]
     public void Offer_QueuesTheClientOnTheShardItNames()
     {

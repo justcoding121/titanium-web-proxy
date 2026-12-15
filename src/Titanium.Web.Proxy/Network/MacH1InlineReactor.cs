@@ -312,16 +312,17 @@ internal sealed class MacH1InlineReactor
 
     /// <summary>
     ///     Reserves one shard slot for each processor, as <see cref="TryStart" /> does, without binding a listener. A test
-    ///     uses it to exercise the round-robin and the intake on a host where the port may already be in use.
+    ///     uses it to exercise the round-robin and the intake policy, which is plain state and needs no Darwin host; only
+    ///     the queue calls below it do.
     /// </summary>
     /// <param name="shardCount">How many shards to create.</param>
-    /// <param name="reactor">The reactor, or null when the host is not Darwin.</param>
+    /// <param name="reactor">The reactor, or null when the count is impossible.</param>
     /// <returns><see langword="true" /> when the shards exist.</returns>
     internal static bool TryCreateForTest(ProxyServer server, MacH1InlineEndpoint endpoint, int shardCount,
         out MacH1InlineReactor? reactor)
     {
         reactor = null;
-        if (!OperatingSystem.IsMacOS() || shardCount <= 0)
+        if (shardCount <= 0)
         {
             return false;
         }
