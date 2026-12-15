@@ -82,7 +82,9 @@ internal sealed class H1InlineEndpoint
         originPort = 0;
         lane = default;
 
-        if (!OperatingSystem.IsLinux())
+        // Both hosts run an inline relay, each on its own readiness primitive: epoll shards on Linux, kqueue shards on
+        // Darwin. Every other platform keeps the session path, so this is the one place the two are allowed through.
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
         {
             return false;
         }

@@ -1,0 +1,302 @@
+using System;
+using System.Net;
+using System.Runtime.InteropServices;
+
+namespace Titanium.Web.Proxy.Network;
+
+/// <summary>
+///     One <c>struct kevent</c> as Darwin lays it out: 32 bytes on both arm64 and x64, with the identity at 0, the
+///     filter at 8, the flags at 10, the filter flags at 12, the data at 16, and the user value at 24. The fields are
+///     declared in that order with natural alignment, so the runtime layout is the kernel layout and neither the
+///     change nor the event list is marshalled field by field.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MacKevent
+{
+    internal nuint Ident;
+
+    internal short Filter;
+
+    internal ushort Flags;
+
+    internal uint FilterFlags;
+
+    internal nint Data;
+
+    internal nint UserData;
+}
+
+/// <summary>The <c>timespec</c> a <c>kevent</c> wait takes as its deadline.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MacTimespec
+{
+    internal nint Seconds;
+
+    internal nint Nanoseconds;
+}
+
+/// <summary>
+///     Darwin <c>kqueue</c> and the non-blocking socket calls the macOS inline reactor needs.
+///     <para>
+///         Every entry point is a <see cref="LibraryImportAttribute" /> over blittable arguments — a <c>ref</c> into a
+///         buffer the caller has already length-checked, or a <c>ref</c> struct — so no <c>unsafe</c> block is needed
+///         and no length is taken on trust.
+///     </para>
+/// </summary>
+internal static partial class MacKqueueInterop
+{
+    internal const int AfInet = 2;
+
+    internal const int SockStream = 1;
+
+    /// <summary>Darwin's <c>SOL_SOCKET</c> is 0xFFFF, unlike the 1 every other Unix uses.</summary>
+    internal const int SolSocket = 0xFFFF;
+
+    internal const int SoReuseAddr = 0x0004;
+
+    internal const int SoReusePort = 0x0200;
+
+    internal const int SoNoSigPipe = 0x1022;
+
+    internal const int IpprotoTcp = 6;
+
+    internal const int TcpNoDelay = 1;
+
+    internal const int MsgPeek = 0x02;
+
+    internal const int MsgDontWait = 0x80;
+
+    internal const short FilterRead = -1;
+
+    internal const short FilterWrite = -2;
+
+    internal const short FilterUser = -10;
+
+    internal const ushort FlagAdd = 0x0001;
+
+    internal const ushort FlagEnable = 0x0004;
+
+    internal const ushort FlagDisable = 0x0008;
+
+    internal const ushort FlagOneShot = 0x0010;
+
+    internal const ushort FlagClear = 0x0020;
+
+    internal const ushort FlagEof = 0x8000;
+
+    internal const ushort FlagError = 0x4000;
+
+    internal const uint NoteTrigger = 0x01000000;
+
+    internal const int EIntr = 4;
+
+    /// <summary><c>ENOENT</c>: a filter the kernel already removed. Deleting one is the desired end state.</summary>
+    internal const int NoEntry = 2;
+
+    /// <summary>Darwin's <c>EAGAIN</c>; <c>EWOULDBLOCK</c> is the same value.</summary>
+    internal const int EAgain = 35;
+
+    /// <summary>The identity the per-shard wake event is registered under, which no descriptor can collide with.</summary>
+    internal const int WakeIdent = 0x4B51;
+
+    /// <summary>Size of <c>struct sockaddr_in</c> on Darwin: <c>sin_len</c>, family, port, address, then padding.</summary>
+    internal const int SockAddrInBytes = 16;
+
+    [LibraryImport("libc", EntryPoint = "kqueue", SetLastError = true)]
+    internal static partial int Kqueue();
+
+    [LibraryImport("libc", EntryPoint = "kevent", SetLastError = true)]
+    private static partial int KeventChange(int queue, ref MacKevent change, int changeCount, nint events,
+        int eventCount, nint timeout);
+
+    [LibraryImport("libc", EntryPoint = "kevent", SetLastError = true)]
+    internal static partial int KeventWait(int queue, nint changes, int changeCount, ref MacKevent events,
+        int eventCount, ref MacTimespec timeout);
+
+    [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
+    internal static partial int Socket(int domain, int type, int protocol);
+
+    [LibraryImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
+    internal static partial int SetSockOpt(int descriptor, int level, int name, ref int value, uint length);
+
+    [LibraryImport("libc", EntryPoint = "bind", SetLastError = true)]
+    internal static partial int Bind(int descriptor, ref byte address, uint length);
+
+    [LibraryImport("libc", EntryPoint = "listen", SetLastError = true)]
+    internal static partial int Listen(int descriptor, int backlog);
+
+    [LibraryImport("libc", EntryPoint = "accept", SetLastError = true)]
+    internal static partial int Accept(int descriptor, nint address, nint length);
+
+    [LibraryImport("libc", EntryPoint = "connect", SetLastError = true)]
+    internal static partial int Connect(int descriptor, ref byte address, uint length);
+
+    [LibraryImport("libc", EntryPoint = "recv", SetLastError = true)]
+    internal static partial nint Recv(int descriptor, ref byte buffer, nuint length, int flags);
+
+    [LibraryImport("libc", EntryPoint = "send", SetLastError = true)]
+    internal static partial nint Send(int descriptor, ref byte buffer, nuint length, int flags);
+
+    [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
+    internal static partial int Close(int descriptor);
+
+    /// <summary>
+    ///     Darwin has no <c>fcntl</c> we can call safely: it is variadic, and Apple's arm64 ABI passes variadic
+    ///     arguments on the stack, so a fixed-arity import reports success while the kernel reads garbage instead of
+    ///     the flag. That failure mode is silent — <c>fcntl(fd, F_SETFL, O_NONBLOCK)</c> returns 0 and leaves the
+    ///     descriptor blocking. <c>ioctl(fd, FIONBIO, 1)</c> is fixed-arity and is used instead.
+    /// </summary>
+    [LibraryImport("libc", EntryPoint = "ioctl", SetLastError = true)]
+    private static partial int IoctlRaw(int descriptor, uint request, ref int argument);
+
+    /// <summary>
+    ///     Darwin's <c>FIONBIO</c>, the fixed-arity way to set or clear non-blocking. It is declared as <c>uint</c> on
+    ///     purpose: as a native-sized constant the literal's top bit would widen by sign, and the request would travel
+    ///     to the kernel as <c>0xFFFFFFFF8004667E</c>. A 32-bit argument is zero-extended by the ABI, which is exactly
+    ///     the value the kernel expects.
+    /// </summary>
+    internal const uint FionBio = 0x8004667e;
+
+    [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
+    internal static partial int GetSockName(int descriptor, ref byte address, ref int length);
+
+    [LibraryImport("libc", EntryPoint = "sysctlbyname", SetLastError = true)]
+    private static partial int SysctlByName([MarshalAs(UnmanagedType.LPUTF8Str)] string name, ref int value,
+        ref nuint size, nint newValue, nuint newLength);
+
+    /// <summary>Registers a persistent, level-triggered read interest on <paramref name="descriptor" />.</summary>
+    internal static int AddRead(int queue, int descriptor) => Change(queue, descriptor, FilterRead, FlagAdd);
+
+    /// <summary>
+    ///     Arms a one-shot write interest. A write interest exists only while a send is blocked, so the kernel
+    ///     removing it after delivery is exactly the lifetime wanted: a served exchange issues no change for it.
+    /// </summary>
+    internal static int AddWrite(int queue, int descriptor) =>
+        Change(queue, descriptor, FilterWrite, (ushort)(FlagAdd | FlagOneShot));
+
+    /// <summary>Toggles an already registered read interest, for the states where a side must not be read yet.</summary>
+    internal static int SetReadEnabled(int queue, int descriptor, bool enabled) =>
+        Change(queue, descriptor, FilterRead, enabled ? FlagEnable : FlagDisable);
+
+    /// <summary>Adds the event a stop or a drain uses to reach a shard that has no traffic of its own.</summary>
+    internal static int AddWake(int queue) => Change(queue, WakeIdent, FilterUser, (ushort)(FlagAdd | FlagClear));
+
+    /// <summary>Signals the wake event. Safe from any thread, which is how a stop reaches the shard loop.</summary>
+    internal static int TriggerWake(int queue)
+    {
+        var change = new MacKevent
+        {
+            Ident = (nuint)WakeIdent,
+            Filter = FilterUser,
+            FilterFlags = NoteTrigger,
+        };
+        return KeventChange(queue, ref change, 1, 0, 0, 0);
+    }
+
+    private static int Change(int queue, int ident, short filter, ushort flags)
+    {
+        var change = new MacKevent
+        {
+            Ident = (nuint)ident,
+            Filter = filter,
+            Flags = flags,
+            UserData = ident,
+        };
+        return KeventChange(queue, ref change, 1, 0, 0, 0);
+    }
+
+    /// <summary>
+    ///     Encodes an IPv4 <c>sockaddr_in</c> for a bind, a connect, or the address a listener adopts. Darwin carries
+    ///     an explicit length in the first byte, so the family sits at offset one rather than zero.
+    /// </summary>
+    internal static void WriteAddress(Span<byte> address, IPAddress target, int port)
+    {
+        address[..SockAddrInBytes].Clear();
+        address[0] = SockAddrInBytes;
+        address[1] = AfInet;
+        // sin_port is network byte order.
+        address[2] = (byte)((port >> 8) & 0xFF);
+        address[3] = (byte)(port & 0xFF);
+        var octets = target.GetAddressBytes();
+        if (octets.Length == 4)
+        {
+            octets.CopyTo(address[4..]);
+        }
+    }
+
+    /// <summary>Reads the port a descriptor is bound to, so an ephemeral bind can be shared by every shard.</summary>
+    internal static int ReadBoundPort(int descriptor)
+    {
+        Span<byte> address = stackalloc byte[SockAddrInBytes];
+        var length = SockAddrInBytes;
+        return GetSockName(descriptor, ref address[0], ref length) == 0 ? ParsePort(address) : 0;
+    }
+
+    /// <summary>The network-order port inside a <c>sockaddr_in</c>, or <c>0</c> when the address is too short.</summary>
+    internal static int ParsePort(ReadOnlySpan<byte> address) =>
+        address.Length < 4 ? 0 : (address[2] << 8) | address[3];
+
+    /// <summary>
+    ///     Applies the options every accepted or dialed descriptor needs: no Nagle delay, non-blocking, and no
+    ///     <c>SIGPIPE</c>. Darwin reports a vanished peer as a signal unless the socket opts out, and a signal would
+    ///     end the process rather than one connection.
+    /// </summary>
+    internal static void PrepareDescriptor(int descriptor)
+    {
+        SetSocketOption(descriptor, IpprotoTcp, TcpNoDelay, 1);
+        SetSocketOption(descriptor, SolSocket, SoNoSigPipe, 1);
+        SetNonBlocking(descriptor);
+    }
+
+    /// <summary>
+    ///     Sets non-blocking through <c>ioctl(FIONBIO)</c> rather than <c>fcntl(F_SETFL)</c>, because Darwin's
+    ///     <c>fcntl</c> is variadic and its arm64 ABI puts variadic arguments on the stack: a fixed-arity import
+    ///     returns success while the kernel reads an uninitialized flag, leaving the descriptor blocking. That made a
+    ///     shard's accept loop block forever after its first client, which is silent and looks exactly like a stall.
+    /// </summary>
+    /// <returns><see langword="true" /> when the kernel applied the flag.</returns>
+    internal static bool SetNonBlocking(int descriptor)
+    {
+        var one = 1;
+        return IoctlRaw(descriptor, FionBio, ref one) == 0;
+    }
+
+    /// <summary>An <c>int</c> socket option, or <c>-1</c> when the kernel refused it.</summary>
+    internal static int SetSocketOption(int descriptor, int level, int name, int value) =>
+        SetSockOpt(descriptor, level, name, ref value, sizeof(int));
+
+    /// <summary>
+    ///     Physical core count from <c>hw.physicalcpu</c>, or <c>0</c> when it cannot be read. One <c>sysctl</c> at
+    ///     listener start, never per connection: an SMT sibling pair shares one core's caches, so a shard per logical
+    ///     processor would put two shards on the same silicon.
+    /// </summary>
+    /// <remarks>
+    ///     <c>sysctlbyname</c> exists only on Darwin. A host without it — including every CI leg that compiles this
+    ///     assembly for Linux or Windows — must fall back to the logical count rather than fail to load the symbol, so
+    ///     a missing entry point is answered with "unknown" instead of escaping as an exception.
+    /// </remarks>
+    internal static int PhysicalCoreCount()
+    {
+        // sysctlbyname is a Darwin entry point. On any other host the question has no answer here, so it is asked only
+        // where it exists; the exception handling below is a second line of defence for a host that lacks the symbol.
+        if (!OperatingSystem.IsMacOS())
+        {
+            return 0;
+        }
+
+        try
+        {
+            var value = 0;
+            nuint size = sizeof(int);
+            return SysctlByName("hw.physicalcpu", ref value, ref size, 0, 0) == 0 && value > 0 ? value : 0;
+        }
+        catch (DllNotFoundException)
+        {
+            return 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return 0;
+        }
+    }
+}
