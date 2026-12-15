@@ -1020,7 +1020,8 @@ public class MacH1InlineReactorTests
             var before = shard.ChangeSubmissions;
             var changesBefore = shard.InterestChanges;
 
-            // Six toggles for six different descriptors, which a per-transition backend would submit as six calls.
+            // Six toggles for six different descriptors, plus one writable arm for each of the two descriptors that also
+            // need one, is eight changes in one call. A per-transition backend would submit eight.
             for (var descriptor = 10; descriptor < 16; descriptor++)
             {
                 shard.ApplyInterest(descriptor, readEnabled: descriptor % 2 == 0, writeWanted: descriptor % 3 == 0);
@@ -1028,8 +1029,8 @@ public class MacH1InlineReactorTests
 
             Assert.AreEqual(0, shard.ChangeSubmissions - before,
                 "nothing reaches the kernel until the shard submits its batch");
-            Assert.AreEqual(6, shard.InterestChanges - changesBefore,
-                "the read toggle and any writable arm are both collected");
+            Assert.AreEqual(8, shard.InterestChanges - changesBefore,
+                "each descriptor's read toggle, and a writable arm where one was wanted, are all collected");
 
             shard.FlushPendingChanges();
             Assert.AreEqual(1, shard.ChangeSubmissions - before,
@@ -1038,6 +1039,71 @@ public class MacH1InlineReactorTests
         finally
         {
             reactor.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     The distribution this change exists for, measured on real clients: many connections spread across every shard
+    ///     instead of all landing on one. Asserted as a live property rather than only as the index calculation, because
+    ///     the defect was that the kernel's accept steering overrode the intent — a pure round-robin test would have
+    ///     passed against the broken build too.
+    /// </summary>
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task LiveConnections_SpreadAcrossEveryShard()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        await using var origin = await TestOrigin.Start(PingResponse);
+
+        var previous = Environment.GetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable);
+        Environment.SetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable, "4");
+        MacH1InlineReactor.ResetCounters();
+        using var proxy = StartInline(origin.Port);
+        try
+        {
+            // Enough connections that an all-on-one-shard result cannot be explained by sampling luck: with four shards
+            // and 32 clients, a shard that saw none of them is exactly the defect.
+            const int clients = 32;
+            for (var i = 0; i < clients; i++)
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var stream = client.GetStream();
+                await WriteAsync(stream, PingRequest);
+                var response = await ReadHeadAndBodyAsync(stream, 4);
+                Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body), $"client {i}");
+            }
+
+            Assert.IsTrue(await WaitFor(() => MacH1InlineReactor.Exchanges, clients),
+                $"every client was relayed, saw {MacH1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, MacH1InlineReactor.Handoffs, "a plain keep-alive exchange must never hand off");
+            Assert.AreEqual(clients, origin.RequestCount, "every exchange reaches the origin exactly once");
+
+            var reactor = MacH1InlineReactor.LastStarted;
+            Assert.IsNotNull(reactor, "the listener started a reactor");
+            Assert.AreEqual(4, reactor!.ShardCount, "four shards were requested through the documented knob");
+
+            var distribution = new int[reactor.ShardCount];
+            for (var shard = 0; shard < distribution.Length; shard++)
+            {
+                distribution[shard] = reactor.ShardAt(shard).StartedConnections;
+            }
+
+            Assert.AreEqual(clients, distribution.Sum(),
+                $"every client is accounted for across the shards, saw [{string.Join(", ", distribution)}]");
+            foreach (var count in distribution)
+            {
+                Assert.AreEqual(clients / distribution.Length, count,
+                    $"an even round-robin puts {clients / distribution.Length} clients on every shard, saw [{string.Join(", ", distribution)}]");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable, previous);
         }
     }
 

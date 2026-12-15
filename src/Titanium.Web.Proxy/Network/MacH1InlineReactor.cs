@@ -68,6 +68,16 @@ internal sealed class MacH1InlineReactor
     /// <summary>Shard threads that are currently running, so a stop can be shown to have joined them.</summary>
     internal static int RunningThreads => Volatile.Read(ref H1InlineCounters.RunningThreads);
 
+    /// <summary>
+    ///     The reactor this process most recently started, kept so a test can read the distribution and the batching its
+    ///     live shards produced. The defect this shape fixes was invisible to every counter: the reactor looked healthy
+    ///     while one shard relayed everything and the rest slept, so the only way to assert the fix is to look at the
+    ///     distribution itself. Never read on the hot path.
+    /// </summary>
+    internal static MacH1InlineReactor? LastStarted => Volatile.Read(ref lastStarted);
+
+    private static MacH1InlineReactor? lastStarted;
+
     private MacH1InlineReactor(ProxyServer server, MacH1InlineEndpoint endpoint, int shardCount)
     {
         Server = server;
@@ -175,6 +185,7 @@ internal sealed class MacH1InlineReactor
             shard.StartThread();
         }
 
+        Volatile.Write(ref lastStarted, reactor);
         return reactor;
     }
 
@@ -315,6 +326,8 @@ internal sealed class MacH1InlineReactor
             return false;
         }
 
+        // Deliberately does not publish itself as the last started reactor: a test that asserts a live listener's
+        // distribution reads that listener's reactor, and this helper must not shadow it.
         reactor = new MacH1InlineReactor(server, endpoint, shardCount);
         return true;
     }
@@ -369,7 +382,12 @@ internal sealed class MacH1InlineReactor
         /// <summary>Clients waiting in this shard's intake queue, so a test can see the handoff landed.</summary>
         internal int IntakeDepth => _intake.Count;
 
-        /// <summary>Connections this shard is currently relaying, so a test can see the distribution.</summary>
+        /// <summary>Connections this shard has started, so a test can see the distribution the round-robin produced.</summary>
+        internal int StartedConnections => Volatile.Read(ref _startedConnections);
+
+        private int _startedConnections;
+
+        /// <summary>Connections this shard is currently relaying.</summary>
         internal int ConnectionCount => _connections.Count;
 
         /// <summary>
@@ -835,6 +853,7 @@ internal sealed class MacH1InlineReactor
         /// <summary>Starts a relay for one already-admitted, already-prepared client on this shard's thread.</summary>
         private void StartConnection(int client)
         {
+            Interlocked.Increment(ref _startedConnections);
             var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client);
             _connections[client] = connection;
             if (!connection.Register())
