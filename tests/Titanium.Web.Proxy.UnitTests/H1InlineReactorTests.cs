@@ -453,6 +453,65 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    public void WriteLoopback_PacksSockaddrInWithNetworkByteOrderFields()
+    {
+        // This encoding is what `bind` and `connect` receive, so a wrong field or a host-order port would fail those
+        // calls with an obscure errno rather than a clear result. The layout is fixed by the kernel ABI:
+        // sa_family (2 bytes, host order), sin_port (2 bytes, network order), sin_addr, then padding.
+        Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+        H1InlineNative.WriteLoopback(address, 8080);
+
+        Assert.AreEqual((byte)(H1InlineNative.AfInet & 0xFF), address[0], "sin_family low byte");
+        Assert.AreEqual(0, address[1], "sin_family high byte for AF_INET");
+        Assert.AreEqual((byte)0x1F, address[2], "sin_port high byte is 8080 >> 8");
+        Assert.AreEqual((byte)0x90, address[3], "sin_port low byte is 8080 & 0xFF");
+        CollectionAssert.AreEqual(new byte[] { 127, 0, 0, 1 }, address[4..8].ToArray(), "sin_addr is 127.0.0.1");
+    }
+
+    [TestMethod]
+    public void WriteLoopback_ClearsPaddingAndAnyPreviousContent()
+    {
+        // The buffer is reused for successive binds, so stale bytes left in the padding would travel to the kernel with
+        // whatever the last address had in them.
+        var address = new byte[H1InlineNative.SockAddrInBytes];
+        address.AsSpan().Fill(0xAA);
+
+        H1InlineNative.WriteLoopback(address, 1);
+
+        Assert.AreEqual(0, address[8], "padding byte 8");
+        Assert.AreEqual(0, address[9], "padding byte 9");
+        Assert.AreEqual((byte)0x00, address[2], "port 1 high byte");
+        Assert.AreEqual((byte)0x01, address[3], "port 1 low byte");
+    }
+
+    [TestMethod]
+    public void WriteAddress_OverwritesTheLoopbackAddressWithTheTarget()
+    {
+        // The origin dial uses this, so the address it produces has to be the forward target rather than the loopback
+        // default that WriteLoopback starts from.
+        Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+        H1InlineNative.WriteAddress(address, IPAddress.Parse("10.20.30.40"), 443);
+
+        Assert.AreEqual((byte)0x01, address[2], "443 >> 8 is 1");
+        Assert.AreEqual((byte)0xBB, address[3], "443 & 0xFF is 0xBB");
+        CollectionAssert.AreEqual(new byte[] { 10, 20, 30, 40 }, address[4..8].ToArray(),
+            "sin_addr follows the target, not the loopback default");
+    }
+
+    [TestMethod]
+    public void WriteAddress_LeavesLoopbackForANonIpv4Target()
+    {
+        // Pins the current contract: only a 4-byte address is written, so an IPv6 target silently keeps 127.0.0.1. The
+        // endpoint refuses a non-IPv4 forward host before a dial is attempted, so this documents the fallback rather
+        // than endorsing it — if that gate ever moves, this test is the one that should change first.
+        Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+        H1InlineNative.WriteAddress(address, IPAddress.IPv6Loopback, 80);
+
+        CollectionAssert.AreEqual(new byte[] { 127, 0, 0, 1 }, address[4..8].ToArray(),
+            "a non-IPv4 target leaves the loopback address in place");
+    }
+
+    [TestMethod]
     public void HostBytesEqual_ComparesCaseInsensitivelyAndRejectsDifferentLengths()
     {
         // The Host substitution is skipped entirely when the request already carries the target value, so this

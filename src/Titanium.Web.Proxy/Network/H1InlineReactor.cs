@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
 using Titanium.Quic.UdpOffload;
 
@@ -148,25 +147,9 @@ internal sealed class H1InlineReactor
         }
 
         var reactor = new H1InlineReactor(server, endpoint, shardCount);
-        for (var i = 0; i < shardCount; i++)
+        if (!reactor.BindShards())
         {
-            if (!reactor._shards[i].TryBind())
-            {
-                // A partial bind must not leave the port half-owned: release every shard already bound.
-                for (var j = 0; j < i; j++)
-                {
-                    reactor._shards[j].CloseResources();
-                }
-
-                return null;
-            }
-
-            if (i == 0)
-            {
-                // An ephemeral port is resolved by the first bind; every other shard must reuse that exact
-                // port, or the listener would appear on N different ports instead of one.
-                endpoint.AdoptPort(reactor._shards[0].BoundPort);
-            }
+            return null;
         }
 
         foreach (var shard in reactor._shards)
@@ -175,6 +158,33 @@ internal sealed class H1InlineReactor
         }
 
         return reactor;
+    }
+
+    /// <summary>
+    ///     Binds every shard, releasing the ones already bound when one fails. An ephemeral port (port 0) is resolved
+    ///     by the first bind and then pinned for the rest, or the listener would appear on N different ports.
+    /// </summary>
+    private bool BindShards()
+    {
+        for (var i = 0; i < _shards.Length; i++)
+        {
+            if (!_shards[i].TryBind())
+            {
+                for (var j = 0; j < i; j++)
+                {
+                    _shards[j].CloseResources();
+                }
+
+                return false;
+            }
+
+            if (i == 0)
+            {
+                _endpoint.AdoptPort(_shards[0].BoundPort);
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -208,6 +218,7 @@ internal sealed class H1InlineReactor
         }
     }
 
+    /// <summary>One <c>epoll</c> shard: its listener, its wake eventfd, and the connections it serves.</summary>
     internal sealed class Shard
     {
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
@@ -227,8 +238,7 @@ internal sealed class H1InlineReactor
             Kernel = new LinuxEpollKernel(this);
             Target = new H1InlineRelayTarget(reactor._endpoint.Lane, reactor._endpoint.EndPoint,
                 reactor._endpoint.TryDialOrigin);
-            _events = GC.AllocateUninitializedArray<byte>(
-                LinuxEpollNative.WaitSlots * LinuxEpollNative.EventStride, pinned: true);
+            _events = new byte[LinuxEpollNative.WaitSlots * LinuxEpollNative.EventStride];
         }
 
         /// <summary>
@@ -240,6 +250,8 @@ internal sealed class H1InlineReactor
         /// <summary>The lane, endpoint, and origin dial this shard relays for, built once per shard.</summary>
         internal H1InlineRelayTarget Target { get; }
 
+        internal int BoundPort { get; private set; }
+
         internal bool TryBind()
         {
             var listener = H1InlineNative.Socket(H1InlineNative.AfInet, H1InlineNative.SockStream, 0);
@@ -248,61 +260,14 @@ internal sealed class H1InlineReactor
                 return false;
             }
 
-            var one = 1;
-            unsafe
-            {
-                H1InlineNative.SetSockOpt(listener, H1InlineNative.SolSocket, H1InlineNative.SoReuseAddr, &one, sizeof(int));
-                H1InlineNative.SetSockOpt(listener, H1InlineNative.SolSocket, H1InlineNative.SoReusePort, &one, sizeof(int));
-            }
-
-            Span<byte> address = stackalloc byte[16];
-            _reactor._endpoint.ListenAddress.CopyTo(address);
-            int bound;
-            unsafe
-            {
-                fixed (byte* pointer = address)
-                {
-                    bound = H1InlineNative.Bind(listener, pointer, 16);
-                }
-            }
-
-            if (bound != 0 || H1InlineNative.Listen(listener, 4096) != 0)
+            if (!ApplyListenerOptions(listener, _reactor._endpoint.ListenAddress))
             {
                 LinuxEpollNative.Close(listener);
                 return false;
             }
 
-            var flags = H1InlineNative.Fcntl(listener, H1InlineNative.FGetFl, 0);
-            if (flags >= 0)
+            if (!CreateEpollSet(listener, out var epoll, out var wake))
             {
-                H1InlineNative.Fcntl(listener, H1InlineNative.FSetFl, flags | H1InlineNative.ONonBlock);
-            }
-
-            var epoll = LinuxEpollNative.EpollCreate(LinuxEpollNative.EpollCloExec);
-            if (epoll < 0)
-            {
-                LinuxEpollNative.Close(listener);
-                return false;
-            }
-
-            var wake = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
-            if (wake < 0)
-            {
-                LinuxEpollNative.Close(epoll);
-                LinuxEpollNative.Close(listener);
-                return false;
-            }
-
-            // Register with the descriptor itself as the event data. Dispatch compares the event data against the
-            // listener/wake descriptors, so a sentinel value here would never match and accept would never run.
-            // Level-triggered, matching the connection descriptors: an accept backlog stays readable until drained.
-            if (LinuxEpollNative.Control(epoll, LinuxEpollNative.EpollCtlAdd, wake,
-                    (uint)LinuxEpollNative.EpollIn, (ulong)wake) != 0
-                || LinuxEpollNative.Control(epoll, LinuxEpollNative.EpollCtlAdd, listener,
-                    (uint)LinuxEpollNative.EpollIn, (ulong)listener) != 0)
-            {
-                LinuxEpollNative.Close(wake);
-                LinuxEpollNative.Close(epoll);
                 LinuxEpollNative.Close(listener);
                 return false;
             }
@@ -312,26 +277,70 @@ internal sealed class H1InlineReactor
             _wake = wake;
 
             // An ephemeral bind (port 0) resolves here; the reactor then pins every other shard to this port.
-            BoundPort = GetsocknamePort(listener);
+            BoundPort = H1InlineNative.BoundPort(listener);
             return true;
         }
 
-        internal int BoundPort { get; private set; }
-
-        private static unsafe int GetsocknamePort(int descriptor)
+        /// <summary>Reuse-port, bind, listen, and non-blocking on the listening descriptor.</summary>
+        private static bool ApplyListenerOptions(int listener, byte[] listenAddress)
         {
-            Span<byte> address = stackalloc byte[16];
-            int length = 16;
-            fixed (byte* pointer = address)
+            var one = 1;
+            H1InlineNative.SetSockOpt(listener, H1InlineNative.SolSocket, H1InlineNative.SoReuseAddr, ref one, sizeof(int));
+            H1InlineNative.SetSockOpt(listener, H1InlineNative.SolSocket, H1InlineNative.SoReusePort, ref one, sizeof(int));
+            if (H1InlineNative.Bind(listener, listenAddress, H1InlineNative.SockAddrInBytes) != 0
+                || H1InlineNative.Listen(listener, 4096) != 0)
             {
-                if (H1InlineNative.GetSockName(descriptor, pointer, &length) != 0)
-                {
-                    return 0;
-                }
+                return false;
             }
 
-            // sin_port is network byte order.
-            return (address[2] << 8) | address[3];
+            var flags = H1InlineNative.Fcntl(listener, H1InlineNative.FGetFl, 0);
+            if (flags >= 0)
+            {
+                H1InlineNative.Fcntl(listener, H1InlineNative.FSetFl, flags | H1InlineNative.ONonBlock);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        ///     Creates the epoll set and arms the wake event and the listener on it.
+        ///     <para>
+        ///         Each registration uses its own descriptor as the event data. Dispatch compares that data against the
+        ///         listener and wake descriptors, so a sentinel there would never match and accept would never run.
+        ///         Level-triggered, matching the connection descriptors: an accept backlog stays readable until drained.
+        ///     </para>
+        /// </summary>
+        private static bool CreateEpollSet(int listener, out int epoll, out int wake)
+        {
+            epoll = LinuxEpollNative.EpollCreate(LinuxEpollNative.EpollCloExec);
+            if (epoll < 0)
+            {
+                wake = -1;
+                return false;
+            }
+
+            wake = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
+            if (wake < 0 || !RegisterOnNewSet(epoll, wake) || !RegisterOnNewSet(epoll, listener))
+            {
+                CloseEpollSet(epoll, wake);
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool RegisterOnNewSet(int epoll, int descriptor) =>
+            LinuxEpollNative.Control(epoll, LinuxEpollNative.EpollCtlAdd, descriptor,
+                (uint)LinuxEpollNative.EpollIn, (ulong)descriptor) == 0;
+
+        private static void CloseEpollSet(int epoll, int wake)
+        {
+            if (wake >= 0)
+            {
+                LinuxEpollNative.Close(wake);
+            }
+
+            LinuxEpollNative.Close(epoll);
         }
 
         internal void StartThread()
@@ -355,7 +364,7 @@ internal sealed class H1InlineReactor
             }
         }
 
-        internal unsafe void Wake()
+        internal void Wake()
         {
             var wake = _wake;
             if (wake < 0)
@@ -365,16 +374,20 @@ internal sealed class H1InlineReactor
 
             Span<byte> value = stackalloc byte[8];
             System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(value, 1);
-            fixed (byte* pointer = value)
-            {
-                LinuxEpollNative.Write(wake, pointer, 8);
-            }
+            H1InlineNative.Write(wake, value);
         }
 
         /// <summary>
         ///     Closes this shard's listening socket so it takes no new connections, leaving the connections it already
         ///     serves untouched. Closing is deliberate: during a handover a successor process is listening on the same
         ///     port, and closing hands new clients to it instead of swallowing them here.
+        ///     <para>
+        ///         Connections already sitting in the accept backlog are a separate matter. A socket closed with unread
+        ///         data still queued is aborted rather than finished, so Linux answers each one with a reset. The session
+        ///         path drains an accepted socket before closing it for exactly that reason; the shard has to do the same
+        ///         for whatever it already queued, or a client that connected just before the drain sees a reset instead
+        ///         of the empty close an orderly shutdown should produce.
+        ///     </para>
         /// </summary>
         internal void CloseListenerForDrain()
         {
@@ -387,41 +400,61 @@ internal sealed class H1InlineReactor
             // Detach before closing so a later event for this descriptor cannot try to accept on a recycled number.
             LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, listener, 0, 0);
             _listener = -1;
+            DrainAcceptBacklog(listener);
             LinuxEpollNative.Close(listener);
         }
 
-        private unsafe void Loop()
+        /// <summary>
+        ///     Accepts and refuses whatever the kernel already queued, so each client reads a FIN rather than a reset.
+        ///     Best effort: a failure here only costs the one client that was about to be refused anyway.
+        /// </summary>
+        private static void DrainAcceptBacklog(int listener)
         {
-            fixed (byte* events = _events)
+            Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+            Span<byte> sink = stackalloc byte[512];
+            while (true)
             {
-                try
+                var length = H1InlineNative.SockAddrInBytes;
+                var client = H1InlineNative.Accept4(listener, address, ref length, H1InlineNative.ONonBlock);
+                if (client < 0)
                 {
-                    while (Volatile.Read(ref _reactor._stop) == 0)
-                    {
-                        var count = LinuxEpollNative.EpollWait(_epoll, events, LinuxEpollNative.WaitSlots, -1);
-                        if (count <= 0)
-                        {
-                            // EINTR is ordinary; any other error is retried rather than spinning harder, because the
-                            // shard has no way to re-create its epoll set without losing every connection on it.
-                            continue;
-                        }
+                    return;
+                }
 
-                        for (var i = 0; i < count; i++)
-                        {
-                            var slot = events + (i * LinuxEpollNative.EventStride);
-                            var descriptor = (int)LinuxEpollNative.ReadData(slot);
-                            var mask = LinuxEpollNative.ReadEvents(slot);
-                            DispatchGuarded(descriptor, mask);
-                        }
-                    }
-                }
-                catch (Exception)
+                // Discard the client's bytes first: reading before the close is what stops Linux turning it into a
+                // reset. Then shut the write side so the peer sees an empty response and an orderly FIN.
+                while (H1InlineNative.Recv(client, sink, LinuxEpollNative.MsgDontWait) > 0)
                 {
-                    // A shard must never die with its listener still bound: SO_REUSEPORT keeps handing this shard new
-                    // connections, and with no thread accepting them each client would wait until its own timeout.
-                    // Leaving the loop closes the listener in the cleanup below, so the kernel sends those clients to
-                    // a live shard instead of into a black hole.
                 }
+
+                H1InlineNative.Shutdown(client, H1InlineNative.ShutWr);
+                LinuxEpollNative.Close(client);
+            }
+        }
+
+        private void Loop()
+        {
+            try
+            {
+                while (Volatile.Read(ref _reactor._stop) == 0)
+                {
+                    var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, -1);
+                    if (count <= 0)
+                    {
+                        // EINTR is ordinary; any other error is retried rather than spinning harder, because the
+                        // shard has no way to re-create its epoll set without losing every connection on it.
+                        continue;
+                    }
+
+                    DispatchAll(count);
+                }
+            }
+            catch (Exception)
+            {
+                // A shard must never die with its listener still bound: SO_REUSEPORT keeps handing this shard new
+                // connections, and with no thread accepting them each client would wait until its own timeout.
+                // Leaving the loop closes the listener in the cleanup below, so the kernel sends those clients to
+                // a live shard instead of into a black hole.
             }
 
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
@@ -432,6 +465,16 @@ internal sealed class H1InlineReactor
             _connections.Clear();
             CloseResources();
             Interlocked.Decrement(ref H1InlineCounters.RunningThreads);
+        }
+
+        private void DispatchAll(int count)
+        {
+            var stride = LinuxEpollNative.EventStride;
+            for (var i = 0; i < count; i++)
+            {
+                ReadOnlySpan<byte> slot = _events.AsSpan(i * stride, stride);
+                DispatchGuarded((int)LinuxEpollNative.ReadData(slot), LinuxEpollNative.ReadEvents(slot));
+            }
         }
 
         /// <summary>
@@ -475,25 +518,11 @@ internal sealed class H1InlineReactor
             }
         }
 
-        private unsafe void Dispatch(int descriptor, uint mask)
+        private void Dispatch(int descriptor, uint mask)
         {
             if (descriptor == _wake)
             {
-                Span<byte> sink = stackalloc byte[8];
-                fixed (byte* pointer = sink)
-                {
-                    while (LinuxEpollNative.Read(_wake, pointer, 8) > 0)
-                    {
-                    }
-                }
-
-                // A wake is also how a drain reaches a shard that has no traffic: without this the listener would stay
-                // open until the next client arrived, which is exactly the client a drain must not take.
-                if (_reactor.Server.IsDrainingNewConnections)
-                {
-                    CloseListenerForDrain();
-                }
-
+                DrainWake();
                 return;
             }
 
@@ -507,6 +536,34 @@ internal sealed class H1InlineReactor
             {
                 connection.OnEvent(descriptor, ToReady(mask));
             }
+        }
+
+        /// <summary>
+        ///     Empties the eventfd, then honours a drain that is waiting on a shard with no traffic: without this the
+        ///     listener would stay open until the next client arrived, which is exactly the client a drain must not take.
+        /// </summary>
+        private void DrainWake()
+        {
+            DrainEventFd();
+            if (_reactor.Server.IsDrainingNewConnections)
+            {
+                CloseListenerForDrain();
+            }
+        }
+
+        /// <summary>
+        ///     Empties the eventfd counter. Each successful read consumes one 8-byte value; the non-blocking read that
+        ///     finds the counter empty fails with <c>EAGAIN</c>, which is what ends this.
+        /// </summary>
+        private void DrainEventFd()
+        {
+            Span<byte> sink = stackalloc byte[8];
+            int read;
+            do
+            {
+                read = (int)H1InlineNative.Read(_wake, sink);
+            }
+            while (read > 0);
         }
 
         /// <summary>
@@ -536,7 +593,7 @@ internal sealed class H1InlineReactor
             return ready;
         }
 
-        private unsafe void AcceptAll()
+        private void AcceptAll()
         {
             while (true)
             {
@@ -551,35 +608,52 @@ internal sealed class H1InlineReactor
                     return;
                 }
 
-                var client = H1InlineNative.Accept4(_listener, null, null, H1InlineNative.ONonBlock);
-                if (client < 0)
+                if (!TryAcceptOne())
                 {
                     return;
                 }
+            }
+        }
 
-                if (!_reactor.Server.TryAdmitInlineClient(_reactor._endpoint.EndPoint))
-                {
-                    LinuxEpollNative.Close(client);
-                    continue;
-                }
+        /// <summary>Accepts one client and starts its connection. False ends the accept loop for this event.</summary>
+        private bool TryAcceptOne()
+        {
+            Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+            var length = H1InlineNative.SockAddrInBytes;
+            var client = H1InlineNative.Accept4(_listener, address, ref length, H1InlineNative.ONonBlock);
+            if (client < 0)
+            {
+                return false;
+            }
 
-                // Configuration can change after the listener starts, so confirm the lane still describes this
-                // listener before relaying anything. A listener that now needs a rewrite hands the connection over.
-                if (!_reactor._endpoint.LaneStillApplies())
-                {
-                    _reactor.Server.QueueInlineHandOff(_reactor._endpoint.EndPoint, client,
-                        H1InlineHandoffReason.RequiresRewrite);
-                    continue;
-                }
+            if (!_reactor.Server.TryAdmitInlineClient(_reactor._endpoint.EndPoint))
+            {
+                LinuxEpollNative.Close(client);
+                return true;
+            }
 
-                H1InlineNative.PrepareDescriptor(client);
-                var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client);
-                _connections[client] = connection;
-                if (!connection.Register())
-                {
-                    _connections.Remove(client);
-                    connection.Close();
-                }
+            // Configuration can change after the listener starts, so confirm the lane still describes this listener
+            // before relaying anything. A listener that now needs a rewrite hands the connection over.
+            if (!_reactor._endpoint.LaneStillApplies())
+            {
+                _reactor.Server.QueueInlineHandOff(_reactor._endpoint.EndPoint, client,
+                    H1InlineHandoffReason.RequiresRewrite);
+                return true;
+            }
+
+            StartConnection(client);
+            return true;
+        }
+
+        private void StartConnection(int client)
+        {
+            H1InlineNative.PrepareDescriptor(client);
+            var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client);
+            _connections[client] = connection;
+            if (!connection.Register())
+            {
+                _connections.Remove(client);
+                connection.Close();
             }
         }
 
@@ -592,16 +666,6 @@ internal sealed class H1InlineReactor
         internal void Detach(H1InlineConnection connection)
         {
             Detach(connection, connection.Client, connection.Origin);
-        }
-
-        /// <summary>
-        ///     Re-keys a connection that dialed a replacement origin descriptor, so a later event for the new
-        ///     descriptor resolves to this connection.
-        /// </summary>
-        internal void Attach(H1InlineConnection connection, int client, int origin)
-        {
-            _connections[client] = connection;
-            _connections[origin] = connection;
         }
 
         /// <summary>
@@ -622,6 +686,16 @@ internal sealed class H1InlineReactor
                 _connections.Remove(origin);
                 LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, origin, 0, 0);
             }
+        }
+
+        /// <summary>
+        ///     Re-keys a connection that dialed a replacement origin descriptor, so a later event for the new
+        ///     descriptor resolves to this connection.
+        /// </summary>
+        internal void Attach(H1InlineConnection connection, int client, int origin)
+        {
+            _connections[client] = connection;
+            _connections[origin] = connection;
         }
     }
 }

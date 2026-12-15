@@ -6,10 +6,13 @@ namespace Titanium.Web.Proxy.Network;
 /// <summary>
 ///     The libc calls the inline H1 reactor needs and <see cref="Titanium.Quic.UdpOffload.LinuxEpollNative" />
 ///     does not carry: listener setup, non-blocking accept, and the socket options the reactor arm requires.
-///     epoll_wait, epoll_ctl, recv, send, and close are reused from that class, which is already visible here.
+///     <para>
+///         <c>epoll_wait</c>, <c>epoll_ctl</c>, <c>recv</c>, <c>send</c>, and <c>close</c> are reused from that class,
+///         which is already visible here. Every parameter below is a span, a <c>ref</c> to a blittable value, or a
+///         scalar, so the source generator does the pinning and no caller needs an <c>unsafe</c> block.
+///     </para>
 /// </summary>
-[System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "accept and recv take kernel sockaddr and buffer pointers whose lengths are checked.")]
-internal static unsafe partial class H1InlineNative // NOSONAR S6640 -- kernel ABI pointers; lengths are checked before each read.
+internal static partial class H1InlineNative
 {
     internal const int AfInet = 2;
 
@@ -33,37 +36,82 @@ internal static unsafe partial class H1InlineNative // NOSONAR S6640 -- kernel A
 
     internal const int ONonBlock = 0x800;
 
+    /// <summary>Bytes of <c>struct sockaddr_in</c> the reactor ever has to hand the kernel.</summary>
+    internal const int SockAddrInBytes = 16;
+
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
     internal static partial int Socket(int domain, int type, int protocol);
 
     [LibraryImport("libc", EntryPoint = "bind", SetLastError = true)]
-    internal static partial int Bind(int descriptor, byte* address, uint length);
+    internal static partial int Bind(int descriptor, ReadOnlySpan<byte> address, uint length);
 
     [LibraryImport("libc", EntryPoint = "listen", SetLastError = true)]
     internal static partial int Listen(int descriptor, int backlog);
 
+    /// <summary>
+    ///     <c>accept4</c> into a scratch address. The kernel needs a writable <c>sockaddr</c> and its in/out length,
+    ///     so the caller always supplies both; the reactor only ever wants the descriptor.
+    /// </summary>
     [LibraryImport("libc", EntryPoint = "accept4", SetLastError = true)]
-    internal static partial int Accept4(int descriptor, byte* address, byte* length, int flags);
+    internal static partial int Accept4(int descriptor, Span<byte> address, ref int length, int flags);
 
     [LibraryImport("libc", EntryPoint = "connect", SetLastError = true)]
-    internal static partial int Connect(int descriptor, byte* address, uint length);
+    internal static partial int Connect(int descriptor, ReadOnlySpan<byte> address, uint length);
 
     [LibraryImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
-    internal static partial int SetSockOpt(int descriptor, int level, int name, int* value, uint length);
-
-    [LibraryImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
-    internal static partial int GetSockOpt(int descriptor, int level, int name, int* value, int* length);
+    internal static partial int SetSockOpt(int descriptor, int level, int name, ref int value, uint length);
 
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     internal static partial int Fcntl(int descriptor, int command, int argument);
 
     [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
-    internal static partial int GetSockName(int descriptor, byte* address, int* length);
+    internal static partial int GetSockName(int descriptor, Span<byte> address, ref int length);
+
+    // The eventfd calls are the reactor's own: Titanium.Quic.UdpOffload carries pointer-based versions for the QUIC
+    // transport, and the shard must reach the same syscall without an unsafe block. The length stays an explicit
+    // parameter because the source generator supplies the pointer only, so a span alone would make the kernel read the
+    // next argument as the count.
+    [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
+    private static partial nint ReadRaw(int descriptor, ref byte buffer, nuint length);
+
+    [LibraryImport("libc", EntryPoint = "write", SetLastError = true)]
+    private static partial nint WriteRaw(int descriptor, ref byte buffer, nuint length);
+
+    /// <summary><c>read</c> the whole span, used to empty the wake eventfd.</summary>
+    internal static nint Read(int descriptor, Span<byte> buffer) =>
+        ReadRaw(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length);
+
+    /// <summary><c>write</c> the whole span, used to poke the wake eventfd.</summary>
+    internal static nint Write(int descriptor, Span<byte> buffer) =>
+        WriteRaw(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length);
+
+    /// <summary>
+    ///     <c>epoll_wait</c> over a span of event records. The shard keeps its wait buffer as a plain array, so this is
+    ///     what lets the reactor wait without a <c>fixed</c> statement of its own.
+    /// </summary>
+    [LibraryImport("libc", EntryPoint = "epoll_wait", SetLastError = true)]
+    private static partial int EpollWaitRaw(int epoll, ref byte events, int maxEvents, int timeout);
+
+    internal static int EpollWait(int epoll, Span<byte> events, int maxEvents, int timeout) =>
+        EpollWaitRaw(epoll, ref MemoryMarshal.GetReference(events), maxEvents, timeout);
+
+    /// <summary><c>SHUT_WR</c>, so a refused client reads a FIN instead of seeing the close as a reset.</summary>
+    internal const int ShutWr = 1;
+
+    [LibraryImport("libc", EntryPoint = "shutdown", SetLastError = true)]
+    internal static partial int Shutdown(int descriptor, int how);
+
+    [LibraryImport("libc", EntryPoint = "recv", SetLastError = true)]
+    private static partial nint RecvRaw(int descriptor, ref byte buffer, nuint length, int flags);
+
+    /// <summary><c>recv</c> into the whole span, used to drain a refused client before closing it.</summary>
+    internal static nint Recv(int descriptor, Span<byte> buffer, int flags) =>
+        RecvRaw(descriptor, ref MemoryMarshal.GetReference(buffer), (nuint)buffer.Length, flags);
 
     /// <summary>Loopback IPv4 <c>sockaddr_in</c>: family, big-endian port, 127.0.0.1, then padding.</summary>
     internal static void WriteLoopback(Span<byte> address, int port)
     {
-        address.Clear();
+        address[..SockAddrInBytes].Clear();
         // struct sockaddr_in { sa_family_t sin_family; in_port_t sin_port; struct in_addr sin_addr; ... }
         address[0] = AfInet & 0xFF;
         address[1] = (AfInet >> 8) & 0xFF;
@@ -94,12 +142,26 @@ internal static unsafe partial class H1InlineNative // NOSONAR S6640 -- kernel A
     /// <summary>Best-effort: TCP_NODELAY and non-blocking on an accepted or dialed descriptor.</summary>
     internal static void PrepareDescriptor(int descriptor)
     {
-        int one = 1;
-        SetSockOpt(descriptor, IpprotoTcp, TcpNoDelay, &one, sizeof(int));
-        int flags = Fcntl(descriptor, FGetFl, 0);
+        var one = 1;
+        SetSockOpt(descriptor, IpprotoTcp, TcpNoDelay, ref one, sizeof(int));
+        var flags = Fcntl(descriptor, FGetFl, 0);
         if (flags >= 0)
         {
             Fcntl(descriptor, FSetFl, flags | ONonBlock);
         }
+    }
+
+    /// <summary>Port the kernel actually bound, read back from a listening descriptor's local address.</summary>
+    internal static int BoundPort(int descriptor)
+    {
+        Span<byte> address = stackalloc byte[SockAddrInBytes];
+        var length = SockAddrInBytes;
+        if (GetSockName(descriptor, address, ref length) != 0)
+        {
+            return 0;
+        }
+
+        // sin_port is network byte order.
+        return (address[2] << 8) | address[3];
     }
 }
