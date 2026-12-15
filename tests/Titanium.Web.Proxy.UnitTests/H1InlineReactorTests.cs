@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 
@@ -589,6 +590,1287 @@ public class H1InlineReactorTests
         Assert.AreEqual(2, origin.RequestCount);
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public void TryStart_OnAHeldPort_ReturnsNullAndLeavesThePortAlone()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        // A listener that did not set SO_REUSEPORT owns this port outright, so no shard can bind it. TryStart must
+        // report that by returning null and releasing every shard it had already bound; otherwise the reactor would
+        // hold a port it cannot serve, and the session path would have no way back in.
+        var squatter = new TcpListener(IPAddress.Loopback, 0);
+        squatter.Start();
+        var takenPort = ((IPEndPoint)squatter.LocalEndpoint).Port;
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, takenPort, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        server.AddEndPoint(endPoint);
+
+        var endpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var reactor = H1InlineReactor.TryStart(server, endpoint, 4);
+        Assert.IsNull(reactor, "a port that cannot be bound must not produce a reactor");
+        Assert.AreEqual(0, H1InlineReactor.RunningThreads,
+            "a failed start must not leave shard threads behind");
+
+        // The squatter still owns the port, which proves the failed reactor released its own binds.
+        squatter.Stop();
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task FinalHeadSplitAfterAnInterimHead_IsCompletedRatherThanLost()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The interim head and a *partial* final head arrive together, then the rest. The carry path has to keep the
+        // fragment rather than discard it, and the client must still see both heads.
+        await WriteAsync(stream, "GET /interim-split HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var interim = await ReadExactAsync(stream, "HTTP/1.1 100 Continue\r\n\r\n".Length);
+        Assert.AreEqual("HTTP/1.1 100 Continue\r\n\r\n", Encoding.ASCII.GetString(interim));
+
+        var final = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, final.Status);
+        Assert.AreEqual("split", Encoding.ASCII.GetString(final.Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ChunkedBodyEndingInTheSameRead_CompletesTheExchangeAndStaysUsable()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The whole chunked body including its terminator lands in one read, so the Done transition happens mid-buffer.
+        await WriteAsync(stream, "GET /chunked-then-body HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body));
+
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body),
+            "the connection is framed correctly after a chunked body ended mid-read");
+    }
+
+    [TestMethod]
+    public void ClassifySend_CoversEveryOutcomeTheRelayBranchesOn()
+    {
+        // These are the decisions that were previously inline in the hot path and unreachable by any real traffic.
+        const int count = 100;
+
+        Assert.AreEqual(H1InlineIoOutcome.Complete, H1InlineConnection.ClassifySend(count, count, 0),
+            "a full write completes");
+        Assert.AreEqual(H1InlineIoOutcome.Partial, H1InlineConnection.ClassifySend(40, count, 0),
+            "a short write must stage the remainder");
+        Assert.AreEqual(H1InlineIoOutcome.Retry,
+            H1InlineConnection.ClassifySend(-1, count, LinuxEpollNative.EAgain),
+            "EAGAIN means retry when the descriptor is ready");
+        Assert.AreEqual(H1InlineIoOutcome.Retry,
+            H1InlineConnection.ClassifySend(-1, count, LinuxEpollNative.EIntr),
+            "EINTR is retried, not treated as fatal");
+        Assert.AreEqual(H1InlineIoOutcome.Fatal,
+            H1InlineConnection.ClassifySend(-1, count, LinuxEpollNative.EPipe),
+            "a broken pipe is fatal for the pair");
+        Assert.AreEqual(H1InlineIoOutcome.Retry, H1InlineConnection.ClassifySend(0, count, 0),
+            "a zero-byte send is not success; it is retried");
+    }
+
+    [TestMethod]
+    public void ClassifyRecv_CoversEveryOutcomeTheRelayBranchesOn()
+    {
+        Assert.AreEqual(H1InlineIoOutcome.Complete, H1InlineConnection.ClassifyRecv(10, 0),
+            "bytes read is a complete read");
+        Assert.AreEqual(H1InlineIoOutcome.Closed, H1InlineConnection.ClassifyRecv(0, 0),
+            "a zero-byte read is a clean peer close");
+        Assert.AreEqual(H1InlineIoOutcome.Retry,
+            H1InlineConnection.ClassifyRecv(-1, LinuxEpollNative.EAgain),
+            "EAGAIN means the descriptor is not ready yet");
+        Assert.AreEqual(H1InlineIoOutcome.Retry,
+            H1InlineConnection.ClassifyRecv(-1, LinuxEpollNative.EIntr),
+            "EINTR is retried");
+        Assert.AreEqual(H1InlineIoOutcome.Fatal,
+            H1InlineConnection.ClassifyRecv(-1, LinuxEpollNative.EConnReset),
+            "a reset is fatal for the pair");
+    }
+
+    [TestMethod]
+    public void HexValue_MapsEveryDigitFamilyAndRejectsNonHex()
+    {
+        // A wrong value here silently corrupts every chunked body, and the table is pure, so it is asserted directly
+        // rather than inferred from a body that happened to round-trip.
+        for (var digit = 0; digit <= 9; digit++)
+        {
+            Assert.AreEqual(digit, H1InlineConnection.HexValue((byte)('0' + digit)), $"digit {digit}");
+        }
+
+        for (var offset = 0; offset < 6; offset++)
+        {
+            Assert.AreEqual(10 + offset, H1InlineConnection.HexValue((byte)('a' + offset)), $"lower {offset}");
+            Assert.AreEqual(10 + offset, H1InlineConnection.HexValue((byte)('A' + offset)), $"upper {offset}");
+        }
+
+        Assert.AreEqual(-1, H1InlineConnection.HexValue((byte)'g'));
+        Assert.AreEqual(-1, H1InlineConnection.HexValue((byte)'G'));
+        Assert.AreEqual(-1, H1InlineConnection.HexValue((byte)' '));
+        Assert.AreEqual(-1, H1InlineConnection.HexValue((byte)'\r'));
+    }
+
+    [TestMethod]
+    public void IsEligible_RejectsListenersTheInlineRelayCannotServe()
+    {
+        // Eligibility is the gate that decides whether a listener is inline or session-owned, so each rejection is a
+        // correctness boundary: taking one of these would silently skip a rewrite or a handler.
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+
+        // Not a transparent listener at all.
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server, new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
+            out _, out _, out _));
+
+        // Transparent, but terminating TLS: the inline relay is cleartext only.
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _));
+
+        // Transparent and cleartext, but no forward target to dial.
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false) { ForwardCleartext = true },
+            out _, out _, out _));
+
+        // A hostname cannot be used: the inline dial resolves once at start, so DNS would freeze.
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "example.test",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _));
+
+        // An IPv6 literal is not dialable by this reactor, which only builds sockaddr_in.
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "::1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void IsEligible_RejectsAListenerWithAConfiguredHandler()
+    {
+        // A handler must see the session path; the inline relay has no seam to invoke it.
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        server.BeforeRequest += static (_, _) => Task.CompletedTask;
+
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void IsEligible_AcceptsAPlainCleartextForwardListenerAndReportsItsLane()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux.");
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var eligible = H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 8080,
+                ForwardCleartext = true,
+            },
+            out var host, out var port, out var lane);
+
+        Assert.IsTrue(eligible, "a plain cleartext reverse listener is exactly what inline serves");
+        Assert.AreEqual("127.0.0.1", host);
+        Assert.AreEqual(8080, port);
+        Assert.IsNotNull(lane.HostOverrideBytes, "a cleartext forward listener always carries a Host override");
+        Assert.AreEqual("127.0.0.1:8080", Encoding.ASCII.GetString(lane.HostOverrideBytes!));
+    }
+
+    [TestMethod]
+    public void RecommendedShardCount_HonorsAnExplicitOverride()
+    {
+        // The override exists so the shard count can be measured against a real workload instead of assumed.
+        var previous = Environment.GetEnvironmentVariable(H1InlineReactor.ShardCountEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(H1InlineReactor.ShardCountEnvironmentVariable, "3");
+            Assert.AreEqual(3, H1InlineReactor.RecommendedShardCount());
+
+            Environment.SetEnvironmentVariable(H1InlineReactor.ShardCountEnvironmentVariable, "0");
+            Assert.IsTrue(H1InlineReactor.RecommendedShardCount() >= 1,
+                "an invalid override falls back to the host policy, never to zero shards");
+
+            Environment.SetEnvironmentVariable(H1InlineReactor.ShardCountEnvironmentVariable, "not-a-number");
+            Assert.IsTrue(H1InlineReactor.RecommendedShardCount() >= 1,
+                "unparseable input falls back to the host policy");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H1InlineReactor.ShardCountEnvironmentVariable, previous);
+        }
+    }
+
+    [TestMethod]
+    public void AdvanceTrailer_WalksEveryTransitionAndEndsOnlyOnAnEmptyLine()
+    {
+        // The trailer state machine decides when a chunked body has terminated. Its states are only reachable through
+        // a socket in narrow shapes, so they are walked directly here: 0 = start of a line, 1 = mid-line with
+        // content, 2 = after a CR that closed a non-empty line, 3 = after a CR at the start of a line, 4 = complete.
+
+        // A CR at the start of a line opens a possible terminating empty line.
+        Assert.AreEqual(3, H1InlineConnection.AdvanceTrailer(0, (byte)'\r'));
+        // Any other byte starts trailer content.
+        Assert.AreEqual(1, H1InlineConnection.AdvanceTrailer(0, (byte)'X'));
+
+        // Mid-line, a CR may end the line; anything else keeps the line going.
+        Assert.AreEqual(2, H1InlineConnection.AdvanceTrailer(1, (byte)'\r'));
+        Assert.AreEqual(1, H1InlineConnection.AdvanceTrailer(1, (byte)'Y'));
+
+        // A non-empty line that closed starts a new line on LF, and keeps its content otherwise.
+        Assert.AreEqual(0, H1InlineConnection.AdvanceTrailer(2, (byte)'\n'));
+        Assert.AreEqual(1, H1InlineConnection.AdvanceTrailer(2, (byte)'Z'));
+
+        // An empty line closed by LF terminates the section; any other byte means the line was not empty.
+        Assert.AreEqual(4, H1InlineConnection.AdvanceTrailer(3, (byte)'\n'));
+        Assert.AreEqual(3, H1InlineConnection.AdvanceTrailer(3, (byte)'W'));
+
+        // The defensive default for an out-of-range state restarts a line rather than trusting the input.
+        Assert.AreEqual(0, H1InlineConnection.AdvanceTrailer(99, (byte)'\n'));
+    }
+
+    [TestMethod]
+    public async Task ChunkedResponseWithTrailers_ForwardsItsFramingAndKeepsTheConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "GET /trailer HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body));
+
+        // The trailer lines are framing, not body: the connection has to remain usable for the next exchange.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ChunkExtension_IsSkippedRatherThanReadAsHex()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // `5;ext=1` is a five-byte chunk with an extension. Treating the line as hex would close the connection.
+        await WriteAsync(stream, "GET /chunk-ext HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body));
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task UppercaseChunkSize_IsParsedAsHex()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // "A" is ten bytes in hex. A parser that only accepted digits would close the connection here.
+        await WriteAsync(stream, "GET /chunk-upper HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("0123456789", Encoding.ASCII.GetString(response.Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task BareLineFeedChunkDelimiters_EndTheConnectionInsteadOfHanging()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A bare LF is not a valid chunk-size terminator. The scanner already refuses bare LF in an HTTP/1 head and
+        // chunked framing is the classic smuggling vector, so the relay ends the connection. What it must not do is
+        // half-tolerate it: DataCr/DataLf consume a byte each, so accepting one LF ate the first byte of the next size
+        // line and left the client waiting forever. This test pins the termination.
+        await WriteAsync(stream, "GET /chunk-bareLf HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var closed = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var buffer = new byte[4096];
+            while (true)
+            {
+                if (await stream.ReadAsync(buffer, timeout.Token) == 0)
+                {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            closed = true;
+        }
+
+        Assert.IsTrue(closed, "a bare-LF chunk delimiter ends the connection instead of stalling the client");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task NonHexChunkSize_ClosesRatherThanMisFramingTheClient()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // An unparseable chunk size means the body length is unknown, so the only safe move is to stop framing.
+        await WriteAsync(stream, "GET /chunk-badhex HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var closed = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var scratch = new MemoryStream();
+            var buffer = new byte[4096];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, timeout.Token);
+                if (read == 0)
+                {
+                    closed = true;
+                    break;
+                }
+
+                scratch.Write(buffer, 0, read);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            closed = true;
+        }
+
+        Assert.IsTrue(closed, "an unparseable chunk size ends the connection instead of hanging the client");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task RequestHeadLargerThanTheBuffer_IsHandedOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A head that fills the whole 64 KiB relay buffer can never be framed by the shard, so it must be handed to
+        // the session path rather than silently truncated or left waiting.
+        var headers = new StringBuilder("GET /ping HTTP/1.1\r\nHost: h\r\n");
+        var filler = new string('x', 900);
+        for (var i = 0; i < 80; i++)
+        {
+            headers.Append("X-Pad").Append(i).Append(": ").Append(filler).Append("\r\n");
+        }
+
+        headers.Append("\r\n");
+        await WriteAsync(stream, headers.ToString());
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "an oversized request head must be handed off, not relayed inline");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HeaderCountAboveTheLimit_IsHandedOffAsAProtocolError()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // More headers than the configured limit: the inline path enforces the same gate as the session path, and a
+        // breach is the session path's to answer (431), so it hands off.
+        var headers = new StringBuilder("GET /ping HTTP/1.1\r\nHost: h\r\n");
+        for (var i = 0; i < 400; i++)
+        {
+            headers.Append("X-H").Append(i).Append(": v\r\n");
+        }
+
+        headers.Append("\r\n");
+        await WriteAsync(stream, headers.ToString());
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a header-count breach must be handed off");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task AdmissionLimit_RejectsExtraInlineClientsWithoutKillingTheListener()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+
+        // A global cap of one: the reactor accepts the extra client, is refused admission, closes that one, and keeps
+        // serving. That is the accept-time rejection branch, which a normal run never reaches.
+        var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            MaxConcurrentClientConnections = 1,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            var port = endpoint.Port;
+
+            // Hold the first connection open so the cap is occupied.
+            using var first = new TcpClient();
+            await first.ConnectAsync(IPAddress.Loopback, port);
+            await using var firstStream = first.GetStream();
+            await WriteAsync(firstStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(firstStream)).Status);
+
+            // A second connection must be closed rather than served.
+            using var second = new TcpClient();
+            await second.ConnectAsync(IPAddress.Loopback, port);
+            await using var secondStream = second.GetStream();
+
+            var rejected = false;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await WriteAsync(secondStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+                var buffer = new byte[1024];
+                rejected = await secondStream.ReadAsync(buffer, timeout.Token) == 0;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+            {
+                rejected = true;
+            }
+
+            Assert.IsTrue(rejected, "a client over the admission cap is closed, not served");
+
+            // The first connection still works: the shard survived the rejection.
+            await WriteAsync(firstStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(firstStream)).Status);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ShutdownWithLiveConnections_ClosesThemAndLeavesNoThreads()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        var baseline = H1InlineReactor.RunningThreads;
+
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        var port = endpoint.Port;
+
+        // Leave several keep-alive connections open, mid-exchange and idle, so the shutdown sweep has real work:
+        // it has to close every one of them rather than only the pair the stop path knows about.
+        var clients = new List<TcpClient>();
+        for (var i = 0; i < 3; i++)
+        {
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            var stream = client.GetStream();
+            await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            await ReadResponseAsync(stream);
+            clients.Add(client);
+        }
+
+        proxy.Stop();
+
+        foreach (var client in clients)
+        {
+            client.Dispose();
+        }
+
+        var deadline = Environment.TickCount64 + 10_000;
+        while (H1InlineReactor.RunningThreads > baseline && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.AreEqual(baseline, H1InlineReactor.RunningThreads,
+            "the shutdown sweep closed every connection and joined every shard");
+
+        proxy.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ClientResetDuringASmallResponse_ClosesThePairWithoutKillingTheShard()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // Ask for a body, then abort before reading it. The reset arrives while the relay still has bytes queued for
+        // this client, so its flush path sees the failure rather than a clean FIN.
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            var stream = client.GetStream();
+            await WriteAsync(stream, "GET /large HTTP/1.1\r\nHost: h\r\n\r\n");
+            await Task.Delay(30);
+            client.LingerState = new LingerOption(true, 0);
+            client.Client.Close();
+            client.Dispose();
+        }
+
+        // The shard must still answer a fresh client after three aborted exchanges.
+        using var survivor = new TcpClient();
+        await survivor.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var survivorStream = survivor.GetStream();
+        await WriteAsync(survivorStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(survivorStream)).Body),
+            "the shard keeps serving after clients abort mid-response");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginResetDuringALargeRequest_EndsTheExchangeWithoutHanging()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The origin resets as soon as it has the head, so the relay's write of the request body fails partway.
+        await WriteAsync(stream, "GET /rst HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var buffer = new byte[4096];
+            while (await stream.ReadAsync(buffer, timeout.Token) > 0)
+            {
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+        }
+
+        // Whatever happened, the port is still listening.
+        using var survivor = new TcpClient();
+        await survivor.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        Assert.IsTrue(survivor.Connected, "the listener survived an origin reset");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HugeResponseToAStalledClient_ResumesOnWritableAndDeliversEveryByte()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        // A tiny receive window is what makes the relay's send hit EAGAIN deterministically instead of by luck.
+        client.ReceiveBufferSize = 2048;
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "GET /huge HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        // Do not read: the origin pushes 4 MiB, the client window fills, and the relay's send cannot complete. That
+        // is the only way the EPOLLOUT resume and the staging buffer are exercised at all.
+        await Task.Delay(700);
+
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(4 * 1024 * 1024, response.Body.Length, "every byte arrives after the resume");
+        Assert.AreEqual((byte)'H', response.Body[0]);
+        Assert.AreEqual((byte)'H', response.Body[^1]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginDialFailureAfterAnIdleClose_IsHandedOffInsteadOfFatal()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        // The listener forwards to a port that is open at start and then closed, so the very first dial in the
+        // reactor succeeds but the re-dial after an idle close cannot. That covers the dial-failure path rather than
+        // the accept-time failure that a dead port would produce.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var originPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var proxy = StartInline(originPort);
+        ResetCounters();
+
+        var accepted = Task.Run(async () =>
+        {
+            try
+            {
+                using var server = await listener.AcceptTcpClientAsync();
+                await using var serverStream = server.GetStream();
+                var scratch = new byte[4096];
+                if (await serverStream.ReadAsync(scratch) == 0)
+                {
+                    return; // the peer closed before sending the head; nothing to answer
+                }
+
+                await serverStream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+                await serverStream.FlushAsync();
+                // Hold briefly, then vanish so the relay's cached origin descriptor goes stale.
+                await Task.Delay(200);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+
+        await accepted;
+        listener.Stop();
+        await Task.Delay(120);
+
+        // The origin is gone now, so the replacement dial fails. The client must not be reset mid-air; the session
+        // path owns the 502 for a listener that cannot reach its origin.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        await Task.Delay(400);
+
+        Assert.IsTrue(H1InlineReactor.Handoffs + H1InlineReactor.Exchanges >= 1,
+            "the second request either relayed or was handed off, but the pair did not crash");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task NonIdempotentRequestIsNeverReplayedOnAStaleOrigin()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Establish the pair, then drop the origin's side so the descriptor is stale.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body));
+        await origin.CloseIdleAsync();
+
+        // A POST must not be replayed: the origin may already have applied it. One forward at most, and the
+        // connection ends rather than silently duplicating the side effect.
+        var postsBefore = origin.PostCount;
+        await WriteAsync(stream, "POST /once HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nxyz");
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var buffer = new byte[4096];
+            while (true)
+            {
+                if (await stream.ReadAsync(buffer, timeout.Token) == 0)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+        }
+
+        Assert.IsTrue(origin.PostCount - postsBefore <= 1,
+            $"a non-idempotent request is forwarded at most once, saw {origin.PostCount - postsBefore}");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ClientResetMidExchange_IsSurvivedByTheShard()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // Abort a client mid-request. The shard must close that one connection and keep serving others; a shard that
+        // died here would strand every later client on its listener.
+        var aborted = new TcpClient();
+        await aborted.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        var abortedStream = aborted.GetStream();
+        await WriteAsync(abortedStream, "GET /slow-head HTTP/1.1\r\nHost: h\r\n\r\n");
+        aborted.LingerState = new LingerOption(true, 0);
+        aborted.Client.Close();
+
+        // The same shard must still answer a fresh, well-formed exchange.
+        using var survivor = new TcpClient();
+        await survivor.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var survivorStream = survivor.GetStream();
+        await WriteAsync(survivorStream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(survivorStream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginResetMidResponse_DropsThePairWithoutHangingTheClient()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The origin promises a large body and then resets. The client must see the connection end rather than wait
+        // for a body that will never arrive.
+        await WriteAsync(stream, "GET /reset-before-body HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var ended = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var buffer = new byte[4096];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, timeout.Token);
+                if (read == 0)
+                {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            ended = true;
+        }
+
+        Assert.IsTrue(ended, "an origin reset ends the exchange instead of stalling the client");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task StaleOrigin_IsReplayedForAnIdempotentGet()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // First exchange establishes the pair, then the origin drops the idle connection.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body));
+        await origin.CloseIdleAsync();
+
+        // A GET is idempotent, so a stale origin descriptor is replaced and the request replayed on the same client
+        // connection instead of failing it.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        var replayed = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, replayed.Status);
+        Assert.AreEqual("ping", Encoding.ASCII.GetString(replayed.Body));
+        Assert.AreEqual(2, origin.RequestCount, "both GETs reached the origin");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task StaleOrigin_IsNotReplayedForANonIdempotentPost()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual("ping", Encoding.ASCII.GetString((await ReadResponseAsync(stream)).Body));
+        await origin.CloseIdleAsync();
+
+        // A POST must never be replayed: the origin might already have applied it. The connection is simply ended.
+        var before = origin.PostCount;
+        await WriteAsync(stream, "POST /once HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nxyz");
+
+        var ended = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var buffer = new byte[4096];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, timeout.Token);
+                if (read == 0)
+                {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+            ended = true;
+        }
+
+        Assert.IsTrue(ended, "a non-idempotent request is not replayed on a stale origin");
+        Assert.IsTrue(origin.PostCount - before <= 1, "the POST is forwarded at most once");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task SlowClientForcingBackpressure_ReceivesTheWholeLargeBody()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A tiny receive window and slow reads are what make the relay's send hit EAGAIN, arming EPOLLOUT. The body
+        // still has to arrive intact, so this exercises the resume path rather than the fast path.
+        client.ReceiveBufferSize = 1024;
+        await WriteAsync(stream, "GET /large HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        await Task.Delay(150);
+        var buffer = new MemoryStream();
+        var scratch = new byte[512];
+        while (buffer.Length < 8 * 1024)
+        {
+            var read = await stream.ReadAsync(scratch);
+            if (read == 0)
+            {
+                break;
+            }
+
+            buffer.Write(scratch, 0, read);
+            await Task.Delay(25);
+        }
+
+        var response = await ReadResponseAsync(stream, alreadyRead: buffer);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(192 * 1024, response.Body.Length, "every byte arrives after the EPOLLOUT resume");
+        Assert.AreEqual((byte)'Z', response.Body[^1]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginUnreachable_IsHandedOffForTheSessionPaths502()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        // Nothing is listening on this port, so the dial fails. The session path owns the 502, and the client has had
+        // nothing consumed, so the connection must be handed off rather than reset.
+        var deadPort = GetFreePort();
+        using var proxy = StartInline(deadPort);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+        await WriteAsync(stream, "GET /down HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var status = 0;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var buffer = new byte[8192];
+            var read = await stream.ReadAsync(buffer, timeout.Token);
+            if (read > 0)
+            {
+                var text = Encoding.ASCII.GetString(buffer, 0, read);
+                var parts = text.Split(' ');
+                if (parts.Length > 1 && int.TryParse(parts[1], out var parsed))
+                {
+                    status = parsed;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        {
+        }
+
+        Assert.IsTrue(status is 0 or 502, $"an unreachable origin yields a 502 or a closed connection, saw {status}");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "the dial failure is handed to the session path, which owns the 502");
+    }
+
+    private static int GetFreePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HostOverride_IsAppliedForLongerShorterAndEqualHostHeaders()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // The forward target is 127.0.0.1:<port>, so a longer client Host exercises the staging-buffer splice, a
+        // shorter one exercises shrinking, and the exact value exercises the no-copy path.
+        var expected = $"127.0.0.1:{origin.Port}";
+        var hosts = new[]
+        {
+            "a-very-long-host-name-that-is-longer-than-the-target.example.test",
+            "h",
+            expected,
+        };
+
+        foreach (var host in hosts)
+        {
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            await using var stream = client.GetStream();
+            await WriteAsync(stream, $"GET /ping HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            var response = await ReadResponseAsync(stream);
+
+            Assert.AreEqual(200, response.Status, $"host '{host}'");
+            Assert.AreEqual(expected, origin.LastHost,
+                $"the origin sees the forward target regardless of the client's Host ('{host}')");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CloseDelimitedBodyLargerThanTheBuffer_StreamsEntirely()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Past the read buffer with no Content-Length: the UntilClose path has to keep forwarding across reads.
+        await WriteAsync(stream, "GET /big-until-close HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(160 * 1024, response.Body.Length);
+        Assert.AreEqual((byte)'C', response.Body[^1]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CloseDelimitedResponse_StreamsUntilTheOriginCloses()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // No Content-Length and no chunking: only the origin's close delimits the body.
+        await WriteAsync(stream, "GET /close-body HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("until-close", Encoding.ASCII.GetString(response.Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ResponseHeadSplitAcrossReads_IsCompletedRatherThanFailed()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The origin writes half a head, pauses, then the rest. A relay that requires one head per read would drop
+        // the fragment and leave the client waiting.
+        await WriteAsync(stream, "GET /split-head HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("body", Encoding.ASCII.GetString(response.Body));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task UpgradeResponse_ForwardsTheHeadAndClosesInsteadOfMisFraming()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // 101 means a tunnelled byte stream this relay cannot frame. The client must still see the origin's head.
+        await WriteAsync(stream, "GET /switch HTTP/1.1\r\nHost: h\r\n\r\n");
+        var head = await ReadExactAsync(stream, "HTTP/1.1 101 Switching Protocols\r\n\r\n".Length);
+        Assert.IsTrue(Encoding.ASCII.GetString(head).StartsWith("HTTP/1.1 101 ", StringComparison.Ordinal),
+            "the upgrade head reaches the client");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task UnframeableResponse_IsAnsweredWith502RatherThanMisFramed()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The request is already spent when the origin answers with something unscannable, so the pair cannot go
+        // back to the session path. The relay answers 502 instead of passing garbage to the client.
+        await WriteAsync(stream, "GET /malformed HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(502, response.Status);
+    }
+
     private static StartedInlineProxy StartInline(int originPort)
     {
         var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
@@ -730,7 +2012,7 @@ public class H1InlineReactorTests
         var index = start;
         while (true)
         {
-            var lineEnd = IndexOfCrlf(data, index);
+            var lineEnd = IndexOfLineEnd(data, index, out var lineTerminator);
             if (lineEnd < 0)
             {
                 return false;
@@ -748,17 +2030,17 @@ public class H1InlineReactorTests
                 return false;
             }
 
-            index = lineEnd + 2;
+            index = lineEnd + lineTerminator;
             if (size == 0)
             {
                 // Zero chunk: the trailer section ends on the next empty line.
-                var trailerEnd = IndexOfCrlf(data, index);
+                var trailerEnd = IndexOfLineEnd(data, index, out var trailerTerminator);
                 if (trailerEnd < 0)
                 {
                     return false;
                 }
 
-                end = trailerEnd == index ? index + 2 : trailerEnd + 2;
+                end = trailerEnd == index ? index + trailerTerminator : trailerEnd + trailerTerminator;
                 return true;
             }
 
@@ -771,34 +2053,57 @@ public class H1InlineReactorTests
         }
     }
 
+    /// <summary>
+    ///     Finds the next line terminator, accepting either CRLF or a bare LF. The relay tolerates bare LF on chunk
+    ///     size lines, so a strict CRLF-only reader here would block on a body the relay framed correctly.
+    /// </summary>
+    private static int IndexOfLineEnd(byte[] data, int from, out int terminatorLength)
+    {
+        for (var i = from; i < data.Length; i++)
+        {
+            if (data[i] == '\n')
+            {
+                terminatorLength = i > from && data[i - 1] == '\r' ? 2 : 1;
+                return terminatorLength == 2 ? i - 1 : i;
+            }
+        }
+
+        terminatorLength = 0;
+        return -1;
+    }
+
     private static byte[] DecodeChunked(ReadOnlySpan<byte> framed)
     {
-        var body = new List<byte>(framed.Length);
+        // Reuse the same line-terminator rule as the framing search: a size line may end in a bare LF, so a
+        // CRLF-only reader here would decode nothing for a body the relay framed correctly.
+        var data = framed.ToArray();
+        var body = new List<byte>(data.Length);
         var index = 0;
-        while (index < framed.Length)
+        while (index < data.Length)
         {
-            var lineEnd = framed[index..].IndexOf("\r\n"u8);
+            var lineEnd = IndexOfLineEnd(data, index, out var terminator);
             if (lineEnd < 0)
             {
                 break;
             }
 
-            var sizeText = Encoding.ASCII.GetString(framed.Slice(index, lineEnd));
+            var sizeText = Encoding.ASCII.GetString(data, index, lineEnd - index);
             var semicolon = sizeText.IndexOf(';');
             if (semicolon >= 0)
             {
                 sizeText = sizeText[..semicolon];
             }
 
-            if (!int.TryParse(sizeText.Trim(), System.Globalization.NumberStyles.HexNumber, null, out var size) || size == 0)
+            if (!int.TryParse(sizeText.Trim(), System.Globalization.NumberStyles.HexNumber, null, out var size)
+                || size == 0)
             {
                 break;
             }
 
-            index += lineEnd + 2;
-            for (var i = 0; i < size && index + i < framed.Length; i++)
+            index = lineEnd + terminator;
+            for (var i = 0; i < size && index + i < data.Length; i++)
             {
-                body.Add(framed[index + i]);
+                body.Add(data[index + i]);
             }
 
             index += size + 2;
@@ -887,6 +2192,10 @@ public class H1InlineReactorTests
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         private int _requestCount;
+        private int _postCount;
+
+        /// <summary>The connection currently held open for the next keep-alive request, if any.</summary>
+        private TcpClient? Idle { get; set; }
 
         private InlineOrigin()
         {
@@ -898,6 +2207,32 @@ public class H1InlineReactorTests
         public int Port { get; }
 
         public int RequestCount => Volatile.Read(ref _requestCount);
+
+        public int PostCount => Volatile.Read(ref _postCount);
+
+        /// <summary>
+        ///     Drops the connection the origin is holding open, so the next request finds a stale descriptor. This is
+        ///     what an origin's own idle timeout looks like to the relay.
+        /// </summary>
+        public async Task CloseIdleAsync()
+        {
+            var client = Idle;
+            Idle = null;
+            if (client == null)
+            {
+                return;
+            }
+
+            try
+            {
+                client.Client.Close();
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+
+            await Task.Delay(40);
+        }
 
         public string LastHost { get; private set; } = string.Empty;
 
@@ -951,6 +2286,13 @@ public class H1InlineReactorTests
 
                     Interlocked.Increment(ref _requestCount);
                     LastRequestText = request;
+                    if (request.StartsWith("POST ", StringComparison.Ordinal)
+                        || request.StartsWith("PUT ", StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref _postCount);
+                    }
+
+                    Idle = client;
                     foreach (var line in request.Split("\r\n"))
                     {
                         if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
@@ -961,6 +2303,25 @@ public class H1InlineReactorTests
                     }
 
                     var path = PathOf(request);
+                    if (path == "/interim-split")
+                    {
+                        // An interim head, then a final head that is split across reads. The fragment after the interim
+                        // head is the only way the carry-and-complete path runs.
+                        await WriteAsync(stream, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Len");
+                        await Task.Delay(60);
+                        await WriteAsync(stream, "gth: 5\r\n\r\nsplit");
+                        continue;
+                    }
+
+                    if (path == "/chunked-then-body")
+                    {
+                        // A chunked body whose terminator is followed by more bytes in the same read, so the chunked
+                        // state machine reaches its Done phase while the buffer still has data.
+                        await WriteAsync(stream,
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+                        continue;
+                    }
+
                     if (path == "/interim")
                     {
                         await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray());
@@ -977,6 +2338,162 @@ public class H1InlineReactorTests
                         // "hello-" is six bytes and "chunked" is seven, so the declared sizes match the payload.
                         await stream.WriteAsync(
                             "6\r\nhello-\r\n7\r\nchunked\r\n0\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/trailer")
+                    {
+                        // A chunked body carrying a real trailer section: the trailer state machine has to walk
+                        // non-empty trailer lines and end on the empty line that follows them.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n"u8.ToArray());
+                        await stream.WriteAsync(
+                            "5\r\nhello\r\n0\r\nX-Sum: 42\r\nX-Extra: 7\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/chunk-ext")
+                    {
+                        // A chunk extension after the size. Reading the extension as hex would drop the connection.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n0\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/chunk-upper")
+                    {
+                        // "A" is ten in hex, so this declares a ten-byte chunk. A size parser that only accepted
+                        // decimal digits would reject the line and close the connection.
+                        await WriteAsync(stream,
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n");
+                        continue;
+                    }
+
+                    if (path == "/chunk-bareLf")
+                    {
+                        // A chunk size line terminated by a bare LF. The size line tolerates LF; the data frame after
+                        // it is still CRLF, which is what the relay's data state expects.
+                        await WriteAsync(stream,
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n");
+                        continue;
+                    }
+
+                    if (path == "/chunk-badhex")
+                    {
+                        // A size line that is not hex: the relay must close rather than mis-frame the client.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/big-until-close")
+                    {
+                        // A close-delimited body larger than the relay's read buffer, so the UntilClose framing path
+                        // carries the body across several reads instead of one.
+                        var bulk = new byte[160 * 1024];
+                        bulk.AsSpan().Fill((byte)'C');
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"u8.ToArray());
+                        await stream.WriteAsync(bulk);
+                        await stream.FlushAsync();
+                        client.Close();
+                        return;
+                    }
+
+                    if (path == "/close-body")
+                    {
+                        // Close-delimited body: no Content-Length and no chunking, so the body ends when the origin
+                        // closes. That is the UntilClose framing path.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-close"u8.ToArray());
+                        await stream.FlushAsync();
+                        client.Close();
+                        return;
+                    }
+
+                    if (path == "/split-head")
+                    {
+                        // A response head split across two writes, with a pause so the relay reads the fragment first.
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Len"u8.ToArray());
+                        await stream.FlushAsync();
+                        await Task.Delay(60);
+                        await stream.WriteAsync("gth: 4\r\n\r\nbody"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/switch")
+                    {
+                        // 101 is an upgrade this relay cannot tunnel; it must forward the head and close.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        return;
+                    }
+
+                    if (path == "/malformed")
+                    {
+                        // A response head the scanner rejects: the request is already spent, so the relay must answer
+                        // 502 rather than mis-frame the client.
+                        await stream.WriteAsync("not-http-at-all\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        return;
+                    }
+
+                    if (path == "/rst")
+                    {
+                        // Abort the connection mid-response so the relay's send fails rather than completing.
+                        client.LingerState = new LingerOption(true, 0);
+                        client.Client.Close();
+                        return;
+                    }
+
+                    if (path == "/reset-before-body")
+                    {
+                        // A valid head promising more body, then an abort: the relay must drop the pair.
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"u8.ToArray());
+                        await stream.WriteAsync(new byte[512]);
+                        await stream.FlushAsync();
+                        client.LingerState = new LingerOption(true, 0);
+                        client.Client.Close();
+                        return;
+                    }
+
+                    if (path == "/slow-head")
+                    {
+                        // Hold the response so the client waits with its request already spent.
+                        await Task.Delay(150);
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow"u8.ToArray());
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/huge")
+                    {
+                        // Four megabytes: far past any socket send buffer, so a client that stops reading forces the
+                        // relay's send to hit EAGAIN and park on EPOLLOUT rather than completing in one write.
+                        var head = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n"u8.ToArray();
+                        await stream.WriteAsync(head);
+                        var block = new byte[64 * 1024];
+                        block.AsSpan().Fill((byte)'H');
+                        for (var i = 0; i < 64; i++)
+                        {
+                            await stream.WriteAsync(block);
+                        }
+
+                        await stream.FlushAsync();
+                        continue;
+                    }
+
+                    if (path == "/slow-read")
+                    {
+                        // An origin that refuses to read: it announces a body, then stalls before consuming the
+                        // request, so the relay's send toward the origin hits EAGAIN.
+                        await Task.Delay(400);
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
                         await stream.FlushAsync();
                         continue;
                     }

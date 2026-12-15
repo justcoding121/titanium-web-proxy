@@ -34,6 +34,32 @@ internal enum H1InlineBodyMode : byte
 }
 
 /// <summary>
+///     What a non-blocking <c>send</c> or <c>recv</c> result means for the relay.
+///     <para>
+///         This is separated from the syscall on purpose. The interesting cases — a short write, <c>EAGAIN</c>, or a
+///         fatal error — are exactly the ones normal traffic does not produce, so the decision is a pure function that
+///         a test can drive through every branch, while the hot path stays a single inlined call with no indirection.
+///     </para>
+/// </summary>
+internal enum H1InlineIoOutcome : byte
+{
+    /// <summary>Every requested byte moved.</summary>
+    Complete = 0,
+
+    /// <summary>Some but not all bytes moved; the remainder must be staged.</summary>
+    Partial = 1,
+
+    /// <summary>Nothing moved and the call should be retried when the descriptor is ready again.</summary>
+    Retry = 2,
+
+    /// <summary>The peer is gone; the connection cannot continue.</summary>
+    Fatal = 3,
+
+    /// <summary>The peer closed its side cleanly (a zero-byte read).</summary>
+    Closed = 4,
+}
+
+/// <summary>
 ///     One client/origin descriptor pair owned by an inline reactor shard.
 ///     <para>
 ///         Eligibility is decided with <c>MSG_PEEK</c>, so a connection that is not a simple keep-alive exchange is
@@ -139,7 +165,12 @@ internal sealed class H1InlineConnection
 
     private const int TrailerComplete = 4;
 
-    private static int AdvanceTrailer(int state, byte b)
+    /// <summary>
+    ///     Advances the trailer-section state machine one byte. Static and pure so a test can walk every state
+    ///     transition directly: the arms that only appear when a trailer section carries real lines are hard to reach
+    ///     through a socket, but they are the logic that decides whether a chunked body ever terminates.
+    /// </summary>
+    internal static int AdvanceTrailer(int state, byte b)
     {
         return state switch
         {
@@ -347,12 +378,18 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        // The origin is only read once the whole request has left: a response read while request bytes are still in
-        // our send buffer would frame the body against the wrong request. So a pending request arms EPOLLOUT only.
+        // The origin is only read once the whole request has left and nothing is still queued for the client. Reading
+        // a response while unsent client bytes remain would need a second staging buffer and, without one, the relay
+        // would have to drop the pair on the next send — which loses body bytes under sustained backpressure. Gating
+        // the read here is what makes a slow client throttle the origin instead.
         var originMask = InMask;
         if (_toOriginLength > _toOriginOffset)
         {
             originMask |= OutMask;
+            originMask &= ~InMask;
+        }
+        else if (_toClientLength > _toClientOffset)
+        {
             originMask &= ~InMask;
         }
 
@@ -756,10 +793,6 @@ internal sealed class H1InlineConnection
                 }
 
                 return;
-
-            default:
-                Send(_originRead, offset, available);
-                return;
         }
     }
 
@@ -794,10 +827,6 @@ internal sealed class H1InlineConnection
 
             case H1InlineBodyMode.Chunked:
                 ConsumeChunked(buffer, offset, length);
-                return;
-
-            default:
-                Send(buffer, offset, length);
                 return;
         }
     }
@@ -859,12 +888,12 @@ internal sealed class H1InlineConnection
                         break;
                     }
 
-                    if (b == (byte)'\n')
-                    {
-                        // Tolerate a bare-LF size terminator.
-                        _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
-                        break;
-                    }
+                    // A bare LF is not a chunk-size terminator. The rest of this codebase already refuses bare LF in
+                    // HTTP/1 framing (the scanner rejects such a head outright, and chunked framing is the classic
+                    // smuggling vector), so it falls through to the hex check below and ends the connection rather
+                    // than being half-tolerated here. Half-tolerance was worse than either option: DataCr/DataLf
+                    // consume one byte each, so a single LF made the state machine eat the first byte of the next
+                    // size line and hang the client.
 
                     if (b == (byte)';')
                     {
@@ -888,14 +917,18 @@ internal sealed class H1InlineConnection
 
                 case ChunkPhase.SizeLineExtension:
                     // Skip the extension bytes up to the line terminator; the size already recorded is what counts.
+                    // Only CR is a terminator, matching the strict CRLF requirement everywhere else in this machine.
                     if (b == (byte)'\r')
                     {
                         _chunkPhase = ChunkPhase.SizeLineLf;
                     }
                     else if (b == (byte)'\n')
                     {
-                        _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
-                        TrailerIndex = 0;
+                        // A bare LF inside an extension is not a terminator either; end the connection rather than
+                        // enter Data a byte early, which would mis-frame every subsequent chunk boundary.
+                        Send(buffer, runStart, index - runStart);
+                        Drop();
+                        return;
                     }
 
                     break;
@@ -929,13 +962,58 @@ internal sealed class H1InlineConnection
         }
     }
 
-    private static int HexValue(byte b) => b switch
+    /// <summary>
+    ///     Hex digit value for a chunk-size byte, or <c>-1</c> when the byte is not a hex digit. Internal so a test can
+    ///     assert the digit table directly: a wrong value here silently corrupts every chunked body.
+    /// </summary>
+    internal static int HexValue(byte b) => b switch
     {
         >= (byte)'0' and <= (byte)'9' => b - '0',
         >= (byte)'a' and <= (byte)'f' => b - 'a' + 10,
         >= (byte)'A' and <= (byte)'F' => b - 'A' + 10,
         _ => -1,
     };
+
+    /// <summary>
+    ///     Classifies a <c>send</c> result. <paramref name="sent" /> is the return value and <paramref name="errno" />
+    ///     the value of <c>errno</c> when it was negative.
+    /// </summary>
+    internal static H1InlineIoOutcome ClassifySend(nint sent, int count, int errno)
+    {
+        if (sent > 0)
+        {
+            return sent == count ? H1InlineIoOutcome.Complete : H1InlineIoOutcome.Partial;
+        }
+
+        if (sent < 0)
+        {
+            // EAGAIN/EWOULDBLOCK and EINTR are "try again when the descriptor is ready"; anything else is fatal.
+            return errno is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr
+                ? H1InlineIoOutcome.Retry
+                : H1InlineIoOutcome.Fatal;
+        }
+
+        // A zero-byte send is not a documented result; treat it as retry rather than a silent success.
+        return H1InlineIoOutcome.Retry;
+    }
+
+    /// <summary>Classifies a <c>recv</c> result. A zero-byte read is a clean peer close.</summary>
+    internal static H1InlineIoOutcome ClassifyRecv(nint received, int errno)
+    {
+        if (received > 0)
+        {
+            return H1InlineIoOutcome.Complete;
+        }
+
+        if (received == 0)
+        {
+            return H1InlineIoOutcome.Closed;
+        }
+
+        return errno is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr
+            ? H1InlineIoOutcome.Retry
+            : H1InlineIoOutcome.Fatal;
+    }
 
     /// <summary>
     ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here — normal
@@ -1073,22 +1151,23 @@ internal sealed class H1InlineConnection
                 LinuxEpollNative.MsgDontWait | LinuxEpollNative.MsgNoSignal);
         }
 
-        if (sent == count)
-        {
-            // Fully written: no copy, no queued state, and the interest recompute finds nothing to change.
-            return;
-        }
+        var outcome = sent < 0
+            ? ClassifySend(sent, count, Marshal.GetLastPInvokeError())
+            : ClassifySend(sent, count, 0);
 
-        if (sent < 0)
+        switch (outcome)
         {
-            var err = Marshal.GetLastPInvokeError();
-            if (err is not (LinuxEpollNative.EAgain or LinuxEpollNative.EIntr))
-            {
+            case H1InlineIoOutcome.Complete:
+                // Fully written: no copy, no queued state, and the interest recompute finds nothing to change.
+                return;
+
+            case H1InlineIoOutcome.Fatal:
                 Drop();
                 return;
-            }
 
-            sent = 0;
+            case H1InlineIoOutcome.Retry:
+                sent = 0;
+                break;
         }
 
         // Partial: stage the rest so the read buffer is free for the next read, and arm EPOLLOUT for the remainder.
@@ -1112,23 +1191,22 @@ internal sealed class H1InlineConnection
                     LinuxEpollNative.MsgDontWait | LinuxEpollNative.MsgNoSignal);
             }
 
-            if (sent > 0)
-            {
-                _toOriginOffset += (int)sent;
-                continue;
-            }
+            var outcome = sent < 0
+                ? ClassifySend(sent, _toOriginLength - _toOriginOffset, Marshal.GetLastPInvokeError())
+                : ClassifySend(sent, _toOriginLength - _toOriginOffset, 0);
 
-            if (sent < 0)
+            switch (outcome)
             {
-                var err = Marshal.GetLastPInvokeError();
-                if (err is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr)
-                {
+                case H1InlineIoOutcome.Complete:
+                case H1InlineIoOutcome.Partial:
+                    _toOriginOffset += (int)sent;
+                    continue;
+                case H1InlineIoOutcome.Retry:
                     return;
-                }
+                default:
+                    Drop();
+                    return;
             }
-
-            Drop();
-            return;
         }
     }
 
@@ -1136,31 +1214,31 @@ internal sealed class H1InlineConnection
     {
         while (_toClientOffset < _toClientLength)
         {
+            var remaining = _toClientLength - _toClientOffset;
             nint sent;
             fixed (byte* buffer = _clientWrite)
             {
                 sent = LinuxEpollNative.Send(_client, buffer + _toClientOffset,
-                    (nuint)(_toClientLength - _toClientOffset),
+                    (nuint)remaining,
                     LinuxEpollNative.MsgDontWait | LinuxEpollNative.MsgNoSignal);
             }
 
-            if (sent > 0)
-            {
-                _toClientOffset += (int)sent;
-                continue;
-            }
+            var outcome = sent < 0
+                ? ClassifySend(sent, remaining, Marshal.GetLastPInvokeError())
+                : ClassifySend(sent, remaining, 0);
 
-            if (sent < 0)
+            switch (outcome)
             {
-                var err = Marshal.GetLastPInvokeError();
-                if (err is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr)
-                {
+                case H1InlineIoOutcome.Complete:
+                case H1InlineIoOutcome.Partial:
+                    _toClientOffset += (int)sent;
+                    continue;
+                case H1InlineIoOutcome.Retry:
                     return;
-                }
+                default:
+                    Drop();
+                    return;
             }
-
-            Drop();
-            return;
         }
     }
 
