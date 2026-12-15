@@ -58,6 +58,9 @@ internal static partial class MacKqueueInterop
 
     internal const int SoNoSigPipe = 0x1022;
 
+    /// <summary>Darwin's <c>SO_LINGER</c>, which selects the close behaviour of a socket with queued data.</summary>
+    internal const int SoLinger = 0x0080;
+
     internal const int IpprotoTcp = 6;
 
     internal const int TcpNoDelay = 1;
@@ -81,6 +84,9 @@ internal static partial class MacKqueueInterop
     internal const ushort FlagOneShot = 0x0010;
 
     internal const ushort FlagClear = 0x0020;
+
+    /// <summary><c>EV_DELETE</c>: removes a filter from the queue. A filter that is already gone answers <c>ENOENT</c>.</summary>
+    internal const ushort FlagDelete = 0x0002;
 
     internal const ushort FlagEof = 0x8000;
 
@@ -177,6 +183,59 @@ internal static partial class MacKqueueInterop
     /// <summary>Toggles an already registered read interest, for the states where a side must not be read yet.</summary>
     internal static int SetReadEnabled(int queue, int descriptor, bool enabled) =>
         Change(queue, descriptor, FilterRead, enabled ? FlagEnable : FlagDisable);
+
+    /// <summary>
+    ///     Removes both filters a relayed descriptor can carry. Closing a descriptor does drop the filters the kernel
+    ///     holds for it, but a descriptor number is reused the moment it is closed, so a filter the kernel had already
+    ///     reported would then be delivered to this shard for a descriptor now owned by the session path. Deleting
+    ///     explicitly before the close is what keeps a handed-off client from being re-keyed onto this shard.
+    /// </summary>
+    /// <returns><see langword="true" /> when both filters are gone, including the case where neither existed.</returns>
+    internal static bool Remove(int queue, int descriptor)
+    {
+        if (queue < 0 || descriptor < 0)
+        {
+            return false;
+        }
+
+        // ENOENT means the filter was not registered (a write filter is one-shot and usually already spent), which is
+        // the end state this call wants rather than a failure.
+        var read = Delete(queue, descriptor, FilterRead);
+        var write = Delete(queue, descriptor, FilterWrite);
+        return read && write;
+    }
+
+    private static bool Delete(int queue, int descriptor, short filter)
+    {
+        var result = Change(queue, descriptor, filter, FlagDelete);
+        return result == 0 || Marshal.GetLastPInvokeError() == NoEntry;
+    }
+
+    /// <summary><c>shutdown(2)</c>; <paramref name="how" /> is <c>SHUT_WR</c> (1) to send a FIN and keep reading.</summary>
+    [LibraryImport("libc", EntryPoint = "shutdown", SetLastError = true)]
+    internal static partial int Shutdown(int descriptor, int how);
+
+    /// <summary>Darwin's <c>SHUT_WR</c>, the half-close a refusal uses so the peer reads an empty response.</summary>
+    internal const int ShutWr = 1;
+
+    /// <summary>
+    ///     Sets <c>SO_LINGER</c>. With <paramref name="seconds" /> at zero the option only makes an aborted close
+    ///     explicit; with a positive value the close waits that long for the peer to take what was already written,
+    ///     which is what keeps a large in-flight response from being discarded by a reset.
+    /// </summary>
+    internal static bool SetLinger(int descriptor, int seconds)
+    {
+        // struct linger { int l_onoff; int l_linger; }; the pair is handed over as two consecutive ints.
+        var option = new LingerOptionPair { OnOff = 1, Seconds = seconds };
+        return SetSockOpt(descriptor, SolSocket, SoLinger, ref option.OnOff, (uint)(sizeof(int) * 2)) == 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LingerOptionPair
+    {
+        internal int OnOff;
+        internal int Seconds;
+    }
 
     /// <summary>Adds the event a stop or a drain uses to reach a shard that has no traffic of its own.</summary>
     internal static int AddWake(int queue) => Change(queue, WakeIdent, FilterUser, (ushort)(FlagAdd | FlagClear));

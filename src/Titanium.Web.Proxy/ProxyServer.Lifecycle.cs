@@ -383,7 +383,21 @@ public partial class ProxyServer : IDisposable
     ///     admission count, which drops when the handler returns. <see cref="ClientConnectionCount" />
     ///     lags by one second when <see cref="TcpTimeWaitSeconds" /> is set, which would add that second to every stop.
     /// </summary>
-    private bool ClientHandlersRunning => AdmittedClientConnectionCount > 0 || Http3ClientConnectionCount > 0;
+    /// <remarks>
+    ///     Inline pairs are excluded. They hold an admission slot for the life of the connection, including while
+    ///     idle between keep-alive requests, so counting them here made a drain wait out its entire timeout on
+    ///     connections that owed nothing and then reset them. The inline reactor reports its own in-flight exchanges
+    ///     instead, and <see cref="DrainAsync" /> waits on those.
+    /// </remarks>
+    private bool ClientHandlersRunning
+    {
+        get
+        {
+            var inline = InlineAdmittedConnectionCount;
+            var sessionSide = AdmittedClientConnectionCount - inline;
+            return sessionSide > 0 || Http3ClientConnectionCount > 0;
+        }
+    }
 
     /// <summary>
     ///     Stops admitting new TCP clients while in-flight handlers keep running.
@@ -397,6 +411,7 @@ public partial class ProxyServer : IDisposable
     }
 
     /// <summary>Stops admitting clients, waits for in-flight work, then stops.</summary>
+    /// <param name="timeout">How long the in-flight work may take before the server stops anyway.</param>
     public async Task DrainAsync(TimeSpan timeout)
     {
         _stopAccepting = true;
@@ -411,7 +426,16 @@ public partial class ProxyServer : IDisposable
             return;
         }
 
-        var deadline = DateTime.UtcNow + timeout;
+        var started = DateTime.UtcNow;
+        var deadline = started + timeout;
+
+        // The inline pairs are awaited first and on their own budget. They are the ones a drain can actually satisfy —
+        // a response already being relayed has an origin behind it and a deadline of its own — whereas an idle
+        // keep-alive connection owes nothing and must not be waited on. Waiting on the connection count instead spent
+        // the whole timeout on those idle pairs and then reset them, which is exactly the failure the CLI drain test
+        // observes as a broken connection after SIGTERM.
+        await BeginInlineDrainAndAwaitQuiescence(deadline - DateTime.UtcNow).ConfigureAwait(false);
+
         while (ClientHandlersRunning && DateTime.UtcNow < deadline)
         {
             await Task.Delay(50, CancellationToken.None).ConfigureAwait(false);

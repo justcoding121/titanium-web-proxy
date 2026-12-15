@@ -221,6 +221,12 @@ public class TransparentProxyEndPoint : TransparentBaseProxyEndPoint, IQuicInbou
 
     internal override bool HasBeforeSslAuthenticateHandlers => BeforeSslAuthenticate != null;
 
+    /// <summary>
+    ///     True when a per-request authenticate callback is attached to the cleartext leg, which the inline relay
+    ///     cannot invoke and therefore has to leave to the session path.
+    /// </summary>
+    internal override bool HasBeforeHttpAuthenticateHandlers => BeforeHttpAuthenticate != null;
+
     internal override Task InvokeBeforeSslAuthenticate(ProxyServer proxyServer,
         BeforeSslAuthenticateEventArgs connectArgs, ILogger logger)
     {

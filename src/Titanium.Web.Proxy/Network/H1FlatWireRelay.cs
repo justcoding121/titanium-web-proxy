@@ -61,6 +61,18 @@ internal struct H1FlatRequestHead
 
     public int HostValueOffset;
     public int HostValueLength;
+
+    /// <summary>
+    ///     The first <c>Connection</c> header line, including its CRLF, or <c>(-1, 0)</c> when the head carries none. A
+    ///     cleartext relay that reproduces the session path's close handling removes exactly this line, so its extent is
+    ///     recorded while the head is scanned rather than searched for again on the hot path.
+    /// </summary>
+    public int ConnectionLineOffset;
+    public int ConnectionLineLength;
+
+    /// <summary>How many <c>Connection</c> header lines the head carries, so a duplicate is not half-removed.</summary>
+    public int ConnectionLineCount;
+
     public int HopCount;
     public int Hop0Offset;
     public int Hop0Length;
@@ -135,6 +147,7 @@ internal static partial class H1FlatWireRelay
         {
             ContentLength = -1,
             HostValueOffset = -1,
+            ConnectionLineOffset = -1,
             Kind = H1FlatHeadKind.NeedMore,
         };
 
@@ -427,6 +440,16 @@ internal static partial class H1FlatWireRelay
             {
                 if (!ApplyConnection(value, data, pos, ref head))
                     return false;
+
+                // Remember where this line lives so a cleartext relay can reproduce the session path's removal of it
+                // without searching the head again per request.
+                if (head.ConnectionLineCount == 0)
+                {
+                    head.ConnectionLineOffset = pos;
+                    head.ConnectionLineLength = next + 2;
+                }
+
+                head.ConnectionLineCount++;
             }
             else if (NameIs(name, "host"u8) && head.HostValueOffset < 0)
             {

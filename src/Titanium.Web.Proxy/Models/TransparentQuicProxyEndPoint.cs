@@ -226,6 +226,12 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     /// </summary>
     internal override bool HasBeforeSslAuthenticateHandlers => false;
 
+    /// <summary>
+    ///     This endpoint has no per-request authenticate callback (<see cref="InvokeBeforeHttpAuthenticate" /> is a
+    ///     no-op), so it never blocks the inline relay on one.
+    /// </summary>
+    internal override bool HasBeforeHttpAuthenticateHandlers => false;
+
     internal override Task InvokeBeforeSslAuthenticate(ProxyServer proxyServer,
         BeforeSslAuthenticateEventArgs connectArgs, ILogger logger) => Task.CompletedTask;
 

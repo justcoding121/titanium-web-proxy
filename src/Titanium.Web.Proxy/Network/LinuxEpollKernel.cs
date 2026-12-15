@@ -49,6 +49,16 @@ internal sealed class LinuxEpollKernel : IH1InlineKernel
     public void Detach(H1InlineConnection connection, int client, int origin) =>
         _shard.Detach(connection, client, origin);
 
+    /// <summary>
+    ///     Removes <paramref name="descriptor" /> from the <c>epoll</c> set without closing it. <c>ENOENT</c> and
+    ///     <c>EINVAL</c> both mean the kernel does not have this entry, which is the desired end state for a descriptor
+    ///     leaving this shard, so neither is treated as a failure.
+    /// </summary>
+    public void Release(int descriptor) => _shard.ReleaseDescriptor(descriptor);
+
+    /// <summary>Shuts the descriptor's write side so the peer reads a FIN instead of a reset.</summary>
+    public void ShutdownWrite(int descriptor) => H1InlineNative.Shutdown(descriptor, H1InlineNative.ShutWr);
+
     public void Attach(H1InlineConnection connection, int client, int origin) =>
         _shard.Attach(connection, client, origin);
 

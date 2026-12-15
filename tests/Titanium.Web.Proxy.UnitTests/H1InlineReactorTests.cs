@@ -656,6 +656,219 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task Drain_DoesNotWaitOutTheTimeoutOnAnIdleKeepAliveConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        // One completed exchange, then the client sits idle. The pair holds an admission slot but owes nothing, so a
+        // drain must not spend its deadline waiting on it and then reset it — which is what the CLI drain observed as a
+        // broken connection after SIGTERM.
+        using (var client = new TcpClient())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            await using var stream = client.GetStream();
+            await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+        }
+
+        Assert.IsFalse(H1InlineReactor.HasInFlightExchange,
+            "a completed exchange leaves nothing in flight, so an idle pair is not drain work");
+
+        var started = Environment.TickCount64;
+        await proxy.Server.DrainAsync(TimeSpan.FromSeconds(6));
+        var elapsed = Environment.TickCount64 - started;
+
+        Assert.IsTrue(elapsed < 3000,
+            $"a drain with only idle inline pairs must return promptly, took {elapsed} ms");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Drain_LetsAnInFlightInlineResponseFinish()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // /slow-head holds the response, so the pair is provably in flight when the drain starts.
+        await WriteAsync(stream, "GET /slow-head HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.IsTrue(await WaitFor(() => H1InlineCounters.InFlightExchanges > 0 ? 1 : 0, 1),
+            "the relay must report the outstanding response before the drain begins");
+
+        var drain = proxy.Server.DrainAsync(TimeSpan.FromSeconds(8));
+        var response = await ReadResponseAsync(stream);
+
+        Assert.AreEqual(200, response.Status, "the in-flight response is delivered rather than reset");
+        Assert.AreEqual("slow", Encoding.ASCII.GetString(response.Body));
+        await drain;
+    }
+
+    [TestMethod]
+    public async Task BeginInlineDrainAndAwaitQuiescence_ReturnsFalseOnlyWhenWorkRemains()
+    {
+        // Nothing in flight is immediate success, and it must not sleep for the whole budget.
+        var started = Environment.TickCount64;
+        Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(Environment.TickCount64 - started < 1000,
+            "a drain with nothing in flight returns at once rather than sleeping out its budget");
+
+        // A zero budget with work outstanding reports honestly rather than waiting.
+        Interlocked.Increment(ref H1InlineCounters.InFlightExchanges);
+        try
+        {
+            Assert.IsFalse(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromMilliseconds(40)),
+                "work that outlives the budget is reported as unfinished");
+        }
+        finally
+        {
+            Interlocked.Decrement(ref H1InlineCounters.InFlightExchanges);
+        }
+
+        Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(1)));
+    }
+
+    [TestMethod]
+    public void TryDialOrigin_RefusesAReencryptingLaneBeforeAnySocketIsCreated()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var reencrypt = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null, OriginHttps: true));
+        Assert.AreEqual(-1, reencrypt.TryDialOrigin(),
+            "defence in depth: a re-encrypting lane never dials a cleartext socket");
+    }
+
+    [TestMethod]
+    public void LaneStillApplies_DropsTheListenerWhenTheOriginSchemeChanges()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        Assert.IsTrue(H1FlatWireRelay.TryGetInlineRelayLane(server, endPoint, out var lane));
+        var endpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080, lane);
+        Assert.IsTrue(endpoint.LaneStillApplies(), "an unchanged cleartext listener keeps its lane");
+
+        // Flipping to re-encrypt changes the bytes the origin would receive, so the lane stops describing the listener.
+        endPoint.ForwardCleartext = false;
+        Assert.IsFalse(endpoint.LaneStillApplies(),
+            "a listener that now re-encrypts must go to the session path");
+    }
+
+    [TestMethod]
+    public void RefuseBacklog_DrainsThenHalfClosesEachQueuedClient()
+    {
+        // The refusal is one decision shared by both hosts, so it is driven here with fake descriptors: the ordering it
+        // must produce is read-then-linger-then-FIN-then-close, and a host that closed first would reset the client.
+        var accepted = new Queue<int>(new[] { 11, 12 });
+        var reads = new Dictionary<int, int> { [11] = 3, [12] = 1 };
+        var lingerSeconds = new List<int>();
+        var shut = new List<int>();
+        var closed = new List<int>();
+
+        H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            accept: () => accepted.Count > 0 ? accepted.Dequeue() : -1,
+            receive: client =>
+            {
+                // The first read delivers the request bytes; every later read reports EAGAIN so the quiet window has to
+                // bound the loop rather than the byte count.
+                var remaining = reads[client];
+                reads[client] = 0;
+                return remaining;
+            },
+            shutdownWrite: shut.Add,
+            close: closed.Add,
+            setLinger: (client, seconds) =>
+            {
+                lingerSeconds.Add(seconds);
+                return true;
+            }), TimeSpan.FromMilliseconds(2));
+
+        CollectionAssert.AreEqual(new[] { 11, 12 }, shut.ToArray(), "every queued client gets a FIN");
+        CollectionAssert.AreEqual(new[] { 11, 12 }, closed.ToArray(), "and is then closed");
+        Assert.AreEqual(2, lingerSeconds.Count, "the close waits briefly for the FIN to leave");
+        Assert.IsTrue(lingerSeconds.TrueForAll(seconds => seconds == 1));
+
+        // Each client was drained to its quiet window rather than closed on the first byte count.
+        foreach (var remaining in reads)
+        {
+            Assert.AreEqual(0, remaining.Value, $"client {remaining.Key} was drained before its FIN");
+        }
+    }
+
+    [TestMethod]
+    public void RefuseBacklog_StopsWhenTheBacklogIsEmpty()
+    {
+        var acceptedCalls = 0;
+        var closed = new List<int>();
+
+        H1InlineDrain.RefuseBacklog(new H1InlineDrainAbi(
+            accept: () =>
+            {
+                acceptedCalls++;
+                return acceptedCalls == 1 ? 7 : -1;
+            },
+            receive: _ => 0,
+            shutdownWrite: _ => { },
+            close: closed.Add,
+            setLinger: (_, _) => true), TimeSpan.FromMilliseconds(1));
+
+        CollectionAssert.AreEqual(new[] { 7 }, closed.ToArray());
+        Assert.AreEqual(2, acceptedCalls, "an empty backlog ends the loop rather than spinning");
+    }
+
+    [TestMethod]
+    public void ReleaseClassification_TreatsAnAbsentEntryAsSuccess()
+    {
+        // A descriptor leaving a shard is already gone from its set in the common case, so both error numbers the kernel
+        // can answer with are the desired end state rather than a failure worth propagating.
+        Assert.IsTrue(H1InlineNative.IsAlreadyReleasedError(0));
+        Assert.IsTrue(H1InlineNative.IsAlreadyReleasedError(H1InlineNative.Enoent));
+        Assert.IsTrue(H1InlineNative.IsAlreadyReleasedError(H1InlineNative.Einval));
+        Assert.IsFalse(H1InlineNative.IsAlreadyReleasedError(LinuxEpollNative.EBadF),
+            "a bad descriptor is a real bug, not a released entry");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public void TryStart_OnAHeldPort_ReturnsNullAndLeavesThePortAlone()
     {
         if (!RequireInlineHost())
@@ -750,7 +963,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task ConnectionCloseRequest_IsHandedOffBecauseItNeedsAHeaderRewrite()
+    public async Task ConnectionCloseRequest_IsStrippedInlineAndStaysOnTheFastPath()
     {
         if (!RequireInlineHost())
         {
@@ -765,12 +978,87 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // A request that carries Connection: close needs the header stripped, which is a rewrite the verbatim relay
-        // cannot perform, so the session path must own it.
-        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+        // The session path removes the client's Connection header before dialing a cleartext forward origin, and the
+        // relay reproduces exactly that one line removal. Without it the shape the churn workload sends on every
+        // request — an HTTP/1.0 close request — paid a session handoff per request.
+        await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: close\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "an HTTP/1.0 close request is relayed inline, not handed off");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the relay must not hand off a header it can splice itself");
+        Assert.IsFalse(origin.LastRequestText.Contains("Connection:", StringComparison.OrdinalIgnoreCase),
+            "the origin must not see the client's Connection header, exactly as through the session path");
+        Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
+            "the Host substitution still applies to the same request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ConnectionHeaderNamingAHopByHopField_StillHandsOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Removing a Connection header whose field also names another header would have to delete that header too, and
+        // the relay only reproduces the single-line removal. A half-removed head would leak a hop-by-hop header to the
+        // origin, so this shape goes to the session path.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close, x-drop\r\nX-Drop: 1\r\n\r\n");
 
         Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "a header the relay would have to rewrite must hand off");
+            "a Connection field naming hop-by-hop headers must hand off");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http11CloseRequest_KeepsTheConnectionAliveForTheNextExchange()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // An HTTP/1.1 request that carries Connection: close is stripped on the origin leg but still ends the client
+        // connection once its response is delivered. The relay has to keep those two decisions apart.
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+        Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+
+        // The relay closes the client once the response drains, which is what the client asked for.
+        var buffer = new byte[64];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var closed = false;
+        try
+        {
+            closed = await stream.ReadAsync(buffer, timeout.Token) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException)
+        {
+            closed = true;
+        }
+
+        Assert.IsTrue(closed, "a close request ends the client connection after its response");
     }
 
     [TestMethod]
@@ -1183,6 +1471,117 @@ public class H1InlineReactorTests
                 ForwardCleartext = true,
             },
             out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void IsEligible_RejectsAReencryptingListenerAndAnHttp2Origin()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        // A re-encrypting listener needs an origin TLS leg this cleartext dial does not build. Judging it eligible is
+        // what left the client waiting for a response that never came on the h1c origin-scheme arms.
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+            },
+            out _, out _, out _));
+
+        // A server that negotiates HTTP/2 to the origin needs an h2 handshake the relay does not own either.
+        using var h2Server = new ProxyServer(false, false, false) { EnableHttp2 = true };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(h2Server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void IsEligible_RejectsAListenerCarryingAnAuthenticateCallback()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        // Neither callback has a seam in the inline relay, so a listener carrying one must keep the session path.
+        using var httpAuth = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var withHttpAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        withHttpAuth.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(httpAuth, withHttpAuth, out _, out _, out _));
+
+        using var sslAuth = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var withSslAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        withSslAuth.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+
+        // A cleartext listener with no decrypt leg is otherwise exactly what inline serves, so the callback is the only
+        // reason this is refused — which is what makes the assertion about the condition rather than the shape.
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(httpAuth,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            },
+            out _, out _, out _), "the same listener shape is eligible once no callback is attached");
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(sslAuth, withSslAuth, out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void InlineListenerBlocked_TracksTheEndpointConditionsAddedAfterStart()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var reencrypt = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(server.InlineListenerBlocked(reencrypt), "a re-encrypting listener is never inline");
+
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server.InlineListenerBlocked(cleartext), "a plain cleartext listener is inline");
+
+        cleartext.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsTrue(server.InlineListenerBlocked(cleartext),
+            "a callback added after start must still take the listener off the inline path");
+    }
+
+    [TestMethod]
+    public void HasInlineBlockingFeature_IncludesAnHttp2OriginPreference()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = true };
+        Assert.IsTrue(server.HasInlineBlockingFeature,
+            "an HTTP/2 origin preference is not something the relay builds, so it blocks inline");
+
+        using var plain = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        Assert.IsFalse(plain.HasInlineBlockingFeature);
     }
 
     [TestMethod]

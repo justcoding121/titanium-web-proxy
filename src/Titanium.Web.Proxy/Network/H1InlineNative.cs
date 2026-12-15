@@ -39,6 +39,22 @@ internal static partial class H1InlineNative
     /// <summary>Bytes of <c>struct sockaddr_in</c> the reactor ever has to hand the kernel.</summary>
     internal const int SockAddrInBytes = 16;
 
+    /// <summary><c>ENOENT</c>: the entry the kernel was asked to remove is already gone.</summary>
+    internal const int Enoent = 2;
+
+    /// <summary><c>EINVAL</c>: the descriptor is not in the set (or the set rejects the request). Not an error here.</summary>
+    internal const int Einval = 22;
+
+    /// <summary>
+    ///     True when an <c>epoll_ctl(DEL)</c> error means the entry is not there. <c>ENOENT</c> is documented and
+    ///     <c>EINVAL</c> is what an older kernel answers for a descriptor it never registered; both are the state a
+    ///     release wants, so neither is a failure. Split out so the classification is asserted without an epoll set.
+    /// </summary>
+    internal static bool IsAlreadyReleasedError(int error) => error is 0 or Enoent or Einval;
+
+    /// <summary><c>SOL_SOCKET</c> on Linux; <c>SO_LINGER</c> selects the close behaviour of a socket with queued data.</summary>
+    internal const int SoLinger = 13;
+
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
     internal static partial int Socket(int domain, int type, int protocol);
 

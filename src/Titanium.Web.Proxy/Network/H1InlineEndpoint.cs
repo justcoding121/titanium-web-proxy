@@ -94,6 +94,18 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
+        // The reactor relays a cleartext leg to a cleartext origin and nothing else. A listener that re-encrypts, or a
+        // server that negotiates HTTP/2 to the origin, would need a TLS or h2 handshake this state machine does not
+        // build; taking one of those listeners is what left the client waiting on a response that never came. A
+        // per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
+        if (transparent.ForwardCleartext is false
+            || server.EnableHttp2
+            || transparent.HasBeforeSslAuthenticateHandlers
+            || transparent.HasBeforeHttpAuthenticateHandlers)
+        {
+            return false;
+        }
+
         // One eligibility implementation: the same predicate the asynchronous relay uses to decide whether this
         // connection can be relayed without the session path. Reusing it keeps the two paths from drifting apart.
         if (!H1FlatWireRelay.IsConnectionEligible(server, endPoint, null, null))
@@ -140,7 +152,7 @@ internal sealed class H1InlineEndpoint
     /// </returns>
     internal bool LaneStillApplies()
     {
-        if (Owner.HasInlineBlockingFeature)
+        if (Owner.HasInlineBlockingFeature || Owner.InlineListenerBlocked(_endPoint))
         {
             return false;
         }
@@ -152,6 +164,13 @@ internal sealed class H1InlineEndpoint
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
+        // Defence in depth: a lane that re-encrypts to the origin cannot be produced by this cleartext dial. Refusing
+        // here keeps a future eligibility change from silently dialling a TLS origin in plaintext.
+        if (Lane.OriginHttps)
+        {
+            return -1;
+        }
+
         var origin = H1InlineNative.Socket(H1InlineNative.AfInet, H1InlineNative.SockStream, 0);
         if (origin < 0)
         {

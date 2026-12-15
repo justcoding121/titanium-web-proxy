@@ -61,6 +61,98 @@ public class MacH1InlineReactorTests
         Assert.AreEqual(0x4000, (int)MacKqueueInterop.FlagError);
         Assert.AreEqual(0x8000, (int)MacKqueueInterop.FlagEof);
         Assert.AreEqual(0x01000000u, MacKqueueInterop.NoteTrigger);
+        Assert.AreEqual(0x0002, (int)MacKqueueInterop.FlagDelete, "EV_DELETE removes a filter from the queue");
+        Assert.AreEqual(1, MacKqueueInterop.ShutWr, "SHUT_WR sends a FIN and leaves the read side open");
+        Assert.AreEqual(0x0080, MacKqueueInterop.SoLinger, "Darwin's SO_LINGER, unlike Linux's 13");
+    }
+
+    /// <summary>
+    ///     <c>Remove</c> is what makes a handoff safe on Darwin: a registered filter survives the close, and a reused
+    ///     descriptor number would then be reported to the shard that used to own it. Both filters must go, and neither
+    ///     an absent filter nor an unusable queue may be reported as a failure.
+    /// </summary>
+    [TestMethod]
+    public void Remove_DropsBothFiltersAndToleratesAbsentOnes()
+    {
+        if (!IsMac)
+        {
+            Assert.Inconclusive("The Darwin queue calls only run on macOS.");
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        try
+        {
+            var listener = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(listener >= 0);
+            try
+            {
+                Assert.AreEqual(0, MacKqueueInterop.AddRead(queue, listener), "the read filter registers");
+
+                // A one-shot write filter may or may not exist; either way the remove has to succeed, because ENOENT is
+                // the end state this call wants rather than a failure.
+                MacKqueueInterop.AddWrite(queue, listener);
+                Assert.IsTrue(MacKqueueInterop.Remove(queue, listener), "removing both filters succeeds");
+
+                // Removing again exercises the ENOENT arm on both filters.
+                Assert.IsTrue(MacKqueueInterop.Remove(queue, listener),
+                    "removing filters the kernel already dropped is not a failure");
+            }
+            finally
+            {
+                MacKqueueInterop.Close(listener);
+            }
+        }
+        finally
+        {
+            MacKqueueInterop.Close(queue);
+        }
+
+        Assert.IsFalse(MacKqueueInterop.Remove(-1, 3), "an unusable queue is refused rather than attempted");
+        Assert.IsFalse(MacKqueueInterop.Remove(queue, -1), "a negative descriptor is refused rather than attempted");
+    }
+
+    /// <summary>
+    ///     The refusal path's two new socket calls, asserted against a real descriptor: a linger the kernel accepts, and a
+    ///     half-close after which the peer reads a FIN rather than an error.
+    /// </summary>
+    [TestMethod]
+    public void SetLingerAndShutdown_HalfCloseARealLoopbackPair()
+    {
+        if (!IsMac)
+        {
+            Assert.Inconclusive("The Darwin socket calls only run on macOS.");
+            return;
+        }
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        try
+        {
+            using var client = new TcpClient();
+            var connect = client.ConnectAsync(IPAddress.Loopback, port);
+            using var server = listener.AcceptTcpClient();
+            Assert.IsTrue(connect.Wait(TimeSpan.FromSeconds(5)), "the loopback connect completes");
+
+            var descriptor = (int)server.Client.Handle;
+            Assert.IsTrue(MacKqueueInterop.SetLinger(descriptor, 1), "the kernel accepts SO_LINGER");
+
+            Assert.AreEqual(0, MacKqueueInterop.Shutdown(descriptor, MacKqueueInterop.ShutWr),
+                "the write side shuts so the peer sees a FIN");
+
+            // The peer's read completes with zero bytes: a FIN, not a reset.
+            var read = client.GetStream().Read(new byte[8], 0, 8);
+            Assert.AreEqual(0, read, "a half-close surfaces as a zero-byte read");
+
+            // Shutting an already-shut side is not fatal; it is the same half-closed state.
+            _ = MacKqueueInterop.Shutdown(descriptor, MacKqueueInterop.ShutWr);
+        }
+        finally
+        {
+            listener.Stop();
+        }
     }
 
     /// <summary>
@@ -739,6 +831,27 @@ public class MacH1InlineReactorTests
         var failed = new H1InlineIoResult(-1, MacKqueueInterop.EAgain);
         Assert.AreEqual(-1, (int)failed.Count);
         Assert.AreEqual(35, failed.Error);
+    }
+
+    /// <summary>
+    ///     The dial refuses a lane that re-encrypts to the origin. This is defence in depth: eligibility already refuses
+    ///     such a listener, and a future change that let one through must still not send plaintext to a TLS origin.
+    /// </summary>
+    [TestMethod]
+    public void TryDialOrigin_RefusesAReencryptingLane()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var reencrypt = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null, OriginHttps: true));
+        Assert.AreEqual(-1, reencrypt.TryDialOrigin(),
+            "a re-encrypting lane is refused before any socket is created");
     }
 
     private static bool RequireMacHost()
