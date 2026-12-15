@@ -34,6 +34,7 @@ internal sealed partial class TlsEngine
     private TlsServerSelection? _selection;
     private TlsClientHelloInfo? _clientHelloInfo;
     private byte[]? _firstHello;
+    private ClientHelloLayout _firstHelloLayout;
     private byte[]? _sessionId;
     private ushort _requestedGroup;
     private bool _resumed;
@@ -156,7 +157,7 @@ internal sealed partial class TlsEngine
     private void OnClientHello(int bodyLength, TlsOutput output)
     {
         byte[] message = Message(HandshakeType.ClientHello, bodyLength);
-        if (!HandshakeMessages.TryReadClientHello(message, out ClientHelloView hello, out HandshakeAlert alert))
+        if (!HandshakeMessages.TryReadClientHello(message, out ClientHelloView hello, out ClientHelloLayout layout, out HandshakeAlert alert))
         {
             Fail(output, (byte)alert);
             return;
@@ -206,6 +207,7 @@ internal sealed partial class TlsEngine
         }
 
         _firstHello = message;
+        _firstHelloLayout = layout;
         _sessionId = hello.SessionId.ToArray();
         if (TryExtension(hello.Extensions, ExtensionType.QuicTransportParameters, out ReadOnlySpan<byte> transportParameters))
         {
@@ -232,7 +234,9 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!HandshakeMessages.TryReadClientHello(_firstHello, out ClientHelloView hello, out _))
+        // The hello was parsed and validated when it arrived, so the accepted message is re-sliced from its
+        // recorded layout instead of parsed a second time.
+        if (!HandshakeMessages.TryFromLayout(_firstHello, _firstHelloLayout, out ClientHelloView hello))
         {
             Fail(output, AlertInternalError);
             return;
@@ -302,7 +306,7 @@ internal sealed partial class TlsEngine
         }
 
         _transcript.Append(_firstHello);
-        EmitFlight(group, share, hash, aead, keyLength, output);
+        EmitFlight(hello, group, share, hash, aead, keyLength, output);
     }
 
     private void ContinueAfterRetry(byte[] message, ClientHelloView hello, TlsOutput output)
@@ -325,7 +329,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!HandshakeMessages.TryReadClientHello(_firstHello, out ClientHelloView first, out _) || !RetryHelloMatches(first, hello))
+        if (!HandshakeMessages.TryFromLayout(_firstHello, _firstHelloLayout, out ClientHelloView first) || !RetryHelloMatches(first, hello))
         {
             Fail(output, AlertIllegalParameter);
             return;
@@ -361,7 +365,7 @@ internal sealed partial class TlsEngine
         }
 
         _transcript.Append(message);
-        EmitFlight(_requestedGroup, share, hash, aead, keyLength, output);
+        EmitFlight(hello, _requestedGroup, share, hash, aead, keyLength, output);
     }
 
     private void SendHelloRetry(ushort group, TlsOutput output)
@@ -377,7 +381,7 @@ internal sealed partial class TlsEngine
         State = TlsEngineState.WaitClientHello;
     }
 
-    private void EmitFlight(ushort group, byte[] clientShare, HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, TlsOutput output)
+    private void EmitFlight(ClientHelloView hello, ushort group, byte[] clientShare, HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, TlsOutput output)
     {
         bool acceptEarly = DecideEarlyData();
         Span<byte> serverShare = stackalloc byte[1216];
@@ -416,7 +420,7 @@ internal sealed partial class TlsEngine
             byte[] certificate = CertificateMessage(_selection!.Certificate);
             _transcript.Append(certificate);
             _transcript.CurrentHash(transcriptHash);
-        if (!TrySign(_selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
+        if (!TrySign(hello, _selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
         {
             Fail(output, signAlert);
             return;
@@ -705,12 +709,12 @@ internal sealed partial class TlsEngine
         }
     }
 
-    private bool TrySign(X509Certificate2 leaf, HashAlgorithmName transcriptHash, ReadOnlySpan<byte> hash, out ushort scheme, out byte[] signature, out byte alert)
+    private bool TrySign(ClientHelloView hello, X509Certificate2 leaf, HashAlgorithmName transcriptHash, ReadOnlySpan<byte> hash, out ushort scheme, out byte[] signature, out byte alert)
     {
         scheme = 0;
         signature = [];
         alert = AlertHandshakeFailure;
-        if (!TryOfferedSchemes(_firstHello!, out ushort[] offered, out alert))
+        if (!TryOfferedSchemes(hello.Extensions, out ReadOnlySpan<byte> offered, out alert))
         {
             return false;
         }
@@ -735,7 +739,7 @@ internal sealed partial class TlsEngine
                 scheme = 0x0503;
             }
 
-            if (scheme == 0 || !Contains(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
+            if (scheme == 0 || !OfferedScheme(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
             {
                 alert = AlertHandshakeFailure;
                 return false;
@@ -747,7 +751,7 @@ internal sealed partial class TlsEngine
         }
 
         RSA? rsa = CertificateKeys.Rsa(leaf);
-        if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize) || !Contains(offered, 0x0804))
+        if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize) || !OfferedScheme(offered, 0x0804))
         {
             alert = AlertHandshakeFailure;
             return false;
@@ -1306,32 +1310,25 @@ internal sealed partial class TlsEngine
         return true;
     }
 
-    private static bool TryOfferedSchemes(byte[] hello, out ushort[] schemes, out byte alert)
+    /// <summary>
+    /// Validates the <c>signature_algorithms</c> extension of the accepted ClientHello and returns its raw
+    /// <c>SignatureScheme</c> list. The list is two bytes per scheme and is scanned in place, so no array is
+    /// allocated per handshake.
+    /// </summary>
+    private static bool TryOfferedSchemes(ReadOnlySpan<byte> extensions, out ReadOnlySpan<byte> list, out byte alert)
     {
-        schemes = [];
+        list = default;
         alert = AlertMissingExtension;
-        if (!HandshakeMessages.TryReadClientHello(hello, out ClientHelloView view, out _))
-        {
-            alert = AlertInternalError;
-            return false;
-        }
-
-        if (!TryExtension(view.Extensions, ExtensionType.SignatureAlgorithms, out ReadOnlySpan<byte> body))
+        if (!TryExtension(extensions, ExtensionType.SignatureAlgorithms, out ReadOnlySpan<byte> body))
         {
             return false;
         }
 
         TlsReader reader = new(body);
-        if (!reader.TryReadVector16(out ReadOnlySpan<byte> list) || reader.Remaining != 0 || (list.Length & 1) != 0 || list.Length == 0)
+        if (!reader.TryReadVector16(out list) || reader.Remaining != 0 || (list.Length & 1) != 0 || list.Length == 0)
         {
             alert = (byte)HandshakeAlert.DecodeError;
             return false;
-        }
-
-        schemes = new ushort[list.Length / 2];
-        for (int i = 0; i < schemes.Length; i++)
-        {
-            schemes[i] = (ushort)((list[i * 2] << 8) | list[(i * 2) + 1]);
         }
 
         alert = 0;
@@ -1471,6 +1468,12 @@ internal sealed partial class TlsEngine
         }
 
         return false;
+    }
+
+    /// <summary>True when the raw <c>signature_algorithms</c> list carries <paramref name="scheme"/>.</summary>
+    private static bool OfferedScheme(ReadOnlySpan<byte> schemes, ushort scheme)
+    {
+        return ContainsCipher(schemes, scheme);
     }
 
     private static bool Contains(ReadOnlySpan<ushort> values, ushort wanted)
