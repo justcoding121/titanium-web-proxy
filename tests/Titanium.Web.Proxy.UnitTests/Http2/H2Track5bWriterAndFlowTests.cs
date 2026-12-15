@@ -386,39 +386,46 @@ public class H2Track5bWriterAndFlowTests
     }
 
     /// <summary>
-    ///     A body past the unary window takes the streaming shape: DATA and the trailer block are separate
-    ///     enqueues, because appending them would need a rent beyond the coalesce budget.
+    ///     A body past the unary window takes the streaming shape: DATA is split by the peer frame size and
+    ///     the trailer block is a separate enqueue, because a DATA+trailer pair is only worth it when the
+    ///     body is a single short frame.
     /// </summary>
     [TestMethod]
     public async Task SendBody_BodyPastUnaryWindow_SendsDataThenTrailersSeparately()
     {
         var capture = new RecordingStream();
-        var settings = new Http2Settings { MaxFrameSize = 16384 };
+        // A 4 KiB frame size forces the streaming shape: an 8 KiB body cannot be one DATA frame.
+        var settings = new Http2Settings { MaxFrameSize = 4096 };
         var request = NewBufferedPost(new string('x', Http2FrameWriter.SmallUnaryFrameBytes + 1));
         request.TrailingHeaders.AddHeader("grpc-status", "0");
 
         var flow = new Http2FlowController();
         flow.RegisterStream(1);
-        await using (var writer = new Http2FrameWriter(capture))
-        using (var gate = new SemaphoreSlim(1, 1))
-        using (var cts = new CancellationTokenSource())
-        {
-            var state = new Http2ConnectionState(1, cts) { ServerFrameWriter = writer };
-            await Http2Helper.SendBody(state, towardServer: true, settings, request,
-                new Http2FrameHeader { StreamId = 1 }, new byte[9], 16384, flow, capture,
-                CancellationToken.None, gate);
-            await writer.DisposeAsync();
-        }
+        await using var writer = new Http2FrameWriter(capture);
+        using var gate = new SemaphoreSlim(1, 1);
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts) { ServerFrameWriter = writer };
+        await Http2Helper.SendBody(state, towardServer: true, settings, request,
+            new Http2FrameHeader { StreamId = 1 }, new byte[9], 4096, flow, capture,
+            CancellationToken.None, gate);
+        await writer.DisposeAsync();
 
         var frames = ParseFrames(capture.ToArray());
-        CollectionAssert.AreEqual(new[]
-        {
-            (byte)Http2FrameType.Headers, (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers
-        }, frames.Select(f => f.Type).ToArray());
-        Assert.AreEqual(Http2FrameWriter.SmallUnaryFrameBytes + 1, frames[1].Length);
-        Assert.AreEqual(0x1, frames[^1].Flags & 0x1);
-        Assert.IsTrue(capture.WriteLengths.Count >= 2,
-            "a body past the unary window is streamed, not appended to the trailer block");
+        Assert.AreEqual((byte)Http2FrameType.Headers, frames[0].Type);
+        Assert.AreEqual((byte)Http2FrameType.Headers, frames[^1].Type, "the trailer block closes the message");
+        Assert.AreEqual(0x1, frames[^1].Flags & 0x1, "the trailer block carries END_STREAM");
+
+        var dataFrames = frames.Where(f => f.Type == (byte)Http2FrameType.Data).ToList();
+        Assert.AreEqual(3, dataFrames.Count,
+            "an 8 KiB body at a 4 KiB frame size is three DATA frames: [" +
+            string.Join(',', frames.Select(f => f.Length)) + "]");
+        Assert.AreEqual(4096, dataFrames[0].Length);
+        Assert.IsFalse(dataFrames.Any(f => (f.Flags & 0x1) != 0),
+            "no DATA frame may carry END_STREAM when trailers follow");
+        var bodyBytes = 0;
+        foreach (var frame in dataFrames)
+            bodyBytes += frame.Length;
+        Assert.AreEqual(Http2FrameWriter.SmallUnaryFrameBytes + 1, bodyBytes);
     }
 
     // ---------- helpers ----------
