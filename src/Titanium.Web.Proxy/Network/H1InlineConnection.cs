@@ -105,6 +105,13 @@ internal sealed class H1InlineConnection
     private int _trailerIndex;
     private bool _awaitingInterimHead;
 
+    /// <summary>
+    ///     Bytes at the front of <see cref="_originRead" /> that are an incomplete response head carried over from the
+    ///     previous read. The origin can end a read in the middle of a head — typically the final head right after an
+    ///     interim one — and discarding those bytes would leave the client waiting for a response that already arrived.
+    /// </summary>
+    private int _pendingOriginStart;
+
     // Request accounting for the metrics sink, mirroring what the asynchronous relay records per exchange.
     private long _exchangeStarted;
     private long _requestBytes;
@@ -499,6 +506,7 @@ internal sealed class H1InlineConnection
         _requestIdempotent = head.IsIdempotent;
         _retriedOrigin = false;
         _originResponseStarted = false;
+        _pendingOriginStart = 0;
 
         // Always stamped: the exchange counter is observable state an operator and the tests both read, so it must
         // not depend on whether a metrics sink happens to be attached.
@@ -573,13 +581,17 @@ internal sealed class H1InlineConnection
 
     private unsafe void ReadOrigin()
     {
-        int read;
+        // Start the read after any head fragment carried over from the previous read, so that fragment is not
+        // overwritten and can be completed rather than lost.
+        var carry = _pendingOriginStart;
+        int received;
         fixed (byte* buffer = _originRead)
         {
-            read = (int)LinuxEpollNative.Recv(_origin, buffer, (nuint)ReadBufferBytes, LinuxEpollNative.MsgDontWait);
+            received = (int)LinuxEpollNative.Recv(_origin, buffer + carry,
+                (nuint)(ReadBufferBytes - carry), LinuxEpollNative.MsgDontWait);
         }
 
-        if (read == 0)
+        if (received == 0)
         {
             // The origin closed without answering. A dedicated origin descriptor goes stale the moment the origin
             // idles it out, so an idempotent request that has had nothing forwarded yet is replayed on a fresh dial
@@ -594,7 +606,7 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        if (read < 0)
+        if (received < 0)
         {
             var err = Marshal.GetLastPInvokeError();
             if (err is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr)
@@ -606,14 +618,42 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        if (_awaitingInterimHead || _bodyMode == H1InlineBodyMode.None)
+        var read = carry + received;
+        _pendingOriginStart = 0;
+
+        // The origin may answer an interim head and the final head in one read (a `100 Continue` written immediately
+        // before the response is the common case). Processing the buffer as a stream, rather than assuming one head
+        // per read, is what keeps the final response from being discarded with the interim one.
+        var offset = 0;
+        while (offset < read)
         {
-            var head = H1FlatWireRelay.TryScanResponseHead(_originRead.AsSpan(0, read));
+            if (_bodyMode != H1InlineBodyMode.None && !_awaitingInterimHead)
+            {
+                // Forward treats its third argument as the absolute end offset within the buffer.
+                Forward(_originRead, offset, read);
+                return;
+            }
+
+            var remaining = read - offset;
+            var head = H1FlatWireRelay.TryScanResponseHead(_originRead.AsSpan(offset, remaining));
             if (head.Kind == H1FlatHeadKind.NeedMore)
             {
-                // Head split across reads, or larger than the buffer. The request is already spent, so this pair
-                // cannot go back; fail it rather than mis-frame the client.
-                Fail();
+                if (remaining >= ReadBufferBytes)
+                {
+                    // A head that fills the whole buffer without a terminator can never be framed here, and the
+                    // request is spent, so the pair cannot go back to the session path; fail rather than mis-frame.
+                    Fail();
+                    return;
+                }
+
+                // A head that continues past this read is ordinary, whether it is the first head or the final one after
+                // an interim head. Move the fragment to the front so the next read completes it instead of losing it.
+                if (offset > 0)
+                {
+                    Buffer.BlockCopy(_originRead, offset, _originRead, 0, remaining);
+                }
+
+                _pendingOriginStart = remaining;
                 return;
             }
 
@@ -625,10 +665,11 @@ internal sealed class H1InlineConnection
 
             if (head.IsInterim && head.StatusCode != 101)
             {
-                // Forward the interim head and keep scanning for the final one.
-                Forward(_originRead, 0, head.HeadLength);
+                // Forward the interim head and keep scanning this same read for the final one.
+                Send(_originRead, offset, head.HeadLength);
+                offset += head.HeadLength;
                 _awaitingInterimHead = true;
-                return;
+                continue;
             }
 
             if (head.IsInterim)
@@ -636,7 +677,7 @@ internal sealed class H1InlineConnection
                 // 101 Switching Protocols is an upgrade: the client must see the origin's head exactly as sent, but
                 // this relay cannot frame a tunnelled byte stream and the request is already spent, so the pair is
                 // closed after the head rather than answered with an error the origin never produced.
-                Send(_originRead, 0, head.HeadLength);
+                Send(_originRead, offset, head.HeadLength);
                 _responseStatus = head.StatusCode;
                 Drop();
                 return;
@@ -664,32 +705,36 @@ internal sealed class H1InlineConnection
 
             if (_bodyMode == H1InlineBodyMode.None)
             {
-                // A bodiless response completes the exchange as soon as its head is out.
-                Send(_originRead, 0, head.HeadLength);
+                // A bodiless response completes the exchange as soon as its head is out. This relay serves one request
+                // at a time, so anything after the head is not a response to a request we sent; stop here rather than
+                // try to frame it.
+                Send(_originRead, offset, head.HeadLength);
                 CompleteResponse();
                 return;
             }
 
-            ForwardHeadAndBody(head, read);
+            ForwardHeadAndBody(head, offset, read);
             return;
         }
-
-        Forward(_originRead, 0, read);
     }
 
     /// <summary>
     ///     Sends the response head plus whatever body bytes arrived with it, in one write. Sending the body alone
     ///     would drop the head whenever the origin's head and body land in separate reads.
     /// </summary>
-    private void ForwardHeadAndBody(in H1FlatResponseHead head, int read)
+    /// <param name="head">The scanned head, whose lengths are relative to <paramref name="offset" />.</param>
+    /// <param name="offset">Where the head starts, which is non-zero after an interim head in the same read.</param>
+    /// <param name="read">Total bytes valid in the read buffer.</param>
+    private void ForwardHeadAndBody(in H1FlatResponseHead head, int offset, int read)
     {
-        var bodyAvailable = read - head.HeadLength;
+        var available = read - offset;
+        var bodyAvailable = available - head.HeadLength;
         switch (_bodyMode)
         {
             case H1InlineBodyMode.ContentLength:
             {
                 var take = (int)Math.Min(bodyAvailable, _bodyRemaining);
-                Send(_originRead, 0, head.HeadLength + take);
+                Send(_originRead, offset, head.HeadLength + take);
                 _bodyRemaining -= take;
                 if (_bodyRemaining <= 0)
                 {
@@ -700,20 +745,20 @@ internal sealed class H1InlineConnection
             }
 
             case H1InlineBodyMode.UntilClose:
-                Send(_originRead, 0, read);
+                Send(_originRead, offset, available);
                 return;
 
             case H1InlineBodyMode.Chunked:
-                Send(_originRead, 0, head.HeadLength);
+                Send(_originRead, offset, head.HeadLength);
                 if (bodyAvailable > 0)
                 {
-                    ConsumeChunked(_originRead, head.HeadLength, bodyAvailable);
+                    ConsumeChunked(_originRead, offset + head.HeadLength, bodyAvailable);
                 }
 
                 return;
 
             default:
-                Send(_originRead, 0, read);
+                Send(_originRead, offset, available);
                 return;
         }
     }
