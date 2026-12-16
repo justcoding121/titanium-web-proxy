@@ -1772,6 +1772,7 @@ internal static class LinuxIoUringEngine
         internal void FailStarved()
         {
             CancellationTokenRegistration detached = default;
+            _shard.ClearStarved(this);
             lock (_gate)
             {
                 try
