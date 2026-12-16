@@ -12,6 +12,14 @@ internal readonly struct QuicRetransmit
 
     /// <summary>Bytes of <see cref="Payload"/> that belong to the packet. A pooled buffer is longer than its payload.</summary>
     internal int Length { get; init; }
+
+    /// <summary>
+    /// True when <see cref="Payload"/> is a slab copy the flight no longer names, so it may go back to the pool once the
+    /// retransmission has sealed it. A declared-lost packet leaves the flight before its copy is listed, so nothing else
+    /// refers to the buffer; a probe copies the payload of a packet that is still in flight and must not release it here,
+    /// because the acknowledgement that later removes that packet is what returns the copy.
+    /// </summary>
+    internal bool ReleaseAfterSeal { get; init; }
 }
 
 /// <summary>
@@ -548,7 +556,16 @@ internal sealed class QuicLossRecovery
             }
             else
             {
-                Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+                // CollectLost already removed the packet from the flight, so nothing else names this copy any more. A
+                // slab copy is handed back once the retransmission seals it instead of waiting for the collector, which
+                // on a lossy bulk transfer allocated a fresh copy per lost packet and held every one until a gen-2 GC.
+                Pending.Add(new QuicRetransmit
+                {
+                    Kind = packet.Kind,
+                    Payload = packet.Payload,
+                    Length = packet.PayloadLength,
+                    ReleaseAfterSeal = packet.Pooled,
+                });
             }
         }
 

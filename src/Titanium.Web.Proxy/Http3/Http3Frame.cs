@@ -197,12 +197,18 @@ internal sealed class Http3Frame
             {
                 if (offset == capacity)
                 {
-                    var next = Math.Min(length, capacity * 2);
+                    // Above the progressive chunk the next rent is the exact need. Doubling from there rented 512 KiB,
+                    // 1 MiB, and 2 MiB on the way to a 4 MiB DATA frame, and each of those is above the 85,000-byte
+                    // large-object threshold: a bulk cell paid for several large-object arrays per frame and left the
+                    // discarded ones for the collector.
+                    var next = capacity < ProgressiveRentChunkBytes * 2
+                        ? Math.Min(length, capacity * 2)
+                        : length;
                     var bigger = ArrayPool<byte>.Shared.Rent(next);
                     Buffer.BlockCopy(rented, 0, bigger, 0, offset);
                     ArrayPool<byte>.Shared.Return(rented);
                     rented = bigger;
-                    capacity = next;
+                    capacity = bigger.Length;
                 }
 
                 var read = await stream.ReadAsync(rented.AsMemory(offset, Math.Min(capacity, length) - offset),
