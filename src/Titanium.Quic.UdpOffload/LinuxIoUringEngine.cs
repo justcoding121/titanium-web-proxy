@@ -198,6 +198,20 @@ internal static class LinuxIoUringEngine
 
         private const int SendSlots = 128;
 
+        /// <summary>
+        /// How long a receive the kernel refused with <c>-ENOBUFS</c> may stay parked before it fails.
+        /// A returned buffer pokes the reactor and retries immediately; this covers the case where the
+        /// buffers never come back at all, so a missed wake is bounded instead of being a hang.
+        /// </summary>
+        internal const int StarvedParkLimitMilliseconds = 30_000;
+
+        /// <summary>
+        /// How long a parked receive waits before the safety net retries its arm with no buffer returned in
+        /// between. It matches <see cref="IoUringRing.IdleEnterTimeoutNanoseconds" />, so the retry rides an
+        /// idle wake the reactor already takes instead of adding a poll.
+        /// </summary>
+        internal const int StarvedRetryMilliseconds = 100;
+
         /// <summary><c>user_data</c> keeps 24 bits of generation. Values outside 1..that range alias on the wire.</summary>
         private const int PackedGenerationMax = 0xFFFFFF;
 
@@ -223,7 +237,18 @@ internal static class LinuxIoUringEngine
 
         private readonly ConcurrentQueue<ulong> _cancels = new();
 
-        private readonly ConcurrentQueue<Registration> _starved = new();
+        /// <summary>
+        /// Reads whose multishot receive ended with <c>-ENOBUFS</c>. A durable set inspected on every
+        /// reactor pass, never a one-shot latch: a latch can be cleared before the entry lands here, and the
+        /// read is then parked with no wake source and no timer, which is the hang.
+        /// <para>
+        /// Invariant: every parked read has either a registered wake source (a returned provided buffer
+        /// bumps <see cref="_bufferReturns" /> and pokes the reactor) or a bound on how long it can stay
+        /// parked (<see cref="StarvedParkLimitMilliseconds" />, after which the read fails instead of
+        /// waiting).
+        /// </para>
+        /// </summary>
+        private readonly ConcurrentDictionary<Registration, StarvedPark> _starved = new();
 
         private readonly ConcurrentDictionary<int, Ticket> _live = new();
 
@@ -253,11 +278,52 @@ internal static class LinuxIoUringEngine
 
         private int _closed;
 
-        private int _needRearm;
-
         private int _recycledForTests;
 
         private int _lastRecycledForTests = -1;
+
+        private int _starvedExpiredForTests;
+
+        private int _separateLive;
+
+        /// <summary>Buffers that went back to the kernel ring. A bump is the wake source for a parked read.</summary>
+        private long _bufferReturns;
+
+        /// <summary>Test-only clock for the starvation deadline. Null reads <see cref="Environment.TickCount64" />.</summary>
+        internal Func<long>? StarvedClockForTests;
+
+        /// <summary>
+        /// One <c>-ENOBUFS</c> park.
+        /// <para>
+        /// <see cref="Armed" /> is load-bearing: false means no receive is in the kernel, so the read is
+        /// waiting on nothing and <see cref="DrainStarved" /> must post one. true means a receive is
+        /// registered with the kernel, which is itself the wake source, so the entry is inert until that
+        /// receive completes. Without it the safety net would re-post an arm every pass and spin.
+        /// </para>
+        /// <para>
+        /// <see cref="StalledSince" /> measures how long the read has been stuck rather than parked: every
+        /// returned provided buffer resets it, so a slow consumer never trips the deadline while a read that
+        /// nothing ever revives does. <see cref="AttemptReturns" /> and <see cref="AttemptTick" /> throttle
+        /// the retry so one recycle posts one arm.
+        /// </para>
+        /// </summary>
+        private sealed class StarvedPark
+        {
+            internal StarvedPark(long stalledSince, long attemptReturns)
+            {
+                StalledSince = stalledSince;
+                AttemptReturns = attemptReturns;
+                AttemptTick = stalledSince;
+            }
+
+            internal long StalledSince { get; set; }
+
+            internal long AttemptReturns { get; set; }
+
+            internal long AttemptTick { get; set; }
+
+            internal bool Armed { get; set; }
+        }
 
         internal Shard(int index, int buffers, int bufferBytes, bool privateRing)
         {
@@ -348,7 +414,11 @@ internal static class LinuxIoUringEngine
         internal void Recycle(ushort bid)
         {
             _ring?.Recycle(bid);
-            if (Volatile.Read(ref _needRearm) != 0)
+            // Every return is the wake source for a parked read. The one-shot latch that used to gate this
+            // poke could already be cleared when the starved entry landed, so the read then parked with no
+            // wake and no timer. The counter lets the safety net tell "nothing came back" from "one did".
+            Interlocked.Increment(ref _bufferReturns);
+            if (!_starved.IsEmpty)
             {
                 Wake();
             }
@@ -388,6 +458,7 @@ internal static class LinuxIoUringEngine
             {
                 separate = true;
                 data = (byte*)NativeMemory.Alloc((nuint)Math.Max(length, 1));
+                Interlocked.Increment(ref _separateLive);
                 return true;
             }
             catch (OutOfMemoryException)
@@ -406,6 +477,7 @@ internal static class LinuxIoUringEngine
             if (separate)
             {
                 NativeMemory.Free(data);
+                Interlocked.Decrement(ref _separateLive);
                 return;
             }
 
@@ -430,6 +502,7 @@ internal static class LinuxIoUringEngine
 
         internal void Release(Registration registration)
         {
+            _starved.TryRemove(registration, out _);
             lock (_table)
             {
                 int slot = registration.Slot;
@@ -622,30 +695,84 @@ internal static class LinuxIoUringEngine
 
         private bool Pending()
         {
-            return !_arms.IsEmpty || !_sends.IsEmpty || !_again.IsEmpty || !_cancels.IsEmpty || !_starved.IsEmpty || Volatile.Read(ref _needRearm) != 0;
+            return !_arms.IsEmpty || !_sends.IsEmpty || !_again.IsEmpty || !_cancels.IsEmpty;
         }
+
+        private long StarvedNow() => StarvedClockForTests?.Invoke() ?? Environment.TickCount64;
 
         private bool Drain()
         {
             IoUringRing ring = _ring!;
-            DrainStarved();
-            bool any = DrainArms(ring);
+            bool any = DrainStarved();
+            any |= DrainArms(ring);
             any |= DrainSends(ring);
             any |= DrainCancels(ring);
             return any;
         }
 
-        private void DrainStarved()
+        /// <summary>
+        /// Re-posts the receive for an unarmed <c>-ENOBUFS</c> park: immediately when a provided buffer has
+        /// come back, otherwise on the safety-net interval, so a lost wake costs a retry rather than a parked
+        /// read. A park that has stalled past <see cref="StarvedParkLimitMilliseconds" /> fails instead of
+        /// waiting forever. An armed entry is left alone — its receive is the wake source.
+        /// <para>
+        /// Reading a durable set on every pass is what the removed one-shot latch could not do: the latch was
+        /// cleared before the entry became visible, so a late recycle never poked the reactor and the read
+        /// parked with no wake source and no timer. That was the hang.
+        /// </para>
+        /// </summary>
+        private bool DrainStarved()
         {
-            if (Interlocked.Exchange(ref _needRearm, 0) != 1)
+            if (_starved.IsEmpty)
             {
-                return;
+                return false;
             }
 
-            while (_starved.TryDequeue(out Registration? starved))
+            bool any = false;
+            long returns = Interlocked.Read(ref _bufferReturns);
+            long now = StarvedNow();
+            foreach (KeyValuePair<Registration, StarvedPark> entry in _starved)
             {
-                _arms.Enqueue(starved);
+                if (entry.Value.Armed)
+                {
+                    continue;
+                }
+
+                bool returned = returns > entry.Value.AttemptReturns;
+                if (now - entry.Value.StalledSince >= StarvedParkLimitMilliseconds)
+                {
+                    if (_starved.TryRemove(entry.Key, out _))
+                    {
+                        Interlocked.Increment(ref _starvedExpiredForTests);
+                        entry.Key.FailStarved();
+                        any = true;
+                    }
+
+                    continue;
+                }
+
+                if (!returned && now - entry.Value.AttemptTick < StarvedRetryMilliseconds)
+                {
+                    continue;
+                }
+
+                // Consuming the return snapshot before the arm lands keeps the next pass from re-posting for
+                // the same recycle, and marking it armed keeps the pass after that from re-posting at all
+                // until the kernel hands the receive back. A buffer that did come back resets the stall
+                // clock: a slow consumer is progress, not a livelock.
+                entry.Value.AttemptReturns = returns;
+                entry.Value.AttemptTick = now;
+                entry.Value.Armed = true;
+                if (returned)
+                {
+                    entry.Value.StalledSince = now;
+                }
+
+                _arms.Enqueue(entry.Key);
+                any = true;
             }
+
+            return any;
         }
 
         private bool DrainArms(IoUringRing ring)
@@ -668,6 +795,12 @@ internal static class LinuxIoUringEngine
         {
             if (!registration.TryCommitArm(out ulong userData))
             {
+                // The park cannot be re-posted: the registration is disposed, at end of stream, or already
+                // has a receive in the kernel. All three end the park. The last one is safe because that
+                // receive reports -ENOBUFS again if it still needs a buffer, so nothing is lost by ending
+                // this entry — and keeping it would leave an entry that every later pass skips as armed
+                // without ever failing it.
+                _starved.TryRemove(registration, out _);
                 return true;
             }
 
@@ -940,13 +1073,21 @@ internal static class LinuxIoUringEngine
             _ring?.Poke();
         }
 
+        /// <summary>
+        /// Records that the kernel refused this receive with <c>-ENOBUFS</c>: no provided buffer was free.
+        /// The entry is durable and inspected on every reactor pass, so there is no one-shot latch to miss.
+        /// A repeated report clears the armed mark and keeps the original stall clock, so a receive that keeps
+        /// being refused converges on the deadline instead of resetting it.
+        /// </summary>
         internal void NoteStarved(Registration registration)
         {
-            Volatile.Write(ref _needRearm, 1);
-            _starved.Enqueue(registration);
+            long now = StarvedNow();
+            StarvedPark park = _starved.GetOrAdd(registration, _ => new StarvedPark(now, Interlocked.Read(ref _bufferReturns)));
+            park.Armed = false;
             Wake();
         }
 
+        internal void ClearStarved(Registration registration) => _starved.TryRemove(registration, out _);
         internal void AttachRingForTests(IoUringRing ring) => _ring = ring;
 
         internal bool DrainForTests() => Drain();
@@ -987,6 +1128,24 @@ internal static class LinuxIoUringEngine
         internal int RecycledForTests => Volatile.Read(ref _recycledForTests);
 
         internal int LastRecycledForTests => Volatile.Read(ref _lastRecycledForTests);
+
+        internal int StarvedCountForTests => _starved.Count;
+
+        internal int StarvedExpiredForTests => Volatile.Read(ref _starvedExpiredForTests);
+
+        /// <summary>Send allocations that took the <c>separate</c> path and have not been freed yet.</summary>
+        internal int SeparateLiveForTests => Volatile.Read(ref _separateLive);
+
+        internal int SlabFreeCountForTests
+        {
+            get
+            {
+                lock (_slabGate)
+                {
+                    return _slabFreeCount;
+                }
+            }
+        }
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "Completion records are read from the kernel-shared ring. The index is masked to the queue length.")]
@@ -1225,6 +1384,13 @@ internal static class LinuxIoUringEngine
             bool more = (flags & LinuxIoUringNative.CqeMore) != 0;
             bool terminal = !more || result < 0;
             CancellationTokenRegistration detached = default;
+            if (result != -LinuxIoUringNative.Enobufs)
+            {
+                // Any other outcome ends the park: the receive is armed again below or the read completes.
+                // Leaving the entry behind would let the safety net fail a registration that recovered.
+                _shard.ClearStarved(this);
+            }
+
             lock (_gate)
             {
                 try
@@ -1596,11 +1762,51 @@ internal static class LinuxIoUringEngine
             return new ValueTask(signal, signal.Version);
         }
 
+        /// <summary>
+        /// Fails the parked read the kernel refused for lack of provided buffers when no returned buffer
+        /// revived it within <see cref="Shard.StarvedParkLimitMilliseconds" />. The socket stays open and the
+        /// registration stays usable; the reader sees an <see cref="IOException" /> instead of a read that
+        /// never completes. The receive hold is released, or disposing the registration would wait for a
+        /// completion that is never coming.
+        /// </summary>
+        internal void FailStarved()
+        {
+            CancellationTokenRegistration detached = default;
+            _shard.ClearStarved(this);
+            lock (_gate)
+            {
+                try
+                {
+                    if (_disposed != 0 || _eof)
+                    {
+                        return;
+                    }
+
+                    if (_error == null)
+                    {
+                        _error = new IOException("The io_uring receive made no progress: no provided buffer came back to the ring.");
+                    }
+
+                    _recvInKernel = 0;
+                    StageReader(-1);
+                    ReleaseRecvHold();
+                }
+                finally
+                {
+                    detached = TakeDetachedReaderCancel();
+                }
+            }
+
+            detached.Dispose();
+            PublishStagedReader();
+        }
+
         public void Fail(Exception error)
         {
             Ticket[] pending;
             CancellationTokenRegistration detached = default;
             CancellationTokenRegistration sticky = default;
+            _shard.ClearStarved(this);
             lock (_gate)
             {
                 try

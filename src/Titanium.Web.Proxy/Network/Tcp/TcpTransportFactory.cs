@@ -10,10 +10,10 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 internal static class TcpTransportFactory
 {
     /// <summary>
-    /// Linux follows <paramref name="mode"/>. <see cref="LinuxTransportMode.Auto"/> probes
-    /// <c>io_uring</c> unless <c>TITANIUM_IO_URING=0</c>, then epoll, then the socket stream when
-    /// <c>TITANIUM_LINUX_EPOLL=0</c>. A failed probe uses that same fallback.
-    /// Every other operating system gets <see cref="NetworkStream"/>.
+    /// Linux follows <paramref name="mode"/>. <see cref="LinuxTransportMode.Auto"/> stays on epoll
+    /// (or the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>). The <c>io_uring</c> reactor is opt-in:
+    /// through <see cref="LinuxTransportMode.IoUring"/> or <c>TITANIUM_IO_URING=1</c>. A failed probe
+    /// uses that same fallback. Every other operating system gets <see cref="NetworkStream"/>.
     /// </summary>
     internal static Stream CreateTcpTransport(
         Socket socket,
@@ -32,19 +32,18 @@ internal static class TcpTransportFactory
     }
 
     /// <summary>
-    /// Pure Auto decision. <paramref name="ioUringDisabled"/> is <c>TITANIUM_IO_URING=0</c>.
-    /// On four or fewer processors epoll wins; larger machines use io_uring when the reactor is up.
-    /// QUIC UDP does not use this method. Explicit modes do not call this method.
+    /// Pure Auto decision. <paramref name="ioUringDisabled"/> is <c>TITANIUM_IO_URING=0</c> and
+    /// <paramref name="ioUringRequested"/> is <c>TITANIUM_IO_URING=1</c>. Auto never derives
+    /// <c>io_uring</c> from the machine size: the reactor used to be selected above four processors, so an
+    /// eight-core customer box silently ran it, and a bulk download could park a read with no error and no
+    /// timer. An automatic default that can hang violates the shipping-defaults rule no matter what it wins
+    /// on average throughput, so the reactor now needs an explicit ask. QUIC UDP does not use this method,
+    /// and explicit modes do not call it.
     /// </summary>
     internal static LinuxTransportMode SelectAuto(
-        bool ioUringDisabled, bool probeReady, bool reactorStarted, bool epollEnabled, int processorCount)
+        bool ioUringDisabled, bool ioUringRequested, bool probeReady, bool reactorStarted, bool epollEnabled)
     {
-        if (processorCount <= 4)
-        {
-            return epollEnabled ? LinuxTransportMode.Epoll : LinuxTransportMode.NetworkStream;
-        }
-
-        if (!ioUringDisabled && probeReady && reactorStarted)
+        if (!ioUringDisabled && ioUringRequested && probeReady && reactorStarted)
         {
             return LinuxTransportMode.IoUring;
         }
@@ -58,34 +57,37 @@ internal static class TcpTransportFactory
     }
 
     /// <summary>
-    /// True when this socket should bring the io_uring reactor up. Auto on four or fewer
-    /// processors resolves to epoll (or the socket stream) and must not start the reactor.
-    /// An explicit epoll or socket-stream mode never starts it. Explicit io_uring starts
+    /// True when this socket should bring the io_uring reactor up. Auto starts it only for an explicit
+    /// <c>TITANIUM_IO_URING=1</c> request (<paramref name="ioUringRequested" />) and never from the
+    /// processor count. An explicit epoll or socket-stream mode never starts it. Explicit io_uring starts
     /// only after the probe succeeds.
     /// </summary>
     internal static bool ShouldStartIoUring(
-        LinuxTransportMode mode, int processorCount, bool ioUringDisabled, bool probeReady)
+        LinuxTransportMode mode, bool ioUringDisabled, bool ioUringRequested, bool probeReady)
     {
         if (mode is LinuxTransportMode.Epoll or LinuxTransportMode.NetworkStream)
+        {
             return false;
+        }
 
         if (mode == LinuxTransportMode.IoUring)
+        {
             return probeReady;
+        }
 
-        if (processorCount <= 4)
-            return false;
-
-        return !ioUringDisabled && probeReady;
+        return !ioUringDisabled && ioUringRequested && probeReady;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers)
     {
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
-        bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
-        bool start = ShouldStartIoUring(mode, Environment.ProcessorCount, disabled, probe);
+        // Probing opens a ring, so an Auto socket that will stay on epoll must not pay for it.
+        bool requested = mode == LinuxTransportMode.IoUring || LinuxIoUringProbe.IsEnvRequested();
+        bool probe = !disabled && requested && LinuxIoUringProbe.TryProbeTcp();
+        bool start = ShouldStartIoUring(mode, disabled, requested, probe);
         bool reactorStarted = start && LinuxIoUringEngine.EnsureStarted(shards, buffers);
-        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
+        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, requested, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
     }
 
     /// <summary>
@@ -99,13 +101,14 @@ internal static class TcpTransportFactory
         int shards,
         int buffers,
         bool ioUringDisabled,
+        bool ioUringRequested,
         bool probeReady,
         bool reactorStarted,
         bool epollEnabled)
     {
         if (mode == LinuxTransportMode.Auto)
         {
-            mode = SelectAuto(ioUringDisabled, probeReady, reactorStarted, epollEnabled, Environment.ProcessorCount);
+            mode = SelectAuto(ioUringDisabled, ioUringRequested, probeReady, reactorStarted, epollEnabled);
         }
         else if (mode == LinuxTransportMode.IoUring && !reactorStarted)
         {

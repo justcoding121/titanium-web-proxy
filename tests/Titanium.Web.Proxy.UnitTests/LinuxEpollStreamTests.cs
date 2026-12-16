@@ -132,10 +132,11 @@ public sealed class LinuxEpollStreamTests
         RequireLinux();
         var (client, server) = Pair();
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
-        bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
+        bool requested = LinuxIoUringProbe.IsEnvRequested();
+        bool probe = !disabled && requested && LinuxIoUringProbe.TryProbeTcp();
         bool reactor = probe && LinuxIoUringEngine.EnsureStarted();
         var chosen = TcpTransportFactory.SelectAuto(
-            disabled, probe, reactor, LinuxEpollEngine.IsEnabled, Environment.ProcessorCount);
+            disabled, requested, probe, reactor, LinuxEpollEngine.IsEnabled);
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
         switch (chosen)
