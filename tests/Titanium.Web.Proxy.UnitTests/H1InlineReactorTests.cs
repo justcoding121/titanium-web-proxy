@@ -3092,8 +3092,14 @@ public class H1InlineReactorTests
         var text = Encoding.ASCII.GetString(all, 0, Math.Min(all.Length, 256));
         StringAssert.Contains(text, "200 OK", "the head arrives before the connection ends");
         Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
-        Assert.IsTrue(all.Length > 1024 * 1024,
-            $"the whole body is delivered before the end, saw {all.Length} bytes");
+
+        // The body is Content-Length delimited, so the byte count after the head is exact. A threshold would let a
+        // truncation that happens to land past it slip through; the end of the body is the only acceptable length,
+        // and it is what catches a close site ending the connection before the last staged chunk is out.
+        var headerEnd = all.AsSpan().IndexOf("\r\n\r\n"u8);
+        var bodyLength = all.Length - headerEnd - 4;
+        Assert.AreEqual(2 * 1024 * 1024, bodyLength,
+            $"the whole body is delivered before the end, saw {all.Length} bytes ({bodyLength} of body)");
     }
 
     [TestMethod]

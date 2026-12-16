@@ -398,8 +398,13 @@ internal sealed class H1InlineConnection
             }
 
             FlushToClient();
-            if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter)
+            if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter && !_requestPending)
             {
+                // A staged remainder drains once per short write, so this site runs several times in the middle of a
+                // large body. Only the drain that follows the response's completion ends the connection: closing on
+                // any earlier one truncates the body at whichever chunk the client's buffer first filled, which is
+                // exactly what a slow client produces. The completion itself clears <see cref="_requestPending" />,
+                // so it is the "whole body is queued" signal this site needs.
                 CloseAfterDelivery();
                 return;
             }
