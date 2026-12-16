@@ -814,21 +814,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// <summary>True while this stream's reader is parked at the send-drain mark.</summary>
     internal bool HasSendDrain(ulong streamId) => _flow.HasSendDrain(streamId);
 
-    /// <summary>Test hook. Bytes queued and not yet framed, which is what the send-drain mark bounds.</summary>
-    internal int SendDrainLevelForTest(ulong streamId) => _flow.SendDrainLevel(streamId);
-
-    /// <summary>Test hook. Frames the ready bytes once, so a test drives one pass.</summary>
-    internal void StageReadyForTest() => StageReady();
-
-    /// <summary>Test hook. Runs one drain-release pass and reports the parks it released.</summary>
-    internal int CollectSendDrainsForTest(DateTimeOffset now, TimeSpan stale, List<SendDrainWait> destination)
-    {
-        CollectSendDrains(now, stale);
-        destination.Clear();
-        TakeSendDrains(destination);
-        return destination.Count;
-    }
-
     /// <summary>Bytes a stream queued that no frame has taken yet. Zero for a stream that is gone.</summary>
     internal int SendDrainLevel(ulong streamId) => _flow.SendDrainLevel(streamId);
 

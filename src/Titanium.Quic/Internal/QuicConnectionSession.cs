@@ -878,11 +878,27 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    /// <summary>
+    /// The session's next deadline, including a send-drain park's release moment. A park is not one of the core's own timers, so the
+    /// listener that drives <see cref="Timeout"/> has to be told about it here or it would never wake to release it.
+    /// </summary>
     internal DateTimeOffset? NextTimeout()
     {
         lock (_gate)
         {
-            return _disposed ? null : _core.NextTimeout();
+            if (_disposed)
+            {
+                return null;
+            }
+
+            DateTimeOffset? due = _core.NextTimeout();
+            if (_core.SendDrainDeadline(_core.CurrentProbeTimeout()) is DateTimeOffset parkAt
+                && (due is null || parkAt < due.Value))
+            {
+                due = parkAt;
+            }
+
+            return due;
         }
     }
 
