@@ -504,6 +504,46 @@ public class H2Track5bWriterAndFlowTests
     }
 
     /// <summary>
+    ///     A trailer block large enough to push the framed DATA+trailer pair past the shared pool's 64 KiB
+    ///     bucket must stream instead: renting 128 KiB from the large-object heap per unary call would be a
+    ///     worse trade than the extra transport write.
+    /// </summary>
+    [TestMethod]
+    public async Task SendBody_HugeTrailerBlock_StreamsDataThenTrailerInsteadOfOneLargeRent()
+    {
+        var capture = new RecordingStream();
+        var settings = new Http2Settings { MaxFrameSize = 16384 };
+        var request = NewBufferedPost("payload");
+        // One very long trailer value: the HPACK block alone exceeds the small-object bucket headroom.
+        request.TrailingHeaders.AddHeader("grpc-message", new string('m', 70_000));
+
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        await using var writer = new Http2FrameWriter(capture);
+        using var gate = new SemaphoreSlim(1, 1);
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts) { ServerFrameWriter = writer };
+        await Http2Helper.SendBody(state, towardServer: true, settings, request,
+            new Http2FrameHeader { StreamId = 1 }, new byte[9], 16384, flow, capture,
+            CancellationToken.None, gate);
+        await writer.DisposeAsync();
+
+        var frames = ParseFrames(capture.ToArray());
+        CollectionAssert.AreEqual(new[]
+        {
+            (byte)Http2FrameType.Headers, (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers
+        }, frames.Select(f => f.Type).ToArray());
+        Assert.AreEqual(7, frames[1].Length, "the body is still one short DATA frame");
+        Assert.AreEqual(0, frames[1].Flags & 0x1, "DATA must not set END_STREAM when trailers follow");
+        Assert.AreEqual(0x1, frames[^1].Flags & 0x1, "the trailer block still carries END_STREAM");
+
+        var dataLength = frames[1].Length;
+        foreach (var segment in capture.WriteSegments)
+            Assert.IsFalse(ContainsDataImmediatelyFollowedByHeaders(segment, dataLength),
+                "a pair past the small-object bucket must stream, not share one rent");
+    }
+
+    /// <summary>
     ///     True when <paramref name="segment" /> holds a DATA frame of <paramref name="dataLength" /> payload
     ///     bytes immediately followed by a HEADERS frame: the unary DATA+trailer pair.
     /// </summary>
