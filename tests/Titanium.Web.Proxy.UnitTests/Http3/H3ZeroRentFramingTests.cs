@@ -154,8 +154,7 @@ public sealed class H3ZeroRentFramingTests
     }
 
     [TestMethod]
-    public void AShardWithNothingHeldAsksAnotherShardBeforeCreating()
-    {
+    public void AShardWithNothingHeldAsksAnotherShardBeforeCreating()    {
         // One slot per shard, so a returned instance always finds room on the shard its thread hashes to.
         var pool = new H3ShardedPool<object>(capacity: H3ShardedPool<object>.ShardCount, static () => new object());
 

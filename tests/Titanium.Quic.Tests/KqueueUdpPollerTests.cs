@@ -316,6 +316,117 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual(0, set.RunningShards, "every shard thread is stopped");
     }
 
+    [TestMethod]
+    public void AShardWhoseWakeEventIsRefusedClosesItsQueueAndStaysOutOfService()
+    {
+        var hook = new FakeKqueueHook { RefuseWake = true };
+        var shard = new KqueueUdpPoller(hook, 2);
+        try
+        {
+            Assert.IsFalse(shard.IsRunning, "a shard that cannot register its wake event cannot be stopped cleanly");
+            Assert.AreEqual(-1, shard.QueueDescriptor);
+            Assert.IsNull(shard.Register(5));
+            Assert.IsTrue(hook.Closed.Count >= 1, "the queue it did create is closed rather than leaked");
+        }
+        finally
+        {
+            shard.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void TwoReadersParkOnOneSocketInOrderAndEitherMayLeave()
+    {
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(31)!;
+
+        var first = new RecordingWaiter();
+        var second = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(first));
+        Assert.IsTrue(registration.TryPark(second));
+        Assert.AreEqual(2, shard.Parked);
+        Assert.AreEqual(2, registration.ParkedWaiters);
+        Assert.AreSame(first, registration.ParkedWaiter, "the reader that has waited longest is served first");
+
+        // The second reader leaves first, so the queue is rebuilt without it and the first keeps its place.
+        registration.Unpark(second);
+        Assert.AreEqual(1, shard.Parked);
+        Assert.AreSame(first, registration.ParkedWaiter);
+        registration.Unpark(second);
+        Assert.AreEqual(1, shard.Parked, "unparking a reader that is not queued changes nothing");
+
+        // A registration disposed twice issues the delete once and leaves the shard empty.
+        registration.Dispose();
+        int changes = hook.Changes.Count;
+        registration.Dispose();
+        Assert.AreEqual(changes, hook.Changes.Count);
+        Assert.AreEqual(0, shard.RegistrationCount);
+        Assert.AreEqual(1, first.ClosedCount, "the reader still parked is told the registration is gone");
+
+        // A remove for a registration this shard does not hold is a no-op rather than a second delete.
+        var detached = new KqueueUdpRegistration(shard, 77);
+        shard.Remove(detached);
+        Assert.AreEqual(0, shard.RegistrationCount);
+        Assert.AreEqual(0, detached.ParkedWaiters);
+    }
+
+    [TestMethod]
+    public void TwoInstallsRacingResolveToTheSameSet()
+    {
+        KqueuePollerSet.Reset();
+        var hook = new FakeKqueueHook();
+        KqueuePollerSet? first = null;
+        KqueuePollerSet? second = null;
+        var a = new Thread(() => first = KqueuePollerSet.Install(hook, shardCount: 2));
+        var b = new Thread(() => second = KqueuePollerSet.Install(hook, shardCount: 3));
+        a.Start();
+        b.Start();
+        Assert.IsTrue(a.Join(TimeSpan.FromSeconds(10)));
+        Assert.IsTrue(b.Join(TimeSpan.FromSeconds(10)));
+
+        Assert.AreSame(first, second, "the install that loses the race returns the set already running");
+        Assert.AreSame(KqueuePollerSet.Current, first);
+        Assert.IsTrue(first!.ShardCount is 2 or 3, "the winner's shard count is what runs");
+        Assert.IsTrue(first.RunningShards >= 1);
+
+        KqueuePollerSet.Reset();
+        Assert.IsNull(KqueuePollerSet.Current);
+        Assert.AreEqual(0, first.RunningShards);
+    }
+
+    [TestMethod]
+    public void TheKernelHookAnswersWithoutThrowingOnEitherHost()
+    {
+        // The production hook is what every shard uses on Darwin. Off Darwin its entry points do not resolve, and each call
+        // answers a failure value instead of throwing out of the poller, so a Linux or Windows leg can construct and inspect
+        // it without a Darwin kernel.
+        MacNativeKqueueHook hook = MacNativeKqueueHook.Instance;
+        int created = hook.Create(out _);
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.IsTrue(created >= 0, "a Darwin host creates a queue");
+            Assert.IsTrue(MacNativeKqueueHook.PhysicalCoreCount() > 0, "a Darwin host reports its physical core count");
+
+            var add = new MacKevent { Ident = (nuint)created, Filter = KqueueUdpPoller.FilterRead, Flags = KqueueUdpPoller.FlagAdd };
+            Assert.AreEqual(0, hook.Change(created, ref add, out _));
+
+            Span<MacKevent> ready = stackalloc MacKevent[4];
+            Assert.AreEqual(0, hook.Wait(created, ready, 0, out _), "an idle queue reports nothing before the timeout");
+            hook.Close(created);
+            return;
+        }
+
+        Assert.AreEqual(-1, created, "a host without kqueue creates no queue");
+        var change = new MacKevent { Ident = 1, Filter = KqueueUdpPoller.FilterRead, Flags = KqueueUdpPoller.FlagAdd };
+        Assert.AreEqual(-1, hook.Change(2, ref change, out _));
+
+        Span<MacKevent> events = stackalloc MacKevent[4];
+        Assert.AreEqual(-1, hook.Wait(3, events, 0, out _));
+        hook.Close(4);
+        Assert.AreEqual(0, MacNativeKqueueHook.PhysicalCoreCount(), "a host without sysctlbyname reports no physical count");
+    }
+
     private static int Offset<T>(string field) where T : struct =>
         (int)System.Runtime.InteropServices.Marshal.OffsetOf<T>(field);
 
@@ -356,6 +467,8 @@ public sealed class KqueueUdpPollerTests
 
         internal bool RefuseReadAdd { get; init; }
 
+        internal bool RefuseWake { get; init; }
+
         public int Create(out int error)
         {
             error = 0;
@@ -377,6 +490,12 @@ public sealed class KqueueUdpPollerTests
             }
 
             if (RefuseReadAdd && change.Filter == KqueueUdpPoller.FilterRead && change.Flags == KqueueUdpPoller.FlagAdd)
+            {
+                error = 22;
+                return -1;
+            }
+
+            if (RefuseWake && change.Filter == KqueueUdpPoller.FilterUser && (change.Flags & KqueueUdpPoller.FlagAdd) != 0)
             {
                 error = 22;
                 return -1;
