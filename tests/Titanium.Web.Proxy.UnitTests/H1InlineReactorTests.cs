@@ -1272,7 +1272,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task ConnectionCloseRequest_IsStrippedInlineAndStaysOnTheFastPath()
+    public async Task Http10CloseRequest_HandsOffInsteadOfDrainingTheReactorPerRequest()
     {
         if (!RequireInlineHost())
         {
@@ -1287,20 +1287,88 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // The session path removes the client's Connection header before dialing a cleartext forward origin, and the
-        // relay reproduces exactly that one line removal. Without it the shape the churn workload sends on every
-        // request — an HTTP/1.0 close request — paid a session handoff per request.
+        // A close-after request is a connection-per-request shape. This relay owns one origin descriptor per pair and
+        // dials and closes it on its own shard thread, serially and with no pool and no overlap, which measured at a
+        // third of the session path's throughput for the churn workload. The shape must hand off, and the session path
+        // must still answer it.
         await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: close\r\n\r\n");
         var response = await ReadResponseAsync(stream);
 
         Assert.AreEqual(200, response.Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
-            "an HTTP/1.0 close request is relayed inline, not handed off");
-        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the relay must not hand off a header it can splice itself");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a close-after request must hand off to the session path, which owns the pooled origin");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges,
+            "the inline relay must not serve a close-after request itself");
+        Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
+            "the session path still substitutes the Host of the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http11KeepAliveRequest_IsStrippedInlineAndStaysOnTheFastPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The shape the reactor actually wins on: one connection, many exchanges. The session path removes the
+        // client's Connection header before dialing a cleartext forward origin, and the relay reproduces exactly that
+        // one line removal, so a keep-alive request carrying one is still relayed here rather than handed off.
+        for (var i = 0; i < 2; i++)
+        {
+            await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status, $"exchange {i}");
+        }
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2),
+            "a keep-alive request is relayed inline on both exchanges");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs,
+            "a keep-alive request must not pay a handoff for a header the relay can splice itself");
         Assert.IsFalse(origin.LastRequestText.Contains("Connection:", StringComparison.OrdinalIgnoreCase),
             "the origin must not see the client's Connection header, exactly as through the session path");
         Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
             "the Host substitution still applies to the same request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http10KeepAliveRequest_KeepsItsConnectionHeaderAndStaysOnTheFastPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // An HTTP/1.0 client that opts into keep-alive is the one HTTP/1.0 shape the session path forwards without
+        // touching its Connection header, so the relay keeps the header too and the connection stays inline.
+        for (var i = 0; i < 2; i++)
+        {
+            await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status, $"exchange {i}");
+        }
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2),
+            "an HTTP/1.0 keep-alive request is relayed inline, not handed off");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+        StringAssert.Contains(origin.LastRequestText, "Connection: keep-alive",
+            "an HTTP/1.0 keep-alive request keeps its Connection header, as it does through the session path");
     }
 
     [TestMethod]
@@ -1362,7 +1430,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task Http11CloseRequest_KeepsTheConnectionAliveForTheNextExchange()
+    public async Task Http11CloseRequest_IsAnsweredByTheSessionPathAndEndsTheClientConnection()
     {
         if (!RequireInlineHost())
         {
@@ -1377,14 +1445,15 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // An HTTP/1.1 request that carries Connection: close is stripped on the origin leg but still ends the client
-        // connection once its response is delivered. The relay has to keep those two decisions apart.
+        // An HTTP/1.1 request carrying Connection: close asks the same question as the HTTP/1.0 form — one exchange,
+        // then the connection ends — so it takes the same decision: the session path serves it on a pooled origin.
         await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
         Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
-        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a close-after request hands off whatever its version");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
 
-        // The relay closes the client once the response drains, which is what the client asked for.
+        // The connection still ends once the response is delivered, which is what the client asked for.
         var buffer = new byte[64];
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var closed = false;
