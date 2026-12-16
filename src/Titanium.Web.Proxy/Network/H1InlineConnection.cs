@@ -629,11 +629,23 @@ internal sealed class H1InlineConnection
         // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
         var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
 
+        // A request that asks to close is a connection-per-request shape, and the session path is what serves it well:
+        // one pooled origin dialled once and reused, overlapped across pool threads. This relay owns one origin
+        // descriptor per pair, dialled and closed per request on a single shard thread with no overlap, so relaying
+        // that shape spent the shard's whole serial budget on connect and close rather than on the exchange. Handing
+        // it over costs one admission transfer and buys the pooled origin back, so the lane keeps only the keep-alive
+        // shape it genuinely wins on.
+        if (head.CloseAfter)
+        {
+            HandOff(H1InlineHandoffReason.CloseRequested);
+            return false;
+        }
+
         // The lane's one permitted edit is the removal of the client's Connection header, which is exactly what the
         // session path does for a cleartext forward listener. It is reproduced byte for byte in
-        // BuildRequestForOrigin, so an HTTP/1.0 close request stays here instead of paying a session handoff for a
-        // single line. A Connection field that also names hop-by-hop headers is a different edit — those headers have
-        // to disappear too — so that shape still hands off.
+        // BuildRequestForOrigin, so a keep-alive request whose Connection field the session path would delete stays
+        // here instead of paying a session handoff for a single line. A Connection field that also names hop-by-hop
+        // headers is a different edit — those headers have to disappear too — so that shape still hands off.
         var stripsConnection = rewrite.StripConnection
                                && _target.Lane.StripsCloseConnection
                                && head.HopCount == 0;
