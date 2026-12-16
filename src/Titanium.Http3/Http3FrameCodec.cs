@@ -50,6 +50,42 @@ public static class Http3FrameCodec
         return typeLen + lengthLen;
     }
 
+    /// <summary>Bytes a frame header can occupy at most: eight for the type and eight for the length.</summary>
+    internal const int MaxHeaderBytes = 16;
+
+    /// <summary>
+    ///     Reads a frame header (type, then payload length) from <paramref name="source"/> without renting a buffer.
+    ///     <para>
+    ///         The hot read path used to call <see cref="Http3VarInt.TryRead"/> twice off two slices and then rebuild the
+    ///         same numbers, which is two bounds-checked decode calls and two span constructions per frame. This does the
+    ///         same decode in place and reports the header length once, and it is the shape a reusable header scratch
+    ///         needs: the caller appends bytes until this answers <see langword="true"/>.
+    ///     </para>
+    /// </summary>
+    /// <param name="source">Buffered bytes; may hold less than a whole header yet.</param>
+    /// <param name="frameType">The frame type, when the header is complete.</param>
+    /// <param name="payloadLength">The declared payload length, when the header is complete.</param>
+    /// <param name="consumed">Bytes of <paramref name="source"/> the header occupies; zero when incomplete.</param>
+    /// <returns><see langword="true"/> when both variable-length integers are present.</returns>
+    internal static bool ReadFrameHeader(ReadOnlySpan<byte> source, out ulong frameType, out ulong payloadLength, out int consumed)
+    {
+        frameType = 0;
+        payloadLength = 0;
+        consumed = 0;
+        if (!Http3VarInt.TryRead(source, out frameType, out var typeLen))
+        {
+            return false;
+        }
+
+        if (!Http3VarInt.TryRead(source[typeLen..], out payloadLength, out var lengthLen))
+        {
+            return false;
+        }
+
+        consumed = typeLen + lengthLen;
+        return true;
+    }
+
     /// <summary>Writes one complete frame.</summary>
     /// <param name="destination">The buffer that receives the frame. It must hold the header and the payload.</param>
     /// <param name="frameType">The HTTP/3 frame type.</param>

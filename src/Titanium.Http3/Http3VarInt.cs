@@ -138,13 +138,27 @@ public static class Http3VarInt
         // RFC 9000 VarInts are at most 8 bytes. One small buffer replaces the previous
         // per-call <c>new byte[1]</c> + <c>new byte[1+remaining]</c> pair (two VarInts per H3 frame).
         var buf = ArrayPool<byte>.Shared.Rent(8);
+        return ReadAsync(stream, buf, returnBuffer: true, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Reads a variable-length integer using a caller-supplied buffer of at least eight bytes, so a frame header
+    ///     costs no rent at all. The buffer is used across the awaits that complete the integer, so the caller must own it
+    ///     for the whole call and return it itself.
+    /// </summary>
+    internal static ValueTask<ulong?> ReadAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken) =>
+        ReadAsync(stream, buffer, returnBuffer: false, cancellationToken);
+
+    private static ValueTask<ulong?> ReadAsync(Stream stream, byte[] buf, bool returnBuffer, CancellationToken cancellationToken)
+    {
         var firstVt = ReadExactAsync(stream, buf.AsMemory(0, 1), cancellationToken);
         if (!firstVt.IsCompletedSuccessfully)
-            return ReadAsyncSlow(stream, buf, firstVt, firstDone: false, cancellationToken);
+            return ReadAsyncSlow(stream, buf, firstVt, firstDone: false, remainingHint: -1, returnBuffer, cancellationToken);
 
         if (!firstVt.Result)
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            if (returnBuffer)
+                ArrayPool<byte>.Shared.Return(buf);
             return new ValueTask<ulong?>((ulong?)null);
         }
 
@@ -160,22 +174,25 @@ public static class Http3VarInt
         if (remaining == 0)
         {
             TryRead(buf.AsSpan(0, 1), out var value, out _);
-            ArrayPool<byte>.Shared.Return(buf);
+            if (returnBuffer)
+                ArrayPool<byte>.Shared.Return(buf);
             return new ValueTask<ulong?>(value);
         }
 
         var restVt = ReadExactAsync(stream, buf.AsMemory(1, remaining), cancellationToken);
         if (!restVt.IsCompletedSuccessfully)
-            return ReadAsyncSlow(stream, buf, restVt, firstDone: true, cancellationToken, remaining);
+            return ReadAsyncSlow(stream, buf, restVt, firstDone: true, remaining, returnBuffer, cancellationToken);
 
         if (!restVt.Result)
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            if (returnBuffer)
+                ArrayPool<byte>.Shared.Return(buf);
             return new ValueTask<ulong?>((ulong?)null);
         }
 
         TryRead(buf.AsSpan(0, 1 + remaining), out var full, out _);
-        ArrayPool<byte>.Shared.Return(buf);
+        if (returnBuffer)
+            ArrayPool<byte>.Shared.Return(buf);
         return new ValueTask<ulong?>(full);
     }
 
@@ -184,8 +201,9 @@ public static class Http3VarInt
         byte[] buf,
         ValueTask<bool> pending,
         bool firstDone,
-        CancellationToken cancellationToken,
-        int remainingHint = -1)
+        int remainingHint,
+        bool returnBuffer,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -219,7 +237,8 @@ public static class Http3VarInt
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            if (returnBuffer)
+                ArrayPool<byte>.Shared.Return(buf);
         }
     }
 

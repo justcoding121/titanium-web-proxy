@@ -84,7 +84,13 @@ internal ref struct QuicFrame
 /// <summary>Pulls frames from one unprotected payload. An error stops the reader.</summary>
 internal ref struct QuicFrameReader
 {
-    internal const int MaxAckRanges = 32;
+    /// <summary>
+    /// ACK ranges one frame may carry. A range list that overflows keeps the newest ranges and drops the oldest, which
+    /// turns every dropped old range into a retransmission of a packet the peer already has. 64 covers a lossy or
+    /// reordering path (a 64-packet drop run, or an interrupted drain) inside one frame, and the frame itself stays a
+    /// 1,040-byte stack buffer (16 + 64 × 16) so nothing here rents from a pool.
+    /// </summary>
+    internal const int MaxAckRanges = 64;
 
     internal const ulong FrameEncodingError = 0x07;
 

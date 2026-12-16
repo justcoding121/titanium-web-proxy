@@ -73,10 +73,12 @@ public sealed class QuicBufferCacheTests
         // 1024 slots ->  657 MiB RSS, 385 rps
         Assert.IsTrue(QuicBufferCache.SmallSlots >= 2 * QuicConnectionSession.MaxPacketsPerDrain, "the slab covers more than one drain");
 
-        long windowPackets = QuicFlow.ApplicationFlightCap / QuicNewReno.MaxDatagramSize;
-        Assert.IsTrue(
-            QuicBufferCache.SmallSlots >= windowPackets / 4,
-            "the slab is within reach of the window's packet count: " + QuicBufferCache.SmallSlots + " slots against " + windowPackets);
+        // The slab is a measured working set, not a fraction of the flight cap. The cap is a byte bound on bytes in flight
+        // (4 MiB is 3,495 datagrams), while a slab slot holds one sealed packet or one retransmission copy and is
+        // recycled as soon as the packet leaves the flight, so tying the slot count to the cap would size 64 connections
+        // at gigabytes of slab for a window no single round trip fills.
+        Assert.IsTrue(QuicBufferCache.SmallSlots >= 16 * QuicConnectionSession.MaxPacketsPerDrain,
+            "the slab still covers sixteen drains of packets");
 
         // Every slot is small-object heap, and 64 connections at the slab's widest stay inside a tenth of a gigabyte of slabs
         // in total, which is the order the measurement above showed (594 MiB of total resident memory, not all of it slabs).

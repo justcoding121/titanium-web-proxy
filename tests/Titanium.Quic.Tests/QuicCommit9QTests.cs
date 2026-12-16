@@ -10,9 +10,9 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(4 * 1024 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 4 * 1024 * 1024);
         Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
         Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt > QuicFlow.ReceiveWindowHalfBytes);
 

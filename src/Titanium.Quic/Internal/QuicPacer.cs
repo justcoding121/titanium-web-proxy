@@ -36,7 +36,16 @@ internal sealed class QuicPacer
     /// <summary>One burst of full-size datagrams, the allowance a bucket may accumulate while it is idle.</summary>
     internal const int BurstPackets = 10;
 
+    /// <summary>
+    /// The burst allowed for one smoothed round trip after a loss. A loss means the path is dropping, and a sender that
+    /// keeps offering a ten-datagram burst into it only deepens the queue the loss came from; a two-datagram burst leaves
+    /// room for the retransmission and for the probe that reopens the window without refilling the same queue.
+    /// </summary>
+    internal const int LossRecoveryBurstPackets = 2;
+
     private const double CapacityBytes = BurstPackets * (double)QuicNewReno.MaxDatagramSize;
+
+    private const double LossCapacityBytes = LossRecoveryBurstPackets * (double)QuicNewReno.MaxDatagramSize;
 
     // A window of one or two datagrams would derive a rate under one datagram per round trip and stall the
     // connection on the bucket instead of the window. The floor keeps the rate at least one datagram.
@@ -47,6 +56,11 @@ internal sealed class QuicPacer
     private DateTimeOffset? _lastRefill;
 
     private DateTimeOffset? _nextSend;
+
+    /// <summary>
+    /// The moment the loss-recovery burst runs out, or <see langword="null" /> when the bucket is at its steady burst.
+    /// </summary>
+    private DateTimeOffset? _lossBurstUntil;
 
     /// <summary>True once a refill has run, so <see cref="OnSent" /> knows the bucket is live.</summary>
     private bool _active;
@@ -59,6 +73,32 @@ internal sealed class QuicPacer
     /// from the last refusal would only wake an empty drain.
     /// </summary>
     internal void ClearPending() => _nextSend = null;
+
+    /// <summary>
+    /// Narrows the burst for one smoothed round trip after a packet is declared lost. The bucket keeps its rate, so the
+    /// same window still leaves over the same round trip; only the part that could leave at once is cut from ten
+    /// datagrams to two. Without this a loss on a shallow-queue path is followed by the same burst that caused it.
+    /// </summary>
+    internal void NoteLoss(DateTimeOffset now, TimeSpan smoothedRoundTrip)
+    {
+        DateTimeOffset until = now + (smoothedRoundTrip > TimeSpan.Zero ? smoothedRoundTrip : QuicLossRecovery.Granularity);
+        if (_lossBurstUntil is DateTimeOffset held && held > until)
+        {
+            until = held;
+        }
+
+        _lossBurstUntil = until;
+        if (_tokens > LossCapacityBytes)
+        {
+            _tokens = LossCapacityBytes;
+        }
+    }
+
+    /// <summary>True while the loss-recovery burst is in force. Test hook.</summary>
+    internal bool LossBurstActive(DateTimeOffset now) => _lossBurstUntil is DateTimeOffset until && now < until;
+
+    /// <summary>The burst cap in bytes at <paramref name="now"/>: two datagrams after a loss, ten otherwise.</summary>
+    private double Capacity(DateTimeOffset now) => LossBurstActive(now) ? LossCapacityBytes : CapacityBytes;
 
     /// <summary>Bytes the bucket currently holds. Test hook.</summary>
     internal double Tokens => _tokens;
@@ -165,10 +205,11 @@ internal sealed class QuicPacer
             return;
         }
 
+        double capacity = Capacity(now);
         _tokens += (now - last).TotalSeconds * rate;
-        if (_tokens > CapacityBytes)
+        if (_tokens > capacity)
         {
-            _tokens = CapacityBytes;
+            _tokens = capacity;
         }
 
         _lastRefill = now;

@@ -102,17 +102,60 @@ internal sealed class Http3Frame
             .ConfigureAwait(false);
     }
 
-    /// <summary>Reads the type and length varints. Null on a clean end of stream before the type.</summary>
+    /// <summary>
+    ///     Bytes in the reusable frame-header scratch. A frame header is two variable-length integers of at most eight
+    ///     bytes each, so sixteen is the whole header; 256 leaves room for a caller that decodes several headers in a row
+    ///     without paying a rent for each one. It stays far under the small-object threshold.
+    /// </summary>
+    internal const int HeaderScratchBytes = 256;
+
+    [ThreadStatic]
+    private static byte[]? t_headerScratch;
+
+    // The scratch is taken out of the thread-local slot for the duration of a call and put back after it, so two reads
+    // that interleave on one thread never share a buffer even when a continuation resumes on the other thread.
+    private static byte[] TakeHeaderScratch()
+    {
+        byte[]? held = t_headerScratch;
+        t_headerScratch = null;
+        return held ?? GC.AllocateUninitializedArray<byte>(HeaderScratchBytes);
+    }
+
+    private static void ReturnHeaderScratch(byte[] buffer)
+    {
+        if (buffer.Length == HeaderScratchBytes)
+        {
+            t_headerScratch ??= buffer;
+        }
+    }
+
+    /// <summary>
+    ///     Reads the type and length varints. Null on a clean end of stream before the type.
+    ///     <para>
+    ///         The two integers are decoded through a reusable thread-local buffer, so a frame header costs no
+    ///         <see cref="System.Buffers.ArrayPool{T}" /> rent at all. The previous shape rented an eight-byte array
+    ///         twice per frame, which was the largest single source of rents on a bridge that carries three frames per
+    ///         request.
+    ///     </para>
+    /// </summary>
     internal static async ValueTask<FrameHeader?> ReadFrameHeaderAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var frameType = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-        if (frameType is null) return null;
+        byte[] scratch = TakeHeaderScratch();
+        try
+        {
+            var frameType = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+            if (frameType is null) return null;
 
-        var payloadLength = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false)
-            ?? throw new Http3ConnectionException(Http3ErrorCode.FrameError, "Unexpected end of stream reading frame length.");
-        if (payloadLength > long.MaxValue)
-            throw new Http3ConnectionException(Http3ErrorCode.FrameError, "HTTP/3 frame length does not fit.");
-        return new FrameHeader { Type = frameType.Value, Length = (long)payloadLength };
+            var payloadLength = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false)
+                ?? throw new Http3ConnectionException(Http3ErrorCode.FrameError, "Unexpected end of stream reading frame length.");
+            if (payloadLength > long.MaxValue)
+                throw new Http3ConnectionException(Http3ErrorCode.FrameError, "HTTP/3 frame length does not fit.");
+            return new FrameHeader { Type = frameType.Value, Length = (long)payloadLength };
+        }
+        finally
+        {
+            ReturnHeaderScratch(scratch);
+        }
     }
 
     /// <summary>Reads a payload whose header was already consumed. Enforces <paramref name="maxPayloadBytes"/>.</summary>

@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic;
+using Titanium.Web.Proxy.Http3;
 
 namespace Titanium.Web.Proxy.Network.Quic;
 
@@ -53,9 +54,9 @@ internal sealed class Http3QuicStream : Stream
 {
     private const int PoolCapacity = 128;
 
-    private static readonly Http3QuicStream?[] Pool = new Http3QuicStream?[PoolCapacity];
-    private static readonly Lock PoolGate = new();
-    private static int _pooled;
+    // Sharded so a rent and a return do not take one global lock that every stream on a connection waits on.
+    private static readonly H3ShardedPool<Http3QuicStream> Pool =
+        new(PoolCapacity, static () => new Http3QuicStream(fromPool: true));
 
     private readonly QuicStream? _platform;
     private readonly Stream? _sink;
@@ -68,14 +69,7 @@ internal sealed class Http3QuicStream : Stream
     private int _unreadCount;
     private int _disposed;
 
-    internal static int PooledForTest
-    {
-        get
-        {
-            lock (PoolGate)
-                return _pooled;
-        }
-    }
+    internal static int PooledForTest => Pool.Pooled;
 
     internal Http3QuicStream(QuicStream platform) => _platform = platform;
 
@@ -86,20 +80,11 @@ internal sealed class Http3QuicStream : Stream
     /// <summary>Rents a managed wrapper. <see cref="Dispose"/> and <see cref="DisposeAsync"/> return it at most once.</summary>
     internal static Http3QuicStream Rent(ManagedQuicStream stream)
     {
-        Http3QuicStream wrapper;
-        lock (PoolGate)
-        {
-            if (_pooled > 0)
-            {
-                wrapper = Pool[--_pooled]!;
-                Pool[_pooled] = null;
-            }
-            else
-            {
-                wrapper = new Http3QuicStream(fromPool: true);
-            }
-        }
-
+        // A wrapper beyond the pool's capacity is still created. The pool bounds reuse, not correctness, and refusing a
+        // stream because a hundred and twenty-eight wrappers are already in flight would fail the request.
+        Http3QuicStream wrapper = Pool.TryTake(out Http3QuicStream pooled)
+            ? pooled
+            : new Http3QuicStream(fromPool: true);
         wrapper.Arm(stream);
         return wrapper;
     }
@@ -167,11 +152,7 @@ internal sealed class Http3QuicStream : Stream
         _managed = null;
         if (!_fromPool)
             return;
-        lock (PoolGate)
-        {
-            if (_pooled < PoolCapacity)
-                Pool[_pooled++] = this;
-        }
+        Pool.Return(this);
     }
 
     /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
