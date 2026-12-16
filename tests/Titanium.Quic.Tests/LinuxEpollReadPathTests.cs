@@ -293,42 +293,40 @@ public sealed class LinuxEpollReadPathTests
     [TestMethod]
     public void BeginRecvRetriesWhenAnEdgeArrivesDuringTheClear()
     {
-        var readable = true;
-        var epoch = 0;
-        var stop = 0;
-        var hits = 0;
-        var readHits = 0;
+        // The two halves of BeginRecv, composed deterministically. The epoch is read first and the flag is cleared
+        // second, so an edge that lands in that window is exactly "the epoch moved before the clear". A thread spinning
+        // on the epoch cannot force that window on every run, which is why the old version polled for it and failed when
+        // the scheduler never produced the interleaving.
+        int epoch = 0;
+        bool readable = true;
+        int observed = LinuxEpollEngine.EpollDirectRead.ObserveEdge(ref epoch);
+        Assert.IsTrue(readable);
+
+        // An edge lands between the read and the clear: the bump is what the second half must see.
+        Interlocked.Increment(ref epoch);
+        Assert.IsFalse(
+            LinuxEpollEngine.EpollDirectRead.ClearUnlessAnEdgeArrived(ref readable, ref epoch, observed),
+            "an edge in the window must retry the receive");
+        Assert.IsTrue(readable, "the retry path restores readable so the byte that arrived is not lost");
+
+        // No edge landed: the flag is cleared and the receive proceeds.
+        observed = LinuxEpollEngine.EpollDirectRead.ObserveEdge(ref epoch);
+        Assert.IsTrue(LinuxEpollEngine.EpollDirectRead.ClearUnlessAnEdgeArrived(ref readable, ref epoch, observed));
+        Assert.IsFalse(readable);
+
+        // The whole receive then runs from a readable flag and reports the bytes. A short read of 1 of the 2 bytes
+        // offered drained the socket, so the flag is left cleared and the next receive parks instead of taking another
+        // EAGAIN that edge-trigger would never re-raise.
+        readable = true;
         bool eof = false;
         int disposed = 0;
-        var worker = Task.Run(() =>
-        {
-            while (Volatile.Read(ref stop) == 0)
-            {
-                Interlocked.Increment(ref epoch);
-            }
-        });
-        for (var i = 0; i < 200000 && (hits == 0 || readHits == 0); i++)
-        {
-            readable = true;
-            if (!LinuxEpollEngine.EpollDirectRead.BeginRecv(ref readable, ref epoch, out _))
-            {
-                hits++;
-                Assert.IsTrue(readable);
-            }
-
-            readable = true;
-            if (LinuxEpollEngine.EpollDirectRead.Read(
-                    ref readable, ref epoch, ref eof, ref disposed, new byte[2], static _ => 1, static err => new IOException(err.ToString()), out _, out _, out _)
-                == LinuxEpollEngine.IoStep.Retry)
-            {
-                readHits++;
-            }
-        }
-
-        Volatile.Write(ref stop, 1);
-        worker.Wait();
-        Assert.IsTrue(hits > 0);
-        Assert.IsTrue(readHits > 0);
+        LinuxEpollEngine.IoStep step = LinuxEpollEngine.EpollDirectRead.Read(
+            ref readable, ref epoch, ref eof, ref disposed, new byte[2], static _ => 1,
+            static err => new IOException(err.ToString()), out int count, out _, out _);
+        Assert.AreEqual(LinuxEpollEngine.IoStep.Done, step);
+        Assert.IsFalse(eof);
+        Assert.AreEqual(1, count);
+        Assert.IsFalse(readable, "a short read of 1 of 2 bytes drained the socket");
     }
 
     [TestMethod]

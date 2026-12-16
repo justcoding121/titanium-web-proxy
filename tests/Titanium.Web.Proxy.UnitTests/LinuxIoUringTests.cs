@@ -160,19 +160,44 @@ public sealed class LinuxIoUringTests
         // probe descriptor, but MSTest writes from another thread and the pair can otherwise land inside
         // the measured window and read as a +2 probe leak. Warm it before the baseline.
         WarmConsoleSelfPipe();
-        int before = LinuxIoUringProbe.CountDescriptors();
-        Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "probe errno");
+
+        // The baseline is a SETTLED sample, not one read. Descriptors another test already gave up can still be
+        // closing (a socket whose safe handle a finalizer is releasing), and a single read taken during that drain is
+        // either too high or too low depending on when the collector ran. That is what made this test red on a loaded
+        // runner with descriptors=188 baseline=195: nothing leaked, the process just shed seven descriptors between
+        // the two samples.
+        int? settled = null;
         Wait.Until(
-            () => LinuxIoUringProbe.CountDescriptors() == before,
+            () =>
+            {
+                int current = LinuxIoUringProbe.CountDescriptors();
+                bool stable = settled == current;
+                settled = current;
+                return stable;
+            },
+            "the descriptor count settled before the probe baseline",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors(),
+            TimeSpan.FromSeconds(5));
+        int before = settled ?? LinuxIoUringProbe.CountDescriptors();
+        Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "probe errno");
+
+        // The probe must not leave a descriptor behind, so the count may not be HIGHER than the settled baseline. The
+        // probe opens a ring, an eventfd, and two sockets and closes all of them before it returns, so a leak shows up
+        // as a surplus here. Unrelated descriptors may still leave the process, which is why this is a bound and not
+        // an equality.
+        Wait.Until(
+            () => LinuxIoUringProbe.CountDescriptors() <= before,
             "probe descriptor leak",
             () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
             TimeSpan.FromMilliseconds(500));
-        Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "probe descriptor leak");
+        int afterFirst = LinuxIoUringProbe.CountDescriptors();
+        Assert.IsTrue(afterFirst <= before, "probe descriptor leak: descriptors=" + afterFirst + " baseline=" + before);
 
-        // The probe is idempotent: its ring and eventfd are closed before it returns, so a second run
-        // neither opens nor leaks a descriptor. This also proves the first run's count was stable.
+        // The probe is idempotent: its ring and eventfd are closed before it returns, so a second run neither opens
+        // nor leaks a descriptor. This also proves the first run's count was stable.
         Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "second probe errno");
-        Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "the probe leaked a descriptor");
+        int afterSecond = LinuxIoUringProbe.CountDescriptors();
+        Assert.IsTrue(afterSecond <= afterFirst, "the probe leaked a descriptor: descriptors=" + afterSecond + " after the first probe=" + afterFirst);
         Assert.IsTrue(LinuxIoUringEngine.IsSelected);
     }
 

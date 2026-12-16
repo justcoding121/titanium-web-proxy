@@ -33,11 +33,70 @@ runs:
       run: |
         set -euo pipefail
         . /etc/os-release
-        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-          "https://packages.microsoft.com/config/${ID}/${VERSION_ID}/packages-microsoft-prod.deb" \
-          -o packages-microsoft-prod.deb
-        sudo dpkg -i packages-microsoft-prod.deb
-        rm -f packages-microsoft-prod.deb
+
+        # packages.microsoft.com answers a single-shot curl with 403 when its edge throttles the runner IP, so the
+        # config package is fetched with backoff. Nothing about the runner changed in that case: the same URL is a
+        # 200 seconds later.
+        fetch_config_deb() {
+          local url="https://packages.microsoft.com/config/${ID}/${VERSION_ID}/packages-microsoft-prod.deb"
+          local delay=2
+          for attempt in 1 2 3 4 5; do
+            local code
+            code=$(curl --silent --show-error --location --proto '=https' --tlsv1.2 \
+              --write-out '%{http_code}' --output packages-microsoft-prod.deb "$url" 2>/dev/null || echo 000)
+            if [[ "$code" == "200" ]]; then
+              return 0
+            fi
+            echo "packages-microsoft-prod.deb attempt ${attempt} returned ${code}; retrying in ${delay}s"
+            sleep "$delay"
+            delay=$((delay * 2))
+          done
+          return 1
+        }
+
+        add_repo_without_config_deb() {
+          # Fallback when the config package cannot be fetched at all: the same keyring and source list it installs,
+          # written directly.
+          #
+          # Two details here are load bearing and were each verified against the vendor package:
+          #   * the suite and the component are SEPARATE fields. Writing "${VERSION_CODENAME}/main" makes apt read
+          #     "resolute/main" as the suite and then report "Malformed entry (Component)", so the repo is never
+          #     usable at all.
+          #   * the key that signs this repo is the 2025 rotation key. keys/microsoft.asc is the older key, and a
+          #     keyring built from it alone leaves apt failing with "NO_PUBKEY EE4D7792F748182B" and
+          #     "repository is not signed". Both published keys are installed so an older suite still verifies.
+          local keyring=/usr/share/keyrings/microsoft-prod.gpg
+          local fetched=0 key url
+          for url in \
+            https://packages.microsoft.com/keys/microsoft-2025.asc \
+            https://packages.microsoft.com/keys/microsoft.asc; do
+            if key=$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 5 \
+                --retry-all-errors --retry-delay 2 "$url"); then
+              printf '%s\n' "$key" | gpg --dearmor
+              fetched=$((fetched + 1))
+            else
+              # Diagnostics go to stderr: this loop's stdout is the keyring being built.
+              echo "::warning::could not fetch $url" >&2
+            fi
+          done > "$RUNNER_TEMP/microsoft-prod.gpg"
+
+          if [[ "$fetched" -eq 0 ]]; then
+            echo "::error::no Microsoft signing key could be fetched, so the libmsquic repo cannot be verified" >&2
+            return 1
+          fi
+
+          sudo install -m 644 "$RUNNER_TEMP/microsoft-prod.gpg" "$keyring"
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=${keyring}] https://packages.microsoft.com/${ID}/${VERSION_ID}/prod ${VERSION_CODENAME} main" \
+            | sudo tee /etc/apt/sources.list.d/microsoft-prod.list >/dev/null
+        }
+
+        if fetch_config_deb; then
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm -f packages-microsoft-prod.deb
+        else
+          echo "::warning::packages.microsoft.com config package was not served; writing the apt source directly"
+          add_repo_without_config_deb
+        fi
         sudo find /etc/apt -type f \( -iname '*chrome*' -o -iname '*google*chrome*' \) -print -delete || true
         sudo apt-get update || true
         sudo apt-get install -y libmsquic

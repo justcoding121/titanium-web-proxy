@@ -102,7 +102,22 @@ internal static partial class LinuxEpollEngine
 
         internal static bool BeginRecv(ref bool readable, ref int epoch, out int observed)
         {
-            observed = Volatile.Read(ref epoch);
+            observed = ObserveEdge(ref epoch);
+            return ClearUnlessAnEdgeArrived(ref readable, ref epoch, observed);
+        }
+
+        /// <summary>
+        /// Reads the edge epoch, which must be taken before <see cref="ClearUnlessAnEdgeArrived" /> clears the flag.
+        /// Split out so the window between the two half-steps is testable without racing a thread.
+        /// </summary>
+        internal static int ObserveEdge(ref int epoch) => Volatile.Read(ref epoch);
+
+        /// <summary>
+        /// Clears readable before recv. A concurrent edge bumps the epoch and must be retried so the byte that
+        /// arrived during the clear is not lost: in that case readable is restored and this reports false.
+        /// </summary>
+        internal static bool ClearUnlessAnEdgeArrived(ref bool readable, ref int epoch, int observed)
+        {
             Volatile.Write(ref readable, false);
             if (Volatile.Read(ref epoch) != observed)
             {

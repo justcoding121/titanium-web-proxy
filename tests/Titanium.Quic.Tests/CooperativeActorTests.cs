@@ -43,14 +43,21 @@ public sealed class CooperativeActorTests
         Task<byte[][]> reading = ReadAll(server, streams, payload.Length, cancel.Token);
         QuicPathCounters.Enabled = true;
         QuicPathCounters.Snapshot before = QuicPathCounters.Read();
-        var writes = new Task[streams];
-        for (int i = 0; i < streams; i++)
-        {
-            int index = i;
-            writes[index] = Task.Run(() => outbound[index].WriteAsync(payload, completeWrites: true, cancel.Token).AsTask(), cancel.Token);
-        }
 
-        await Task.WhenAll(writes);
+        // Stage every writer before any actor turn can drain. The packing this test names is "the actor packs the writers
+        // that have staged", so a burst assembled one writer at a time on a four-vCPU runner is a different measurement:
+        // there the actor legitimately packs whatever had landed, and the datagram count tracked the scheduler instead of
+        // the actor. Holding the connection gate makes each writer's flush queue its turn instead of running inline, so
+        // the turn that runs once the gate drops sees the whole burst. A coalesced 8-byte write only stages, so every
+        // call here returns completed and nothing waits on the gate this thread holds.
+        client.SessionForTest.RunWithGate(() =>
+        {
+            for (int i = 0; i < streams; i++)
+            {
+                outbound[i].WriteAsync(payload, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
+            }
+        });
+
         byte[][] received = await reading;
         QuicPathCounters.Snapshot sent = QuicPathCounters.Read().Since(before);
         QuicPathCounters.Enabled = false;

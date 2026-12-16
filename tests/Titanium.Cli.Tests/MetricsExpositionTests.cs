@@ -343,18 +343,31 @@ public class MetricsExpositionTests
                 meter.Request("r-a", "c1", "2xx", "h2", 0.002);
             }
         });
+
+        // The scrape count is published as it moves so the test can wait for the scraper to actually start. Without
+        // that wait the reload loop can finish all twenty reloads and cancel the token before the pool ever schedules
+        // the scraper, and the test then failed on "the scraper did work" for a reason that has nothing to do with
+        // reload consistency.
+        var scrapes = 0;
+        var firstScrape = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var scraper = Task.Run(() =>
         {
-            var scrapes = 0;
             while (!stop.IsCancellationRequested)
             {
                 var text = exposition.Render();
                 Has(text, "# TYPE twp_proxy_requests_total counter");
-                scrapes++;
+                if (Interlocked.Increment(ref scrapes) == 1)
+                {
+                    firstScrape.TrySetResult(true);
+                }
             }
-
-            return scrapes;
         });
+
+        using (var startWait = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+        {
+            startWait.CancelAfter(TimeSpan.FromSeconds(30));
+            await firstScrape.Task.WaitAsync(startWait.Token);
+        }
 
         for (var i = 0; i < 20; i++)
         {
@@ -374,7 +387,8 @@ public class MetricsExpositionTests
 
         stop.Cancel();
         await recorder;
-        Assert.IsTrue(await scraper > 0);
+        await scraper;
+        Assert.IsTrue(Volatile.Read(ref scrapes) > 0, "the scraper rendered at least one consistent body");
         Has(exposition.Render(), "# destinations 1");
     }
 

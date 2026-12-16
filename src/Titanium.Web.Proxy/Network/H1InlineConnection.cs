@@ -398,8 +398,11 @@ internal sealed class H1InlineConnection
             }
 
             FlushToClient();
-            if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter)
+            if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter && !_requestPending)
             {
+                // A close-after response may still be arriving. This staged buffer is only one send-buffer's worth, so
+                // draining it is not the end of the exchange: closing here would cut the body off mid-response.
+                // CompleteResponse owns the close, and it runs when the framed body has actually finished.
                 Drop();
                 return;
             }
