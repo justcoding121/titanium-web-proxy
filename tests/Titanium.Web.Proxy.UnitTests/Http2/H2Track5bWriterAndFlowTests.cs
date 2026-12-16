@@ -543,15 +543,17 @@ public class H2Track5bWriterAndFlowTests
         Assert.AreEqual(0, frames[2].Flags & 0x4, "END_HEADERS is only on the last frame of the block");
         Assert.AreEqual(0x4, frames[^1].Flags & 0x4, "the last trailer frame closes the header block");
 
-        // The pair decision is what bounds the rent: this block is far past the 64 KiB bucket, so the
-        // DATA and the trailer must NOT be merged into one rent — the writer's own coalesce may still put
-        // them in one transport write, which is a different (and desirable) outcome.
-        var trailerWire = 0;
-        for (var i = 2; i < frames.Count; i++)
-            trailerWire += 9 + frames[i].Length;
-        var pairWire = 9 + frames[1].Length + trailerWire;
-        Assert.IsFalse(Http2Helper.PairFitsSmallObjectPool(pairWire),
-            $"a {pairWire}-byte DATA+trailer pair must stream rather than rent past the 64 KiB bucket");
+        // The pair decision is what bounds the rent. A unary body plus a trailer block past 64 KiB must
+        // stream instead of renting a 128 KiB large-object buffer; a short body with a small trailer block
+        // still coalesces into one rent. The writer's own coalesce may still put the two frames in one
+        // transport write, which is a different (and desirable) outcome.
+        var hugePair = Http2FrameWriter.SmallUnaryFrameBytes + 9 + 70_000;
+        Assert.IsFalse(Http2Helper.PairFitsSmallObjectPool(hugePair),
+            $"a {hugePair}-byte DATA+trailer pair must stream rather than rent past the 64 KiB bucket");
+        Assert.IsFalse(Http2Helper.PairFitsSmallObjectPool(65_537),
+            "one byte past the bucket is still a large-object rent");
+        Assert.IsTrue(Http2Helper.PairFitsSmallObjectPool(65_536),
+            "the bucket boundary itself still coalesces");
         Assert.IsTrue(Http2Helper.PairFitsSmallObjectPool(Http2FrameWriter.SmallUnaryFrameBytes + 9 + 128),
             "a short unary body with a small trailer block still coalesces into one rent");
     }
