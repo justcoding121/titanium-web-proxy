@@ -100,24 +100,51 @@ internal sealed class KqueueUdpRegistration : IDisposable
     {
         lock (_gate)
         {
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _registered) == 0)
+            if (!QueueLocked(waiter))
             {
                 return false;
             }
 
-            if (Volatile.Read(ref _pending) != 0)
-            {
-                // The bytes are already here. The caller drains at once rather than waiting for a report, and the drain
-                // clears the flag when it finds the socket empty. The flag is deliberately not cleared here: the datagram
-                // that set it is still queued, and clearing it would let DatagramPending answer "none" for a socket that
-                // has one.
-                return false;
-            }
+            // The count is raised under this same gate, in the same critical section as the enqueue, so the shard can never
+            // dequeue and decrement before the increment lands. Raising it after releasing the gate let the shard take the
+            // waiter first and drive the shard-wide parked count negative, which made the loop believe a reader was still
+            // waiting when none was.
+            Shard.NoteParked();
+            return true;
+        }
+    }
 
-            _waiters.Enqueue(waiter);
+    /// <summary>
+    ///     Admits <paramref name="waiter" /> to the queue without raising the shard-wide parked count. The caller must hold
+    ///     nothing and must raise the count itself; <see cref="TryPark" /> is the only product caller and does both inside
+    ///     one gate. It is exposed so a test can compose the pre-fix ordering (queue, release, then count) and show that it
+    ///     diverges, without any behaviour switch in a shipping process.
+    /// </summary>
+    internal bool QueueForTest(IKqueueWaiter waiter)
+    {
+        lock (_gate)
+        {
+            return QueueLocked(waiter);
+        }
+    }
+
+    // The admission half of TryPark. The caller holds _gate.
+    private bool QueueLocked(IKqueueWaiter waiter)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _registered) == 0)
+        {
+            return false;
         }
 
-        Shard.NoteParked();
+        if (Volatile.Read(ref _pending) != 0)
+        {
+            // The bytes are already here. The caller drains at once rather than waiting for a report, and the drain clears
+            // the flag when it finds the socket empty. The flag is deliberately not cleared here: the datagram that set it
+            // is still queued, and clearing it would let DatagramPending answer "none" for a socket that has one.
+            return false;
+        }
+
+        _waiters.Enqueue(waiter);
         return true;
     }
 
@@ -276,6 +303,10 @@ internal sealed class KqueueUdpPoller : IDisposable
     private readonly KqueueHook _hook;
 
     private readonly object _gate = new();
+
+    // The monitor the shard thread waits on when no reader is parked, kept separate from _gate so the park path never
+    // nests a registration's gate inside the shard's gate.
+    private readonly object _idle = new();
 
     private readonly Dictionary<int, KqueueUdpRegistration> _registrations = [];
 
@@ -470,15 +501,19 @@ internal sealed class KqueueUdpPoller : IDisposable
     /// <summary>Counts a parked reader so the loop waits on the queue instead of the monitor.</summary>
     internal void NoteParked()
     {
+        // The caller raises this under its own registration gate, so it must not take this shard's _gate here: that would
+        // nest the two locks. _idle is a leaf monitor — nothing is acquired while it is held except by the shard thread
+        // re-entering its own loop — so the park path cannot deadlock against the dispatch path.
         if (Interlocked.Increment(ref _parked) == 1)
         {
             // The loop may be on the monitor. It must pick up the wait, because the filter is already armed.
-            lock (_gate)
+            lock (_idle)
             {
-                Monitor.Pulse(_gate);
+                Monitor.Pulse(_idle);
             }
         }
     }
+
     /// <summary>Counts a reader that is no longer parked.</summary>
     internal void NoteUnparked() => Interlocked.Decrement(ref _parked);
 
@@ -514,11 +549,11 @@ internal sealed class KqueueUdpPoller : IDisposable
                     // wait below is what holds the thread for the interval.
                     Dispatch(_hook.Wait(_queue, _events, 0, out _));
 
-                    lock (_gate)
+                    lock (_idle)
                     {
                         if (Volatile.Read(ref _parked) == 0 && Volatile.Read(ref _stopped) == 0)
                         {
-                            _ = Monitor.Wait(_gate, IdleWaitMilliseconds);
+                            _ = Monitor.Wait(_idle, IdleWaitMilliseconds);
                         }
                     }
 
@@ -653,6 +688,13 @@ internal sealed class KqueueUdpPoller : IDisposable
         }
 
         Volatile.Write(ref _stopped, 1);
+        // The loop waits on _idle when no reader is parked, so that is the monitor a stop has to wake. _gate is pulsed as
+        // well for a thread inside the dispatch section, which is the only other place it can be parked.
+        lock (_idle)
+        {
+            Monitor.PulseAll(_idle);
+        }
+
         lock (_gate)
         {
             Monitor.PulseAll(_gate);

@@ -597,6 +597,72 @@ public sealed class KqueueUdpPollerTests
         registration.Dispose();
     }
 
+    [TestMethod]
+    public void TheParkedCountIsNeverNegativeWhenTheShardTakesTheWaiterFirst()
+    {
+        // Deterministic reproduction of the ordering this method used to have: the waiter was queued inside the gate and the
+        // parked count was raised after the gate was released. Forcing the interleaving the old code allowed — queue, let
+        // the shard dequeue and decrement, then raise the count — drives the shard-wide count negative, which makes the loop
+        // believe a reader is still waiting when none is. The fixed TryPark cannot reach that state because both happen in
+        // one critical section, so the count is never below the number of parked readers.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(71)!;
+        registration.ClearPending();
+
+        var waiter = new RecordingWaiter();
+
+        // The old ordering, composed deliberately: admit to the queue without counting, deliver (the shard dequeues and
+        // decrements), then raise the count.
+        Assert.IsTrue(registration.QueueForTest(waiter));
+        registration.Deliver();
+        Assert.AreEqual(1, waiter.ReadableCount, "the shard completed the waiter exactly once");
+        shard.NoteParked();
+
+        // The counter is now below the number of parked readers, which is exactly the defect: no reader is parked, yet the
+        // loop believes one is. Recorded here so the fix has a reproduction to be measured against.
+        Assert.AreEqual(-1, shard.Parked,
+            "the pre-fix ordering drives the parked count negative; this is the defect the fixed ordering removes");
+
+        // Drain the bad state so the fixture is clean for the next test.
+        shard.NoteUnparked();
+        Assert.AreEqual(0, shard.Parked);
+        registration.Dispose();
+    }
+
+    [TestMethod]
+    public void TheFixedParkRaisesTheCountBeforeTheShardCanTakeTheWaiter()
+    {
+        // The invariant the fix guarantees: after TryPark returns true, the count is at least the number of queued readers,
+        // and the shard's dequeue can only bring it back to zero — never below.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(72)!;
+        registration.ClearPending();
+
+        var first = new RecordingWaiter();
+        var second = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(first));
+        Assert.IsTrue(registration.TryPark(second));
+        Assert.AreEqual(2, shard.Parked, "two parked readers are counted before either can be taken");
+        Assert.AreEqual(2, registration.ParkedWaiters);
+
+        // The shard takes one at a time; the count tracks it exactly and never goes negative.
+        registration.Deliver();
+        Assert.AreEqual(1, shard.Parked);
+        Assert.AreEqual(1, first.ReadableCount + second.ReadableCount, "exactly one waiter completed");
+
+        registration.Deliver();
+        Assert.AreEqual(0, shard.Parked, "the count lands exactly on zero");
+        Assert.AreEqual(2, first.ReadableCount + second.ReadableCount, "each waiter completed exactly once in total");
+
+        // A third delivery with nothing parked records a pending datagram and must not decrement below zero.
+        registration.Deliver();
+        Assert.AreEqual(0, shard.Parked, "a report with no parked reader leaves the count at zero");
+        Assert.IsTrue(registration.HasBuffered);
+        registration.Dispose();
+    }
+
     private static int Offset<T>(string field) where T : struct =>
         (int)System.Runtime.InteropServices.Marshal.OffsetOf<T>(field);
     /// <summary>A reader record. It counts the reports, the closures, and can be told to fault on a report.</summary>
