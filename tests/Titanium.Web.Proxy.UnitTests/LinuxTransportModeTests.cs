@@ -140,20 +140,22 @@ public sealed class LinuxTransportModeTests
     [TestMethod]
     public void ShouldStartIoUring_SkipsTheReactorWhenAutoResolvesToEpoll()
     {
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, true));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, false));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, true, true));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Epoll, false, true));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.NetworkStream, false, true));
-        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, true));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, false));
-        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, true, false));
+        // Auto never derives the reactor from anything but an explicit request.
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, false, false));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, true, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, true, true, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Auto, false, true, false));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.Epoll, false, true, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.NetworkStream, false, true, true));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, false, true));
+        Assert.IsFalse(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, true, false));
     }
 
     [TestMethod]
     public void ExplicitIoUring_StillStartsTheReactorOnASmallMachine()
     {
-        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, true));
+        Assert.IsTrue(TcpTransportFactory.ShouldStartIoUring(LinuxTransportMode.IoUring, false, false, true));
         Assert.AreEqual(
             LinuxTransportMode.IoUring,
             TcpTransportFactory.SelectAuto(ioUringDisabled: false, ioUringRequested: true, probeReady: true, reactorStarted: true, epollEnabled: true));

@@ -58,10 +58,12 @@ internal static class TcpTransportFactory
 
     /// <summary>
     /// True when this socket should bring the io_uring reactor up. Auto starts it only for an explicit
-    /// <c>TITANIUM_IO_URING=1</c> request and never from the processor count. An explicit epoll or
-    /// socket-stream mode never starts it. Explicit io_uring starts only after the probe succeeds.
+    /// <c>TITANIUM_IO_URING=1</c> request (<paramref name="ioUringRequested" />) and never from the
+    /// processor count. An explicit epoll or socket-stream mode never starts it. Explicit io_uring starts
+    /// only after the probe succeeds.
     /// </summary>
-    internal static bool ShouldStartIoUring(LinuxTransportMode mode, bool ioUringDisabled, bool probeReady)
+    internal static bool ShouldStartIoUring(
+        LinuxTransportMode mode, bool ioUringDisabled, bool ioUringRequested, bool probeReady)
     {
         if (mode is LinuxTransportMode.Epoll or LinuxTransportMode.NetworkStream)
         {
@@ -73,7 +75,7 @@ internal static class TcpTransportFactory
             return probeReady;
         }
 
-        return !ioUringDisabled && LinuxIoUringProbe.IsEnvRequested() && probeReady;
+        return !ioUringDisabled && ioUringRequested && probeReady;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -83,7 +85,7 @@ internal static class TcpTransportFactory
         // Probing opens a ring, so an Auto socket that will stay on epoll must not pay for it.
         bool requested = mode == LinuxTransportMode.IoUring || LinuxIoUringProbe.IsEnvRequested();
         bool probe = !disabled && requested && LinuxIoUringProbe.TryProbeTcp();
-        bool start = ShouldStartIoUring(mode, disabled, probe);
+        bool start = ShouldStartIoUring(mode, disabled, requested, probe);
         bool reactorStarted = start && LinuxIoUringEngine.EnsureStarted(shards, buffers);
         return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, requested, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
     }

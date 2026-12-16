@@ -695,47 +695,7 @@ internal static class LinuxIoUringEngine
 
         private bool Pending()
         {
-            return !_arms.IsEmpty || !_sends.IsEmpty || !_again.IsEmpty || !_cancels.IsEmpty || HasRunnableStarved();
-        }
-
-        /// <summary>
-        /// True when a parked read can make progress. An armed entry is inert: a receive is registered with
-        /// the kernel, which is its wake source, so it is normal waiting, not a stall. An unarmed entry needs
-        /// a returned buffer, a due retry, or its expiry. Anything else must not count as pending, or the
-        /// reactor spins instead of sleeping on the idle wait.
-        /// </summary>
-        private bool HasRunnableStarved()
-        {
-            if (_starved.IsEmpty)
-            {
-                return false;
-            }
-
-            long returns = Interlocked.Read(ref _bufferReturns);
-            long now = StarvedNow();
-            foreach (KeyValuePair<Registration, StarvedPark> entry in _starved)
-            {
-                // An armed entry has a receive in the kernel, which is a registered wake source: it is
-                // healthy waiting (an idle keep-alive peer looks exactly like this) and must not expire.
-                // Only an unarmed entry — a read the kernel refused and nobody has re-posted — is bounded.
-                if (entry.Value.Armed)
-                {
-                    continue;
-                }
-
-                if (now - entry.Value.StalledSince >= StarvedParkLimitMilliseconds)
-                {
-                    return true;
-                }
-
-                if (returns > entry.Value.AttemptReturns
-                    || now - entry.Value.AttemptTick >= StarvedRetryMilliseconds)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return !_arms.IsEmpty || !_sends.IsEmpty || !_again.IsEmpty || !_cancels.IsEmpty;
         }
 
         private long StarvedNow() => StarvedClockForTests?.Invoke() ?? Environment.TickCount64;

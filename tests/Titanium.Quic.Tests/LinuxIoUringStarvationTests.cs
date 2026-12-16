@@ -146,6 +146,47 @@ public sealed class LinuxIoUringStarvationTests
 
     [TestMethod]
     [Timeout(15000)]
+    public async Task FailStarved_KeepsTheFirstErrorAndCompletesTheParkedRead()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+
+        ValueTask<int> parked = registration.ReadAsync(new byte[4], CancellationToken.None);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        drive.Shard.DeliverForTests(registration.ArmedRecvUserDataForTests, -LinuxIoUringNative.Enobufs, 0);
+        Assert.AreEqual(1, drive.Shard.StarvedCountForTests);
+
+        // The safety net fires. A second call is a no-op that must keep the original error.
+        registration.FailStarved();
+        registration.FailStarved();
+
+        IOException error = await Assert.ThrowsExactlyAsync<IOException>(async () => await parked);
+        StringAssert.Contains(error.Message, "no provided buffer came back");
+        Assert.AreEqual(0, registration.InFlightForTests);
+        Assert.AreEqual(0, drive.Shard.StarvedCountForTests);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task FailStarved_IsANoOpOnceTheRegistrationIsAlreadyDown()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        registration.Dispose();
+
+        // A disposed registration must not be failed twice, and the safety net must never throw.
+        registration.FailStarved();
+        Assert.AreEqual(1, registration.FinalizedForTests);
+
+        using var ended = new Drive();
+        LinuxIoUringEngine.Registration eof = ended.Adopt();
+        eof.OnRecv(0, 0, 0, false);
+        eof.FailStarved();
+        Assert.AreEqual(0, eof.InFlightForTests);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
     public async Task ABulkSeparateBatchKeepsItsSlotOnAbort()
     {
         using var drive = new Drive();
