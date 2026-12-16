@@ -85,11 +85,9 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual((nuint)7, hook.Changes[1].Ident);
 
         var waiter = new RecordingWaiter();
-        // A fresh registration reads as pending (a socket may already hold a datagram), so the first drain clears it; only
-        // after that does an empty socket park.
-        Assert.IsTrue(registration.HasBuffered, "a freshly registered socket reads as pending until a drain proves otherwise");
-        registration.ClearPending();
-        Assert.IsTrue(registration.TryPark(waiter), "an emptied socket parks its reader");
+        // A fresh registration reports nothing until the shard sees a report for it, so an idle socket parks at once.
+        Assert.IsFalse(registration.HasBuffered, "a freshly registered socket reports nothing queued");
+        Assert.IsTrue(registration.TryPark(waiter), "an idle socket parks its reader");
         Assert.AreEqual(1, shard.Parked);
         Assert.AreSame(waiter, registration.ParkedWaiter);
 
