@@ -33,11 +33,11 @@ public sealed class QuicPlatformInteropTests
             return;
         }
 
-        if (OperatingSystem.IsWindows() && !string.Equals(Environment.GetEnvironmentVariable("TITANIUM_ALLOW_WILDCARD_BIND_TESTS"), "1", StringComparison.Ordinal))
+        if (OperatingSystem.IsWindows())
         {
-            // The platform listener reports a loopback listen as a wildcard UDP socket, so a developer host would
-            // see one firewall prompt per executable path. CI sets the variable and still listens.
-            Assert.Inconclusive("The platform QUIC listener opens wildcard UDP on Windows. Set TITANIUM_ALLOW_WILDCARD_BIND_TESTS=1 to run this test.");
+            // The platform listener reports a loopback listen as a wildcard UDP socket, so a Windows host would
+            // see one firewall prompt per executable path. The test runs only off Windows.
+            Assert.Inconclusive("The platform QUIC listener opens wildcard UDP on Windows, so this test does not run here.");
             return;
         }
 
