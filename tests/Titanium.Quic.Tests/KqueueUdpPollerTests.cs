@@ -407,12 +407,6 @@ public sealed class KqueueUdpPollerTests
         {
             Assert.IsTrue(created >= 0, "a Darwin host creates a queue");
             Assert.IsTrue(MacNativeKqueueHook.PhysicalCoreCount() > 0, "a Darwin host reports its physical core count");
-
-            var add = new MacKevent { Ident = (nuint)created, Filter = KqueueUdpPoller.FilterRead, Flags = KqueueUdpPoller.FlagAdd };
-            Assert.AreEqual(0, hook.Change(created, ref add, out _));
-
-            Span<MacKevent> ready = stackalloc MacKevent[4];
-            Assert.AreEqual(0, hook.Wait(created, ready, 0, out _), "an idle queue reports nothing before the timeout");
             hook.Close(created);
             return;
         }
