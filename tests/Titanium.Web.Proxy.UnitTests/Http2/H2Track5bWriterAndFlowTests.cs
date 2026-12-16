@@ -546,7 +546,10 @@ public class H2Track5bWriterAndFlowTests
         // The pair decision is what bounds the rent: this block is far past the 64 KiB bucket, so the
         // DATA and the trailer must NOT be merged into one rent — the writer's own coalesce may still put
         // them in one transport write, which is a different (and desirable) outcome.
-        var pairWire = frames[1].Length + 9 + (frames[2].Length + 9);
+        var trailerWire = 0;
+        for (var i = 2; i < frames.Count; i++)
+            trailerWire += 9 + frames[i].Length;
+        var pairWire = 9 + frames[1].Length + trailerWire;
         Assert.IsFalse(Http2Helper.PairFitsSmallObjectPool(pairWire),
             $"a {pairWire}-byte DATA+trailer pair must stream rather than rent past the 64 KiB bucket");
         Assert.IsTrue(Http2Helper.PairFitsSmallObjectPool(Http2FrameWriter.SmallUnaryFrameBytes + 9 + 128),
