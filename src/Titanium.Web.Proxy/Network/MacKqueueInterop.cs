@@ -105,6 +105,13 @@ internal static partial class MacKqueueInterop
     /// <summary>The identity the per-shard wake event is registered under, which no descriptor can collide with.</summary>
     internal const int WakeIdent = 0x4B51;
 
+    /// <summary>
+    ///     The identity a shard's intake event is registered under. Distinct from <see cref="WakeIdent" /> so a client
+    ///     handed to a shard and a stop reaching it are told apart, and far above any descriptor number so a returned
+    ///     <c>kevent</c> can be routed by identity alone.
+    /// </summary>
+    internal const int IntakeIdent = 0x4B52;
+
     /// <summary>Size of <c>struct sockaddr_in</c> on Darwin: <c>sin_len</c>, family, port, address, then padding.</summary>
     internal const int SockAddrInBytes = 16;
 
@@ -118,6 +125,74 @@ internal static partial class MacKqueueInterop
     [LibraryImport("libc", EntryPoint = "kevent", SetLastError = true)]
     internal static partial int KeventWait(int queue, nint changes, int changeCount, ref MacKevent events,
         int eventCount, ref MacTimespec timeout);
+
+    /// <summary>
+    ///     A <c>kevent</c> wait with a null deadline, so the shard sleeps until the kernel or a wake has something to
+    ///     report. A bounded wait would have to time out and re-read server state on every silent interval, which on a
+    ///     shard with no traffic is a pure poll loop.
+    /// </summary>
+    [LibraryImport("libc", EntryPoint = "kevent", SetLastError = true)]
+    private static partial int KeventWaitIndefinitely(int queue, nint changes, int changeCount, ref MacKevent events,
+        int eventCount, nint timeout);
+
+    /// <summary>Blocks until an event arrives. Returns the ready count, or a negative value on a fatal error.</summary>
+    internal static int WaitForEvents(int queue, ref MacKevent events, int eventCount) =>
+        KeventWaitIndefinitely(queue, 0, 0, ref events, eventCount, 0);
+
+    /// <summary>
+    ///     Waits up to <paramref name="milliseconds" /> for an event. Only overload protection needs this: it flips
+    ///     stop-accepting from a sampler thread without a wake, and the shard has to re-read that state to close its
+    ///     listener promptly.
+    /// </summary>
+    internal static int WaitForEvents(int queue, ref MacKevent events, int eventCount, int milliseconds)
+    {
+        var timeout = new MacTimespec
+        {
+            Seconds = milliseconds / 1000,
+            Nanoseconds = (nint)((milliseconds % 1000) * 1_000_000),
+        };
+        return KeventWait(queue, 0, 0, ref events, eventCount, ref timeout);
+    }
+
+    /// <summary>
+    ///     Submits a batch of changes in one syscall. This is what turns a loop iteration that changed interest on both
+    ///     sides of several connections from one <c>kevent</c> per transition into a single one.
+    /// </summary>
+    internal static int Submit(int queue, ref MacKevent changes, int count) =>
+        count <= 0 ? 0 : KeventChange(queue, ref changes, count, 0, 0, 0);
+
+    /// <summary>
+    ///     The change that toggles an already registered read interest, as a value a batch can hold. An enable for a
+    ///     filter the kernel already has is a no-op, and a disable for one it does not have answers <c>ENOENT</c>.
+    /// </summary>
+    internal static MacKevent ReadToggle(int descriptor, bool enabled) => new()
+    {
+        Ident = (nuint)descriptor,
+        Filter = FilterRead,
+        Flags = enabled ? FlagEnable : FlagDisable,
+        UserData = descriptor,
+    };
+
+    /// <summary>The one-shot writable arm, as a value a batch can hold.</summary>
+    internal static MacKevent WriteArm(int descriptor) => new()
+    {
+        Ident = (nuint)descriptor,
+        Filter = FilterWrite,
+        Flags = (ushort)(FlagAdd | FlagOneShot),
+        UserData = descriptor,
+    };
+
+    /// <summary>
+    ///     The change that removes a filter, as a value a batch can hold. The caller tolerates the <c>ENOENT</c> the
+    ///     individual submit reports for a filter that was never registered or is already spent.
+    /// </summary>
+    internal static MacKevent Delete(int descriptor, short filter) => new()
+    {
+        Ident = (nuint)descriptor,
+        Filter = filter,
+        Flags = FlagDelete,
+        UserData = descriptor,
+    };
 
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
     internal static partial int Socket(int domain, int type, int protocol);
@@ -238,14 +313,28 @@ internal static partial class MacKqueueInterop
     }
 
     /// <summary>Adds the event a stop or a drain uses to reach a shard that has no traffic of its own.</summary>
-    internal static int AddWake(int queue) => Change(queue, WakeIdent, FilterUser, (ushort)(FlagAdd | FlagClear));
+    internal static int AddWake(int queue) => AddUserEvent(queue, WakeIdent);
 
     /// <summary>Signals the wake event. Safe from any thread, which is how a stop reaches the shard loop.</summary>
-    internal static int TriggerWake(int queue)
+    internal static int TriggerWake(int queue) => TriggerUserEvent(queue, WakeIdent);
+
+    /// <summary>
+    ///     Adds the event the accept round-robin uses to tell a shard it has a client waiting in its intake queue. A
+    ///     distinct identity from the wake, so a stop and a handoff cannot be mistaken for each other.
+    /// </summary>
+    internal static int AddIntake(int queue) => AddUserEvent(queue, IntakeIdent);
+
+    /// <summary>Signals a shard that its intake queue is non-empty. Safe from the accept thread.</summary>
+    internal static int TriggerIntake(int queue) => TriggerUserEvent(queue, IntakeIdent);
+
+    private static int AddUserEvent(int queue, int ident) =>
+        Change(queue, ident, FilterUser, (ushort)(FlagAdd | FlagClear));
+
+    private static int TriggerUserEvent(int queue, int ident)
     {
         var change = new MacKevent
         {
-            Ident = (nuint)WakeIdent,
+            Ident = (nuint)ident,
             Filter = FilterUser,
             FilterFlags = NoteTrigger,
         };

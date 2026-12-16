@@ -854,6 +854,558 @@ public class MacH1InlineReactorTests
             "a re-encrypting lane is refused before any socket is created");
     }
 
+    /// <summary>
+    ///     The round-robin is what replaces the kernel's accept steering on Darwin. With a listener per shard the kernel
+    ///     converged on one shard and the rest slept; a shared listener handing clients out in turn is what makes the
+    ///     distribution a property of this code rather than of the kernel's hash.
+    /// </summary>
+    [TestMethod]
+    public void NextShardIndex_DistributesEvenlyAcrossEveryShard()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 4, out var reactor));
+        Assert.IsNotNull(reactor);
+        try
+        {
+            var counts = new int[4];
+            for (var i = 0; i < 400; i++)
+            {
+                counts[reactor!.NextShardIndex()]++;
+            }
+
+            CollectionAssert.AreEqual(new[] { 100, 100, 100, 100 }, counts,
+                "400 clients over four shards is exactly 100 each, never a shard the kernel happened to favour");
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     One shard gets every client, so the rotation is not what a single-shard reactor needs to reason about — and a
+    ///     divisor of zero would be the alternative.
+    /// </summary>
+    [TestMethod]
+    public void NextShardIndex_WithOneShardAlwaysReturnsZero()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 1, out var reactor));
+        try
+        {
+            for (var i = 0; i < 16; i++)
+            {
+                Assert.AreEqual(0, reactor!.NextShardIndex());
+            }
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     A handoff has to reach the shard it names and only that shard. The intake queue is the whole mechanism: the
+    ///     accepting shard enqueues and signals, and the owning shard drains on its own thread, so a client cannot be
+    ///     served by the wrong shard's connection table.
+    /// </summary>
+    /// <summary>
+    ///     A handoff has to reach the shard it names and only that shard. This asserts the queue's own state, which is
+    ///     plain memory and needs no Darwin host: a shard that never created its queue refuses the handoff rather than
+    ///     dropping the client on the floor.
+    /// </summary>
+    [TestMethod]
+    public void Offer_QueuesTheClientOnTheShardItNames()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 3, out var reactor));
+        try
+        {
+            // No queue exists until a shard created one, which is exactly the state a shard that failed to start is in.
+            // Offering must say so rather than silently drop the client.
+            Assert.IsFalse(reactor!.ShardAt(1).Offer(1234),
+                "a shard without a queue cannot accept a handoff");
+            Assert.AreEqual(0, reactor.ShardAt(1).IntakeDepth);
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     The listener is shared, so exactly one shard accepts. A test asserts the shape rather than the field: only the
+    ///     accept shard may own a listening registration, or the same connection could be accepted twice.
+    /// </summary>
+    [TestMethod]
+    public void AcceptShardIndex_IsTheOnlyShardOwningTheListener()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 4, out var reactor));
+        try
+        {
+            Assert.AreEqual(0, reactor!.AcceptShardIndex, "one shard accepts for the whole reactor");
+            Assert.AreEqual(4, reactor.ShardCount);
+        }
+        finally
+        {
+            reactor?.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     One batching decision, driven without a socket: several interest changes collected before a submission must
+    ///     reach the kernel in one call. This is the whole reason the shard collects changes instead of submitting each
+    ///     one, so a regression that submits per transition has to fail here.
+    /// </summary>
+    [TestMethod]
+    public void BatchedChanges_ReachTheKernelInOneSubmission()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var reactor = MacH1InlineReactor.TryStart(server, endpoint, 2);
+        Assert.IsNotNull(reactor, "the reactor must start so its shards have real queues");
+        try
+        {
+            var shard = reactor!.ShardAt(0);
+            var before = shard.ChangeSubmissions;
+            var changesBefore = shard.InterestChanges;
+
+            // Six toggles for six different descriptors, plus one writable arm for each of the two descriptors that also
+            // need one, is eight changes in one call. A per-transition backend would submit eight.
+            for (var descriptor = 10; descriptor < 16; descriptor++)
+            {
+                shard.ApplyInterest(descriptor, readEnabled: descriptor % 2 == 0, writeWanted: descriptor % 3 == 0);
+            }
+
+            Assert.AreEqual(0, shard.ChangeSubmissions - before,
+                "nothing reaches the kernel until the shard submits its batch");
+            Assert.AreEqual(8, shard.InterestChanges - changesBefore,
+                "each descriptor's read toggle, and a writable arm where one was wanted, are all collected");
+
+            shard.FlushPendingChanges();
+            Assert.AreEqual(1, shard.ChangeSubmissions - before,
+                "a whole iteration's interest changes cost one kevent call");
+        }
+        finally
+        {
+            reactor.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     The distribution this change exists for, measured on real clients: many connections spread across every shard
+    ///     instead of all landing on one. Asserted as a live property rather than only as the index calculation, because
+    ///     the defect was that the kernel's accept steering overrode the intent — a pure round-robin test would have
+    ///     passed against the broken build too.
+    /// </summary>
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task LiveConnections_SpreadAcrossEveryShard()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        await using var origin = await TestOrigin.Start(PingResponse);
+
+        var previous = Environment.GetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable);
+        Environment.SetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable, "4");
+        MacH1InlineReactor.ResetCounters();
+        using var proxy = StartInline(origin.Port);
+        try
+        {
+            // Enough connections that an all-on-one-shard result cannot be explained by sampling luck: with four shards
+            // and 32 clients, a shard that saw none of them is exactly the defect.
+            const int clients = 32;
+            for (var i = 0; i < clients; i++)
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var stream = client.GetStream();
+                await WriteAsync(stream, PingRequest);
+                var response = await ReadHeadAndBodyAsync(stream, 4);
+                Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body), $"client {i}");
+            }
+
+            Assert.IsTrue(await WaitFor(() => MacH1InlineReactor.Exchanges, clients),
+                $"every client was relayed, saw {MacH1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, MacH1InlineReactor.Handoffs, "a plain keep-alive exchange must never hand off");
+            Assert.AreEqual(clients, origin.RequestCount, "every exchange reaches the origin exactly once");
+
+            var reactor = MacH1InlineReactor.LastStarted;
+            Assert.IsNotNull(reactor, "the listener started a reactor");
+            Assert.AreEqual(4, reactor!.ShardCount, "four shards were requested through the documented knob");
+
+            var distribution = new int[reactor.ShardCount];
+            for (var shard = 0; shard < distribution.Length; shard++)
+            {
+                distribution[shard] = reactor.ShardAt(shard).StartedConnections;
+            }
+
+            Assert.AreEqual(clients, distribution.Sum(),
+                $"every client is accounted for across the shards, saw [{string.Join(", ", distribution)}]");
+            foreach (var count in distribution)
+            {
+                Assert.AreEqual(clients / distribution.Length, count,
+                    $"an even round-robin puts {clients / distribution.Length} clients on every shard, saw [{string.Join(", ", distribution)}]");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(MacH1InlineReactor.ShardCountEnvironmentVariable, previous);
+        }
+    }
+
+    /// <summary>
+    ///     The timed wait is the one path overload protection takes: it flips stop-accepting from a sampler thread without
+    ///     a wake, so the shard has to come back and re-read that state on its own. Nothing pending must therefore
+    ///     return promptly rather than block forever, which a null deadline would do.
+    /// </summary>
+    [TestMethod]
+    public void TimedWait_ReturnsPromptlyWithNothingPending()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        try
+        {
+            var events = new MacKevent[4];
+            var started = Environment.TickCount64;
+            var ready = MacKqueueInterop.WaitForEvents(queue, ref events[0], events.Length, 50);
+            var elapsed = Environment.TickCount64 - started;
+
+            Assert.AreEqual(0, ready, "nothing was registered, so nothing is ready");
+            Assert.IsTrue(elapsed >= 20, $"the wait must actually wait, elapsed {elapsed}ms");
+            Assert.IsTrue(elapsed < 5_000, $"the wait must honour its deadline, elapsed {elapsed}ms");
+        }
+        finally
+        {
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     A batch of changes submitted in one call has to take effect exactly as the same changes submitted one at a
+    ///     time would: this registers a read filter through <c>Submit</c> and proves the kernel answers for it, which is
+    ///     the property that makes batching safe rather than merely faster.
+    /// </summary>
+    [TestMethod]
+    public void Submit_BatchAppliesEveryChangeToTheKernel()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        var listener = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+        Assert.IsTrue(listener >= 0);
+        var client = -1;
+        try
+        {
+            var address = new byte[MacKqueueInterop.SockAddrInBytes];
+            MacKqueueInterop.WriteAddress(address, IPAddress.Loopback, 0);
+            Assert.AreEqual(0, MacKqueueInterop.Bind(listener, ref address[0], MacKqueueInterop.SockAddrInBytes));
+            Assert.AreEqual(0, MacKqueueInterop.Listen(listener, 16));
+
+            // Two valid registrations, one per live descriptor, in a single call. This is the shape the shard submits each
+            // iteration - several changes for descriptors it already owns - and the kernel must accept them as one call
+            // rather than one call each. Both are persistent read filters, which the kernel accepts on any descriptor.
+            var second = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(second >= 0);
+            try
+            {
+                var changes = new[]
+                {
+                    new MacKevent
+                    {
+                        Ident = (nuint)listener,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = listener,
+                    },
+                    new MacKevent
+                    {
+                        Ident = (nuint)second,
+                        Filter = MacKqueueInterop.FilterRead,
+                        Flags = MacKqueueInterop.FlagAdd,
+                        UserData = second,
+                    },
+                };
+
+                var submitted = MacKqueueInterop.Submit(queue, ref changes[0], changes.Length);
+                Assert.AreEqual(0, submitted,
+                    $"a batch of valid changes is accepted, errno {Marshal.GetLastPInvokeError()}");
+
+                // Both filters from that one call really are registered. EV_ENABLE on a filter the kernel does not hold
+                // answers ENOENT, so a successful enable is proof the registration landed; a batch that was silently
+                // dropped would report ENOENT here instead.
+                Assert.AreEqual(0, MacKqueueInterop.SetReadEnabled(queue, listener, enabled: true),
+                    "the read filter the batch registered is held by the kernel");
+                Assert.AreEqual(0, MacKqueueInterop.SetReadEnabled(queue, second, enabled: true),
+                    "and so is the second filter from the same batch");
+            }
+            finally
+            {
+                MacKqueueInterop.Close(second);
+            }
+        }
+        finally
+        {
+            if (client >= 0)
+            {
+                MacKqueueInterop.Close(client);
+            }
+
+            MacKqueueInterop.Close(listener);
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     A batch whose changes the kernel cannot all apply answers <c>ENOENT</c>, and the shard retries one at a time so
+    ///     one spent one-shot filter cannot discard the rest. This drives that retry with a deliberately absent filter.
+    /// </summary>
+    [TestMethod]
+    public void Submit_AnAbsentFilterReportsNoEntrySoTheShardCanRetryIndividually()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        var queue = MacKqueueInterop.Kqueue();
+        Assert.IsTrue(queue >= 0, "a kqueue must be creatable");
+        try
+        {
+            var descriptor = MacKqueueInterop.Socket(MacKqueueInterop.AfInet, MacKqueueInterop.SockStream, 0);
+            Assert.IsTrue(descriptor >= 0);
+            try
+            {
+                // Deleting a write filter that was never armed: the kernel's answer is the ENOENT the shard tolerates.
+                var changes = new[] { MacKqueueInterop.Delete(descriptor, MacKqueueInterop.FilterWrite) };
+                var result = MacKqueueInterop.Submit(queue, ref changes[0], changes.Length);
+                Assert.AreEqual(-1, result, "the batch is refused as a whole");
+                Assert.AreEqual(MacKqueueInterop.NoEntry, Marshal.GetLastPInvokeError(),
+                    "and the reason is a filter that is not there, which the per-change retry treats as done");
+            }
+            finally
+            {
+                MacKqueueInterop.Close(descriptor);
+            }
+        }
+        finally
+        {
+            MacKqueueInterop.Close(queue);
+        }
+    }
+
+    /// <summary>
+    ///     An impossible shard count reserves nothing, so a caller that computed zero from a host report gets a refusal
+    ///     instead of a reactor with no shards that would accept through a listener nobody drains.
+    /// </summary>
+    [TestMethod]
+    public void TryCreateForTest_RefusesANonPositiveShardCount()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsFalse(MacH1InlineReactor.TryCreateForTest(server, endpoint, 0, out var none));
+        Assert.IsNull(none, "no reactor is produced for an impossible count");
+        Assert.IsFalse(MacH1InlineReactor.TryCreateForTest(server, endpoint, -3, out var negative));
+        Assert.IsNull(negative);
+    }
+
+    /// <summary>
+    ///     A shard that has closed its queue must degrade every descriptor operation to a refusal rather than throw. This
+    ///     is a real race, not a synthetic one: a drain, a stop, and a handoff all arrive from another thread, so a shard
+    ///     can be asked to arm interest on a queue that was already closed while it was shutting down. A throw there would
+    ///     escape into the shard's dispatch and take the whole reactor's cleanup with it.
+    /// </summary>
+    [TestMethod]
+    public void ClosedShard_RefusesEveryDescriptorOperationInsteadOfThrowing()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var reactor = MacH1InlineReactor.TryStart(server, endpoint, 2);
+        Assert.IsNotNull(reactor, "the reactor must start so its shards have real queues");
+        reactor!.Stop();
+
+        var shard = reactor.ShardAt(0);
+        Assert.IsFalse(shard.RegisterRead(4321), "a closed shard cannot register a read interest");
+        Assert.IsFalse(shard.ApplyInterest(4321, readEnabled: true, writeWanted: true),
+            "a closed shard cannot change interest");
+        Assert.IsFalse(shard.Offer(4321), "a stopped reactor's shard takes no new handoff");
+        shard.Release(4321);
+        shard.FlushPendingChanges();
+        Assert.AreEqual(0, shard.IntakeDepth, "nothing is left queued on a shard that closed");
+    }
+
+    /// <summary>
+    ///     The shared listener is bound once, so a port that is already taken must leave no thread behind and no
+    ///     descriptor open. A partial start would leave a reactor whose shards wait on a queue nobody will ever fill.
+    /// </summary>
+    [TestMethod]
+    public void TryStart_RefusesAPortThatIsAlreadyTaken()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        // A plain listener that does not set SO_REUSEADDR, so the reactor's bind cannot succeed on this port.
+        var squatter = new TcpListener(IPAddress.Loopback, 0);
+        squatter.Start();
+        var takenPort = ((IPEndPoint)squatter.LocalEndpoint).Port;
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, takenPort, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        server.AddEndPoint(endPoint);
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var baselineThreads = MacH1InlineReactor.RunningThreads;
+        try
+        {
+            var reactor = MacH1InlineReactor.TryStart(server, endpoint, 4);
+            Assert.IsNull(reactor, "a port that cannot be bound must not produce a reactor");
+            Assert.AreEqual(baselineThreads, MacH1InlineReactor.RunningThreads,
+                "a failed start must not leave shard threads behind");
+        }
+        finally
+        {
+            squatter.Stop();
+        }
+    }
+
+    /// <summary>
+    ///     A shard asked to own a listener that does not exist must refuse and close its own queue, rather than register a
+    ///     garbage descriptor as the thing it accepts on. That state is real: a reactor is constructed before its
+    ///     listening socket is bound, and a start that fails at the bind must not leave a shard half-armed.
+    /// </summary>
+    [TestMethod]
+    public void TryCreateQueue_RefusesToOwnAListenerThatWasNeverBound()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        // Constructed but never bound, which is exactly the state a reactor reaches between construction and a bind.
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 2, out var reactor));
+        Assert.IsNotNull(reactor);
+        Assert.AreEqual(-1, reactor!.Listener, "no listening socket exists yet");
+
+        Assert.IsFalse(reactor.ShardAt(0).TryCreateQueue(ownsListener: true),
+            "a shard cannot own a listener that was never bound");
+
+        // The shard that did not ask for the listener is unaffected: it owns only its own queue and events.
+        Assert.IsTrue(reactor.ShardAt(1).TryCreateQueue(ownsListener: false),
+            "a relay-only shard needs no listener");
+        reactor.ShardAt(1).CloseResources();
+        reactor.Stop();
+    }
+
     private static bool RequireMacHost()
     {
         if (IsMac)

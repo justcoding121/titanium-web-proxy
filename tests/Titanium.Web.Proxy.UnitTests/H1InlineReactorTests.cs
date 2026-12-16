@@ -1305,6 +1305,36 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task UpgradeRequest_HandsOffInsteadOfAnsweringTheSwitchItself()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // An upgrade asks for the connection itself, which this relay cannot give: it frames one response at a time and
+        // has no tunnel to switch to. Answering the 101 here would forward a head and then close a connection the client
+        // believes is tunnelled, dropping every frame behind it. The request must reach the session path untouched.
+        await WriteAsync(stream,
+            "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "an upgrade request must hand off to the session path");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges,
+            "the inline relay must not spend the request and then abandon the tunnel");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task ConnectionHeaderNamingAHopByHopField_StillHandsOff()
     {
         if (!RequireInlineHost())
