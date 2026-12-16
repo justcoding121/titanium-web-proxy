@@ -18,6 +18,13 @@ internal interface IKqueueWaiter
     ///     reader is told rather than left waiting for an event that cannot arrive.
     /// </summary>
     void OnShardClosed();
+
+    /// <summary>
+    ///     A previous report on this descriptor could not be delivered: the reader's own callback threw, so the
+    ///     registration was retired and its filter removed. This is never a benign close — the socket may still be open —
+    ///     so the reader must fail rather than treat it as disposal, or a dead reader becomes an invisible hang.
+    /// </summary>
+    void OnShardFaulted(Exception error);
 }
 
 /// <summary>
@@ -40,6 +47,12 @@ internal sealed class KqueueUdpRegistration : IDisposable
     // park that follows. It is what DatagramPending answers, so the connection loop does not need a poll(2) per receive.
     private int _pending;
 
+    // The exception a retired registration carries. A retired registration is not a closed socket: the filter was removed
+    // because a reader's callback threw, and the socket may still be open. Recording it lets a reader tell a shard fault
+    // ("this connection is broken") apart from disposal ("the app closed me"), which is the difference between a failed
+    // request and a hang nobody ever observes.
+    private Exception? _fault;
+
     private int _disposed;
 
     internal KqueueUdpRegistration(KqueueUdpPoller shard, int descriptor)
@@ -54,6 +67,12 @@ internal sealed class KqueueUdpRegistration : IDisposable
 
     /// <summary>True while the filter is registered on the shard.</summary>
     internal bool IsRegistered => Volatile.Read(ref _registered) != 0;
+
+    /// <summary>
+    ///     The fault that retired this registration, or null. A non-null value means the filter was removed because a
+    ///     reader's callback threw: the socket is not necessarily closed, so a reader must treat this as a connection fault.
+    /// </summary>
+    internal Exception? Fault => Volatile.Read(ref _fault);
 
     /// <summary>True when a report arrived that no reader has drained since.</summary>
     internal bool HasBuffered => Volatile.Read(ref _pending) != 0;
@@ -219,6 +238,8 @@ internal sealed class KqueueUdpRegistration : IDisposable
     internal void NotifyClosed()
     {
         Volatile.Write(ref _registered, 0);
+        // A closed socket has nothing to drain, so it must not report a datagram as waiting either.
+        Volatile.Write(ref _pending, 0);
         IKqueueWaiter[] waiters;
         lock (_gate)
         {
@@ -230,6 +251,37 @@ internal sealed class KqueueUdpRegistration : IDisposable
         {
             Shard.NoteUnparked();
             waiter.OnShardClosed();
+        }
+    }
+
+    /// <summary>
+    ///     Retires this registration after a reader's callback threw. The filter is removed, every parked reader is failed
+    ///     with <paramref name="error" />, and the pending flag is cleared.
+    ///     <para>
+    ///         Clearing the flag is what lets the connection's recovery timer fire. A retired socket keeps answering
+    ///         <see cref="HasBuffered" /> true if the flag is left set — nothing drains a socket no shard watches — and both
+    ///         loops gate their timeout on that answer, so a queued datagram would suppress the timeout that would have
+    ///         noticed the dead reader.
+    ///     </para>
+    /// </summary>
+    internal void Retire(Exception error)
+    {
+        Volatile.Write(ref _fault, error);
+        Volatile.Write(ref _registered, 0);
+        // No shard will report this descriptor again, so nothing would ever drain the queued datagram and clear the flag.
+        Volatile.Write(ref _pending, 0);
+
+        IKqueueWaiter[] waiters;
+        lock (_gate)
+        {
+            waiters = [.. _waiters];
+            _waiters.Clear();
+        }
+
+        foreach (IKqueueWaiter waiter in waiters)
+        {
+            Shard.NoteUnparked();
+            waiter.OnShardFaulted(error);
         }
     }
 
@@ -546,8 +598,10 @@ internal sealed class KqueueUdpPoller : IDisposable
                     // Nobody is reading, so this pass asks the kernel without waiting. It records a datagram that arrived
                     // with no reader parked, which is what DatagramPending answers, and it cannot spin: once a socket's
                     // report has been recorded the bytes are still there, so the next pass repeats nothing and the monitor
-                    // wait below is what holds the thread for the interval.
-                    Dispatch(_hook.Wait(_queue, _events, 0, out _));
+                    // wait below is what holds the thread for the interval. The wait is unconditional here — a dispatched
+                    // report does not mean a park is coming, and the level-triggered filter keeps reporting a socket
+                    // nobody drains, so skipping the sleep would spin this core.
+                    _ = Dispatch(Wait(0));
 
                     lock (_idle)
                     {
@@ -561,7 +615,7 @@ internal sealed class KqueueUdpPoller : IDisposable
                 }
 
                 Interlocked.Increment(ref _waits);
-                Dispatch(_hook.Wait(_queue, _events, WaitMilliseconds, out _));
+                _ = Dispatch(Wait(WaitMilliseconds));
             }
             catch (Exception)
             {
@@ -578,15 +632,33 @@ internal sealed class KqueueUdpPoller : IDisposable
         CloseQueue();
     }
 
+    // One queue wait. A negative return is a failed call, not an empty one: it is counted as a fault and backed off here so
+    // a kernel that keeps refusing the call cannot spin this core with no signal that anything is wrong. A zero return is
+    // the ordinary timeout and is not a fault.
+    private int Wait(int timeoutMilliseconds)
+    {
+        int ready = _hook.Wait(_queue, _events, timeoutMilliseconds, out int error);
+        if (ready >= 0)
+        {
+            return ready;
+        }
+
+        _ = error;
+        Interlocked.Increment(ref _faults);
+        Backoff();
+        return 0;
+    }
+
     // Hands every readable record to its registration. A record for a descriptor this shard no longer watches is skipped:
-    // the socket was unregistered between the report and the dispatch.
-    private void Dispatch(int ready)
+    // the socket was unregistered between the report and the dispatch. Returns the number of records dispatched.
+    private int Dispatch(int ready)
     {
         if (ready <= 0)
         {
-            return;
+            return 0;
         }
 
+        int dispatched = 0;
         int count = ready < _events.Length ? ready : _events.Length;
         for (int i = 0; i < count; i++)
         {
@@ -608,23 +680,28 @@ internal sealed class KqueueUdpPoller : IDisposable
                 continue;
             }
 
+            dispatched++;
             try
             {
                 registration.Deliver();
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // A reader's callback faulted. The receive path runs the connection loop inline on this thread, so the
-                // exception belongs to that one connection and this shard must survive it: the registration is retired
-                // (its own waiters are told, its filter is removed) and every other socket on the shard keeps being served.
+                // A reader's callback faulted while draining on this thread. The exception belongs to that one connection
+                // and this shard must survive it: the registration is retired and every other socket on the shard keeps
+                // being served. The fault is carried onto the registration so its reader fails loudly rather than reading a
+                // removed filter as its own disposal — that mistake is what turned a dead reader into a silent hang.
                 Interlocked.Increment(ref _faults);
-                RetireFaulted(registration);
+                RetireFaulted(registration, error);
             }
         }
+
+        return dispatched;
     }
 
-    // Removes one registration whose callback threw, without touching its siblings.
-    private void RetireFaulted(KqueueUdpRegistration registration)
+    // Removes one registration whose callback threw, without touching its siblings. The fault is carried onto the
+    // registration so its reader can fail loudly instead of interpreting a removed filter as its own disposal.
+    private void RetireFaulted(KqueueUdpRegistration registration, Exception error)
     {
         bool present;
         lock (_gate)
@@ -643,7 +720,7 @@ internal sealed class KqueueUdpPoller : IDisposable
         }
 
         RemoveFilter(registration.Descriptor);
-        registration.NotifyClosed();
+        registration.Retire(error);
     }
 
     // A short pause after a faulted wait: long enough that a call failing every pass cannot spin a core, short enough that

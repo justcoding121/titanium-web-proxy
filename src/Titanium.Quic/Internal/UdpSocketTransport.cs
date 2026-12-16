@@ -1891,11 +1891,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _macRegistration = null;
             _macCancel = default;
             Volatile.Write(ref _macSettled, 0);
-            // The shard thread drains the datagram and publishes the result inline, exactly as the Linux reactor does for a
-            // completion that arrives on its poll thread. A completion that posted to the pool instead leaves a gap
-            // between the publish and the next park, and a datagram that arrives in that gap is only picked up by the
-            // shard's idle pass — a wider window than the portable read ever had.
-            _core.RunContinuationsAsynchronously = false;
+            // The shard thread publishes this operation's result, and the reader's continuation resumes on the pool rather
+            // than inside the shard's dispatch loop. Running it inline serializes every socket on the shard behind one
+            // connection's decrypt, handle, and send — two or three connections rarely overlap a batch, six always do — and
+            // it lets one connection's exception unwind into the shard's dispatch, which is what retired a live socket's
+            // read filter and left its reader parked forever. This is also the configuration the h3-h1c win was measured in.
+            _core.RunContinuationsAsynchronously = _owner._kqueue is not null && !coalesced;
             SocketAddress address = _owner.RentAddress();
             _address = address;
             short version = _core.Version;
@@ -2030,6 +2031,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 _macCancel = default;
                 if (!registration.IsRegistered)
                 {
+                    // A retired registration is not a closed socket. Its filter was removed because a reader's callback
+                    // threw, and falling through to the portable read there would leave the connection alive with no
+                    // receive at all — the fault has to reach the caller so it can fail the connection.
+                    if (registration.Fault is Exception fault)
+                    {
+                        error = new UdpTransportFaultException(
+                            "The Darwin read poller retired this socket's read filter.", fault);
+                        return true;
+                    }
+
                     return Pump(out received, out error);
                 }
             }
@@ -2099,6 +2110,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             }
 
             Publish(default, new ObjectDisposedException(nameof(UdpSocketTransport)));
+        }
+
+        /// <summary>
+        ///     A report on this descriptor could not be delivered: this reader's callback threw and the shard retired the
+        ///     registration. The socket is not necessarily closed, so the failure is surfaced as-is rather than as a
+        ///     disposal. A reader that treated this as disposal is what let the client loop swallow it and hang.
+        /// </summary>
+        void IKqueueWaiter.OnShardFaulted(Exception error)
+        {
+            if (Interlocked.Exchange(ref _macSettled, 1) != 0)
+            {
+                return;
+            }
+
+            Publish(default, new UdpTransportFaultException(
+                "The Darwin read poller retired this socket's read filter.", error));
         }
 
         // Publishes one result and gives the operation's address back. The reader's continuation may post the next

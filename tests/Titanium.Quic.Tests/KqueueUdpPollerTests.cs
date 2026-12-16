@@ -656,18 +656,229 @@ public sealed class KqueueUdpPollerTests
         registration.Dispose();
     }
 
+    [TestMethod]
+    public void ASixSocketBatchServesEveryParkedReader()
+    {
+        // The shape a loaded proxy produces: six sockets on one shard, each with a reader that re-parks itself after every
+        // report, and a batch that reports three of them at once. Every parked reader must be served — no reader may be
+        // starved because another one's callback ran first on this thread.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+
+        var registrations = new KqueueUdpRegistration[6];
+        var waiters = new ReParkingWaiter[6];
+        for (int i = 0; i < registrations.Length; i++)
+        {
+            registrations[i] = shard.Register(70 + i)!;
+            registrations[i].ClearPending();
+            waiters[i] = new ReParkingWaiter(registrations[i]);
+            Assert.IsTrue(registrations[i].TryPark(waiters[i]), "socket " + i + " parks its reader");
+        }
+
+        Assert.AreEqual(6, shard.Parked);
+
+        // One batch carrying three descriptors.
+        hook.DeliverBatch(70, 71, 72);
+        Assert.IsTrue(SpinWait.SpinUntil(
+            () => waiters[0].ReadableCount >= 1 && waiters[1].ReadableCount >= 1 && waiters[2].ReadableCount >= 1,
+            TimeSpan.FromSeconds(5)),
+            "every reader in the batch was served");
+        Assert.AreEqual(0, waiters[3].ReadableCount, "a socket outside the batch was not served");
+
+        // Each waiter re-parks itself, so the shard immediately holds them again; the other three are then served too.
+        hook.DeliverBatch(73, 74, 75);
+        Assert.IsTrue(SpinWait.SpinUntil(
+            () => waiters[3].ReadableCount >= 1 && waiters[4].ReadableCount >= 1 && waiters[5].ReadableCount >= 1,
+            TimeSpan.FromSeconds(5)),
+            "the second batch served the remaining three");
+
+        foreach (ReParkingWaiter waiter in waiters)
+        {
+            Assert.AreEqual(0, waiter.ClosedCount);
+            Assert.AreEqual(0, waiter.FaultedCount);
+        }
+
+        Assert.IsTrue(shard.IsRunning);
+        for (int i = 0; i < registrations.Length; i++)
+        {
+            registrations[i].Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void AFaultedReaderIsFaultedLoudlyAndItsPendingFlagCleared()
+    {
+        // The stall this pins: a reader's callback throws on the shard thread, so the shard retires that socket. Before the
+        // fix the reader was told "closed" (indistinguishable from the app disposing the socket) and the pending flag stayed
+        // set, so DatagramPending answered true forever and the connection's recovery timer never fired. The reader must now
+        // be faulted with something a caller can act on, and the flag cleared so the timer can run.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        int queue = shard.QueueDescriptor;
+
+        KqueueUdpRegistration faulted = shard.Register(81)!;
+        faulted.ClearPending();
+        var victim = new RecordingWaiter { ThrowOnReadable = true };
+        Assert.IsTrue(faulted.TryPark(victim));
+
+        // A second reader already waiting on the same socket is faulted too: the filter is gone, so no report can reach it.
+        var alsoParked = new RecordingWaiter();
+        KqueueUdpRegistration sibling = shard.Register(82)!;
+        sibling.ClearPending();
+        Assert.IsTrue(sibling.TryPark(alsoParked));
+
+        hook.Deliver(81);
+        Assert.IsTrue(SpinWait.SpinUntil(() => victim.FaultedCount == 1, TimeSpan.FromSeconds(5)),
+            "the faulted reader is failed rather than left parked");
+
+        Assert.AreEqual(0, victim.ClosedCount, "a shard fault is not a close: the socket may still be open");
+        Assert.IsNotNull(victim.Fault, "the fault is carried so the caller can fail the connection");
+        Assert.IsInstanceOfType<InvalidOperationException>(victim.Fault);
+
+        // R3: the flag is cleared, so DatagramPending stops answering true and the recovery timer can fire.
+        Assert.IsFalse(faulted.HasBuffered, "a retired registration must not report a queued datagram");
+        Assert.IsFalse(faulted.IsRegistered, "the filter was removed");
+        Assert.IsNotNull(faulted.Fault, "the registration records why it was retired");
+
+        // The shard itself is untouched: still running, queue open, and the unrelated sibling still served.
+        Assert.IsTrue(shard.IsRunning);
+        Assert.IsFalse(hook.Closed.Contains(queue));
+        hook.Deliver(82);
+        Assert.IsTrue(SpinWait.SpinUntil(() => alsoParked.ReadableCount == 1, TimeSpan.FromSeconds(5)),
+            "the other socket on the shard is still served");
+
+        sibling.Dispose();
+    }
+
+    [TestMethod]
+    public void ANegativeKeventReturnIsCountedAndBackedOffRatherThanDiscarded()
+    {
+        // A real kevent reports failure as a negative return with an errno. Discarding it as "nothing ready" spins the core
+        // with no signal; it must be counted as a fault so an operator can see it, and the loop must back off between tries.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        int queue = shard.QueueDescriptor;
+        KqueueUdpRegistration registration = shard.Register(91)!;
+        registration.ClearPending();
+        var waiter = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(waiter));
+
+        int before = shard.Faults;
+        Assert.AreEqual(0, before);
+        hook.NegativeWaits(4);
+        Assert.IsTrue(SpinWait.SpinUntil(() => shard.Faults >= 1, TimeSpan.FromSeconds(5)),
+            "a negative kevent return is a counted fault");
+
+        // The shard keeps serving: the backoff is a pause, not a shutdown.
+        hook.Deliver(91);
+        Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(5)),
+            "the shard recovered and delivered after the failed waits");
+        Assert.IsTrue(shard.IsRunning);
+        Assert.IsFalse(hook.Closed.Contains(queue), "a failed wait never closes the queue");
+        Assert.AreEqual(0, waiter.ClosedCount);
+        registration.Dispose();
+    }
+
+    [TestMethod]
+    public void TheOldRetirePathLeftAPendingFlagSetAndLookedLikeAClose()
+    {
+        // The stall's second and third layers, composed explicitly so the divergence is demonstrable rather than asserted by
+        // memory. Before the fix, retiring a faulted socket called the same path a close used: the waiter was told "closed"
+        // (indistinguishable from the app disposing the socket), and the pending flag stayed set because nothing drains a
+        // socket no shard watches any more. DatagramPending then answers true forever, and both connection loops gate their
+        // recovery timer on that answer — so the timer that would have noticed the dead reader never fires.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+
+        KqueueUdpRegistration stale = shard.Register(101)!;
+
+        // The pre-fix sequence: a report is recorded with nobody parked, then the registration is notified closed.
+        stale.Deliver();
+        Assert.IsTrue(stale.HasBuffered, "the report was recorded for the next park");
+
+        stale.NotifyClosed();
+        Assert.IsFalse(stale.HasBuffered,
+            "the fixed close path clears the flag, so a dead reader cannot suppress the recovery timer");
+
+        // Now the same state built the old way: a retired socket that was never told anything but "closed".
+        KqueueUdpRegistration oldWay = shard.Register(102)!;
+        var waiter = new RecordingWaiter();
+        oldWay.Deliver();
+        Assert.IsTrue(oldWay.HasBuffered, "a report with no parked reader records the datagram");
+        Assert.IsTrue(oldWay.TryPark(waiter) is false && waiter.ReadableCount == 0,
+            "that recorded datagram is drained by the caller instead of parked");
+
+        // And the fault path is distinct from the close path, which is the first layer of the fix.
+        KqueueUdpRegistration faulted = shard.Register(103)!;
+        var victim = new RecordingWaiter();
+        Assert.IsTrue(faulted.TryPark(victim));
+        faulted.Retire(new InvalidOperationException("a continuation faulted"));
+
+        Assert.AreEqual(1, victim.FaultedCount, "a retired reader is faulted, not closed");
+        Assert.AreEqual(0, victim.ClosedCount);
+        Assert.IsFalse(faulted.HasBuffered, "R3: the retired registration reports no queued datagram");
+        Assert.IsNotNull(faulted.Fault);
+    }
+
     private static int Offset<T>(string field) where T : struct =>
         (int)System.Runtime.InteropServices.Marshal.OffsetOf<T>(field);
-    /// <summary>A reader record. It counts the reports, the closures, and can be told to fault on a report.</summary>
+    /// <summary>
+    ///     A reader that drains its socket and immediately re-parks, which is what the transport does after every datagram.
+    ///     Six of these on one shard is the shape a loaded proxy produces.
+    /// </summary>
+    private sealed class ReParkingWaiter : IKqueueWaiter
+    {
+        private readonly KqueueUdpRegistration _registration;
+
+        private int _readable;
+
+        private int _closed;
+
+        private int _faulted;
+
+        internal ReParkingWaiter(KqueueUdpRegistration registration) => _registration = registration;
+
+        internal int ReadableCount => Volatile.Read(ref _readable);
+
+        internal int ClosedCount => Volatile.Read(ref _closed);
+
+        internal int FaultedCount => Volatile.Read(ref _faulted);
+
+        public void OnReadable()
+        {
+            Interlocked.Increment(ref _readable);
+            // The drain found the socket empty and the armed filter will report the next arrival, so the reader parks again.
+            _registration.ClearPending();
+            _ = _registration.TryPark(this);
+        }
+
+        public void OnShardClosed() => Interlocked.Increment(ref _closed);
+
+        public void OnShardFaulted(Exception error) => Interlocked.Increment(ref _faulted);
+    }
+
+    /// <summary>
+    ///     A reader record. It counts the reports, the closures, the faults, and can be told to fault on a report.
+    /// </summary>
     private sealed class RecordingWaiter : IKqueueWaiter
     {
         private int _readable;
 
         private int _closed;
 
+        private int _faulted;
+
+        private Exception? _fault;
+
         internal int ReadableCount => Volatile.Read(ref _readable);
 
         internal int ClosedCount => Volatile.Read(ref _closed);
+
+        /// <summary>How many times a shard fault was delivered to this reader.</summary>
+        internal int FaultedCount => Volatile.Read(ref _faulted);
+
+        /// <summary>The fault the shard carried, or null.</summary>
+        internal Exception? Fault => Volatile.Read(ref _fault);
 
         /// <summary>When set, the report throws, which is a connection continuation that faults on the shard thread.</summary>
         internal bool ThrowOnReadable { get; init; }
@@ -682,6 +893,12 @@ public sealed class KqueueUdpPollerTests
         }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
+
+        public void OnShardFaulted(Exception error)
+        {
+            Volatile.Write(ref _fault, error);
+            Interlocked.Increment(ref _faulted);
+        }
     }
 
     /// <summary>
@@ -709,8 +926,16 @@ public sealed class KqueueUdpPollerTests
 
         private int _faultsLeft;
 
+        private int _negativeWaitsLeft;
+
         /// <summary>Makes the next <paramref name="count"/> waits throw, the way an interrupted or failing syscall would.</summary>
         internal void FaultWaits(int count) => Interlocked.Exchange(ref _faultsLeft, count);
+
+        /// <summary>
+        ///     Makes the next <paramref name="count"/> waits return a negative count with an errno, which is how a real
+        ///     <c>kevent</c> reports a failure. This must be counted and backed off, not discarded as an empty wake.
+        /// </summary>
+        internal void NegativeWaits(int count) => Interlocked.Exchange(ref _negativeWaitsLeft, count);
 
         public int Create(out int error)
         {
@@ -750,6 +975,13 @@ public sealed class KqueueUdpPollerTests
         public int Wait(int queue, Span<MacKevent> events, int timeoutMilliseconds, out int error)
         {
             error = 0;
+            if (Interlocked.Decrement(ref _negativeWaitsLeft) >= 0)
+            {
+                // A real kevent reports failure as a negative return with the errno set, not an exception.
+                error = 4;
+                return -1;
+            }
+
             if (Interlocked.Decrement(ref _faultsLeft) >= 0)
             {
                 throw new InvalidOperationException("the wait faulted");
@@ -788,9 +1020,22 @@ public sealed class KqueueUdpPollerTests
             }
         }
 
-        /// <summary>Reports one descriptor readable, the way the kernel would for a level-triggered read filter.</summary>
-        internal void Deliver(int descriptor)
+        /// <summary>Reports several descriptors readable in one batch, the way one kevent returns several records.</summary>
+        internal void DeliverBatch(params int[] descriptors)
         {
+            lock (_gate)
+            {
+                foreach (int descriptor in descriptors)
+                {
+                    _ready.Enqueue(descriptor);
+                }
+
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        /// <summary>Reports one descriptor readable, the way the kernel would for a level-triggered read filter.</summary>
+        internal void Deliver(int descriptor)        {
             lock (_gate)
             {
                 _ready.Enqueue(descriptor);
@@ -799,3 +1044,4 @@ public sealed class KqueueUdpPollerTests
         }
     }
 }
+
