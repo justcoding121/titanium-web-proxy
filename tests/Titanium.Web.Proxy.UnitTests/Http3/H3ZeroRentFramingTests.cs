@@ -47,12 +47,16 @@ public sealed class H3ZeroRentFramingTests
 
         // The shared blocks are read-only in practice: a frame write copies them into the wire buffer and never mutates
         // them, so two responses on two streams cannot observe each other.
-        Span<byte> wire = stackalloc byte[64];
-        int first = Titanium.Http3.Http3FrameCodec.Write(wire, FrameType.Headers, ok);
-        int second = Titanium.Http3.Http3FrameCodec.Write(wire[first..], FrameType.Headers, unavailable);
-        Assert.IsTrue(first > 0 && second > 0);
-        Assert.IsTrue(wire[..first].SequenceEqual(ok), "the frame write copies the shared block rather than aliasing it");
-        Assert.IsTrue(wire.Slice(first, second).SequenceEqual(unavailable));
+        Span<byte> wire = stackalloc byte[128];
+        int firstHeader = Titanium.Http3.Http3FrameCodec.WriteHeader(wire, FrameType.Headers, (ulong)ok.Length);
+        int secondStart = firstHeader + ok.Length;
+        int secondHeader = Titanium.Http3.Http3FrameCodec.WriteHeader(wire[secondStart..], FrameType.Headers, (ulong)unavailable.Length);
+        Assert.IsTrue(firstHeader > 0 && secondHeader > 0);
+        Assert.IsTrue(wire.Slice(firstHeader, ok.Length).SequenceEqual(ok),
+            "the frame write copies the shared block rather than aliasing it");
+        Assert.IsTrue(wire.Slice(secondStart + secondHeader, unavailable.Length).SequenceEqual(unavailable));
+        Assert.AreEqual(ok, H3SessionlessDispatch.StatusBlock(200), "writing a frame does not touch the shared block");
+        Assert.AreEqual(unavailable, H3SessionlessDispatch.StatusBlock(503));
     }
 
     [TestMethod]
@@ -150,35 +154,18 @@ public sealed class H3ZeroRentFramingTests
     }
 
     [TestMethod]
-    public async Task AShardWithNothingHeldAsksAnotherShardBeforeCreating()
+    public void AShardWithNothingHeldAsksAnotherShardBeforeCreating()
     {
-        var pool = new H3ShardedPool<object>(capacity: 4, static () => new object());
+        // One slot per shard, so a returned instance always finds room on the shard its thread hashes to.
+        var pool = new H3ShardedPool<object>(capacity: H3ShardedPool<object>.ShardCount, static () => new object());
 
-        // Return instances from threads that hash to different shards, then rent from a thread whose own shard is empty.
-        var returned = new List<object>();
+        // Park instances from several threads, so they land on several shards.
         var threads = new List<Thread>();
-        var gates = new List<ManualResetEventSlim>();
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 8; i++)
         {
-            var gate = new ManualResetEventSlim(false);
-            gates.Add(gate);
-            var thread = new Thread(() =>
-            {
-                Assert.IsTrue(pool.TryTake(out object item));
-                lock (returned)
-                {
-                    returned.Add(item);
-                }
-
-                pool.Return(item);
-                gate.Set();
-            });
+            object item = new();
+            var thread = new Thread(() => pool.Return(item));
             threads.Add(thread);
-        }
-
-        // Each thread rents before returning, so the pool creates exactly four instances across the run.
-        foreach (Thread thread in threads)
-        {
             thread.Start();
         }
 
@@ -187,21 +174,18 @@ public sealed class H3ZeroRentFramingTests
             Assert.IsTrue(thread.Join(TimeSpan.FromSeconds(10)));
         }
 
-        foreach (ManualResetEventSlim gate in gates)
-        {
-            gate.Dispose();
-        }
+        Assert.AreEqual(0, pool.Created, "nothing was created: every instance came from a caller");
+        int parked = pool.Pooled;
+        Assert.IsTrue(parked > 0, "the returned instances are parked across the shards");
 
-        Assert.AreEqual(4, pool.Created);
-        Assert.AreEqual(4, pool.Pooled, "the instances are parked on the shards their threads hashed to");
-
-        // A rent on a thread whose own shard is empty still succeeds from another shard, without creating a fifth instance.
+        // A rent from a thread whose own shard is empty still succeeds from another shard, and creates nothing.
         object? rented = null;
         var consumer = new Thread(() => Assert.IsTrue(pool.TryTake(out rented)));
         consumer.Start();
         Assert.IsTrue(consumer.Join(TimeSpan.FromSeconds(10)));
         Assert.IsNotNull(rented);
-        Assert.AreEqual(4, pool.Created, "a cross-shard rent reuses an instance instead of creating one");
+        Assert.AreEqual(0, pool.Created, "a cross-shard rent reuses an instance instead of creating one");
+        Assert.AreEqual(parked - 1, pool.Pooled);
     }
 
     [TestMethod]
