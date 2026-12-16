@@ -1285,6 +1285,88 @@ public class MacH1InlineReactorTests
         Assert.IsNull(negative);
     }
 
+    /// <summary>
+    ///     A shard that has closed its queue must degrade every descriptor operation to a refusal rather than throw. This
+    ///     is a real race, not a synthetic one: a drain, a stop, and a handoff all arrive from another thread, so a shard
+    ///     can be asked to arm interest on a queue that was already closed while it was shutting down. A throw there would
+    ///     escape into the shard's dispatch and take the whole reactor's cleanup with it.
+    /// </summary>
+    [TestMethod]
+    public void ClosedShard_RefusesEveryDescriptorOperationInsteadOfThrowing()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var reactor = MacH1InlineReactor.TryStart(server, endpoint, 2);
+        Assert.IsNotNull(reactor, "the reactor must start so its shards have real queues");
+        reactor!.Stop();
+
+        var shard = reactor.ShardAt(0);
+        Assert.IsFalse(shard.RegisterRead(4321), "a closed shard cannot register a read interest");
+        Assert.IsFalse(shard.ApplyInterest(4321, readEnabled: true, writeWanted: true),
+            "a closed shard cannot change interest");
+        Assert.IsFalse(shard.Offer(4321), "a stopped reactor's shard takes no new handoff");
+        shard.Release(4321);
+        shard.FlushPendingChanges();
+        Assert.AreEqual(0, shard.IntakeDepth, "nothing is left queued on a shard that closed");
+    }
+
+    /// <summary>
+    ///     The shared listener is bound once, so a port that is already taken must leave no thread behind and no
+    ///     descriptor open. A partial start would leave a reactor whose shards wait on a queue nobody will ever fill.
+    /// </summary>
+    [TestMethod]
+    public void TryStart_RefusesAPortThatIsAlreadyTaken()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        // A plain listener that does not set SO_REUSEADDR, so the reactor's bind cannot succeed on this port.
+        var squatter = new TcpListener(IPAddress.Loopback, 0);
+        squatter.Start();
+        var takenPort = ((IPEndPoint)squatter.LocalEndpoint).Port;
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, takenPort, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        server.AddEndPoint(endPoint);
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        var baselineThreads = MacH1InlineReactor.RunningThreads;
+        try
+        {
+            var reactor = MacH1InlineReactor.TryStart(server, endpoint, 4);
+            Assert.IsNull(reactor, "a port that cannot be bound must not produce a reactor");
+            Assert.AreEqual(baselineThreads, MacH1InlineReactor.RunningThreads,
+                "a failed start must not leave shard threads behind");
+        }
+        finally
+        {
+            squatter.Stop();
+        }
+    }
+
     private static bool RequireMacHost()
     {
         if (IsMac)
