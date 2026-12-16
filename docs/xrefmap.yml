@@ -9714,12 +9714,15 @@ references:
   commentId: T:Titanium.Web.Proxy.Network.CertificateManager
   fullName: Titanium.Web.Proxy.Network.CertificateManager
   nameWithType: CertificateManager
-- uid: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings
-  name: ApplyFastColdStartLeafSettings()
-  href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_ApplyFastColdStartLeafSettings
-  commentId: M:Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings
-  fullName: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings()
-  nameWithType: CertificateManager.ApplyFastColdStartLeafSettings()
+- uid: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings(System.Boolean)
+  name: ApplyFastColdStartLeafSettings(bool)
+  href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_ApplyFastColdStartLeafSettings_System_Boolean_
+  commentId: M:Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings(System.Boolean)
+  name.vb: ApplyFastColdStartLeafSettings(Boolean)
+  fullName: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings(bool)
+  fullName.vb: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings(Boolean)
+  nameWithType: CertificateManager.ApplyFastColdStartLeafSettings(bool)
+  nameWithType.vb: CertificateManager.ApplyFastColdStartLeafSettings(Boolean)
 - uid: Titanium.Web.Proxy.Network.CertificateManager.ApplyFastColdStartLeafSettings*
   name: ApplyFastColdStartLeafSettings
   href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_ApplyFastColdStartLeafSettings_
