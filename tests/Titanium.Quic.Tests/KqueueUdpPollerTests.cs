@@ -85,7 +85,11 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual((nuint)7, hook.Changes[1].Ident);
 
         var waiter = new RecordingWaiter();
-        Assert.IsTrue(registration.TryPark(waiter), "an idle socket parks its reader");
+        // A fresh registration reads as pending (a socket may already hold a datagram), so the first drain clears it; only
+        // after that does an empty socket park.
+        Assert.IsTrue(registration.HasBuffered, "a freshly registered socket reads as pending until a drain proves otherwise");
+        registration.ClearPending();
+        Assert.IsTrue(registration.TryPark(waiter), "an emptied socket parks its reader");
         Assert.AreEqual(1, shard.Parked);
         Assert.AreSame(waiter, registration.ParkedWaiter);
 
@@ -117,6 +121,7 @@ public sealed class KqueueUdpPollerTests
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(9)!;
+        registration.ClearPending();
 
         // The report lands with nobody parked. The registration records it, and the shard's next pass sees the socket is
         // still readable and records nothing new, so a socket nobody reads cannot spin the thread.
@@ -126,8 +131,13 @@ public sealed class KqueueUdpPollerTests
         var waiter = new RecordingWaiter();
         Assert.IsFalse(registration.TryPark(waiter),
             "a pending datagram is drained by the caller instead of parked, so the report is not missed");
-        Assert.IsFalse(registration.HasBuffered);
+        Assert.IsTrue(registration.HasBuffered,
+            "the flag stays set until the drain that takes the bytes clears it");
         Assert.AreEqual(0, shard.Parked);
+
+        // The drain takes the bytes and clears the flag; from there the socket parks as usual.
+        registration.ClearPending();
+        Assert.IsFalse(registration.HasBuffered);
 
         // The filter is level triggered and never masked, so the next arrival reaches a parked reader with no change at all.
         int changesBefore = hook.Changes.Count;
@@ -144,6 +154,7 @@ public sealed class KqueueUdpPollerTests
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(11)!;
+        registration.ClearPending();
         var waiter = new RecordingWaiter();
         Assert.IsTrue(registration.TryPark(waiter));
         Assert.AreEqual(1, shard.Parked);
@@ -160,6 +171,7 @@ public sealed class KqueueUdpPollerTests
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(13)!;
+        registration.ClearPending();
         var waiter = new RecordingWaiter();
         Assert.IsTrue(registration.TryPark(waiter));
 
@@ -184,6 +196,7 @@ public sealed class KqueueUdpPollerTests
         for (int i = 0; i < 8; i++)
         {
             var registration = shard.Register(100 + i)!;
+            registration.ClearPending();
             registrations.Add(registration);
             var waiter = new RecordingWaiter();
             waiters.Add(waiter);
@@ -294,6 +307,7 @@ public sealed class KqueueUdpPollerTests
         Assert.IsTrue(MacUdp.TryDescriptor(receiver, out int descriptor));
         KqueueUdpRegistration registration = set.Register(descriptor)!;
         Assert.IsTrue(registration.IsRegistered);
+        registration.ClearPending();
 
         var waiter = new RecordingWaiter();
         Assert.IsTrue(registration.TryPark(waiter), "an idle socket parks its reader");
@@ -354,6 +368,7 @@ public sealed class KqueueUdpPollerTests
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(31)!;
+        registration.ClearPending();
 
         var first = new RecordingWaiter();
         var second = new RecordingWaiter();
@@ -482,10 +497,109 @@ public sealed class KqueueUdpPollerTests
         }
     }
 
+    [TestMethod]
+    public void AContinuationFaultRetiresOnlyItsOwnRegistrationAndTheShardKeepsServing()
+    {
+        // The receive path runs the connection loop inline on the shard thread, so an exception inside a continuation reaches
+        // the shard. It must cost exactly one socket: the sibling registrations on the same shard must still be reported,
+        // and the shard must not close its queue.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        int queue = shard.QueueDescriptor;
+
+        KqueueUdpRegistration faulted = shard.Register(41)!;
+        KqueueUdpRegistration sibling = shard.Register(42)!;
+        faulted.ClearPending();
+        sibling.ClearPending();
+        var boom = new RecordingWaiter { ThrowOnReadable = true };
+        var neighbour = new RecordingWaiter();
+        Assert.IsTrue(faulted.TryPark(boom));
+        Assert.IsTrue(sibling.TryPark(neighbour));
+
+        hook.Deliver(41);
+        Assert.IsTrue(SpinWait.SpinUntil(() => shard.Faults >= 1, TimeSpan.FromSeconds(3)),
+            "the fault is counted rather than swallowed as a silent shutdown");
+
+        // The faulted socket is retired: its filter goes and it leaves the shard.
+        Assert.IsTrue(SpinWait.SpinUntil(() => shard.RegistrationCount == 1, TimeSpan.FromSeconds(3)),
+            "only the faulting registration is dropped");
+        Assert.IsFalse(faulted.IsRegistered);
+        Assert.IsTrue(sibling.IsRegistered, "its sibling on the same shard stays registered");
+
+        // The sibling is still served, which is the whole point: the shard did not close its queue.
+        hook.Deliver(42);
+        Assert.IsTrue(SpinWait.SpinUntil(() => neighbour.ReadableCount == 1, TimeSpan.FromSeconds(3)),
+            "the other socket on the shard still receives its report");
+        Assert.AreEqual(0, neighbour.ClosedCount, "a sibling is never told the shard closed");
+        Assert.IsTrue(shard.IsRunning, "the shard survived the fault");
+        Assert.IsFalse(hook.Closed.Contains(queue), "the shard's queue was not closed");
+        sibling.Dispose();
+    }
+
+    [TestMethod]
+    public void AFaultedWaitIsSurvivedAndTheShardKeepsDelivering()
+    {
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        int queue = shard.QueueDescriptor;
+        KqueueUdpRegistration registration = shard.Register(51)!;
+        registration.ClearPending();
+        var waiter = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(waiter));
+
+        // Three waits in a row throw. A shard that caught the exception and fell through to closing its queue would never
+        // serve this socket again; the loop must instead count the fault and try again.
+        hook.FaultWaits(3);
+        Assert.IsTrue(SpinWait.SpinUntil(() => shard.Faults >= 1, TimeSpan.FromSeconds(3)));
+
+        hook.Deliver(51);
+        Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(5)),
+            "the shard kept waiting and delivered the report after the faults");
+        Assert.AreEqual(0, waiter.ClosedCount, "a faulted wait does not close the socket's slot");
+        Assert.IsTrue(registration.IsRegistered);
+        Assert.IsTrue(shard.IsRunning);
+        Assert.IsFalse(hook.Closed.Contains(queue), "the queue outlived the faults");
+        registration.Dispose();
+    }
+
+    [TestMethod]
+    public void ADatagramQueuedBeforeADrainIsReportedPending()
+    {
+        // A datagram that is already in the socket when its first receive runs must read as pending, not "none". Reading
+        // "none" makes the connection loop fire a timeout for a datagram it is holding, which is a spurious timeout on the
+        // hot path. The flag starts set at registration for exactly this window, so the first receive drains instead of
+        // parking on a report for bytes that are already queued.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(61)!;
+
+        Assert.IsTrue(registration.HasBuffered,
+            "a freshly registered socket may already hold a datagram, so it reads as pending until a drain proves otherwise");
+
+        // The drain that finds the socket empty clears it; the park then waits for a report as usual.
+        registration.ClearPending();
+        Assert.IsFalse(registration.HasBuffered);
+        var waiter = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(waiter), "an emptied socket parks");
+
+        // A report recorded with nobody parked sets it, and the park that follows drains at once instead of waiting.
+        registration.Unpark(waiter);
+        registration.ClearPending();
+        hook.Deliver(61);
+        Assert.IsTrue(SpinWait.SpinUntil(() => registration.HasBuffered, TimeSpan.FromSeconds(3)));
+        var next = new RecordingWaiter();
+        Assert.IsFalse(registration.TryPark(next),
+            "a pending datagram is drained by the caller rather than parked, so the report is not missed");
+        Assert.IsTrue(registration.HasBuffered,
+            "the flag stays set until the drain that takes the bytes clears it, so DatagramPending cannot answer none for a queued datagram");
+        registration.ClearPending();
+        Assert.IsFalse(registration.HasBuffered);
+        registration.Dispose();
+    }
+
     private static int Offset<T>(string field) where T : struct =>
         (int)System.Runtime.InteropServices.Marshal.OffsetOf<T>(field);
-
-    /// <summary>A reader record. It counts the reports, the closures, and how many were seen on a shard thread.</summary>
+    /// <summary>A reader record. It counts the reports, the closures, and can be told to fault on a report.</summary>
     private sealed class RecordingWaiter : IKqueueWaiter
     {
         private int _readable;
@@ -496,7 +610,17 @@ public sealed class KqueueUdpPollerTests
 
         internal int ClosedCount => Volatile.Read(ref _closed);
 
-        public void OnReadable() => Interlocked.Increment(ref _readable);
+        /// <summary>When set, the report throws, which is a connection continuation that faults on the shard thread.</summary>
+        internal bool ThrowOnReadable { get; init; }
+
+        public void OnReadable()
+        {
+            Interlocked.Increment(ref _readable);
+            if (ThrowOnReadable)
+            {
+                throw new InvalidOperationException("a continuation faulted");
+            }
+        }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
     }
@@ -523,6 +647,11 @@ public sealed class KqueueUdpPollerTests
         internal bool RefuseReadAdd { get; init; }
 
         internal bool RefuseWake { get; init; }
+
+        private int _faultsLeft;
+
+        /// <summary>Makes the next <paramref name="count"/> waits throw, the way an interrupted or failing syscall would.</summary>
+        internal void FaultWaits(int count) => Interlocked.Exchange(ref _faultsLeft, count);
 
         public int Create(out int error)
         {
@@ -562,6 +691,11 @@ public sealed class KqueueUdpPollerTests
         public int Wait(int queue, Span<MacKevent> events, int timeoutMilliseconds, out int error)
         {
             error = 0;
+            if (Interlocked.Decrement(ref _faultsLeft) >= 0)
+            {
+                throw new InvalidOperationException("the wait faulted");
+            }
+
             lock (_gate)
             {
                 if (_ready.Count == 0)

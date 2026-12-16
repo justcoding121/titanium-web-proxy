@@ -2007,6 +2007,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                     return Pump(out received, out error);
                 }
 
+                // The drain found the socket empty, which is the one thing that may clear the pending flag. Leaving it set
+                // would make DatagramPending answer true forever for a socket with nothing queued, and the connection loop
+                // would spin; the armed filter reports the next arrival from here.
+                registration.ClearPending();
+
                 if (_token.CanBeCanceled)
                 {
                     _macCancel = _token.UnsafeRegister(static state => ((ReceiveOp)state!).OnMacCancelled(), this);

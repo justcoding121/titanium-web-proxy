@@ -82,7 +82,15 @@ internal sealed class KqueueUdpRegistration : IDisposable
         }
     }
 
-    internal void MarkRegistered() => Volatile.Write(ref _registered, 1);
+    internal void MarkRegistered()
+    {
+        Volatile.Write(ref _registered, 1);
+        // A socket may already hold a datagram when it is registered, and the shard's first report for it is not until the
+        // next wait. Starting the flag set means the first receive drains the socket instead of parking on a report for
+        // bytes that are already queued, so a queued datagram can never read as "none pending" and drive a spurious
+        // connection timeout. The first drain that finds the socket empty clears it, so this costs one no-op receive.
+        Volatile.Write(ref _pending, 1);
+    }
 
     /// <summary>
     ///     Parks <paramref name="waiter" /> for the next readable report. Returns false when a datagram already arrived and
@@ -99,9 +107,10 @@ internal sealed class KqueueUdpRegistration : IDisposable
 
             if (Volatile.Read(ref _pending) != 0)
             {
-                // The bytes are already here. Draining now rather than waiting for a report that was delivered before the
-                // park is the whole reason this flag exists.
-                Volatile.Write(ref _pending, 0);
+                // The bytes are already here. The caller drains at once rather than waiting for a report, and the drain
+                // clears the flag when it finds the socket empty. The flag is deliberately not cleared here: the datagram
+                // that set it is still queued, and clearing it would let DatagramPending answer "none" for a socket that
+                // has one.
                 return false;
             }
 
@@ -286,6 +295,8 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private int _changes;
 
+    private int _faults;
+
     private readonly bool _started;
 
     internal KqueueUdpPoller(KqueueHook hook, int index)
@@ -329,6 +340,12 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     /// <summary>Changes this shard has issued since it was created. Test hook, for the steady-state cost.</summary>
     internal int Changes => Volatile.Read(ref _changes);
+
+    /// <summary>
+    ///     Faults this shard has survived: a wait that threw, or a reader callback that threw. Test hook. A nonzero count
+    ///     is a shard that kept serving after a fault instead of taking the process down or closing its queue.
+    /// </summary>
+    internal int Faults => Volatile.Read(ref _faults);
 
     /// <summary>Readers parked right now. Test hook.</summary>
     internal int Parked => Volatile.Read(ref _parked);
@@ -462,7 +479,6 @@ internal sealed class KqueueUdpPoller : IDisposable
             }
         }
     }
-
     /// <summary>Counts a reader that is no longer parked.</summary>
     internal void NoteUnparked() => Interlocked.Decrement(ref _parked);
 
@@ -486,9 +502,9 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private void Loop()
     {
-        try
+        while (Volatile.Read(ref _stopped) == 0)
         {
-            while (Volatile.Read(ref _stopped) == 0)
+            try
             {
                 if (Volatile.Read(ref _parked) == 0)
                 {
@@ -512,11 +528,16 @@ internal sealed class KqueueUdpPoller : IDisposable
                 Interlocked.Increment(ref _waits);
                 Dispatch(_hook.Wait(_queue, _events, WaitMilliseconds, out _));
             }
-        }
-        catch (Exception)
-        {
-            // A shard must not take the process down. Its registrations stop being served, and the stop path below still
-            // closes the queue so the descriptor is not leaked.
+            catch (Exception)
+            {
+                // The wait itself faulted, which is a report this shard did not deliver. It must not take the shard down and
+                // it must not close the queue: every registration on this shard is an unrelated socket, and closing the
+                // queue would silently stop UDP delivery for all of them for the life of the process. The fault is counted,
+                // the thread backs off briefly so a persistently failing call cannot spin, and the loop tries again. A
+                // stopped shard leaves through the condition at the top of the loop and closes its queue there.
+                Interlocked.Increment(ref _faults);
+                Backoff();
+            }
         }
 
         CloseQueue();
@@ -547,8 +568,56 @@ internal sealed class KqueueUdpPoller : IDisposable
                 _registrations.TryGetValue(descriptor, out registration);
             }
 
-            registration?.Deliver();
+            if (registration is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                registration.Deliver();
+            }
+            catch (Exception)
+            {
+                // A reader's callback faulted. The receive path runs the connection loop inline on this thread, so the
+                // exception belongs to that one connection and this shard must survive it: the registration is retired
+                // (its own waiters are told, its filter is removed) and every other socket on the shard keeps being served.
+                Interlocked.Increment(ref _faults);
+                RetireFaulted(registration);
+            }
         }
+    }
+
+    // Removes one registration whose callback threw, without touching its siblings.
+    private void RetireFaulted(KqueueUdpRegistration registration)
+    {
+        bool present;
+        lock (_gate)
+        {
+            present = _registrations.TryGetValue(registration.Descriptor, out KqueueUdpRegistration? held)
+                && ReferenceEquals(held, registration);
+            if (present)
+            {
+                _registrations.Remove(registration.Descriptor);
+            }
+        }
+
+        if (!present)
+        {
+            return;
+        }
+
+        RemoveFilter(registration.Descriptor);
+        registration.NotifyClosed();
+    }
+
+    // A short pause after a faulted wait: long enough that a call failing every pass cannot spin a core, short enough that
+    // a one-off interruption costs one scheduler quantum.
+    private void Backoff()
+    {
+        int faults = Volatile.Read(ref _faults);
+        int milliseconds = faults >= 32 ? 50 : faults >= 8 ? 10 : 1;
+        Thread.Sleep(milliseconds);
     }
 
     private void CloseQueue()
