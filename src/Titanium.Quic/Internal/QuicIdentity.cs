@@ -350,6 +350,20 @@ internal sealed class QuicIdentity
         return match;
     }
 
+    /// <summary>True when <paramref name="id"/> is a peer connection ID that has been retired.</summary>
+    internal bool IsRetiredPeer(ReadOnlySpan<byte> id)
+    {
+        foreach (Peer peer in _peers)
+        {
+            if (peer.Id.AsSpan().SequenceEqual(id))
+            {
+                return peer.Retired;
+            }
+        }
+
+        return false;
+    }
+
     private void RetireReset(byte[] id)
     {
         for (int i = 0; i < _peers.Count; i++)
