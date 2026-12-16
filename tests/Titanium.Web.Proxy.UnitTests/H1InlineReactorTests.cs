@@ -3136,7 +3136,6 @@ public class H1InlineReactorTests
         var text = Encoding.ASCII.GetString(all, 0, Math.Min(all.Length, 256));
         StringAssert.Contains(text, "200 OK", "the head arrives before the connection ends");
         Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
-
         // The body is Content-Length delimited, so the byte count after the head is exact. A threshold would let a
         // truncation that happens to land past it slip through; the end of the body is the only acceptable length,
         // and it is what catches a close site ending the connection before the last staged chunk is out.
@@ -3809,6 +3808,30 @@ public class H1InlineReactorTests
 
                         // Stay open: only the header says the connection ends, so the relay's own close is what the
                         // client observes. Holding the descriptor makes a reset the only thing that could cut it short.
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
+                        return;
+                    }
+
+                    if (path == "/close-big-response")
+                    {
+                        // The same close-after decision with a body far past a 64 KiB relay buffer and any socket send
+                        // buffer, so the relay's send short-writes and the connection ends from the write-resume path.
+                        const int bodyBytes = 2 * 1024 * 1024;
+                        var bulk = new byte[bodyBytes];
+                        bulk.AsSpan().Fill((byte)'B');
+                        await stream.WriteAsync(
+                            Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {bodyBytes}\r\n\r\n"));
+                        await stream.WriteAsync(bulk);
+                        await stream.FlushAsync();
+
                         try
                         {
                             await Task.Delay(2000, _stop.Token);

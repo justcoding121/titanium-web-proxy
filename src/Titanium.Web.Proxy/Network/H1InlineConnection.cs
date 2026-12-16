@@ -529,17 +529,11 @@ internal sealed class H1InlineConnection
     {
         if (_client >= 0)
         {
-            try
-            {
-                // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
-                // enough that a peer which stopped reading cannot hold this shard's thread.
-                _kernel.SetLinger(_client, 1);
-                _kernel.ShutdownWrite(_client);
-            }
-            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-            {
-                // The peer is already gone; the close below is still the right end state.
-            }
+            // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
+            // enough that a peer which stopped reading cannot hold this shard's thread. Both calls report a failure
+            // through their return value rather than by throwing, so a peer that already went away needs no guard here.
+            _kernel.SetLinger(_client, 1);
+            _kernel.ShutdownWrite(_client);
         }
 
         Drop();
