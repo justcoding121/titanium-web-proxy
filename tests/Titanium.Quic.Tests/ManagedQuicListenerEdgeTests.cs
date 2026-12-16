@@ -54,13 +54,22 @@ public sealed class ManagedQuicListenerEdgeTests
     [TestMethod]
     public async Task AClientSocketHasRoomForTheBurstAServerSendsBack()
     {
-        // The client socket asks for the same receive buffer as the listener. The host may clamp it.
+        // The client socket's receive buffer holds the advertised flow-control window, so it asks for the same size as the
+        // listener. Its send buffer holds a burst of requests and acknowledgements rather than a window, so it asks for a
+        // quarter of that: a keep-alive must not reserve 8 MiB for a queue it never fills.
         const int Wanted = 1 << 20;
         int allowed = Wanted;
         if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/rmem_max").Trim(), out long rmemMax))
         {
             // Linux reports twice the size it keeps, and clamps a request to rmem_max.
             allowed = (int)Math.Min(Wanted, rmemMax * 2);
+        }
+
+        const int SendWanted = 512 * 1024;
+        int sendAllowed = SendWanted;
+        if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/wmem_max").Trim(), out long wmemMax))
+        {
+            sendAllowed = (int)Math.Min(SendWanted, wmemMax * 2);
         }
 
         using X509Certificate2 certificate = Certificate();
@@ -74,9 +83,12 @@ public sealed class ManagedQuicListenerEdgeTests
             client.ReceiveBufferBytesForTest >= allowed,
             $"The client socket holds {client.ReceiveBufferBytesForTest} bytes, the host allows {allowed}.");
         Assert.IsTrue(
-            client.SendBufferBytesForTest >= allowed,
-            $"The client socket send buffer holds {client.SendBufferBytesForTest} bytes, the host allows {allowed}.");
-        Assert.IsTrue(listener.SendBufferBytes >= allowed);
+            client.SendBufferBytesForTest >= sendAllowed,
+            $"The client socket send buffer holds {client.SendBufferBytesForTest} bytes, the host allows {sendAllowed}.");
+        Assert.IsTrue(
+            client.SendBufferBytesForTest < client.ReceiveBufferBytesForTest + (1 << 20),
+            "the client's send buffer is a burst, not a second receive window");
+        Assert.IsTrue(listener.SendBufferBytes >= sendAllowed, "the listener's send buffer holds a burst of responses");
 
         await client.CloseAsync(0, cancel.Token);
         await server.CloseAsync(0, cancel.Token);

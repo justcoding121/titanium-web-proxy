@@ -20,7 +20,7 @@ public sealed class KqueueUdpPollerTests
         // XNU struct kevent: a uintptr identity, a short filter, a ushort flags, a uint filter flags, then two native-sized
         // values. arm64 and x64 Darwin agree, so one declaration serves both.
         Assert.AreEqual(32, System.Runtime.InteropServices.Marshal.SizeOf<MacKevent>());
-        Assert.AreEqual(8, Offset<MacKevent>(nameof(MacKevent.Ident)));
+        Assert.AreEqual(0, Offset<MacKevent>(nameof(MacKevent.Ident)));
         Assert.AreEqual(8, Offset<MacKevent>(nameof(MacKevent.Filter)));
         Assert.AreEqual(10, Offset<MacKevent>(nameof(MacKevent.Flags)));
         Assert.AreEqual(12, Offset<MacKevent>(nameof(MacKevent.FilterFlags)));

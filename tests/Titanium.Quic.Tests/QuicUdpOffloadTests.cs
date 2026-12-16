@@ -121,8 +121,7 @@ public sealed class QuicUdpOffloadTests
             }
         }
 
-        found.Sort(StringComparer.Ordinal);
-        // UDP batch calls, the Linux epoll reactor, the opt-in io_uring reactor (one syscall, mmap, munmap), and the Darwin
+        found.Sort(StringComparer.Ordinal);        // UDP batch calls, the Linux epoll reactor, the opt-in io_uring reactor (one syscall, mmap, munmap), and the Darwin
         // kqueue read poller (kqueue, kevent twice, its own close, and one sysctl for the physical core count). Darwin sendto
         // and recvfrom use the same entry points as the Windows imports, so each name appears twice, and the two XNU batch
         // calls, sendmsg_x and recvmsg_x, sit beside them.

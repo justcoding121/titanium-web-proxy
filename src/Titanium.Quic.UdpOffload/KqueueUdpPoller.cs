@@ -556,20 +556,16 @@ internal sealed class KqueueUdpPoller : IDisposable
         {
             while (Volatile.Read(ref _stopped) == 0)
             {
-                if (Volatile.Read(ref _parked) == 0)
+                // The wait runs whenever a socket is registered. Masking (not skipping the wait) is what stops a socket
+                // whose datagram arrived with nobody reading it from spinning the shard, and it keeps a report honest for
+                // a socket that has no reader yet: the flag DatagramPending reads stays accurate.
+                lock (_gate)
                 {
-                    // No reader is parked anywhere on this shard, so a wait could only return for a socket nobody reads.
-                    // A park pulses this monitor first, and the armed filter answers the wait immediately when the
-                    // datagram is already queued.
-                    lock (_gate)
+                    if (_registrations.Count == 0 && Volatile.Read(ref _stopped) == 0)
                     {
-                        if (Volatile.Read(ref _parked) == 0 && Volatile.Read(ref _stopped) == 0)
-                        {
-                            _ = Monitor.Wait(_gate, WaitMilliseconds);
-                        }
+                        _ = Monitor.Wait(_gate, WaitMilliseconds);
+                        continue;
                     }
-
-                    continue;
                 }
 
                 Interlocked.Increment(ref _waits);

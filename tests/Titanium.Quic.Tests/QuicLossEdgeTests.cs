@@ -38,12 +38,17 @@ public sealed class QuicLossEdgeTests
     {
         var controller = new QuicNewReno();
         var loss = new QuicLossRecovery(controller);
-        for (ulong number = 0; number < 4; number++)
+
+        // Packet 0 leaves first and packets 1..3 leave a reordering window later, so an acknowledgement of 3 declares only
+        // packet 0: the count threshold needs the packet out of flight for half the loss delay as well.
+        DateTimeOffset later = Now + TimeSpan.FromMilliseconds(300);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, Payload);
+        for (ulong number = 1; number < 4; number++)
         {
-            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Payload);
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, later, Payload);
         }
 
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, later));
         Assert.AreEqual(1, loss.DeclaredLost);
         Assert.AreEqual(2, loss.InFlight);
         Assert.AreEqual(1, loss.Pending.Count);
@@ -174,7 +179,8 @@ public sealed class QuicLossEdgeTests
         }
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        // The flight cap is a byte bound, not a buffer.
+        Assert.AreEqual(4 * 1024 * 1024, QuicFlow.ApplicationFlightCap);
         long governed = Math.Min(wideWindow.CongestionWindow, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(capped.Allows(governed), "bytes in flight stay inside the smaller of the window and the flight cap");
         Assert.IsFalse(capped.Allows(governed + 1));
@@ -218,13 +224,18 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(0L, discarded.BytesInFlight);
 
         var scheduled = new QuicLossRecovery(new QuicNewReno());
-        for (ulong number = 0; number < 4; number++)
+        // Packet 0 leaves, then 1..3 leave a reordering window later, so the acknowledgement of 3 declares packet 0 lost
+        // and the timeout declares the rest.
+        DateTimeOffset staged = Now + TimeSpan.FromMilliseconds(300);
+        scheduled.OnPacketSent(QuicPacketKind.OneRtt, 0, 100, Now, Payload);
+        for (ulong number = 1; number < 4; number++)
         {
-            scheduled.OnPacketSent(QuicPacketKind.OneRtt, number, 100, Now, Payload);
+            scheduled.OnPacketSent(QuicPacketKind.OneRtt, number, 100, staged, Payload);
         }
 
-        Assert.IsTrue(scheduled.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
-        scheduled.OnTimeout(Now + TimeSpan.FromMilliseconds(1));
+        Assert.IsTrue(scheduled.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, staged));
+        Assert.AreEqual(1, scheduled.DeclaredLost);
+        scheduled.OnTimeout(staged + TimeSpan.FromMilliseconds(1));
         Assert.AreEqual(3, scheduled.DeclaredLost);
         Assert.AreEqual(2, scheduled.Pending.Count);
 
@@ -286,9 +297,13 @@ public sealed class QuicLossEdgeTests
             loss.OnPacketSent(QuicPacketKind.OneRtt, number, 100, Now, Payload);
         }
 
-        // Single-range ACK covering the tail [3995..3999] declares [0..3994] lost by packet threshold (largest >= pn + 3 -> <= 3996,
-        // wait: 3995..3999 are acked, leaving 0..3994 all <= 3999 - 3 = 3996 -> all 3995 lost in one pass).
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, total - 1, TimeSpan.Zero, Range(4), 1, Now));
+        // The whole flight left at one instant, so the count threshold only applies once the packets have been out of
+        // flight for half the loss delay: an acknowledgement of the tail at that moment, not at the instant of the send.
+        // Single-range ACK covering [3995..3999] then declares [0..3994] lost by packet threshold (largest >= pn + 3 ->
+        // <= 3996, and 3995..3999 are acked), all in one forward pass. The initial loss delay is 375 ms, so 200 ms is past
+        // its half.
+        DateTimeOffset afterHalfDelay = Now + TimeSpan.FromMilliseconds(200);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, total - 1, TimeSpan.Zero, Range(4), 1, afterHalfDelay));
         Assert.AreEqual(0, loss.InFlight);
         Assert.AreEqual(total - 5, loss.DeclaredLost);
         Assert.AreEqual(total - 5, loss.Pending.Count);
@@ -308,13 +323,13 @@ public sealed class QuicLossEdgeTests
             new QuicAckRange { Gap = 0, Length = 1 }, // 194..195 (skips 196)
             new QuicAckRange { Gap = 0, Length = 192 }, // 0..192 (skips 193)
         ];
-        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, Now));
+        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, afterHalfDelay));
         Assert.AreEqual(0, multi.InFlight);
         Assert.AreEqual(2, multi.DeclaredLost);
         Assert.AreEqual(2, multi.Pending.Count);
 
         // A duplicate ACK that acknowledges no new packets must clear Pending rather than replaying earlier retransmits.
-        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, Now));
+        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, afterHalfDelay));
         Assert.AreEqual(0, multi.Pending.Count, "duplicate ACK must not leave stale Pending retransmits to replay");
     }
 

@@ -283,10 +283,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         || (_gro && _batch is { HasPending: true });
 
     /// <summary>
-    ///     True when a datagram is waiting. On Darwin this is the shard's own report rather than a <c>poll(2)</c>: the read
-    ///     filter is level triggered and stays armed, so a descriptor that reported readable keeps reporting until the
-    ///     bytes are taken, and asking the shard costs no system call. A socket with no registration (a host that could not
-    ///     create a queue) keeps the <c>poll</c> it had.
+    ///     True when a datagram is waiting. On Darwin this is the shard's own report rather than a <c>poll(2)</c>: a
+    ///     datagram that arrives with no reader parked is still reported once, recorded, and the filter is masked, so the
+    ///     flag stays accurate without a system call. A socket with no registration — a host that could not create a queue,
+    ///     or <c>TITANIUM_MAC_KQUEUE=0</c> — keeps the <c>poll</c> it had.
     /// </summary>
     private bool MacPending =>
         !OperatingSystem.IsMacOS()
@@ -1978,62 +1978,62 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         // Drains the socket and parks on its slot when it is empty. The registration is level triggered, so a datagram
         // that arrives between the drain and the park is still reported.
-        private bool PumpKqueue(out UdpReceived received, out Exception? error)
+    private bool PumpKqueue(out UdpReceived received, out Exception? error)
+    {
+        received = default;
+        error = null;
+        try
         {
-            received = default;
-            error = null;
-            try
+            while (true)
             {
-                while (true)
+                if (_token.IsCancellationRequested)
                 {
-                    if (_owner.TryReceiveMac(_buffer.Span, out received))
-                    {
-                        return true;
-                    }
+                    // A wait that has already been cancelled is answered without a drain, which is what the portable
+                    // read does when the token is spent before the overlapped receive is posted.
+                    error = new OperationCanceledException(_token);
+                    return true;
+                }
 
-                    if (_token.IsCancellationRequested)
-                    {
-                        error = new OperationCanceledException(_token);
-                        return true;
-                    }
+                if (_owner.TryReceiveMac(_buffer.Span, out received))
+                {
+                    return true;
+                }
 
-                    KqueueUdpRegistration? registration = _owner._kqueue;
-                    if (registration is null)
-                    {
-                        // The shard went away mid-park. The portable read observes the datagram and the cancellation.
-                        return Pump(out received, out error);
-                    }
+                KqueueUdpRegistration? registration = _owner._kqueue;
+                if (registration is null)
+                {
+                    // The shard went away mid-park. The portable read observes the datagram and the cancellation.
+                    return Pump(out received, out error);
+                }
 
-                    if (_token.CanBeCanceled)
-                    {
-                        _macCancel = _token.UnsafeRegister(static state => ((ReceiveOp)state!).OnMacCancelled(), this);
-                    }
+                if (_token.CanBeCanceled)
+                {
+                    _macCancel = _token.UnsafeRegister(static state => ((ReceiveOp)state!).OnMacCancelled(), this);
+                }
 
-                    _macRegistration = registration;
-                    if (registration.TryPark(this))
-                    {
-                        return false;
-                    }
+                _macRegistration = registration;
+                if (registration.TryPark(this))
+                {
+                    return false;
+                }
 
-                    // Not parked: a report arrived between the last drain and the park, or the registration is gone.
-                    // Either way the drain runs again, and the level-triggered filter brings the next one.
-                    _macRegistration = null;
-                    _macCancel.Dispose();
-                    _macCancel = default;
-                    if (registration.IsRegistered)
-                    {
-                        continue;
-                    }
-
+                // Not parked: a datagram arrived between the drain and the park, or the registration is gone. Either way
+                // the drain runs again, and the level-triggered filter brings the next one.
+                _macRegistration = null;
+                _macCancel.Dispose();
+                _macCancel = default;
+                if (!registration.IsRegistered)
+                {
                     return Pump(out received, out error);
                 }
             }
-            catch (Exception exception)
-            {
-                error = exception;
-                return true;
-            }
         }
+        catch (Exception exception)
+        {
+            error = exception;
+            return true;
+        }
+    }
 
         /// <summary>A datagram arrived on the shard thread. The drain runs there so the loop is resumed with the bytes.</summary>
         void IKqueueWaiter.OnReadable()
