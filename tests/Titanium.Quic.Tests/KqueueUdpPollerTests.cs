@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 
@@ -432,6 +433,53 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual(-1, hook.Wait(3, events, 0, out _));
         hook.Close(4);
         Assert.AreEqual(0, MacNativeKqueueHook.PhysicalCoreCount(), "a host without sysctlbyname reports no physical count");
+    }
+
+    [TestMethod]
+    public async Task AParkedReceiveIsReleasedByCancellationAndByDisposal()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            // The transport only registers on Darwin; the poller itself is covered by the hook tests above.
+            return;
+        }
+
+        // A parked reader must be released rather than left waiting on a slot that will never report: cancellation has to
+        // take back the park, and a socket disposed under a parked read has to fail that read instead of hanging.
+        KqueuePollerSet.Reset();
+        var hook = new FakeKqueueHook();
+        KqueuePollerSet.Install(hook, shardCount: 1);
+        try
+        {
+            using (var cancelled = new UdpSocketTransport(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)))
+            {
+                Assert.IsNotNull(cancelled.KqueueRegistration, "a Darwin socket registers with the shared shard");
+                using var token = new CancellationTokenSource();
+                ValueTask<UdpReceived> parked = cancelled.ReceiveAsync(new byte[64], token.Token);
+                Assert.IsFalse(parked.IsCompletedSuccessfully, "an empty socket parks its reader");
+                Assert.AreEqual(1, cancelled.KqueueRegistration!.ParkedWaiters);
+
+                token.Cancel();
+                await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await parked);
+                Assert.AreEqual(0, cancelled.KqueueRegistration!.ParkedWaiters,
+                    "a cancelled wait takes its park back so the slot does not hold a reader that has gone");
+            }
+
+            using (var disposed = new UdpSocketTransport(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)))
+            {
+                ValueTask<UdpReceived> parked = disposed.ReceiveAsync(new byte[64], CancellationToken.None);
+                Assert.IsFalse(parked.IsCompletedSuccessfully);
+                Assert.AreEqual(1, disposed.KqueueRegistration!.ParkedWaiters);
+
+                // Closing the socket under a parked read tells that read the slot is gone; it must not be left waiting.
+                disposed.Dispose();
+                await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await parked);
+            }
+        }
+        finally
+        {
+            KqueuePollerSet.Reset();
+        }
     }
 
     private static int Offset<T>(string field) where T : struct =>
