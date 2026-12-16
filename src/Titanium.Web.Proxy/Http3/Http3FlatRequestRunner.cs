@@ -954,6 +954,94 @@ internal sealed class H3FlatRequestRunner
         _frameLength = -1;
     }
 
+    /// <summary>
+    ///     Reads the frame header at the front of the buffer without resizing it, and reports the declared length when the frame is a
+    ///     DATA frame larger than one relay unit. Those are streamed, so the buffer never grows to the declared size: growing it rented
+    ///     the whole body exactly, which on the 4 MiB upload arm is a large-object rent per request.
+    /// </summary>
+    /// <returns>False when the header is not complete yet or the frame is small enough to take whole.</returns>
+    private bool TryPeekLargeData(out int length)
+    {
+        length = 0;
+        if (_filled < 2)
+            return false;
+        if (!Http3VarInt.TryRead(_buf.AsSpan(0, _filled), out var type, out var typeLen))
+            return false;
+        if (!Http3VarInt.TryRead(_buf.AsSpan(typeLen, _filled - typeLen), out var declared, out var lenLen))
+            return false;
+        if (type != Http3FrameType.Data || declared <= (ulong)Http3Frame.RelayUnitBytes || declared > int.MaxValue)
+            return false;
+
+        length = (int)declared;
+        _frameHeader = typeLen + lenLen;
+        _frameLength = length;
+        _frameType = type;
+        return true;
+    }
+
+    /// <summary>
+    ///     Relays one DATA frame to the origin in <see cref="Http3Frame.RelayUnitBytes"/> slices, writing whatever the buffer already
+    ///     holds and then reading the rest straight from the stream. Every slice is one H1 chunk write, so the body is never held.
+    /// </summary>
+    private async Task RelayLargeDataAsync(Stream origin, int length, CancellationToken token)
+    {
+        var unit = Http3Frame.RelayUnitBytes;
+        var slice = ArrayPool<byte>.Shared.Rent(unit);
+        try
+        {
+            int payloadAt = _frameHeader;
+            int left = length;
+            while (left > 0)
+            {
+                int buffered = _filled - payloadAt;
+                if (buffered > 0)
+                {
+                    int take = Math.Min(buffered, left);
+                    await WriteH1ChunkAsync(origin, _buf.AsMemory(payloadAt, take)).ConfigureAwait(false);
+                    payloadAt += take;
+                    left -= take;
+                    continue;
+                }
+
+                // The buffer is drained. Read the next slice from the client stream directly, so nothing beyond one relay unit is
+                // ever held.
+                int want = Math.Min(unit, left);
+                int got = await ReadClientExactlyAsync(slice.AsMemory(0, want), token).ConfigureAwait(false);
+                if (got <= 0)
+                {
+                    _closeOrigin = true;
+                    break;
+                }
+
+                await WriteH1ChunkAsync(origin, slice.AsMemory(0, got)).ConfigureAwait(false);
+                left -= got;
+            }
+
+            _filled = 0;
+            _frameHeader = 0;
+            _frameLength = -1;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(slice);
+        }
+    }
+
+    /// <summary>Fills <paramref name="destination"/> from the client stream, or reports what arrived before the stream ended.</summary>
+    private async Task<int> ReadClientExactlyAsync(Memory<byte> destination, CancellationToken token)
+    {
+        int got = 0;
+        while (got < destination.Length)
+        {
+            int n = await _stream.ReadAsync(destination.Slice(got), token).ConfigureAwait(false);
+            if (n <= 0)
+                break;
+            got += n;
+        }
+
+        return got;
+    }
+
     private async Task CopyH3BodyAsChunksAsync(CancellationToken token)
     {
         var origin = _origin?.Stream.Transport;
@@ -965,6 +1053,22 @@ internal sealed class H3FlatRequestRunner
         {
             while (!token.IsCancellationRequested)
             {
+                // A DATA frame larger than the relay unit is streamed straight to the origin in relay-unit slices. Growing the read
+                // buffer to the declared length instead rented the whole body (4 MiB on the upload arm) exactly, which is a
+                // large-object rent per upload and the whole reason that arm's resident set moved.
+                if (TryPeekLargeData(out int largeLength) && largeLength > 0)
+                {
+                    if (filled > 0)
+                    {
+                        await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                        await origin.FlushAsync(token).ConfigureAwait(false);
+                        filled = 0;
+                    }
+
+                    await RelayLargeDataAsync(origin, largeLength, token).ConfigureAwait(false);
+                    continue;
+                }
+
                 if (!TryTakeFrame(1024 * 1024))
                 {
                     // Frames already in the buffer coalesce up to 8 KiB. Flush before the next
