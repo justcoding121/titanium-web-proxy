@@ -48,15 +48,15 @@ public sealed class H3ZeroRentFramingTests
         // The shared blocks are read-only in practice: a frame write copies them into the wire buffer and never mutates
         // them, so two responses on two streams cannot observe each other.
         Span<byte> wire = stackalloc byte[128];
-        int firstHeader = Titanium.Http3.Http3FrameCodec.WriteHeader(wire, FrameType.Headers, (ulong)ok.Length);
-        int secondStart = firstHeader + ok.Length;
-        int secondHeader = Titanium.Http3.Http3FrameCodec.WriteHeader(wire[secondStart..], FrameType.Headers, (ulong)unavailable.Length);
-        Assert.IsTrue(firstHeader > 0 && secondHeader > 0);
-        Assert.IsTrue(wire.Slice(firstHeader, ok.Length).SequenceEqual(ok),
+        int first = Titanium.Http3.Http3FrameCodec.Write(wire, FrameType.Headers, ok);
+        int second = Titanium.Http3.Http3FrameCodec.Write(wire[first..], FrameType.Headers, unavailable);
+        Assert.IsTrue(first > ok.Length && second > unavailable.Length);
+        Assert.IsTrue(wire.Slice(first - ok.Length, ok.Length).SequenceEqual(ok),
             "the frame write copies the shared block rather than aliasing it");
-        Assert.IsTrue(wire.Slice(secondStart + secondHeader, unavailable.Length).SequenceEqual(unavailable));
-        Assert.AreEqual(ok, H3SessionlessDispatch.StatusBlock(200), "writing a frame does not touch the shared block");
-        Assert.AreEqual(unavailable, H3SessionlessDispatch.StatusBlock(503));
+        Assert.IsTrue(wire.Slice(first + second - unavailable.Length, unavailable.Length).SequenceEqual(unavailable));
+        Assert.IsTrue(ReferenceEquals(ok, H3SessionlessDispatch.StatusBlock(200)),
+            "writing a frame does not replace or consume the shared block");
+        Assert.IsTrue(ReferenceEquals(unavailable, H3SessionlessDispatch.StatusBlock(503)));
     }
 
     [TestMethod]
