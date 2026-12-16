@@ -137,6 +137,14 @@ public sealed class PlatformStackOptOutCoverageTests
     [Timeout(40_000)]
     public async Task QuicListen_PlatformStack_AcceptsOneLoopbackHandshake()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // The platform QUIC listener opens wildcard UDP sockets on Windows, which raises a
+            // firewall prompt for testhost.exe. The test runs only off Windows.
+            Assert.Inconclusive("The platform QUIC listener opens wildcard UDP sockets on Windows, so this test does not run here.");
+            return;
+        }
+
         if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
         {
             Assert.Inconclusive("System.Net.Quic is not supported on this host.");
