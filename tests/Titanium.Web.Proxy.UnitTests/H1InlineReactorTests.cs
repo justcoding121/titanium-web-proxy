@@ -3037,6 +3037,66 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(120_000)]
+    public async Task ResponseThatClosesAfterAShortWrite_EndsTheClientConnectionWithAFin()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A close-after response whose body is far past any socket send buffer, read slowly: the relay's send hits a
+        // short write, stages the remainder and resumes on a writable signal, so the connection ends from the resume
+        // path rather than from the head-completion path. That second close site has to end the connection the same
+        // way — a FIN behind the last body byte, never a reset that could discard it.
+        await WriteAsync(stream, "GET /close-big-response HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var received = new MemoryStream();
+        var scratch = new byte[4096];
+        var deadline = Environment.TickCount64 + 60_000;
+        var ended = false;
+        while (Environment.TickCount64 < deadline)
+        {
+            int read;
+            try
+            {
+                read = await stream.ReadAsync(scratch);
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                Assert.Fail($"a close-after response must end with a FIN, not {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+
+            if (read == 0)
+            {
+                ended = true;
+                break;
+            }
+
+            received.Write(scratch, 0, read);
+
+            // Slow enough that the socket buffer fills and the relay's own send is forced to stage a remainder.
+            await Task.Delay(2);
+        }
+
+        var all = received.ToArray();
+        var text = Encoding.ASCII.GetString(all, 0, Math.Min(all.Length, 256));
+        StringAssert.Contains(text, "200 OK", "the head arrives before the connection ends");
+        Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
+        Assert.IsTrue(all.Length > 1024 * 1024,
+            $"the whole body is delivered before the end, saw {all.Length} bytes");
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task ResponseHeadSplitAcrossReads_IsCompletedRatherThanFailed()
     {
@@ -3659,6 +3719,30 @@ public class H1InlineReactorTests
 
                         // Stay open: only the header says the connection ends, so the relay's own close is what the
                         // client observes. Holding the descriptor makes a reset the only thing that could cut it short.
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
+                        return;
+                    }
+
+                    if (path == "/close-big-response")
+                    {
+                        // The same close-after decision with a body far past a 64 KiB relay buffer and any socket send
+                        // buffer, so the relay's send short-writes and the connection ends from the write-resume path.
+                        const int bodyBytes = 2 * 1024 * 1024;
+                        var bulk = new byte[bodyBytes];
+                        bulk.AsSpan().Fill((byte)'B');
+                        await stream.WriteAsync(
+                            Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {bodyBytes}\r\n\r\n"));
+                        await stream.WriteAsync(bulk);
+                        await stream.FlushAsync();
+
                         try
                         {
                             await Task.Delay(2000, _stop.Token);
