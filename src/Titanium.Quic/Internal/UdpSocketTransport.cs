@@ -285,9 +285,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// <summary>
     ///     True when a datagram is waiting. On Darwin this is the shard's own report and no system call at all: the read
     ///     filter is level triggered and never disarmed, so a datagram that arrives with nothing parked is recorded by the
-    ///     shard's next idle pass, which is what keeps this flag accurate without a <c>poll(2)</c> per receive. A socket
-    ///     with no registration — a host that could not create a queue, or <c>TITANIUM_MAC_KQUEUE=0</c> — keeps the
-    ///     <c>poll</c> it had.
+    ///     shard's next idle pass, which is what keeps this flag accurate without a <c>poll(2)</c> per receive. A socket with
+    ///     no registration — a host that could not create a queue — keeps the <c>poll</c> it had.
     /// </summary>
     private bool MacPending =>
         !OperatingSystem.IsMacOS()
