@@ -1622,16 +1622,14 @@ public class H2H1FastPathTests
 
         await DrainFast(harness, 1);
         await DrainFast(harness, 3);
-        await harness.FlushFrames();
-        var injected = frames.ToArray();
-        var injectedText = Encoding.ASCII.GetString(injected);
+        var injectedText = await CapturedFramesAsync(harness, frames, text => CountOf(text, advertised) >= 2);
         Assert.IsTrue(injectedText.Contains("alt-svc", StringComparison.Ordinal), injectedText);
         var advertisedHits = CountOf(injectedText, advertised);
         Assert.IsTrue(advertisedHits >= 2, injectedText);
 
         await DrainFast(harness, 5);
-        await harness.FlushFrames();
-        var all = Encoding.ASCII.GetString(frames.ToArray());
+        var all = await CapturedFramesAsync(harness, frames,
+            text => text.Contains("h3=\":9\"; ma=1", StringComparison.Ordinal));
         Assert.AreEqual(advertisedHits, CountOf(all, advertised), all);
         Assert.IsTrue(all.Contains("h3=\":9\"; ma=1", StringComparison.Ordinal), all);
     }
@@ -1671,6 +1669,33 @@ public class H2H1FastPathTests
         Assert.IsTrue(body.TryAppend("ping"u8, true));
         await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(1, origin.Accepted);
+    }
+
+    /// <summary>
+    ///     Waits for the frames a drain produces to reach the capture stream, then returns what has been written so far.
+    /// </summary>
+    /// <remarks>
+    ///     Flushing the writer is not enough on its own: a response reaches the capture on the fast path's own
+    ///     continuation, so a drain that has returned only means the request was handed on. Polling for the content the
+    ///     caller is about to assert is what makes the read deterministic instead of racing that continuation — which is
+    ///     exactly the window this test used to sample, failing once and passing on retry.
+    /// </remarks>
+    private static async Task<string> CapturedFramesAsync(FastHarness harness, MemoryStream frames,
+        Func<string, bool> ready)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        string text;
+        while (true)
+        {
+            await harness.FlushFrames();
+            text = Encoding.ASCII.GetString(frames.ToArray());
+            if (ready(text) || DateTime.UtcNow >= deadline)
+            {
+                return text;
+            }
+
+            await Task.Delay(10);
+        }
     }
 
     private static int CountOf(string text, string value)
