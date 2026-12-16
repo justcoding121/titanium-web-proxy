@@ -568,7 +568,8 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
         }
     }
 
-    private static bool TryDescriptor(Socket socket, out int fd)
+    /// <summary>The descriptor behind a socket, or false when the handle is not a descriptor number this process can use.</summary>
+    internal static bool TryDescriptor(Socket socket, out int fd)
     {
         long raw = socket.Handle.ToInt64();
         if (raw <= 0 || raw > int.MaxValue)

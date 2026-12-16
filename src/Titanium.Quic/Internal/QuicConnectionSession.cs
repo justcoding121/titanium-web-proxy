@@ -3312,6 +3312,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         _stop.Dispose();
     }
 
+    private void FaultIfAlive(CancellationToken cancellationToken)
+    {
+        if (!_disposed && !_core.IsClosed && !cancellationToken.IsCancellationRequested)
+        {
+            Close(QuicTransportFault);
+        }
+    }
+
     internal async Task StopAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
@@ -3356,6 +3364,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     private const int MaxInlineReceives = 16;
 
     internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    ///     The application close code used when the receive path itself fails: the transport the connection reads from is
+    ///     gone while the connection is neither closed nor disposing. RFC 9000 section 20.1 puts INTERNAL_ERROR at
+    ///     <c>0x01</c>, which is what a peer should see when this endpoint can no longer carry its half of the connection.
+    /// </summary>
+    internal const long QuicTransportFault = 0x01;
 
     private const int MaxNoBufferRetries = 4;
 
@@ -3590,11 +3605,29 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
         catch (ObjectDisposedException)
         {
-            // Dispose closes the socket under this loop.
+            // A socket disposed under this loop is this connection closing, which is benign. A socket the poller gave up
+            // on is not: the connection is still alive with no receive posted at all. Treating the two the same left the
+            // peer-stream wait armed forever and the connection neither closed nor reading — a request that hangs with no
+            // error rather than one that fails. So the fault is only swallowed when this session really is disposing or the
+            // core really is closed; otherwise the connection is closed, which wakes every parked reader and ends the wait.
+            FaultIfAlive(cancellationToken);
+        }
+        catch (UdpTransportFaultException)
+        {
+            // The receive side itself failed while the connection was live: a shard retired this socket's read filter, or the
+            // poller stopped serving it. The connection cannot read any more, so it is closed rather than left parked. This
+            // is the case that used to be swallowed as a disposal and hung.
+            FaultIfAlive(cancellationToken);
         }
         catch (SocketException)
         {
             // A socket error after cancel is the close itself.
+        }
+        catch (Exception)
+        {
+            // Any other fault out of the receive path leaves the connection unable to read. Closing it is what makes that
+            // visible to every parked reader; letting it escape would fault this loop's task and hang them instead.
+            FaultIfAlive(cancellationToken);
         }
         finally
         {

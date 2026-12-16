@@ -25,9 +25,10 @@ internal sealed class QuicFlow
 
     // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
     // 256 KiB lets a 256 KiB body and a duplex upload share one window once slow start passes 64 KiB.
-    // This is a byte limit, not a buffer: packet copies stay small.
-    // A 16 KiB Darwin cap was measured against the shared UDP receive buffer. It did not stop the
-    // cross-repeat loss spiral and it cut a 256 KiB body, so every platform uses this cap.
+    // This is a byte limit, not a buffer: packet copies stay small (a 2 KiB slab slot, a 64 KiB flight, 65536-byte
+    // receive slots), and the congestion window remains the real governor.
+    // A 4 MiB cap was measured on the h3-h1c-lossy row on macmini and rejected: it put 55 rps against 403-511 rps for
+    // this 256 KiB cap on the same host, because a wide flight on a dropping path is a deeper queue to drop.
     internal const int ApplicationFlightCap = 256 * 1024;
 
     /// <summary>1-RTT bytes one connection may have in flight.</summary>

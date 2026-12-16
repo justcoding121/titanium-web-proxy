@@ -63,6 +63,13 @@ internal static class QpackEncoder
             : null;
 
     /// <summary>
+    ///     Initial capacity of the thread-static response block buffer. 512 bytes holds the status plus a typical response
+    ///     header set, so the buffer the builder reuses across every response is not grown twice per request: a 128-byte
+    ///     start reallocated on the first real response and again on the next one that carried more headers.
+    /// </summary>
+    internal const int ResponseBlockInitialBytes = 512;
+
+    /// <summary>
     ///     Incremental QPACK response builder for the H3→H1 one-pass header parse.
     ///     Thread-local rent (like <c>HeaderBuilder</c>): TLS slot is empty while rented, so awaits
     ///     on the same thread allocate a fresh builder rather than sharing the active one.
@@ -72,7 +79,7 @@ internal static class QpackEncoder
         [ThreadStatic]
         private static ResponseBlockBuilder? cached;
 
-        private readonly MemoryStream body = new(128);
+        private readonly MemoryStream body = new(ResponseBlockInitialBytes);
         private QpackDynamicTable? outboundTable;
         private QpackContext? context;
         private ulong maxRequiredInsertCount;

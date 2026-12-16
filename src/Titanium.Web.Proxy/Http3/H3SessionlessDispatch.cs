@@ -159,8 +159,22 @@ internal static class H3SessionlessDispatch
         }
     }
 
-    internal static byte[] StatusBlock(int status) =>
-        QpackEncoder.Encode([(":status", status.ToString(System.Globalization.CultureInfo.InvariantCulture))]);
+    /// <summary>
+    ///     Cached <c>:status</c>-only QPACK blocks. A gateway answer and an empty-body response need nothing but a status,
+    ///     and encoding that block per request rented a buffer, encoded two bytes, and copied the result. These two are
+    ///     shared read-only arrays: every consumer either writes them into a frame or hands them to a preencoded write, and
+    ///     nothing mutates a QPACK block in place.
+    /// </summary>
+    private static readonly byte[] StatusOkBlock = QpackEncoder.Encode([(":status", "200")]);
+
+    private static readonly byte[] StatusUnavailableBlock = QpackEncoder.Encode([(":status", "503")]);
+
+    internal static byte[] StatusBlock(int status) => status switch
+    {
+        200 => StatusOkBlock,
+        503 => StatusUnavailableBlock,
+        _ => QpackEncoder.Encode([(":status", status.ToString(System.Globalization.CultureInfo.InvariantCulture))]),
+    };
 
     internal static int ReadStatus(ReadOnlySpan<byte> qpack)
     {

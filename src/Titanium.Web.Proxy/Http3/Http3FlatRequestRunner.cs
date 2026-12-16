@@ -39,10 +39,10 @@ internal sealed class H3FlatRequestRunner
     private const int PhaseClient = 6;
     private const int PhaseComplex = 7;
 
-    private static readonly H3FlatRequestRunner?[] Pool = new H3FlatRequestRunner?[PoolCapacity];
-    private static readonly Lock Gate = new();
-    private static int _pooled;
-    private static int _created;
+    // Sharded so the rent and the return of a runner are not one lock every stream on a connection fights over. The
+    // capacity stays the process-wide 128.
+    private static readonly H3ShardedPool<H3FlatRequestRunner> RunnerPool =
+        new(PoolCapacity, static () => new H3FlatRequestRunner());
 
     private readonly Action _continue;
     private byte[] _buf = new byte[4096];
@@ -87,23 +87,9 @@ internal sealed class H3FlatRequestRunner
 
     private H3FlatRequestRunner() => _continue = Step;
 
-    internal static int Created
-    {
-        get
-        {
-            lock (Gate)
-                return _created;
-        }
-    }
+    internal static int Created => RunnerPool.Created;
 
-    internal static int Pooled
-    {
-        get
-        {
-            lock (Gate)
-                return _pooled;
-        }
-    }
+    internal static int Pooled => RunnerPool.Pooled;
 
     internal static long Completions;
 
@@ -123,27 +109,15 @@ internal sealed class H3FlatRequestRunner
 
     internal static bool TryTake(out H3FlatRequestRunner runner)
     {
-        lock (Gate)
+        if (!RunnerPool.TryTake(out runner))
         {
-            if (_pooled > 0)
-            {
-                runner = Pool[--_pooled]!;
-                Pool[_pooled] = null;
-                runner._returned = 0;
-                runner._settled = 0;
-                return true;
-            }
-
-            if (_created >= PoolCapacity)
-            {
-                runner = null!;
-                return false;
-            }
-
-            _created++;
+            return false;
         }
 
-        runner = new H3FlatRequestRunner();
+        // The two flags that decide whether this instance may be used and settled are cleared on the rent, which is the
+        // only place a pooled instance is handed out.
+        runner._returned = 0;
+        runner._settled = 0;
         return true;
     }
 
@@ -292,13 +266,12 @@ internal sealed class H3FlatRequestRunner
     {
         if (_filled < 2)
             return false;
-        if (!Http3VarInt.TryRead(_buf.AsSpan(0, _filled), out var type, out var typeLen))
-            return false;
-        if (!Http3VarInt.TryRead(_buf.AsSpan(typeLen, _filled - typeLen), out var length, out var lenLen))
+        // One pass over the buffered header, in place: the two varints are decoded straight out of the read buffer, so a
+        // frame header costs no rent, no span construction per varint, and no second decode of the same bytes.
+        if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
             return false;
         if (length > int.MaxValue)
             return false;
-        var header = typeLen + lenLen;
         var total = header + (int)length;
         var limit = maxPayload > 0 ? maxPayload : FieldLimit();
         if ((long)length > limit)
@@ -822,8 +795,9 @@ internal sealed class H3FlatRequestRunner
         {
             if (_qpackRented && qpack != null)
             {
-                var len = qpackLen > 0 ? Math.Min(qpackLen, qpack.Length) : qpack.Length;
-                System.Security.Cryptography.CryptographicOperations.ZeroMemory(qpack.AsSpan(0, len));
+                // No wipe: this block is the origin's response header text, which is already on the wire in clear in a
+                // QPACK literal and is not a secret. Clearing a pooled array that is about to be handed to the pool's
+                // own consumer cost a pass over every response.
                 ArrayPool<byte>.Shared.Return(qpack);
                 _qpackRented = false;
             }
@@ -1410,8 +1384,8 @@ internal sealed class H3FlatRequestRunner
 
         if (_qpackRented && _qpack != null)
         {
-            var len = _qpackLength > 0 ? Math.Min(_qpackLength, _qpack.Length) : _qpack.Length;
-            System.Security.Cryptography.CryptographicOperations.ZeroMemory(_qpack.AsSpan(0, len));
+            // As in the complex path: the block is the origin's response header text, already clear on the wire, so it
+            // is not wiped before it goes back to the pool.
             ArrayPool<byte>.Shared.Return(_qpack);
             _qpackRented = false;
         }
@@ -1460,11 +1434,7 @@ internal sealed class H3FlatRequestRunner
         _writeAwaiter = default;
         _readAwaiter = default;
         _dialAwaiter = default;
-        lock (Gate)
-        {
-            if (_pooled < PoolCapacity)
-                Pool[_pooled++] = this;
-        }
+        RunnerPool.Return(this);
     }
 }
 

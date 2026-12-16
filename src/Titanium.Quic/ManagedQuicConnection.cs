@@ -16,6 +16,14 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>The receive buffer a client socket asks for, in bytes. The host may clamp it.</summary>
     private const int ClientReceiveBufferBytes = 4 * 1024 * 1024;
 
+    /// <summary>
+    ///     The send buffer a client socket asks for. A send buffer holds what is queued for the kernel to put on the wire
+    ///     between two drains, which is a burst of datagrams and not a flow-control window: 512 KiB is several hundred
+    ///     datagrams of headroom, and the 4 MiB the receive side needs instead was reserving 8 MiB per connection for a
+    ///     queue a keep-alive never fills.
+    /// </summary>
+    private const int ClientSendBufferBytes = 512 * 1024;
+
     private readonly QuicConnectionSession _session;
 
     internal ManagedQuicConnection(QuicConnectionSession session) => _session = session;
@@ -81,8 +89,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         string serverName = ClientServerName(options);
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
         ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
-        // Match the listener receive buffer. The host may clamp it. The size is not on the wire.
-        IUdpPacketTransport transport = UdpTransports.Open(local, ClientReceiveBufferBytes, options.UseIoUring);
+        // Match the listener receive buffer. The host may clamp it. The size is not on the wire. The send side asks for
+        // a burst-sized buffer instead: a client connection sends requests and acknowledgements, not a receive window.
+        IUdpPacketTransport transport = UdpTransports.Open(local, ClientReceiveBufferBytes, options.UseIoUring, ClientSendBufferBytes);
 
         // The connection's receive loop is the only reader of this socket.
         if (transport is UdpSocketTransport socketTransport)

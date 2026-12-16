@@ -138,7 +138,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     /// <param name="local">The endpoint to bind, or null for IPv4 loopback on an ephemeral port.</param>
     /// <param name="receiveBufferBytes">A receive buffer size to ask for, or zero to keep the operating system default. The host may grant less.</param>
-    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0)
+    /// <param name="sendBufferBytes">A send buffer size to ask for, or zero to use <paramref name="receiveBufferBytes"/> for both.</param>
+    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0, int sendBufferBytes = 0)
     {
         // A transport without an endpoint is only ever a local test socket, so the fallback is named here
         // once and every use below reads a non-null endpoint. A connection that has a remote endpoint always
@@ -158,7 +159,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         if (receiveBufferBytes > 0)
         {
             TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);
-            TrySetSocketBuffer(() => _socket.SendBufferSize = receiveBufferBytes);
+            TrySetSocketBuffer(() => _socket.SendBufferSize = sendBufferBytes > 0 ? sendBufferBytes : receiveBufferBytes);
         }
         bool dontFragment = QuicDatagramSocket.TryEnableDontFragment(_socket);
         _socket.Bind(bind);
@@ -194,7 +195,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // macOS sends one datagram with sendto(MSG_DONTWAIT). The search still needs the don't-fragment flag on this socket, so a probe above the interface MTU is
         // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
         _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, bind.AddressFamily);
+
+        // One shared shard set for the process, created on first use. A socket registers its read filter once and from
+        // then on waits on the shard's level-triggered report instead of posting Socket.ReceiveFromAsync, whose own
+        // registration on this descriptor competes with the shard for the same queue. A host that cannot create a queue,
+        // or an environment that switched the poller off, leaves this null and the socket keeps the portable read.
+        if (OperatingSystem.IsMacOS() && MacOffload.TryRegister(_socket, out KqueueUdpRegistration? registration))
+        {
+            _kqueue = registration;
+        }
     }
+
+    // The shard slot this socket registered, or null when it reads through the portable path.
+    private readonly KqueueUdpRegistration? _kqueue;
+
+    /// <summary>The shard slot this socket registered, or null. Test hook.</summary>
+    internal KqueueUdpRegistration? KqueueRegistration => _kqueue;
 
     /// <summary>The bind endpoint a transport without one uses: IPv4 loopback on an ephemeral port.</summary>
     private static IPEndPoint LoopbackEphemeral() => new(IPAddress.Loopback, 0);
@@ -263,8 +279,21 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     public int MaximumDatagramSize { get; }
 
     public bool DatagramPending =>
-        (OperatingSystem.IsMacOS() ? _socket.Poll(0, SelectMode.SelectRead) : _socket.Available > 0)
+        MacPending
         || (_gro && _batch is { HasPending: true });
+
+    /// <summary>
+    ///     True when a datagram is waiting. On Darwin this is the shard's own report and no system call at all: the read
+    ///     filter is level triggered and never disarmed, so a datagram that arrives with nothing parked is recorded by the
+    ///     shard's next idle pass, which is what keeps this flag accurate without a <c>poll(2)</c> per receive. A socket with
+    ///     no registration — a host that could not create a queue — keeps the <c>poll</c> it had.
+    /// </summary>
+    private bool MacPending =>
+        !OperatingSystem.IsMacOS()
+            ? _socket.Available > 0
+            : _kqueue is not null
+                ? _kqueue.HasBuffered
+                : _socket.Poll(0, SelectMode.SelectRead);
 
     /// <summary>True once a coalescing read is on for this transport.</summary>
     internal bool ReceiveOffloadActive => _gro;
@@ -1351,6 +1380,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
 
         NoteReceived(count);
+        // A datagram this thread just took is no longer what the shard's level-triggered report is about. If more are
+        // queued the armed filter reports again on the next wait, so clearing here cannot lose one.
+        _kqueue?.ClearPending();
         Span<byte> address = stackalloc byte[16];
         if (!MacUdp.TryUnpackAddress(raw, addressLength, address, out int addressBytes, out int port) || addressBytes == 0)
         {
@@ -1480,6 +1512,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReceiveFrom(reads, stops);
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                // This drain has taken everything the socket held up to its own limit. The armed filter reports again the
+                // moment another datagram arrives, so the shard's flag is cleared here rather than left stale, which would
+                // make DatagramPending answer true for a socket with nothing queued.
+                _kqueue?.ClearPending();
             }
 
             if (count == 0)
@@ -1628,6 +1668,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // The batch stays for the reader that ReceiveQueued already returned. Clearing it here races that reader, which is still
         // walking the datagrams, and ReleaseQueued is what gives the storage back.
         Volatile.Write(ref _closed, 1);
+        // The registration goes before the socket: it deletes the filter explicitly, so a descriptor number the kernel
+        // reuses is never reported to a shard for a socket that has closed.
+        _kqueue?.Dispose();
         _socket.Dispose();
     }
 
@@ -1805,7 +1848,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // The two async methods this replaces each allocated a state machine box every time a receive had to wait (about five times per 64 KiB transfer
     // on the client and twice on the listener), which was a fifth and a tenth of the managed bytes per transfer. The operation is reset and reused.
     // A coalesced receive peeks a byte to learn that a datagram is queued, then cuts it out of a batch read, and peeks again if the batch came up empty.
-    private sealed class ReceiveOp : IValueTaskSource<UdpReceived>
+    private sealed class ReceiveOp : IValueTaskSource<UdpReceived>, IKqueueWaiter
     {
         private readonly UdpSocketTransport _owner;
 
@@ -1823,6 +1866,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         private bool _coalesced;
 
+        // The registration this operation parked on, and the cancel registration that releases it. Both are cleared
+        // before the result is published.
+        private KqueueUdpRegistration? _macRegistration;
+
+        private CancellationTokenRegistration _macCancel;
+
+        // 0 while the operation may still be settled, 1 once a report or a cancel has taken it. The shard thread and the
+        // cancelling thread both try, and only one may publish.
+        private int _macSettled;
+
         internal ReceiveOp(UdpSocketTransport owner)
         {
             _owner = owner;
@@ -1835,12 +1888,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _buffer = buffer;
             _token = token;
             _coalesced = coalesced;
+            _macRegistration = null;
+            _macCancel = default;
+            Volatile.Write(ref _macSettled, 0);
+            // The shard thread publishes this operation's result, and the reader's continuation resumes on the pool rather
+            // than inside the shard's dispatch loop. Running it inline serializes every socket on the shard behind one
+            // connection's decrypt, handle, and send — two or three connections rarely overlap a batch, six always do — and
+            // it lets one connection's exception unwind into the shard's dispatch, which is what retired a live socket's
+            // read filter and left its reader parked forever. This is also the configuration the h3-h1c win was measured in.
+            _core.RunContinuationsAsynchronously = _owner._kqueue is not null && !coalesced;
             SocketAddress address = _owner.RentAddress();
             _address = address;
             short version = _core.Version;
             if (!Pump(out UdpReceived received, out Exception? error))
             {
-                // Waiting on the socket. The completion may already be running on another thread, so nothing here touches this operation again.
+                // Waiting on the socket or on the shard. The completion may already be running on another thread, so
+                // nothing here touches this operation again.
                 if (QuicPathCounters.Enabled)
                 {
                     QuicPathCounters.RecvAsyncHop();
@@ -1858,6 +1921,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // Issues receives until one is waiting on the socket (false) or the result is ready, a datagram or an error (true).
         private bool Pump(out UdpReceived received, out Exception? error)
         {
+            if (_owner._kqueue is not null && !_coalesced)
+            {
+                // A Darwin socket with a shard registration parks on the shard's level-triggered report instead of
+                // posting a read the runtime would register on the same descriptor. The drain happens on the shard
+                // thread, which is the same inline completion the Linux reactor does.
+                return PumpKqueue(out received, out error);
+            }
+
             received = default;
             error = null;
             SocketAddress address = _address!;
@@ -1904,6 +1975,180 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             {
                 error = exception;
                 return true;
+            }
+        }
+
+        // Drains the socket and parks on its slot when it is empty. The registration is level triggered, so a datagram
+        // that arrives between the drain and the park is still reported.
+    private bool PumpKqueue(out UdpReceived received, out Exception? error)
+    {
+        received = default;
+        error = null;
+        try
+        {
+            while (true)
+            {
+                if (_token.IsCancellationRequested)
+                {
+                    // A wait that has already been cancelled is answered without a drain, which is what the portable
+                    // read does when the token is spent before the overlapped receive is posted.
+                    error = new OperationCanceledException(_token);
+                    return true;
+                }
+
+                if (_owner.TryReceiveMac(_buffer.Span, out received))
+                {
+                    return true;
+                }
+
+                KqueueUdpRegistration? registration = _owner._kqueue;
+                if (registration is null)
+                {
+                    // The shard went away mid-park. The portable read observes the datagram and the cancellation.
+                    return Pump(out received, out error);
+                }
+
+                // The drain found the socket empty, which is the one thing that may clear the pending flag. Leaving it set
+                // would make DatagramPending answer true forever for a socket with nothing queued, and the connection loop
+                // would spin; the armed filter reports the next arrival from here.
+                registration.ClearPending();
+
+                if (_token.CanBeCanceled)
+                {
+                    _macCancel = _token.UnsafeRegister(static state => ((ReceiveOp)state!).OnMacCancelled(), this);
+                }
+
+                _macRegistration = registration;
+                if (registration.TryPark(this))
+                {
+                    return false;
+                }
+
+                // Not parked: a datagram arrived between the drain and the park, or the registration is gone. Either way
+                // the drain runs again, and the level-triggered filter brings the next one.
+                _macRegistration = null;
+                _macCancel.Dispose();
+                _macCancel = default;
+                if (!registration.IsRegistered)
+                {
+                    // A retired registration is not a closed socket. Its filter was removed because a reader's callback
+                    // threw, and falling through to the portable read there would leave the connection alive with no
+                    // receive at all — the fault has to reach the caller so it can fail the connection.
+                    if (registration.Fault is Exception fault)
+                    {
+                        error = new UdpTransportFaultException(
+                            "The Darwin read poller retired this socket's read filter.", fault);
+                        return true;
+                    }
+
+                    return Pump(out received, out error);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            return true;
+        }
+    }
+
+        /// <summary>A datagram arrived on the shard thread. The drain runs there so the loop is resumed with the bytes.</summary>
+        void IKqueueWaiter.OnReadable()
+        {
+            if (Interlocked.Exchange(ref _macSettled, 1) != 0)
+            {
+                return;
+            }
+
+            UdpReceived received = default;
+            Exception? error = null;
+            try
+            {
+                KqueueUdpRegistration? registration = _macRegistration;
+                registration?.ClearPending();
+                if (!_owner.TryReceiveMac(_buffer.Span, out received))
+                {
+                    // The report was spent by another reader on this socket, or the datagram was dropped between the
+                    // report and the drain. Re-park rather than resume the loop with nothing.
+                    Volatile.Write(ref _macSettled, 0);
+                    _macRegistration = null;
+                    _macCancel.Dispose();
+                    _macCancel = default;
+                    if (!PumpKqueue(out received, out error))
+                    {
+                        // Parked again: the next report owns the operation.
+                        return;
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+            }
+
+            Publish(received, error);
+        }
+
+        /// <summary>The wait was cancelled. Release the park so the slot does not hold a reader that has gone.</summary>
+        private void OnMacCancelled()
+        {
+            if (Interlocked.Exchange(ref _macSettled, 1) != 0)
+            {
+                return;
+            }
+
+            _macRegistration?.Unpark(this);
+            Publish(default, new OperationCanceledException(_token));
+        }
+
+        /// <summary>The shard stopped, or the socket is closing. The park will not be reported again.</summary>
+        void IKqueueWaiter.OnShardClosed()
+        {
+            if (Interlocked.Exchange(ref _macSettled, 1) != 0)
+            {
+                return;
+            }
+
+            Publish(default, new ObjectDisposedException(nameof(UdpSocketTransport)));
+        }
+
+        /// <summary>
+        ///     A report on this descriptor could not be delivered: this reader's callback threw and the shard retired the
+        ///     registration. The socket is not necessarily closed, so the failure is surfaced as-is rather than as a
+        ///     disposal. A reader that treated this as disposal is what let the client loop swallow it and hang.
+        /// </summary>
+        void IKqueueWaiter.OnShardFaulted(Exception error)
+        {
+            if (Interlocked.Exchange(ref _macSettled, 1) != 0)
+            {
+                return;
+            }
+
+            Publish(default, new UdpTransportFaultException(
+                "The Darwin read poller retired this socket's read filter.", error));
+        }
+
+        // Publishes one result and gives the operation's address back. The reader's continuation may post the next
+        // receive on this thread, so the address goes back first.
+        private void Publish(UdpReceived received, Exception? error)
+        {
+            _macRegistration = null;
+            _macCancel.Dispose();
+            _macCancel = default;
+            SocketAddress? address = _address;
+            _address = null;
+            if (address is not null)
+            {
+                _owner.ReturnAddress(address);
+            }
+
+            if (error is null)
+            {
+                _core.SetResult(received);
+            }
+            else
+            {
+                _core.SetException(error);
             }
         }
 

@@ -31,6 +31,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // the whole saving was 3 MiB, and it would have put the advertised window above the buffer that backstops it.
     private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
 
+    /// <summary>
+    ///     Send buffer for the shared listener socket. Every client connection sends through this one socket, so its send
+    ///     queue is wider than a single client's: 1 MiB holds roughly eight hundred full-size datagrams, enough that a
+    ///     burst of responses is not dropped for want of kernel room while still leaving the 4 MiB receive window it
+    ///     backstops untouched.
+    /// </summary>
+    private const int ListenerSendBufferBytes = 1024 * 1024;
+
     private readonly object _gate = new();
 
     private readonly IUdpPacketTransport _transport;
@@ -94,7 +102,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
         cancellationToken.ThrowIfCancellationRequested();
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        IUdpPacketTransport transport = UdpTransports.Open(options.ListenEndPoint, ListenerReceiveBufferBytes, options.UseIoUring);
+        IUdpPacketTransport transport = UdpTransports.Open(options.ListenEndPoint, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
         try
         {
             // The listener loop is the only reader of this socket.

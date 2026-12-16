@@ -10,18 +10,18 @@ namespace Titanium.Quic;
 /// <summary>Opens a UDP transport. <c>io_uring</c> is used when asked and the probe accepts the kernel.</summary>
 internal static class UdpTransports
 {
-    internal static IUdpPacketTransport Open(IPEndPoint local, int receiveBufferBytes, bool useIoUring = false)
+    internal static IUdpPacketTransport Open(IPEndPoint local, int receiveBufferBytes, bool useIoUring = false, int sendBufferBytes = 0)
     {
         if (OperatingSystem.IsLinux() && (useIoUring ? LinuxIoUringProbe.TryProbeUdp() : LinuxIoUringProbe.UdpReady))
         {
-            IoUringUdpTransport? fast = IoUringUdpTransport.TryOpen(local, receiveBufferBytes);
+            IoUringUdpTransport? fast = IoUringUdpTransport.TryOpen(local, receiveBufferBytes, sendBufferBytes);
             if (fast != null)
             {
                 return fast;
             }
         }
 
-        return new UdpSocketTransport(local, receiveBufferBytes);
+        return new UdpSocketTransport(local, receiveBufferBytes, sendBufferBytes);
     }
 }
 
@@ -79,7 +79,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
         }
     }
 
-    internal static IoUringUdpTransport? TryOpen(IPEndPoint local, int receiveBufferBytes)
+    internal static IoUringUdpTransport? TryOpen(IPEndPoint local, int receiveBufferBytes, int sendBufferBytes = 0)
     {
         Socket? socket = null;
         try
@@ -99,7 +99,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
                 try
                 {
                     socket.ReceiveBufferSize = receiveBufferBytes;
-                    socket.SendBufferSize = receiveBufferBytes;
+                    socket.SendBufferSize = sendBufferBytes > 0 ? sendBufferBytes : receiveBufferBytes;
                 }
                 catch (SocketException)
                 {
