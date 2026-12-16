@@ -634,11 +634,10 @@ public class UdpRelayListenerTests
         }
 
         // A dual-mode socket is only observable on IPv6Any. That bind can raise the Windows
-        // firewall prompt for testhost.exe, so developer machines skip it unless provisioned.
-        if (!string.Equals(Environment.GetEnvironmentVariable("TITANIUM_ALLOW_WILDCARD_BIND_TESTS"), "1", StringComparison.Ordinal))
+        // firewall prompt for testhost.exe, so the test runs only off Windows.
+        if (OperatingSystem.IsWindows())
         {
-            Assert.Inconclusive(
-                "Binds IPv6Any. Set TITANIUM_ALLOW_WILDCARD_BIND_TESTS=1 on a provisioned machine or in CI.");
+            Assert.Inconclusive("Binds IPv6Any, which raises a Windows firewall prompt. The test runs only off Windows.");
         }
 
         using var backend = new UdpBackend();
