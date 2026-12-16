@@ -575,9 +575,10 @@ namespace Titanium.Web.Proxy.Http2
                 {
                     // The pair is only worth one rent when it still fits the shared pool's 64 KiB
                     // small-object bucket; past that, stream the DATA and enqueue the trailer separately.
-                    if (pair <= SmallObjectPoolBytes)
+                    if (PairFitsSmallObjectPool(pair))
                     {
-                        // SendBody runs off the frame loop, so awaiting credit here is safe.
+                        // SendBody runs off the frame loop, so awaiting credit here is safe. The pair gets
+                        // its own rent, so this trailer block still returns to the pool below.
                         await QueuePrewrappedBodyWithTrailerAsync(connectionState, towardServer, writeLock,
                             streamId, body, trailer, flow, output, cancellationToken).ConfigureAwait(false);
                     }
@@ -585,6 +586,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body,
                             endStream: false, maxFrameSize, flow, output, cancellationToken).ConfigureAwait(false);
+                        // Ownership of the framed trailer block passes to the writer here.
                         connectionState.EnqueueWriteRented(towardServer, writeLock, output, trailer.Array!,
                             trailer.Count);
                         transferred = true;
@@ -617,6 +619,13 @@ namespace Titanium.Web.Proxy.Http2
         ///     pair past this size would rent a 128 KiB buffer on every unary call, so it streams instead.
         /// </summary>
         private const int SmallObjectPoolBytes = 65_536;
+
+        /// <summary>
+        ///     True when a framed DATA+trailer pair may share one rent. Past
+        ///     <see cref="SmallObjectPoolBytes" /> the pair streams instead, because the extra transport write
+        ///     is cheaper than a large-object-heap rent per unary call.
+        /// </summary>
+        internal static bool PairFitsSmallObjectPool(int pairWireBytes) => pairWireBytes <= SmallObjectPoolBytes;
 
         /// <summary>
         ///     Frames one DATA payload and an already-encoded terminal trailer HEADERS block into a single

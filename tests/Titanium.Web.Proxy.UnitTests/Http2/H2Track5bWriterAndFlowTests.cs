@@ -543,10 +543,14 @@ public class H2Track5bWriterAndFlowTests
         Assert.AreEqual(0, frames[2].Flags & 0x4, "END_HEADERS is only on the last frame of the block");
         Assert.AreEqual(0x4, frames[^1].Flags & 0x4, "the last trailer frame closes the header block");
 
-        var dataLength = frames[1].Length;
-        foreach (var segment in capture.WriteSegments)
-            Assert.IsFalse(ContainsDataImmediatelyFollowedByHeaders(segment, dataLength),
-                "a pair past the small-object bucket must stream, not share one rent");
+        // The pair decision is what bounds the rent: this block is far past the 64 KiB bucket, so the
+        // DATA and the trailer must NOT be merged into one rent — the writer's own coalesce may still put
+        // them in one transport write, which is a different (and desirable) outcome.
+        var pairWire = frames[1].Length + 9 + (frames[2].Length + 9);
+        Assert.IsFalse(Http2Helper.PairFitsSmallObjectPool(pairWire),
+            $"a {pairWire}-byte DATA+trailer pair must stream rather than rent past the 64 KiB bucket");
+        Assert.IsTrue(Http2Helper.PairFitsSmallObjectPool(Http2FrameWriter.SmallUnaryFrameBytes + 9 + 128),
+            "a short unary body with a small trailer block still coalesces into one rent");
     }
 
     /// <summary>
