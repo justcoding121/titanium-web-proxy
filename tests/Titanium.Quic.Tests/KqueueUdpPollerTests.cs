@@ -50,6 +50,19 @@ public sealed class KqueueUdpPollerTests
     }
 
     [TestMethod]
+    public void TheRecommendedCountIsTheHostPolicyWithNoEnvironmentSwitch()
+    {
+        // The poller takes its shard count from the host: one per physical core, clamped to eight. A benchmark-only
+        // environment switch in the polling path is exactly what the shipping-defaults rule forbids, so the count has no
+        // knob and a host with no affinity API still runs the shipped policy.
+        int count = KqueuePollerSet.RecommendedShardCount();
+        Assert.IsTrue(count is >= 1 and <= KqueueUdpPoller.MaxShards);
+        Assert.AreEqual(
+            KqueuePollerSet.ShardCountFor(Environment.ProcessorCount, MacNativeKqueueHook.PhysicalCoreCount()),
+            count);
+    }
+
+    [TestMethod]
     public void ARegistrationIsOneAddAndAWaitWithNoChange()
     {
         var hook = new FakeKqueueHook();
