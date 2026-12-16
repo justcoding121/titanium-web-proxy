@@ -70,9 +70,8 @@ public sealed class QuicFrameTests
         Assert.AreEqual(QuicFrameKind.Ack, frame.Kind);
         Assert.AreEqual(234857UL, frame.LargestAcknowledged);
         // The newest ranges are the ones kept, and the ranges past the buffer are still walked over.
-        // Every range of this ACK fits the reader's buffer now (36 of 64), so all of them are kept.
-        Assert.AreEqual(ranges, frame.AckRangeCount,
-            "every range a caller can hold is kept");
+        Assert.AreEqual(QuicFrameReader.MaxAckRanges, frame.AckRangeCount,
+            "an ACK keeps at most the ranges the caller can hold");
         Assert.IsTrue(reader.TryNext(kept, out QuicFrame next), reader.Error.ToString());
         Assert.AreEqual(QuicFrameKind.MaxData, next.Kind);
         Assert.IsTrue(reader.Completed, "every range must be consumed even when it is not stored");
@@ -411,7 +410,7 @@ public sealed class QuicFrameTests
 
     private static ReadBack WriteAndRead(QuicFrame frame, QuicAckRange[] ranges, QuicPacketKind packet)
     {
-        var buffer = new byte[256];
+        var buffer = new byte[128];
         int written = QuicFrameWriter.Write(frame, ranges, buffer);
         Assert.IsTrue(written > 0, frame.Kind.ToString());
         var reader = new QuicFrameReader(buffer.AsSpan(0, written), packet);

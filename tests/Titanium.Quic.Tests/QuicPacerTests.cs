@@ -170,62 +170,6 @@ public sealed class QuicPacerTests
     }
 
     [TestMethod]
-    public void ALossNarrowsTheBurstForOneRoundTripAndThenRestoresIt()
-    {
-        var pacer = new QuicPacer();
-
-        // The bucket opens full, so the first pass may spend the steady burst of ten datagrams.
-        Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1e-6);
-        Assert.IsFalse(pacer.LossBurstActive(Now));
-
-        pacer.NoteLoss(Now, WanRoundTrip);
-        Assert.IsTrue(pacer.LossBurstActive(Now), "the loss burst is in force from the moment the loss is declared");
-        Assert.AreEqual(QuicPacer.LossRecoveryBurstPackets * (double)Datagram, pacer.Tokens, 1e-6,
-            "a loss cuts the ready allowance from ten datagrams to two");
-
-        // The rate is unchanged, so the window still leaves over one round trip; only the part that may leave at once is cut.
-        int sent = 0;
-        for (int packet = 0; packet < QuicPacer.LossRecoveryBurstPackets; packet++)
-        {
-            Assert.IsTrue(pacer.Allows(Now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
-            pacer.OnSent(Datagram, Now);
-            sent++;
-        }
-
-        Assert.IsFalse(pacer.Allows(Now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false),
-            "the loss burst holds after two datagrams instead of ten: " + sent);
-
-        // The next round trip restores the steady burst, and the refill can bank up to it again.
-        DateTimeOffset later = Now + WanRoundTrip + TimeSpan.FromMilliseconds(1);
-        Assert.IsFalse(pacer.LossBurstActive(later));
-        Assert.IsTrue(pacer.Allows(later, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
-        Assert.IsTrue(pacer.LossBurstActive(Now), "restoring the burst does not rewrite the earlier deadline");
-    }
-
-    [TestMethod]
-    public void ASlowerRoundTripExtendsTheNarrowedBurstAndAFasterOneDoesNotShortenIt()
-    {
-        var pacer = new QuicPacer();
-        pacer.NoteLoss(Now, WanRoundTrip);
-        DateTimeOffset end = Now + WanRoundTrip;
-
-        // A second loss inside the window keeps the later deadline, so two losses in a row do not let the burst open early.
-        pacer.NoteLoss(Now + TimeSpan.FromMilliseconds(50), WanRoundTrip);
-        Assert.IsTrue(pacer.LossBurstActive(end + TimeSpan.FromMilliseconds(49)));
-        Assert.IsFalse(pacer.LossBurstActive(end + TimeSpan.FromMilliseconds(51)));
-
-        // A faster round trip after that cannot pull the deadline back in.
-        pacer.NoteLoss(Now + TimeSpan.FromMilliseconds(60), TimeSpan.FromMilliseconds(1));
-        Assert.IsTrue(pacer.LossBurstActive(end + TimeSpan.FromMilliseconds(49)));
-
-        // A zero round trip still holds the burst for one timer granularity rather than expiring at once.
-        var instant = new QuicPacer();
-        instant.NoteLoss(Now, TimeSpan.Zero);
-        Assert.IsTrue(instant.LossBurstActive(Now));
-        Assert.IsFalse(instant.LossBurstActive(Now + QuicLossRecovery.Granularity + TimeSpan.FromTicks(1)));
-    }
-
-    [TestMethod]
     public void ADebtIsRepaidBeforeTheNextPacketLeaves()
     {
         var pacer = new QuicPacer();

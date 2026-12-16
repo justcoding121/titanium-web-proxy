@@ -1397,19 +1397,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
         long flightBefore = _loss.BytesInFlight;
-        int lostBefore = _loss.DeclaredLost;
         TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
         if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
         {
             MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
             return false;
-        }
-
-        if (_loss.DeclaredLost > lostBefore)
-        {
-            // A loss this acknowledgement declared narrows the next burst for one smoothed round trip, so the sender
-            // does not answer a dropped window with the same window again.
-            _pacer.NoteLoss(_now, _loss.SmoothedRtt);
         }
 
         if (kind == QuicPacketKind.OneRtt && _loss.BytesInFlight < flightBefore)
@@ -1795,10 +1787,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (match)
         {
             _flow.SetPeer(parsed);
-            // RFC 9000 section 18.2: max_ack_delay is the delay the peer may hold an acknowledgement, in milliseconds.
-            // Probe timeouts and the persistent-congestion period are widened by it, so a peer that acknowledges
-            // promptly is probed sooner than one that advertises the 25 ms default.
-            _loss.PeerMaxAckDelay = TimeSpan.FromMilliseconds(parsed.MaxAckDelay);
             _peerMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
             NotePeerIdle(parsed.MaxIdleTimeout);
             if (parsed.MaxUdpPayloadSize <= int.MaxValue)

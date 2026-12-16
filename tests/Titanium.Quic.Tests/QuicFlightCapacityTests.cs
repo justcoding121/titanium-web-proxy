@@ -34,12 +34,9 @@ public sealed class QuicFlightCapacityTests
         Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes < 85000);
         Assert.AreEqual(65527UL, new QuicTransportParameters().MaxUdpPayloadSize);
         Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes >= 65527);
-        // The flight cap is a byte bound on bytes in flight, not a buffer: every buffer on the send path stays small
-        // (a 2 KiB slab slot, a 64 KiB flight, 65536-byte receive slots), so the cap itself may be wide.
         Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 512 * 1024);
         Assert.IsTrue(QuicConnectionCore.FlightCapacity < 85000);
-        Assert.IsTrue(QuicBufferCache.SmallBytes < 85000);
-        Assert.IsTrue(QuicBufferCache.LargeBytes < 85000);
     }
 
     [TestMethod]
@@ -48,7 +45,5 @@ public sealed class QuicFlightCapacityTests
         Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.AreEqual(QuicFlow.ApplicationFlightCap, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(QuicFlow.OneRttFlightCap > 16 * 1024);
-        // A wide cap still fits a signed int, which is the width Allows and StagingRoom compute in.
-        Assert.IsTrue(QuicFlow.OneRttFlightCap <= int.MaxValue / 2);
     }
 }

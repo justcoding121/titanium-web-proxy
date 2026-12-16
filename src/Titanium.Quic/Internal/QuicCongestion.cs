@@ -231,15 +231,10 @@ internal sealed class QuicCubic : ICongestionController
 
         if (persistentCongestion)
         {
-            // The window before the collapse is the target the cubic curve climbs back toward. Setting w_max to the new
-            // floor instead (the previous behaviour) threw that target away, so the curve then spent whole round trips
-            // measuring its way up from two datagrams after every persistent-congestion event on a lossy path.
-            double prior = _cwnd;
-            _cwndPrior = prior;
             _cwnd = MinimumWindowBytes;
             SlowStartThreshold = Math.Max((long)(flight * Beta), MinimumWindowBytes);
-            _wMax = prior;
-            _kZero = false;
+            _wMax = _cwnd;
+            _kZero = true;
             BeginAvoidance(now);
             _recoveryStart = null;
             Publish();

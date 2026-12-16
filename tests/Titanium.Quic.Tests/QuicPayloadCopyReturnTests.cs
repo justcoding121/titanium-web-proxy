@@ -24,16 +24,12 @@ public sealed class QuicPayloadCopyReturnTests
         byte[] copy = buffers.Rent(64);
         copy[0] = 0x08;
         int cachedBefore = buffers.CountForTest;
-        // Packet 0 leaves first and 1..3 leave a reordering window later, so the acknowledgement of 3 declares packet 0
-        // lost: the count threshold needs the packet out of flight for half the loss delay as well as three later numbers.
-        DateTimeOffset staged = Now + TimeSpan.FromMilliseconds(300);
         loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, copy, new QuicLossRecovery.SentTail(false, 1, true));
-        for (ulong number = 1; number < 4; number++)
-        {
-            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, staged, copy);
-        }
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, copy);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, copy);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, copy);
 
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, staged));
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(1, loss.Pending.Count);
         Assert.IsTrue(loss.Pending[0].ReleaseAfterSeal, "a slab copy is released once the resend seals it");
 
@@ -67,14 +63,12 @@ public sealed class QuicPayloadCopyReturnTests
         var buffers = new QuicBufferCache();
         var loss = new QuicLossRecovery(new QuicNewReno(), buffers);
         byte[] payload = [0x01];
-        DateTimeOffset staged = Now + TimeSpan.FromMilliseconds(300);
         loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, payload);
-        for (ulong number = 1; number < 4; number++)
-        {
-            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, staged, payload);
-        }
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, payload);
 
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, staged));
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(1, loss.Pending.Count);
         Assert.IsFalse(loss.Pending[0].ReleaseAfterSeal, "an unpooled payload is the caller's and stays with it");
         CollectionAssert.AreEqual(new byte[] { 0x01 }, loss.Pending[0].Payload);

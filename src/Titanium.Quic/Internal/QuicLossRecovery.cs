@@ -64,27 +64,9 @@ internal sealed class QuicLossRecovery
 
     internal static readonly TimeSpan Granularity = TimeSpan.FromMilliseconds(1);
 
-    /// <summary>
-    /// The <c>max_ack_delay</c> this endpoint advertises, and the value a probe timeout is widened by until the peer's own
-    /// transport parameter is known. 25 ms is the RFC 9000 default and a ceiling for a peer that says nothing.
-    /// </summary>
     internal static readonly TimeSpan MaxAckDelay = TimeSpan.FromMilliseconds(25);
 
-    /// <summary>
-    /// Lost packets a persistent-congestion window must hold (RFC 9002 section 7.6.2 asks for two ack-eliciting packets
-    /// separated by more than the persistent period; three is the stricter count this endpoint requires so that a short
-    /// reordering burst on a lossy link cannot collapse the window).
-    /// </summary>
-    internal const int PersistentCongestionLostPackets = 3;
-
     private readonly ICongestionController _controller;
-
-    /// <summary>
-    /// The peer's <c>max_ack_delay</c>, in this endpoint's clock. Every probe timeout and the persistent-congestion period
-    /// are widened by the delay the peer is allowed to hold an acknowledgement, so a peer that advertises 2 ms is probed
-    /// sooner than one that advertises 25 ms. A value the peer did not send stays at <see cref="MaxAckDelay"/>.
-    /// </summary>
-    internal TimeSpan PeerMaxAckDelay { get; set; } = MaxAckDelay;
 
     // The connection's buffer slab. A released payload copy goes back here rather than to the shared pool.
     private readonly QuicBufferCache _buffers;
@@ -481,7 +463,7 @@ internal sealed class QuicLossRecovery
 
         TimeSpan delay = LossDelay();
         List<Flight> lost = _lostScratch;
-        DateTimeOffset? next = CollectLost(space, largest, now, now - delay, delay, lost);
+        DateTimeOffset? next = CollectLost(space, largest, now - delay, delay, lost);
         _lossTime[space] = next;
         if (lost.Count == 0)
         {
@@ -491,20 +473,16 @@ internal sealed class QuicLossRecovery
         PublishLost(lost, now);
     }
 
-    private DateTimeOffset? CollectLost(int space, ulong largest, DateTimeOffset now, DateTimeOffset lostBefore, TimeSpan delay, List<Flight> lost)
+    private DateTimeOffset? CollectLost(int space, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, List<Flight> lost)
     {
         DateTimeOffset? next = null;
         lost.Clear();
-        // A packet three numbers behind the largest acknowledgement is declared lost once it has also been in flight for
-        // half the loss delay. Waiting the whole delay there turns an early reordering into a full round trip of a stall,
-        // and declaring it on the count alone declares a packet that a reordered ACK was about to cover.
-        DateTimeOffset reorderBefore = now - TimeSpan.FromTicks(delay.Ticks / 2);
         List<Flight> flight = _flight[space];
         int write = 0;
         for (int read = 0; read < flight.Count; read++)
         {
             Flight packet = flight[read];
-            if (MarkLost(packet, largest, lostBefore, reorderBefore, delay, ref next))
+            if (MarkLost(packet, largest, lostBefore, delay, ref next))
             {
                 lost.Add(packet);
                 continue;
@@ -526,31 +504,21 @@ internal sealed class QuicLossRecovery
         return next;
     }
 
-    private static bool MarkLost(Flight packet, ulong largest, DateTimeOffset lostBefore, DateTimeOffset reorderBefore, TimeSpan delay, ref DateTimeOffset? next)
+    private static bool MarkLost(Flight packet, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, ref DateTimeOffset? next)
     {
         if (packet.Number > largest)
         {
             return false;
         }
 
-        if (packet.Sent <= lostBefore)
-        {
-            // RFC 9002 section 6.1.1: a packet older than the loss delay behind the largest acknowledgement is lost.
-            return true;
-        }
-
-        // Reorder-aware count threshold: three or more later packets acknowledged, and the packet itself out of flight
-        // for at least half the loss delay.
-        bool enoughLater = largest >= packet.Number + 3;
-        if (enoughLater && packet.Sent <= reorderBefore)
+        bool byTime = packet.Sent <= lostBefore;
+        bool byCount = largest >= packet.Number + 3;
+        if (byTime || byCount)
         {
             return true;
         }
 
-        // The earliest moment this packet can still be declared lost: the half delay while the count threshold already
-        // holds, otherwise the full delay.
-        long wait = enoughLater ? delay.Ticks / 2 : delay.Ticks;
-        DateTimeOffset due = packet.Sent + TimeSpan.FromTicks(wait);
+        DateTimeOffset due = packet.Sent + delay;
         if (next is null || due < next)
         {
             next = due;
@@ -652,7 +620,7 @@ internal sealed class QuicLossRecovery
             }
         }
 
-        if (count < PersistentCongestionLostPackets)
+        if (count < 2)
         {
             return false;
         }
@@ -683,15 +651,9 @@ internal sealed class QuicLossRecovery
 
     private TimeSpan PersistentDuration()
     {
-        long pto = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks) + AcknowledgmentDelay.Ticks;
+        long pto = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks) + MaxAckDelay.Ticks;
         return TimeSpan.FromTicks(pto * 3);
     }
-
-    /// <summary>
-    /// The delay a peer may hold an acknowledgement before this endpoint considers it late: its own <c>max_ack_delay</c>
-    /// until the peer's transport parameter arrives, then the peer's value.
-    /// </summary>
-    private TimeSpan AcknowledgmentDelay => PeerMaxAckDelay;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void UpdateRtt(TimeSpan ackDelay, DateTimeOffset now)
@@ -711,9 +673,9 @@ internal sealed class QuicLossRecovery
             _minRtt = _latest;
         }
 
-        if (HandshakeConfirmed && ackDelay > AcknowledgmentDelay)
+        if (HandshakeConfirmed && ackDelay > MaxAckDelay)
         {
-            ackDelay = AcknowledgmentDelay;
+            ackDelay = MaxAckDelay;
         }
         else if (!HandshakeConfirmed)
         {
@@ -786,7 +748,7 @@ internal sealed class QuicLossRecovery
         long duration = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks);
         if (includeAckDelay)
         {
-            duration += AcknowledgmentDelay.Ticks;
+            duration += MaxAckDelay.Ticks;
         }
 
         int shift = _ptoCount > 16 ? 16 : _ptoCount;
