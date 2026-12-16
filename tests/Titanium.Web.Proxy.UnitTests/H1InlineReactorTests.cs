@@ -3081,6 +3081,72 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(120_000)]
+    public async Task ResponseThatClosesAfterAShortWrite_EndsTheClientConnectionWithAFin()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A close-after response whose body is far past any socket send buffer, read slowly: the relay's send hits a
+        // short write, stages the remainder and resumes on a writable signal, so the connection ends from the resume
+        // path rather than from the head-completion path. That second close site has to end the connection the same
+        // way — a FIN behind the last body byte, never a reset that could discard it.
+        await WriteAsync(stream, "GET /close-big-response HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var received = new MemoryStream();
+        var scratch = new byte[4096];
+        var deadline = Environment.TickCount64 + 60_000;
+        var ended = false;
+        while (Environment.TickCount64 < deadline)
+        {
+            int read;
+            try
+            {
+                read = await stream.ReadAsync(scratch);
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                Assert.Fail($"a close-after response must end with a FIN, not {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+
+            if (read == 0)
+            {
+                ended = true;
+                break;
+            }
+
+            received.Write(scratch, 0, read);
+
+            // Slow enough that the socket buffer fills and the relay's own send is forced to stage a remainder.
+            await Task.Delay(2);
+        }
+
+        var all = received.ToArray();
+        var text = Encoding.ASCII.GetString(all, 0, Math.Min(all.Length, 256));
+        StringAssert.Contains(text, "200 OK", "the head arrives before the connection ends");
+        Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
+
+        // The body is Content-Length delimited, so the byte count after the head is exact. A threshold would let a
+        // truncation that happens to land past it slip through; the end of the body is the only acceptable length,
+        // and it is what catches a close site ending the connection before the last staged chunk is out.
+        var headerEnd = all.AsSpan().IndexOf("\r\n\r\n"u8);
+        var bodyLength = all.Length - headerEnd - 4;
+        Assert.AreEqual(2 * 1024 * 1024, bodyLength,
+            $"the whole body is delivered before the end, saw {all.Length} bytes ({bodyLength} of body)");
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task ResponseHeadSplitAcrossReads_IsCompletedRatherThanFailed()
     {
