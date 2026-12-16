@@ -1367,6 +1367,45 @@ public class MacH1InlineReactorTests
         }
     }
 
+    /// <summary>
+    ///     A shard asked to own a listener that does not exist must refuse and close its own queue, rather than register a
+    ///     garbage descriptor as the thing it accepts on. That state is real: a reactor is constructed before its
+    ///     listening socket is bound, and a start that fails at the bind must not leave a shard half-armed.
+    /// </summary>
+    [TestMethod]
+    public void TryCreateQueue_RefusesToOwnAListenerThatWasNeverBound()
+    {
+        if (!RequireMacHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        // Constructed but never bound, which is exactly the state a reactor reaches between construction and a bind.
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 2, out var reactor));
+        Assert.IsNotNull(reactor);
+        Assert.AreEqual(-1, reactor!.Listener, "no listening socket exists yet");
+
+        Assert.IsFalse(reactor.ShardAt(0).TryCreateQueue(ownsListener: true),
+            "a shard cannot own a listener that was never bound");
+
+        // The shard that did not ask for the listener is unaffected: it owns only its own queue and events.
+        Assert.IsTrue(reactor.ShardAt(1).TryCreateQueue(ownsListener: false),
+            "a relay-only shard needs no listener");
+        reactor.ShardAt(1).CloseResources();
+        reactor.Stop();
+    }
+
     private static bool RequireMacHost()
     {
         if (IsMac)
