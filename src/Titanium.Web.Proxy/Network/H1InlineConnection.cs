@@ -603,6 +603,16 @@ internal sealed class H1InlineConnection
             return false;
         }
 
+        // An upgrade asks for the connection itself, which this relay cannot give: it frames one response at a time and
+        // has no tunnel to switch to, so a 101 would leave it forwarding a head and then closing a connection the client
+        // believes is tunnelled. The session path owns that shape — it relays the 101 and copies frames both ways — so an
+        // upgrade goes there with nothing consumed, which is what keeps a WebSocket handshake working at all.
+        if (head.HasUpgrade)
+        {
+            HandOff(H1InlineHandoffReason.Upgrade);
+            return false;
+        }
+
         if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
         {
             HandOff(H1InlineHandoffReason.BodyTooLarge);

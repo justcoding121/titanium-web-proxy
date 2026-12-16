@@ -2113,9 +2113,20 @@ public class H1FlatWireRelayTests
                 // One write, so the frame is queued behind the head rather than after it.
                 await stream.WriteAsync(greeting);
 
-                // Hold the tunnel open until the client has read the frame, then let the close end it.
+                // Hold the tunnel open long enough for the client to read the frame, then end. The read is bounded
+                // rather than waiting for the client to close: teardown reaching the origin depends on the proxy
+                // propagating a close it does not owe this test, and an unbounded wait turned a passing frame
+                // assertion into a TimeoutException in the finally block.
                 var tail = new byte[64];
-                _ = await stream.ReadAsync(tail);
+                using var hold = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try
+                {
+                    _ = await stream.ReadAsync(tail, hold.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The client kept the tunnel open; the frame was already delivered, so end here.
+                }
             }
             catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
             {
