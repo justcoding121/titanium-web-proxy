@@ -127,8 +127,8 @@ internal sealed class QuicNewReno : ICongestionController
 /// <summary>
 /// CUBIC from RFC 9438. The window is in bytes and one segment is <see cref="QuicNewReno.MaxDatagramSize"/>.
 /// Slow start follows Reno. Fast convergence stays off because a connection is one flow.
-/// This is the controller a connection uses unless the caller passes another in: it keeps <c>beta 0.7</c> of the bytes in
-/// flight on a loss and then grows back through the cubic curve, which is what a lossy path needs, while its slow start and its
+/// This is the controller a connection uses unless the caller passes another in: it keeps <c>beta 0.7</c> of its congestion
+/// window on a loss and then grows back through the cubic curve, which is what a lossy path needs, while its slow start and its
 /// behaviour on a lossless path are the same as NewReno's.
 /// </summary>
 internal sealed class QuicCubic : ICongestionController
@@ -181,6 +181,17 @@ internal sealed class QuicCubic : ICongestionController
 
     private long SlowStartThreshold { get; set; }
 
+    /// <summary>
+    /// The slow-start threshold, for a test that asserts the multiplicative decrease took the congestion window rather
+    /// than the bytes still in flight.
+    /// </summary>
+    internal long SlowStartThresholdBytes => SlowStartThreshold;
+
+    /// <summary>
+    /// The window the last reduction started from, for a test that asserts the cubic curve grows back toward it.
+    /// </summary>
+    internal long WindowMaxBytes => (long)Math.Round(_wMax);
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OnSent(int bytes)
     {
@@ -222,17 +233,24 @@ internal sealed class QuicCubic : ICongestionController
 
     public void OnLost(int bytes, DateTimeOffset sent, DateTimeOffset now, bool persistentCongestion)
     {
-        long flight = BytesInFlight;
         BytesInFlight -= bytes;
         if (BytesInFlight < 0)
         {
             BytesInFlight = 0;
         }
 
+        double reduced = _cwnd * Beta;
+        if (reduced < MinimumWindowBytes)
+        {
+            reduced = MinimumWindowBytes;
+        }
+
         if (persistentCongestion)
         {
+            // RFC 9002 section 7.6 collapses the window to the minimum. The threshold keeps the multiplicative-decrease
+            // value of the window this connection had, so slow start re-probes the path from the collapsed window.
             _cwnd = MinimumWindowBytes;
-            SlowStartThreshold = Math.Max((long)(flight * Beta), MinimumWindowBytes);
+            SlowStartThreshold = (long)Math.Round(reduced);
             _wMax = _cwnd;
             _kZero = true;
             BeginAvoidance(now);
@@ -247,17 +265,14 @@ internal sealed class QuicCubic : ICongestionController
         }
 
         _recoveryStart = now;
+        // RFC 9438 section 4.6: the multiplicative decrease applies to the congestion window, not to the bytes still in
+        // flight. The acknowledgements that reveal a deferred loss usually drain the flight first, so a decrease based on
+        // what was left dropped the window and the threshold to the two-segment minimum on a single lost packet.
         _wMax = _cwnd;
         _cwndPrior = _cwnd;
         _kZero = false;
-        long reduced = (long)(flight * Beta);
-        if (reduced < MinimumWindowBytes)
-        {
-            reduced = MinimumWindowBytes;
-        }
-
-        SlowStartThreshold = reduced;
         _cwnd = reduced;
+        SlowStartThreshold = (long)Math.Round(reduced);
         _alphaIsReno = false;
         BeginAvoidance(now);
         Publish();

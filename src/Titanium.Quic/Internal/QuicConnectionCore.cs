@@ -584,6 +584,12 @@ internal sealed partial class QuicConnectionCore
 
     internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
 
+    /// <summary>The peer's advertised <c>max_ack_delay</c> as recovery consumes it, clamped, for a test that asserts the bound.</summary>
+    internal TimeSpan PeerMaxAckDelay => _loss.PeerMaxAckDelay;
+
+    /// <summary>The probe timeout recovery would arm now, for a test that asserts the peer's delay cannot stretch it.</summary>
+    internal TimeSpan CurrentProbeTimeout => _loss.CurrentProbeTimeout();
+
     /// <summary>True once an acknowledgement has given a round-trip sample. Send pacing has no rate before that.</summary>
     internal bool HasRoundTripSample => _loss.HasRoundTripSample;
 

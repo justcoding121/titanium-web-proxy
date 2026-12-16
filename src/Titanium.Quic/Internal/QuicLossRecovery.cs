@@ -66,6 +66,20 @@ internal sealed class QuicLossRecovery
 
     internal static readonly TimeSpan MaxAckDelay = TimeSpan.FromMilliseconds(25);
 
+    /// <summary>
+    /// Lower bound on the peer's advertised <c>max_ack_delay</c> that recovery will use. RFC 9000 section 18.2 allows a peer
+    /// to advertise <c>0</c>, which would remove the acknowledgement-delay allowance from the probe timeout entirely and
+    /// leave the timer with no room for the acknowledgement that is already in flight.
+    /// </summary>
+    internal static readonly TimeSpan MinPeerMaxAckDelay = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    /// Upper bound on the peer's advertised <c>max_ack_delay</c> that recovery will use. The transport parameter is valid up
+    /// to <c>2^14 - 1</c> ms, and a peer that advertises a multi-second value would otherwise make the probe timeout and the
+    /// persistent-congestion window that spans three of them seconds long.
+    /// </summary>
+    internal static readonly TimeSpan MaxPeerMaxAckDelay = TimeSpan.FromMilliseconds(100);
+
     private readonly ICongestionController _controller;
 
     // The connection's buffer slab. A released payload copy goes back here rather than to the shared pool.
@@ -105,6 +119,12 @@ internal sealed class QuicLossRecovery
 
     private int _ptoCount;
 
+    // The peer's advertised max_ack_delay, clamped to a range recovery can act on. RFC 9000 section 18.2 lets a peer
+    // advertise anything under 2^14 ms, and both ends of that range break the timers: zero removes the allowance for an
+    // acknowledgement that is already in flight, and a multi-second value stretches the probe timeout and the
+    // persistent-congestion window that spans three of them.
+    private TimeSpan _peerMaxAckDelay = MaxAckDelay;
+
     internal QuicLossRecovery(ICongestionController controller, QuicBufferCache buffers)
     {
         _controller = controller;
@@ -118,6 +138,26 @@ internal sealed class QuicLossRecovery
     }
 
     internal ICongestionController Controller => _controller;
+
+    /// <summary>The peer's advertised <c>max_ack_delay</c>, already clamped to the range recovery can act on.</summary>
+    internal TimeSpan PeerMaxAckDelay => _peerMaxAckDelay;
+
+    /// <summary>
+    /// Takes the peer's advertised <c>max_ack_delay</c>. The transport parameter itself is parsed and rejected exactly as
+    /// RFC 9000 section 18.2 defines it; only the value recovery consumes is bounded. A peer advertising <c>0</c> removes
+    /// the allowance for an acknowledgement already in flight, and a peer advertising seconds stretches the probe timeout
+    /// and the persistent-congestion window that spans three of them, so both ends are clamped.
+    /// </summary>
+    internal void SetPeerMaxAckDelay(TimeSpan advertised)
+    {
+        if (advertised < MinPeerMaxAckDelay)
+        {
+            _peerMaxAckDelay = MinPeerMaxAckDelay;
+            return;
+        }
+
+        _peerMaxAckDelay = advertised > MaxPeerMaxAckDelay ? MaxPeerMaxAckDelay : advertised;
+    }
 
     /// <summary>The controller's type name, for a test that asserts which one a connection chose.</summary>
     internal string ControllerName => _controller.GetType().Name;
@@ -156,6 +196,12 @@ internal sealed class QuicLossRecovery
     internal long BytesInFlight => _controller.BytesInFlight;
 
     internal TimeSpan CurrentProbeTimeout() => PtoPeriod(HandshakeConfirmed);
+
+    /// <summary>
+    /// The interval a loss has to straddle to count as persistent congestion, for a test that asserts the peer's advertised
+    /// acknowledgement delay cannot stretch it.
+    /// </summary>
+    internal TimeSpan PersistentCongestionDurationForTest => PersistentDuration();
 
     internal List<ulong> AckedPmtu { get; } = [];
 
@@ -651,7 +697,7 @@ internal sealed class QuicLossRecovery
 
     private TimeSpan PersistentDuration()
     {
-        long pto = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks) + MaxAckDelay.Ticks;
+        long pto = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks) + _peerMaxAckDelay.Ticks;
         return TimeSpan.FromTicks(pto * 3);
     }
 
@@ -673,9 +719,11 @@ internal sealed class QuicLossRecovery
             _minRtt = _latest;
         }
 
-        if (HandshakeConfirmed && ackDelay > MaxAckDelay)
+        if (HandshakeConfirmed && ackDelay > _peerMaxAckDelay)
         {
-            ackDelay = MaxAckDelay;
+            // RFC 9002 section 5.3 caps the delay a sample may subtract at the peer's max_ack_delay. The value is the
+            // clamped one, so a peer advertising seconds cannot hide a real round trip behind its acknowledgement delay.
+            ackDelay = _peerMaxAckDelay;
         }
         else if (!HandshakeConfirmed)
         {
@@ -748,7 +796,9 @@ internal sealed class QuicLossRecovery
         long duration = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks);
         if (includeAckDelay)
         {
-            duration += MaxAckDelay.Ticks;
+            // RFC 9002 section 6.2.1 allows one acknowledgement delay on top of the probe timeout. The value is the peer's
+            // advertised max_ack_delay, clamped, so a peer cannot stretch the probe timeout by advertising seconds.
+            duration += _peerMaxAckDelay.Ticks;
         }
 
         int shift = _ptoCount > 16 ? 16 : _ptoCount;

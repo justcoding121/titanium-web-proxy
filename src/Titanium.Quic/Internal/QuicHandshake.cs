@@ -1788,6 +1788,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _flow.SetPeer(parsed);
             _peerMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
+            // RFC 9000 section 18.2 declares max_ack_delay in milliseconds. Recovery clamps it, because a peer at either end
+            // of the valid range either removes the allowance for an acknowledgement in flight or stretches every timer.
+            _loss.SetPeerMaxAckDelay(TimeSpan.FromMilliseconds(parsed.MaxAckDelay));
             NotePeerIdle(parsed.MaxIdleTimeout);
             if (parsed.MaxUdpPayloadSize <= int.MaxValue)
             {
