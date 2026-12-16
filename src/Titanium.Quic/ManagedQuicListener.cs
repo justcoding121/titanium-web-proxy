@@ -221,6 +221,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    private static readonly TimeSpan LoopShutdownTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>Stops the socket and the connections it accepted.</summary>
     /// <returns>A task that completes when the socket is closed.</returns>
     public async ValueTask DisposeAsync()
@@ -229,7 +231,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _transport.Dispose();
         try
         {
-            await _loop.ConfigureAwait(false);
+            await QuicConnectionSession.AwaitLoopShutdownAsync(_loop, LoopShutdownTimeout).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

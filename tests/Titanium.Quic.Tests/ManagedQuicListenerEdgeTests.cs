@@ -299,6 +299,43 @@ public sealed class ManagedQuicListenerEdgeTests
     }
 
     [TestMethod]
+    public async Task AStalledCallbackDoesNotHangListenerDispose()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var callbackStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            HandshakeTimeout = TimeSpan.FromSeconds(30),
+            ConnectionOptionsCallback = async (_, _, _) =>
+            {
+                callbackStarted.TrySetResult(true);
+                await stalled.Task.ConfigureAwait(false);
+                return new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+                };
+            },
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task connect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        try
+        {
+            // The callback ignores its token, so the listener loop cannot observe cancellation. Disposal must still
+            // complete within its bound instead of hanging the test host.
+            await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        }
+        finally
+        {
+            stalled.TrySetResult(true);
+            await connect;
+        }
+    }
+
+    [TestMethod]
     public async Task JunkIsIgnoredAndDisposeCancelsTheWait()
     {
         using X509Certificate2 certificate = Certificate();
