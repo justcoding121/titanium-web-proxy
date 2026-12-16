@@ -21,9 +21,10 @@ internal interface IKqueueWaiter
 }
 
 /// <summary>
-///     One socket's slot on a <see cref="KqueueUdpPoller" /> shard. The read filter is added once and is level triggered,
-///     so the steady state issues no <c>kevent</c> change and a datagram that arrives between a drain and the next park is
-///     still reported.
+///     One socket's slot on a <see cref="KqueueUdpPoller" /> shard. The read filter is added <b>once</b> and is <b>level
+///     triggered</b>, so the steady state issues no <c>kevent</c> change at all: a datagram that arrives between a drain
+///     and the next park leaves the filter ready, and the next wait reports it. That property is why a report can never be
+///     lost, and why the filter needs no per-receive arm or mask.
 /// </summary>
 internal sealed class KqueueUdpRegistration : IDisposable
 {
@@ -35,15 +36,9 @@ internal sealed class KqueueUdpRegistration : IDisposable
 
     private int _registered;
 
-    // Set when the descriptor reported readable and no drain has taken the bytes since. This is what
-    // UdpSocketTransport.DatagramPending answers on Darwin, in place of a poll(2) per receive.
+    // Set when a report arrived and no reader took it, which happens between the drain that emptied the socket and the
+    // park that follows. It is what DatagramPending answers, so the connection loop does not need a poll(2) per receive.
     private int _pending;
-
-    // 1 while the kernel is reporting this descriptor. A level-triggered filter stays ready while the socket holds bytes,
-    // so a socket whose datagram arrives with nobody reading it would make every later wait return at once for nobody.
-    // The filter is masked for exactly that transition and re-armed when a reader parks, so a socket with a posted
-    // receive never pays a change.
-    private int _armed;
 
     private int _disposed;
 
@@ -60,10 +55,7 @@ internal sealed class KqueueUdpRegistration : IDisposable
     /// <summary>True while the filter is registered on the shard.</summary>
     internal bool IsRegistered => Volatile.Read(ref _registered) != 0;
 
-    /// <summary>True while the kernel reports this descriptor. False once it was masked for having no reader.</summary>
-    internal bool IsArmed => Volatile.Read(ref _armed) != 0;
-
-    /// <summary>True when the descriptor reported readable and no drain has taken the bytes since.</summary>
+    /// <summary>True when a report arrived that no reader has drained since.</summary>
     internal bool HasBuffered => Volatile.Read(ref _pending) != 0;
 
     /// <summary>The reader that has waited longest, or null.</summary>
@@ -90,20 +82,14 @@ internal sealed class KqueueUdpRegistration : IDisposable
         }
     }
 
-    internal void MarkRegistered()
-    {
-        Volatile.Write(ref _registered, 1);
-        Volatile.Write(ref _armed, 1);
-    }
+    internal void MarkRegistered() => Volatile.Write(ref _registered, 1);
 
     /// <summary>
-    ///     Parks <paramref name="waiter" /> for the next readable report. Returns false when a datagram is already waiting,
-    ///     which leaves the caller to drain at once instead of waiting for an event that was delivered before the park.
+    ///     Parks <paramref name="waiter" /> for the next readable report. Returns false when a datagram already arrived and
+    ///     no reader took it, which leaves the caller to drain at once instead of waiting for a report it would miss.
     /// </summary>
     internal bool TryPark(IKqueueWaiter waiter)
     {
-        bool arm = false;
-        bool parked = false;
         lock (_gate)
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _registered) == 0)
@@ -111,36 +97,19 @@ internal sealed class KqueueUdpRegistration : IDisposable
                 return false;
             }
 
-            if (Volatile.Read(ref _armed) == 0)
-            {
-                // A datagram arrived while nothing was reading and masked the filter. Re-arming reports it, because the
-                // filter is level triggered: the socket still holds the bytes.
-                Volatile.Write(ref _armed, 1);
-                arm = true;
-            }
-
             if (Volatile.Read(ref _pending) != 0)
             {
+                // The bytes are already here. Draining now rather than waiting for a report that was delivered before the
+                // park is the whole reason this flag exists.
                 Volatile.Write(ref _pending, 0);
+                return false;
             }
-            else
-            {
-                _waiters.Enqueue(waiter);
-                parked = true;
-            }
+
+            _waiters.Enqueue(waiter);
         }
 
-        if (arm)
-        {
-            Shard.SetArmed(this, armed: true);
-        }
-
-        if (parked)
-        {
-            Shard.NoteParked();
-        }
-
-        return parked;
+        Shard.NoteParked();
+        return true;
     }
 
     /// <summary>Takes a parked waiter back, completing nothing. Safe when that waiter is not parked.</summary>
@@ -182,42 +151,25 @@ internal sealed class KqueueUdpRegistration : IDisposable
         }
     }
 
-    /// <summary>Clears the pending flag once a drain has taken every datagram the socket held, or found none.</summary>
+    /// <summary>Clears the flag once a drain has taken every datagram the socket held, or found none.</summary>
     internal void ClearPending() => Volatile.Write(ref _pending, 0);
 
     /// <summary>
-    ///     Called on the shard thread for a readable report. Hands the report to the parked reader; with none parked it
-    ///     records the datagram and masks the filter, so the shard is not woken for a socket nobody is reading.
+    ///     Called on the shard thread for a readable report. Hands it to the reader that has waited longest, or records it
+    ///     for the next park when nobody is waiting.
     /// </summary>
     internal void Deliver()
     {
-        IKqueueWaiter? waiter = null;
-        bool disarm = false;
+        IKqueueWaiter? waiter;
         lock (_gate)
         {
-            if (_waiters.Count > 0)
-            {
-                waiter = _waiters.Dequeue();
-            }
-            else
+            if (_waiters.Count == 0)
             {
                 Volatile.Write(ref _pending, 1);
-                if (Volatile.Read(ref _armed) != 0)
-                {
-                    Volatile.Write(ref _armed, 0);
-                    disarm = true;
-                }
+                return;
             }
-        }
 
-        if (disarm)
-        {
-            Shard.SetArmed(this, armed: false);
-        }
-
-        if (waiter is null)
-        {
-            return;
+            waiter = _waiters.Dequeue();
         }
 
         Shard.NoteUnparked();
@@ -225,8 +177,8 @@ internal sealed class KqueueUdpRegistration : IDisposable
     }
 
     /// <summary>
-    ///     Tells a parked reader that no report will come: the shard stopped, or the registration is going away. The
-    ///     waiter is taken out first so the callback cannot park itself again.
+    ///     Tells every parked reader that no report will come: the shard stopped, or the registration is going away. The
+    ///     waiters are taken out first so a callback cannot park itself again.
     /// </summary>
     internal void NotifyClosed()
     {
@@ -245,7 +197,7 @@ internal sealed class KqueueUdpRegistration : IDisposable
         }
     }
 
-    /// <summary>Removes the filter from the shard and releases the waiter, if any.</summary>
+    /// <summary>Removes the filter from the shard and releases the readers, if any.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -268,9 +220,10 @@ internal sealed class KqueueUdpRegistration : IDisposable
 ///         calls <c>poll(2)</c>: the shard's own report is the pending flag.
 ///     </para>
 ///     <para>
-///         The thread waits on a monitor while no reader is parked, so a socket that still holds bytes cannot spin the
-///         shard. A park wakes the thread, and because the filter is armed the wait answers immediately when the datagram
-///         is already queued.
+///         The thread waits on the queue only while a reader is parked. With nobody parked, a level-triggered filter on a
+///         socket that still holds bytes stays ready, so a wait would return at once for a socket nobody is reading and the
+///         shard would spin a core; the monitor is used instead, and a park pulses it. Nothing is lost by that: the filter
+///         is never disarmed, so the wait that follows a park reports the datagram that arrived in between.
 ///     </para>
 /// </summary>
 internal sealed class KqueueUdpPoller : IDisposable
@@ -295,10 +248,6 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     internal const ushort FlagDelete = 2;
 
-    internal const ushort FlagEnable = 4;
-
-    internal const ushort FlagDisable = 8;
-
     internal const ushort FlagClear = 0x0020;
 
     internal const uint NoteTrigger = 0x01000000;
@@ -307,9 +256,12 @@ internal sealed class KqueueUdpPoller : IDisposable
     internal const int NoEntry = 2;
 
     /// <summary>
-    ///     Longest a wait or a monitor wait blocks, so a stop is observed without a wake and a shard whose reader moved to
-    ///     another shard re-checks the parked count.
+    ///     Longest the idle pass sleeps. Five milliseconds keeps a datagram that arrives with nothing reading it from
+    ///     waiting on a report that will not come, at two hundred wakeups a second per shard.
     /// </summary>
+    private const int IdleWaitMilliseconds = 5;
+
+    /// <summary>Longest one queue wait blocks, so a stop is observed even if a wake is missed.</summary>
     private const int WaitMilliseconds = 200;
 
     private readonly KqueueHook _hook;
@@ -412,8 +364,8 @@ internal sealed class KqueueUdpPoller : IDisposable
             Ident = (nuint)descriptor,
             Filter = FilterRead,
             // EV_ADD alone: no EV_CLEAR and no EV_ONESHOT, so the filter reports while the socket has bytes. That is the
-            // property the read wait needs; a one-shot or edge-triggered filter loses a datagram that arrives between a
-            // drain and the next park.
+            // property the read wait depends on; a one-shot or edge-triggered filter loses a datagram that arrives between
+            // a drain and the next park.
             Flags = FlagAdd,
             UserData = descriptor,
         };
@@ -437,24 +389,6 @@ internal sealed class KqueueUdpPoller : IDisposable
 
         registration.MarkRegistered();
         return registration;
-    }
-
-    /// <summary>Masks or re-arms one registration's read filter.</summary>
-    internal void SetArmed(KqueueUdpRegistration registration, bool armed)
-    {
-        if (_queue < 0 || !registration.IsRegistered)
-        {
-            return;
-        }
-
-        var change = new MacKevent
-        {
-            Ident = (nuint)registration.Descriptor,
-            Filter = FilterRead,
-            Flags = armed ? FlagEnable : FlagDisable,
-            UserData = registration.Descriptor,
-        };
-        _ = Change(ref change);
     }
 
     /// <summary>Removes a registration and deletes its filter. Idempotent.</summary>
@@ -556,43 +490,27 @@ internal sealed class KqueueUdpPoller : IDisposable
         {
             while (Volatile.Read(ref _stopped) == 0)
             {
-                // The wait runs whenever a socket is registered. Masking (not skipping the wait) is what stops a socket
-                // whose datagram arrived with nobody reading it from spinning the shard, and it keeps a report honest for
-                // a socket that has no reader yet: the flag DatagramPending reads stays accurate.
-                lock (_gate)
+                if (Volatile.Read(ref _parked) == 0)
                 {
-                    if (_registrations.Count == 0 && Volatile.Read(ref _stopped) == 0)
-                    {
-                        _ = Monitor.Wait(_gate, WaitMilliseconds);
-                        continue;
-                    }
-                }
+                    // Nobody is reading, so this pass asks the kernel without waiting. It records a datagram that arrived
+                    // with no reader parked, which is what DatagramPending answers, and it cannot spin: once a socket's
+                    // report has been recorded the bytes are still there, so the next pass repeats nothing and the monitor
+                    // wait below is what holds the thread for the interval.
+                    Dispatch(_hook.Wait(_queue, _events, 0, out _));
 
-                Interlocked.Increment(ref _waits);
-                int ready = _hook.Wait(_queue, _events, WaitMilliseconds, out _);
-                if (ready <= 0)
-                {
+                    lock (_gate)
+                    {
+                        if (Volatile.Read(ref _parked) == 0 && Volatile.Read(ref _stopped) == 0)
+                        {
+                            _ = Monitor.Wait(_gate, IdleWaitMilliseconds);
+                        }
+                    }
+
                     continue;
                 }
 
-                int count = ready < _events.Length ? ready : _events.Length;
-                for (int i = 0; i < count; i++)
-                {
-                    ref MacKevent record = ref _events[i];
-                    if (record.Filter != FilterRead)
-                    {
-                        continue;
-                    }
-
-                    int descriptor = record.Ident <= int.MaxValue ? (int)record.Ident : -1;
-                    KqueueUdpRegistration? registration;
-                    lock (_gate)
-                    {
-                        _registrations.TryGetValue(descriptor, out registration);
-                    }
-
-                    registration?.Deliver();
-                }
+                Interlocked.Increment(ref _waits);
+                Dispatch(_hook.Wait(_queue, _events, WaitMilliseconds, out _));
             }
         }
         catch (Exception)
@@ -602,6 +520,35 @@ internal sealed class KqueueUdpPoller : IDisposable
         }
 
         CloseQueue();
+    }
+
+    // Hands every readable record to its registration. A record for a descriptor this shard no longer watches is skipped:
+    // the socket was unregistered between the report and the dispatch.
+    private void Dispatch(int ready)
+    {
+        if (ready <= 0)
+        {
+            return;
+        }
+
+        int count = ready < _events.Length ? ready : _events.Length;
+        for (int i = 0; i < count; i++)
+        {
+            ref MacKevent record = ref _events[i];
+            if (record.Filter != FilterRead)
+            {
+                continue;
+            }
+
+            int descriptor = record.Ident <= int.MaxValue ? (int)record.Ident : -1;
+            KqueueUdpRegistration? registration;
+            lock (_gate)
+            {
+                _registrations.TryGetValue(descriptor, out registration);
+            }
+
+            registration?.Deliver();
+        }
     }
 
     private void CloseQueue()
@@ -724,8 +671,8 @@ internal sealed class KqueuePollerSet : IDisposable
 
     /// <summary>
     ///     Shard count for a host, from its logical and physical core counts. A host that cannot report a physical count
-    ///     uses half its logical count: an SMT sibling pair shares one core's caches, so two shards there would put both
-    ///     on the same silicon.
+    ///     uses half its logical count: an SMT sibling pair shares one core's caches, so two shards there would put both on
+    ///     the same silicon.
     /// </summary>
     internal static int ShardCountFor(int logical, int physical)
     {

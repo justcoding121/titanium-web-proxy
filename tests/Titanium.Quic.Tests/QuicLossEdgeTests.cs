@@ -184,7 +184,9 @@ public sealed class QuicLossEdgeTests
         long governed = Math.Min(wideWindow.CongestionWindow, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(capped.Allows(governed), "bytes in flight stay inside the smaller of the window and the flight cap");
         Assert.IsFalse(capped.Allows(governed + 1));
-        foreach (int burst in new[] { 96000, 192000 })
+
+        // Open the window past the 4 MiB cap, so the clamp below is the cap and not the window.
+        foreach (int burst in new[] { 96000, 192000, 1_048_576, 2_097_152, 4_194_304 })
         {
             capped.OnPacketSent(QuicPacketKind.OneRtt, sent, burst, Now, Payload);
             Assert.IsTrue(capped.OnAck(QuicPacketKind.OneRtt, sent, TimeSpan.Zero, Range(sent), 1, Now));
@@ -234,8 +236,9 @@ public sealed class QuicLossEdgeTests
         }
 
         Assert.IsTrue(scheduled.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, staged));
-        Assert.AreEqual(1, scheduled.DeclaredLost);
-        scheduled.OnTimeout(staged + TimeSpan.FromMilliseconds(1));
+        Assert.AreEqual(1, scheduled.DeclaredLost, "the count threshold declares the stale packet");
+        // A timeout after the loss timer is due declares the rest: the two packets still in flight behind it.
+        scheduled.OnTimeout(staged + TimeSpan.FromSeconds(2));
         Assert.AreEqual(3, scheduled.DeclaredLost);
         Assert.AreEqual(2, scheduled.Pending.Count);
 

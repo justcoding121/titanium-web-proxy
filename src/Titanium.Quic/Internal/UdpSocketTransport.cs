@@ -283,10 +283,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         || (_gro && _batch is { HasPending: true });
 
     /// <summary>
-    ///     True when a datagram is waiting. On Darwin this is the shard's own report rather than a <c>poll(2)</c>: a
-    ///     datagram that arrives with no reader parked is still reported once, recorded, and the filter is masked, so the
-    ///     flag stays accurate without a system call. A socket with no registration — a host that could not create a queue,
-    ///     or <c>TITANIUM_MAC_KQUEUE=0</c> — keeps the <c>poll</c> it had.
+    ///     True when a datagram is waiting. On Darwin the shard's own report answers this with no system call: the read
+    ///     filter is level triggered and never disarmed, so the shard records every report it dispatches with no reader
+    ///     waiting, and a datagram that arrives with nothing parked is recorded on the shard's next idle pass. A socket with
+    ///     no registration — a host that could not create a queue, or <c>TITANIUM_MAC_KQUEUE=0</c> — keeps the
+    ///     <c>poll</c> it had.
     /// </summary>
     private bool MacPending =>
         !OperatingSystem.IsMacOS()
@@ -1891,9 +1892,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _macRegistration = null;
             _macCancel = default;
             Volatile.Write(ref _macSettled, 0);
-            // The shard thread publishes this operation's result. Running the connection loop's continuation there would
-            // put every socket on that shard behind one connection's work, so a shard-published wait resumes on the pool
-            // instead. The portable read keeps completing inline, which is what the Linux reactor was measured on.
+            // The shard thread publishes this operation's result; the connection loop's continuation resumes on the pool so
+            // one connection's work cannot hold the shard that serves every other socket on it.
             _core.RunContinuationsAsynchronously = _owner._kqueue is not null && !coalesced;
             SocketAddress address = _owner.RentAddress();
             _address = address;

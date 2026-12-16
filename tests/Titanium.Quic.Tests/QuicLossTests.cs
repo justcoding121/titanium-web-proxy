@@ -124,24 +124,29 @@ public sealed class QuicLossTests
         DateTimeOffset sample = Now + TimeSpan.FromMilliseconds(50);
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 0, TimeSpan.Zero, ranges, 1, sample));
 
-        // Packets 1, 2 and 4 are lost across a long span, but packet 3 was sent inside that span and acknowledged, so the
-        // path was carrying traffic through the period and it is not persistent congestion however long the span looks.
+        // Packets 1, 2 and 4 are lost across a span far wider than the persistent period, but packet 3 was sent inside that
+        // span and acknowledged, so the path was carrying traffic through the period and it is not persistent congestion
+        // however wide the span looks.
         DateTimeOffset first = sample + TimeSpan.FromMilliseconds(10);
         DateTimeOffset middle = first + TimeSpan.FromSeconds(5);
-        DateTimeOffset last = middle + TimeSpan.FromSeconds(10);
+        DateTimeOffset mid2 = middle + TimeSpan.FromSeconds(5);
+        DateTimeOffset last = mid2 + TimeSpan.FromSeconds(10);
         loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, first, payload);
         loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, first, payload);
         loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, middle, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, last, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, last, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, mid2, payload);
+        for (ulong number = 5; number <= 7; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, last, payload);
+        }
 
-        // ACK 5 and 3, leaving 1, 2 and 4. The acknowledgement of 3 is what puts an arrival inside the span.
+        // ACK 7 and 3, leaving 1, 2, 4, 5 and 6. The acknowledged 3 is the arrival inside the span.
         QuicAckRange[] both =
         [
             new QuicAckRange { Length = 0 },
-            new QuicAckRange { Gap = 1, Length = 0 },
+            new QuicAckRange { Gap = 2, Length = 0 },
         ];
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 5, TimeSpan.Zero, both, both.Length, last));
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 7, TimeSpan.Zero, both, both.Length, last));
         Assert.AreEqual(3, loss.DeclaredLost);
         Assert.AreNotEqual(controller.MinimumWindow, controller.CongestionWindow,
             "an acknowledgement inside the span keeps the period from being persistent");
@@ -184,12 +189,13 @@ public sealed class QuicLossTests
         Assert.AreEqual(3, loss.InFlight);
         Assert.IsNotNull(loss.Timeout);
 
-        // Half the loss delay later a new packet is acknowledged, and now the count still holds and the three packets have
-        // been out of flight long enough.
+        // Half the loss delay later two more packets leave and the newer of them is acknowledged. The count still holds and
+        // the three original packets have now been out of flight long enough, so all three are declared lost.
         TimeSpan halfDelay = loss.Timeout!.Value - Now;
         DateTimeOffset later = Now + halfDelay;
         loss.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, later, payload);
-        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 4, TimeSpan.Zero, ack, 1, later));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, later, payload);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 5, TimeSpan.Zero, ack, 1, later));
         Assert.AreEqual(3, loss.DeclaredLost);
     }
 

@@ -104,27 +104,23 @@ public sealed class KqueueUdpPollerTests
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(9)!;
 
-        // The report lands with nobody parked. The registration records it and masks the filter, so the shard is not
-        // woken for a socket nobody reads.
+        // The report lands with nobody parked. The registration records it, and the shard's next pass sees the socket is
+        // still readable and records nothing new, so a socket nobody reads cannot spin the thread.
         hook.Deliver(9);
         Assert.IsTrue(SpinWait.SpinUntil(() => registration.HasBuffered, TimeSpan.FromSeconds(2)));
-        Assert.IsTrue(SpinWait.SpinUntil(
-            () => hook.Changes.Exists(c => c.Flags == KqueueUdpPoller.FlagDisable), TimeSpan.FromSeconds(2)),
-            "a socket with no reader has its filter masked");
 
         var waiter = new RecordingWaiter();
         Assert.IsFalse(registration.TryPark(waiter),
             "a pending datagram is drained by the caller instead of parked, so the report is not missed");
         Assert.IsFalse(registration.HasBuffered);
         Assert.AreEqual(0, shard.Parked);
-        Assert.IsTrue(
-            hook.Changes.Exists(c => c.Flags == KqueueUdpPoller.FlagEnable),
-            "the park re-arms the filter so the next arrival is reported");
 
-        // The filter is armed again, so the next arrival reaches a parked reader.
+        // The filter is level triggered and never masked, so the next arrival reaches a parked reader with no change at all.
+        int changesBefore = hook.Changes.Count;
         Assert.IsTrue(registration.TryPark(waiter));
         hook.Deliver(9);
         Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(2)));
+        Assert.AreEqual(changesBefore, hook.Changes.Count, "parking and reporting issue no kevent change");
         registration.Dispose();
     }
 
