@@ -836,9 +836,10 @@ internal static class LinuxIoUringEngine
             if (!registration.TryCommitArm(out ulong userData))
             {
                 // The park cannot be re-posted: the registration is disposed, at end of stream, or already
-                // has a receive in the kernel. The first two end the park outright, and the third will
-                // report -ENOBUFS again if it still needs a buffer. Dropping the entry is what keeps an
-                // inert one from being skipped as "armed" forever.
+                // has a receive in the kernel. All three end the park. The last one is safe because that
+                // receive reports -ENOBUFS again if it still needs a buffer, so nothing is lost by ending
+                // this entry — and keeping it would leave an entry that every later pass skips as armed
+                // without ever failing it.
                 _starved.TryRemove(registration, out _);
                 return true;
             }
