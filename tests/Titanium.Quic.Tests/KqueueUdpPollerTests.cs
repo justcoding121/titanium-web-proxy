@@ -598,34 +598,27 @@ public sealed class KqueueUdpPollerTests
     }
 
     [TestMethod]
-    public void TheParkedCountIsNeverNegativeWhenTheShardTakesTheWaiterFirst()
+    public void TheOldParkOrderingDrivesTheParkedCountNegative()
     {
-        // Deterministic reproduction of the ordering this method used to have: the waiter was queued inside the gate and the
-        // parked count was raised after the gate was released. Forcing the interleaving the old code allowed — queue, let
-        // the shard dequeue and decrement, then raise the count — drives the shard-wide count negative, which makes the loop
-        // believe a reader is still waiting when none is. The fixed TryPark cannot reach that state because both happen in
-        // one critical section, so the count is never below the number of parked readers.
+        // Negative control for the parked-count race, composed deterministically from the two halves of TryPark. The count
+        // is raised AFTER the gate is released, so the shard can dequeue the waiter and decrement first. Here that ordering
+        // is forced: admit to the queue without counting, let the shard deliver (dequeue plus decrement), then count.
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(71)!;
         registration.ClearPending();
-
         var waiter = new RecordingWaiter();
 
-        // The old ordering, composed deliberately: admit to the queue without counting, deliver (the shard dequeues and
-        // decrements), then raise the count.
-        Assert.IsTrue(registration.QueueForTest(waiter));
+        Assert.IsTrue(registration.QueueForTest(waiter), "the waiter is queued");
+        Assert.AreEqual(0, shard.Parked, "the old ordering has not counted it yet");
+
         registration.Deliver();
-        Assert.AreEqual(1, waiter.ReadableCount, "the shard completed the waiter exactly once");
-        shard.NoteParked();
-
-        // The counter is now below the number of parked readers, which is exactly the defect: no reader is parked, yet the
-        // loop believes one is. Recorded here so the fix has a reproduction to be measured against.
+        Assert.AreEqual(1, waiter.ReadableCount, "the shard completed the waiter");
         Assert.AreEqual(-1, shard.Parked,
-            "the pre-fix ordering drives the parked count negative; this is the defect the fixed ordering removes");
+            "dequeuing before the count was raised leaves the shard believing a reader is parked when none is: this is the defect");
 
-        // Drain the bad state so the fixture is clean for the next test.
-        shard.NoteUnparked();
+        // Tidy the counter so the fixture is clean.
+        shard.NoteParked();
         Assert.AreEqual(0, shard.Parked);
         registration.Dispose();
     }
