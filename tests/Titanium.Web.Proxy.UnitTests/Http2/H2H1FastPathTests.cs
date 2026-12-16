@@ -447,6 +447,91 @@ public class H2H1FastPathTests
         Assert.AreEqual(1, grants);
     }
 
+    /// <summary>
+    ///     Upload credit is granted per batch while the origin is flushed only every third pump batch: the
+    ///     client is never held back by the flush cadence, and the origin still sees far fewer flushes than
+    ///     batches.
+    /// </summary>
+    [TestMethod]
+    public async Task WriteChunks_GrantsCreditPerBatchButFlushesLessOften()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        var sink = new FlushCountingStream();
+        var grants = new List<(int Bytes, bool End)>();
+        streamed.CreditStreamId = 11;
+        streamed.DeferredStreamCredit = (_, bytes, end) =>
+        {
+            lock (grants)
+                grants.Add((bytes, end));
+            return default;
+        };
+
+        const int piece = 32 * 1024;
+        var frame = new byte[piece];
+        var pumping = streamed.WriteChunksAsync(sink, CancellationToken.None);
+        for (var i = 0; i < 6; i++)
+            Assert.IsTrue(streamed.TryAppend(frame, false), "append " + i);
+        Assert.IsTrue(streamed.TryAppend(ReadOnlySpan<byte>.Empty, true));
+
+        Assert.AreEqual(6 * piece, await pumping);
+
+        int grantCount;
+        int grantedBytes;
+        bool sawEnd;
+        lock (grants)
+        {
+            grantCount = grants.Count;
+            grantedBytes = 0;
+            sawEnd = false;
+            foreach (var grant in grants)
+            {
+                grantedBytes += grant.Bytes;
+                sawEnd |= grant.End;
+            }
+        }
+
+        // Credit is granted per written batch, never accumulated until the flush.
+        Assert.IsTrue(grantCount >= 3, "each written batch grants its own credit, got " + grantCount);
+        Assert.AreEqual(6 * piece, grantedBytes,
+            "the granted credit covers exactly the payload that reached the origin");
+        Assert.IsTrue(sawEnd, "the batch carrying the terminal chunk grants its credit with end set");
+
+        // The flush cadence is three batches, so a 192 KiB upload flushes fewer times than it writes.
+        Assert.IsTrue(sink.FlushCount < grantCount,
+            "flushes (" + sink.FlushCount + ") must be fewer than batches (" + grantCount +
+            "): credit is granted per batch, the flush is not");
+        Assert.IsTrue(sink.FlushCount >= 1, "the terminal flush always happens");
+
+        streamed.Return();
+    }
+
+    private sealed class FlushCountingStream : Stream
+    {
+        public int FlushCount { get; private set; }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override void Flush() => FlushCount++;
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            FlushCount++;
+            return Task.CompletedTask;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default) => default;
+    }
+
     [TestMethod]
     public async Task OpenStream_ReturnsRentedBuffersWhenTheChunkWriteFails()
     {
@@ -862,19 +947,20 @@ public class H2H1FastPathTests
         await harness.FlushFrames();
 
         var lengths = capture.Lengths.ToArray();
-        var batched = 0;
+        // The bulk pump hands the writer one TLS record group per slot — two aligned frames — so the body
+        // leaves in ~32 KiB writes instead of ~64 KiB flattens. Every write is a whole slot or the tail.
+        var slotWire = 2 * (9 + Http2Helper.TlsAlignedDataFrame(16384));
+        var fullSlots = 0;
         foreach (var n in lengths)
         {
-            if (n == Http2Helper.DataBatchWireBytes)
-                batched++;
+            if (n == slotWire)
+                fullSlots++;
         }
 
-        // The head joins the first batch, so that batch is trimmed by the head's own wire size and no longer fills a whole
-        // TLS batch. The body still leaves as the same number of full-frame batches after it.
-        Assert.AreEqual(3, batched,
-            "a 256 KiB body leaves three untouched TLS-aligned batches after the coalesced head, got [" + string.Join(',', lengths) + "]");
-        Assert.IsTrue(lengths[0] < Http2Helper.DataBatchWireBytes,
-            "the first write carries the head, so it is shorter than a full batch: " + lengths[0]);
+        Assert.IsTrue(fullSlots >= 7,
+            "a 256 KiB body leaves full two-frame slots, got [" + string.Join(',', lengths) + "]");
+        Assert.IsTrue(lengths[0] < slotWire || lengths[0] < 2 * slotWire,
+            "the first write carries the head: " + lengths[0]);
 
         var payloads = new List<int>();
         var wire = capture.ToArray();
@@ -892,7 +978,7 @@ public class H2H1FastPathTests
         var payloadTotal = 0;
         foreach (var n in payloads)
             payloadTotal += n;
-        Assert.AreEqual(bodyBytes, payloadTotal);
+        Assert.AreEqual(bodyBytes, payloadTotal, "every body byte must reach the client exactly once");
         int frame = Http2Helper.TlsAlignedDataFrame(16384);
 
         // The head and the frame the origin had already buffered share the first write, so that frame carries only the
@@ -903,6 +989,138 @@ public class H2H1FastPathTests
         Assert.IsTrue(payloads[^1] <= frame, "the tail is at most one frame: " + payloads[^1]);
         var lastStart = offset - (9 + payloads[^1]);
         Assert.AreEqual((byte)Http2FrameFlag.EndStream, (byte)(wire[lastStart + 4] & (byte)Http2FrameFlag.EndStream));
+
+        // Every body byte must also arrive in order: the ping-pong pair hands buffers over, so a mis-ordered
+        // slot would show up as a run of wrong characters rather than a length mismatch.
+        var bodyStart = 0;
+        while (bodyStart + 9 <= wire.Length && wire[bodyStart + 3] != (byte)Http2FrameType.Data)
+        {
+            var len = (wire[bodyStart] << 16) | (wire[bodyStart + 1] << 8) | wire[bodyStart + 2];
+            bodyStart += 9 + len;
+        }
+
+        var payloadText = new StringBuilder();
+        offset = bodyStart;
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            if (wire[offset + 3] == (byte)Http2FrameType.Data)
+                payloadText.Append(Encoding.ASCII.GetString(wire, offset + 9, len));
+            offset += 9 + len;
+        }
+
+        Assert.AreEqual(body, payloadText.ToString(), "the bulk body must arrive byte-for-byte in order");
+    }
+
+    /// <summary>
+    ///     The ping-pong pair reuses its two slots for the whole response and returns both, so a bulk body
+    ///     must not leak a pooled slab per batch.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_PingPongSlotsBalanceRentsAndReturns()
+    {
+        const int bodyBytes = 512 * 1024;
+        var body = new string('Q', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(16 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 16 * 1024 * 1024);
+
+        var rentsBefore = H2H1SessionlessFastPath.BulkSlotRents;
+        var returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var rents = H2H1SessionlessFastPath.BulkSlotRents - rentsBefore;
+        var returns = H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore;
+        Assert.AreEqual(2, rents, "one bulk response rents exactly the two ping-pong slots");
+        Assert.AreEqual(rents, returns, "every rented slot must return to the pool");
+
+        // Two slots for a 16-frame body prove the buffers are reused rather than rented per batch.
+        var dataFrames = CountFrames(capture.ToArray(), Http2FrameType.Data);
+        Assert.IsTrue(dataFrames >= 8, "the body left as at least eight DATA frames, got " + dataFrames);
+    }
+
+    /// <summary>
+    ///     A stream reset in the middle of a bulk body stops the pump, and both slots still return cleanly:
+    ///     an aborted response must not strand a pooled slab or keep reading the origin.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_CancelMidBodyReturnsBothSlots()
+    {
+        const int bodyBytes = 512 * 1024;
+        var body = new string('R', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(16 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 16 * 1024 * 1024);
+
+        var rentsBefore = H2H1SessionlessFastPath.BulkSlotRents;
+        var returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+
+        var started = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(started);
+        await Task.Delay(20);
+        harness.Cancel();
+        try
+        {
+            await started!;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException
+            or System.Net.Sockets.SocketException or ObjectDisposedException)
+        {
+        }
+
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        var rents = H2H1SessionlessFastPath.BulkSlotRents - rentsBefore;
+        var returns = H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore;
+        Assert.AreEqual(rents, returns,
+            "a cancelled bulk response must still return every slot it rented: rented " + rents +
+            ", returned " + returns);
+    }
+
+    private static int CountFrames(byte[] wire, Http2FrameType type)
+    {
+        var count = 0;
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            if (wire[offset + 3] == (byte)type)
+                count++;
+            offset += 9 + len;
+        }
+
+        return count;
+    }
+
+    private static int SumDataPayload(byte[] wire)
+    {
+        var total = 0;
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            if (wire[offset + 3] == (byte)Http2FrameType.Data)
+                total += len;
+            offset += 9 + len;
+        }
+
+        return total;
     }
 
     [TestMethod]

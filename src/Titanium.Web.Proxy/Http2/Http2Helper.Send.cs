@@ -555,11 +555,54 @@ namespace Titanium.Web.Proxy.Http2
                 QueueSendHeader(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, rr, endStream: !hasBody && !hasTrailers, output, pushPromise: false);
 
+            var maxFrameSize = settings.MaxFrameSize > 0
+                ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
+                : maxDataFrameSize;
+
+            // A unary message whose body fits one frame is DATA immediately followed by the terminal trailer
+            // HEADERS. One enqueue means one TCP segment (and one TLS record) instead of the client waiting
+            // for a second flush to learn the call completed, which is the whole latency of a small gRPC call.
+            if (hasBody && hasTrailers && body!.Length <= maxFrameSize
+                && body.Length <= Http2FrameWriter.SmallUnaryFrameBytes)
+            {
+                // Encode the trailer once and reuse those exact bytes either way, so this decision can never
+                // encode a block twice (which would desync the connection's HPACK encoder state).
+                var trailer = RentFramedTrailers(settings, frameHeader, frameHeaderBuffer, streamId,
+                    rr.TrailingHeaders, endStream: true);
+                var pair = Http2FrameIntake.FrameHeaderPrefix + body.Length + trailer.Count;
+                var transferred = false;
+                try
+                {
+                    // The pair is only worth one rent when it still fits the shared pool's 64 KiB
+                    // small-object bucket; past that, stream the DATA and enqueue the trailer separately.
+                    if (PairFitsSmallObjectPool(pair))
+                    {
+                        // SendBody runs off the frame loop, so awaiting credit here is safe. The pair gets
+                        // its own rent, so this trailer block still returns to the pool below.
+                        await QueuePrewrappedBodyWithTrailerAsync(connectionState, towardServer, writeLock,
+                            streamId, body, trailer, flow, output, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body,
+                            endStream: false, maxFrameSize, flow, output, cancellationToken).ConfigureAwait(false);
+                        // Ownership of the framed trailer block passes to the writer here.
+                        connectionState.EnqueueWriteRented(towardServer, writeLock, output, trailer.Array!,
+                            trailer.Count);
+                        transferred = true;
+                    }
+                }
+                finally
+                {
+                    if (!transferred)
+                        ArrayPool<byte>.Shared.Return(trailer.Array!);
+                }
+
+                return;
+            }
+
             if (hasBody)
             {
-                var maxFrameSize = settings.MaxFrameSize > 0
-                    ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
-                    : maxDataFrameSize;
                 // SendBody runs off the frame loop (admission / body-complete); awaiting credit is safe.
                 await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body!,
                     endStream: !hasTrailers, maxFrameSize, flow, output, cancellationToken)
@@ -569,6 +612,40 @@ namespace Titanium.Web.Proxy.Http2
             if (hasTrailers)
                 QueueSendTrailer(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, streamId, rr.TrailingHeaders, endStream: true, output);
+        }
+
+        /// <summary>
+        ///     Largest rent the shared pool still answers from the small-object heap. A framed DATA+trailer
+        ///     pair past this size would rent a 128 KiB buffer on every unary call, so it streams instead.
+        /// </summary>
+        private const int SmallObjectPoolBytes = 65_536;
+
+        /// <summary>
+        ///     True when a framed DATA+trailer pair may share one rent. Past
+        ///     <see cref="SmallObjectPoolBytes" /> the pair streams instead, because the extra transport write
+        ///     is cheaper than a large-object-heap rent per unary call.
+        /// </summary>
+        internal static bool PairFitsSmallObjectPool(int pairWireBytes) => pairWireBytes <= SmallObjectPoolBytes;
+
+        /// <summary>
+        ///     Frames one DATA payload and an already-encoded terminal trailer HEADERS block into a single
+        ///     rented buffer and enqueues it once, so a client sees the end of a unary call without a second
+        ///     write. The caller owns <paramref name="trailer" /> and returns it.
+        /// </summary>
+        private static async ValueTask QueuePrewrappedBodyWithTrailerAsync(
+            Http2ConnectionState connectionState, bool towardServer, SemaphoreSlim writeLock, int streamId,
+            byte[] body, ArraySegment<byte> trailer, Http2FlowController flow, Stream output,
+            CancellationToken cancellationToken)
+        {
+            await flow.ReserveAsync(streamId, body.Length, cancellationToken).ConfigureAwait(false);
+
+            var offset = Http2FrameIntake.FrameHeaderPrefix;
+            var total = offset + body.Length + trailer.Count;
+            var rented = ArrayPool<byte>.Shared.Rent(total);
+            Http2FrameHeader.Write(rented, body.Length, Http2FrameType.Data, 0, streamId);
+            body.CopyTo(rented.AsSpan(offset));
+            trailer.AsSpan().CopyTo(rented.AsSpan(offset + body.Length));
+            connectionState.EnqueueWriteRented(towardServer, writeLock, output, rented, total);
         }
 
         /// <summary>

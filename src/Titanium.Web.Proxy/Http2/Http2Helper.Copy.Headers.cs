@@ -74,9 +74,13 @@ namespace Titanium.Web.Proxy.Http2
             // falls through to decode + re-encode.
             // HasTrailingHeaders avoids allocating the trailer collection on ordinary header blocks.
             var trailingMutationCount = headerRr.HasTrailingHeaders ? headerRr.TrailingHeaders.MutationCount : 0;
+            // Relaying the origin's block verbatim only preserves the downstream dynamic table when both legs
+            // advertised the same SETTINGS_HEADER_TABLE_SIZE: a different capacity evicts different entries
+            // and the very next indexed reference fails or resolves to the wrong field.
             var verbatimCompressedTrailers = Http2TrailerRelay.ShouldRelayVerbatim(
                 isClient, endStreamFlag, forceStaticHpackTable, trailingMutationCount,
-                responseCompressedRelay);
+                responseCompressedRelay, connectionState.ClientSettings.HeaderTableSize,
+                connectionState.ServerSettings.HeaderTableSize);
 
             headerDecodeScratch.ResetForDecodeScratch();
             var collected = headerDecodeScratch;
