@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. These tests do not start the platform QUIC stack.
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -40,7 +41,10 @@ public sealed class CooperativeActorTests
         Assert.IsTrue(client.SessionForTest.ActiveBidirectionalStreams > 1);
 
         byte[] payload = [1, 2, 3, 4, 5, 6, 7, 8];
-        Task<byte[][]> reading = ReadAll(server, streams, payload.Length, cancel.Token);
+        // Keep the server's inbound streams open until after the measurement. Disposing each one sends a FIN, and the
+        // global SentDatagrams counter would then include one server datagram per stream alongside the client's writes.
+        var inbound = new List<ManagedQuicStream>(streams);
+        Task<byte[][]> reading = ReadAll(server, streams, payload.Length, cancel.Token, inbound);
         QuicPathCounters.Enabled = true;
         QuicPathCounters.Snapshot before = QuicPathCounters.Read();
 
@@ -71,6 +75,11 @@ public sealed class CooperativeActorTests
         Assert.IsTrue(
             sent.SentDatagrams < streams,
             "64 streams sent " + sent.SentDatagrams + " datagrams; the actor did not pack them");
+
+        foreach (ManagedQuicStream stream in inbound)
+        {
+            await stream.DisposeAsync();
+        }
     }
 
     [TestMethod]
@@ -171,18 +180,27 @@ public sealed class CooperativeActorTests
         }
     }
 
-    private static async Task<byte[][]> ReadAll(ManagedQuicConnection server, int streams, int length, CancellationToken cancellationToken)
+    private static async Task<byte[][]> ReadAll(
+        ManagedQuicConnection server,
+        int streams,
+        int length,
+        CancellationToken cancellationToken,
+        List<ManagedQuicStream>? keepOpen = null)
     {
         var received = new byte[streams][];
         for (int i = 0; i < streams; i++)
         {
-            received[i] = await ReadStream(server, length, cancellationToken);
+            received[i] = await ReadStream(server, length, cancellationToken, keepOpen);
         }
 
         return received;
     }
 
-    private static async Task<byte[]> ReadStream(ManagedQuicConnection server, int length, CancellationToken cancellationToken)
+    private static async Task<byte[]> ReadStream(
+        ManagedQuicConnection server,
+        int length,
+        CancellationToken cancellationToken,
+        List<ManagedQuicStream>? keepOpen = null)
     {
         ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancellationToken);
         var buffer = new byte[length];
@@ -198,7 +216,15 @@ public sealed class CooperativeActorTests
             filled += count;
         }
 
-        await inbound.DisposeAsync();
+        if (keepOpen is null)
+        {
+            await inbound.DisposeAsync();
+        }
+        else
+        {
+            keepOpen.Add(inbound);
+        }
+
         return buffer;
     }
 
