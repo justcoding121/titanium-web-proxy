@@ -2998,6 +2998,46 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task ResponseThatCloses_EndsTheClientConnectionWithAFinAfterTheBody()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The request is keep-alive, so the relay serves it inline; the origin's response is what ends the exchange.
+        // Once that body is queued the relay ends the client connection, and it must do that with a FIN behind the body
+        // rather than a reset that could discard bytes the kernel had not delivered yet.
+        await WriteAsync(stream, "GET /close-response HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body), "the body arrives before the connection ends");
+
+        var buffer = new byte[64];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ended = false;
+        try
+        {
+            ended = await stream.ReadAsync(buffer, timeout.Token) == 0;
+        }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            Assert.Fail($"a close-after response must end with a FIN, not {ex.GetType().Name}: {ex.Message}");
+        }
+
+        Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task ResponseHeadSplitAcrossReads_IsCompletedRatherThanFailed()
     {
         if (!RequireInlineHost())
@@ -3605,6 +3645,28 @@ public class H1InlineReactorTests
                         await stream.WriteAsync(bulk);
                         await stream.FlushAsync();
                         client.Close();
+                        return;
+                    }
+
+                    if (path == "/close-response")
+                    {
+                        // The client asked to keep the connection; the origin ends it instead. The relay has to pass
+                        // that decision on, which means ending the client connection once the body is queued — with a
+                        // FIN, so the client reads the whole body and then a clean end rather than a reset.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello"u8.ToArray());
+                        await stream.FlushAsync();
+
+                        // Stay open: only the header says the connection ends, so the relay's own close is what the
+                        // client observes. Holding the descriptor makes a reset the only thing that could cut it short.
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
                         return;
                     }
 
