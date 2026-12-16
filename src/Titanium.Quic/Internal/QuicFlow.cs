@@ -1151,6 +1151,8 @@ internal sealed class QuicFlow
         stream.Send.Abandon();
         stream.LocalSendClosed = true;
         RemoveSending(stream);
+        // A reader parked at the mark has nothing left to wait for: the queue it was bounded on is gone.
+        ReleaseDrain(stream);
         ConsiderRetirement(streamId, stream);
         return true;
     }

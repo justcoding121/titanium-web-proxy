@@ -11,8 +11,8 @@ namespace Titanium.Quic.Tests;
 /// <remarks>
 /// The previous attempt parked <c>WriteAsync</c> on <c>Send.Pending</c>, which is <c>_end - _credited</c> and so falls only when a
 /// <c>MAX_DATA</c> arrives. An acknowledgement frees congestion window but cannot move that number, so a writer parked below 64 KiB
-/// was unreleasable by the acknowledgement it was waiting for. Its last write carries <c>FIN</c>, so the stream never finished, the
-/// shared origin socket it held was force-closed under its siblings, and the interleaving produced the 0.803% of 503s.
+/// was unreleasable by the acknowledgement it waited for. Its last write carries <c>FIN</c>, so the stream never finished, the shared
+/// origin socket it held was force-closed under its siblings, and the interleaving produced the 0.803% of 503s.
 /// </remarks>
 [TestClass]
 [DoNotParallelize]
@@ -22,7 +22,10 @@ public sealed class QuicSendDrainWakeTests
 
     private const int Chunk = 64 * 1024;
 
-    private const int Queued = 4 * 1024 * 1024;
+    /// <summary>Four mebibytes, the arm whose resident set the change is measured on.</summary>
+    private const int Total = 4 * 1024 * 1024;
+
+    private const int Chunks = Total / Chunk;
 
     /// <summary>
     /// Two streams queue four mebibytes each with no <c>MAX_DATA</c> at all, so no byte is ever credited. Every park must still be
@@ -35,7 +38,7 @@ public sealed class QuicSendDrainWakeTests
         var body = new byte[Chunk];
         int parks = 0;
 
-        for (int i = 0; i < Queued / Chunk; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
             Queue(flow, 4, body);
@@ -54,9 +57,11 @@ public sealed class QuicSendDrainWakeTests
             Assert.AreEqual(0, Release(flow, Now, out _), "a pass without room released a park");
         }
 
-        Assert.IsTrue(parks >= 2, "neither stream ever reached the mark, so nothing was exercised");
-        Assert.AreEqual(2 * (long)Queued, flow.SendDrainLevel(0) + flow.SendDrainLevel(4),
+        Assert.AreEqual(2, parks, "each stream should park once and stay parked");
+        Assert.AreEqual(2L * Total, flow.SendDrainLevel(0) + flow.SendDrainLevel(4),
             "no byte was framed, which is exactly where the old predicate was stuck");
+        Assert.AreEqual(2L * Total, flow.StreamPendingForTest(0) + flow.StreamPendingForTest(4),
+            "the old predicate would park both streams forever here");
 
         // One probe timeout after the parks, every one is released. This is the backstop that makes a missed wake a latency blip
         // rather than the hang the old attempt shipped.
@@ -75,22 +80,22 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
 
         Assert.IsTrue(flow.TryParkSendDrain(0, Now, out _), "the stream did not park at the mark");
-        long pendingAtPark = flow.StreamPendingForTest(0);
-        Assert.AreEqual(8L * Chunk, pendingAtPark, "the queue is not fully uncredited");
+        Assert.AreEqual((long)Total, flow.StreamPendingForTest(0), "the queue is not fully uncredited");
 
-        // One stream-limit raise gives room for two chunks. The connection window stays at zero, so this is the acknowledgement
-        // side of the gate and no MAX_DATA at all.
-        flow.RaiseSend(null, 0, 2UL * Chunk);
-        Assert.IsTrue(flow.TakeReady().Count > 0, "the pass framed nothing");
+        // Room for two chunks only. This is the acknowledgement side of the gate: window opens, and no more.
+        flow.RaiseSend(2UL * Chunk, 0, 2UL * Chunk);
+        IReadOnlyList<Outgoing> framed = flow.TakeReady();
+        Assert.AreEqual(1, framed.Count, "the pass did not hand out the stream's credited bytes");
+        Assert.AreEqual(2 * Chunk, framed[0].Length, "the pass framed " + framed[0].Length + " bytes instead of two chunks");
 
-        int released = Release(flow, Now, out List<SendDrainWait> waits);
-        Assert.AreEqual(1, released, "the park was not released by the pass that framed its bytes");
+        // The cursor moved, so the park is served, and the old predicate is still exactly where it was.
+        Assert.AreEqual(1, Release(flow, Now, out List<SendDrainWait> waits), "the park was not released by the pass");
         waits[0].Succeed();
         Assert.IsFalse(flow.HasSendDrain(0), "the park is still registered");
         Assert.IsTrue(flow.StreamPendingForTest(0) > 0, "the old predicate would still be parked here, and that is the proof");
@@ -105,7 +110,7 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
@@ -125,7 +130,7 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
@@ -134,12 +139,13 @@ public sealed class QuicSendDrainWakeTests
         Queue(flow, 4, body);
 
         // Room for the sibling's whole write, and none for the parked stream's queue.
-        flow.RaiseSend(null, 4, Chunk);
+        flow.RaiseSend(Chunk, 4, Chunk);
         IReadOnlyList<Outgoing> ready = flow.TakeReady();
         Assert.AreEqual(1, ready.Count, "one pass framed " + ready.Count + " streams instead of the one with room");
         Assert.AreEqual(4UL, ready[0].StreamId, "the framed stream is not the sibling");
         Assert.AreEqual(0, flow.SendDrainLevel(4), "the sibling's bytes were not framed");
         Assert.IsTrue(flow.HasSendDrain(0), "the sibling's room released the parked stream");
+        Assert.AreEqual((long)Total, flow.SendDrainLevel(0), "the parked stream's queue was framed by the sibling's room");
     }
 
     /// <summary>
@@ -151,7 +157,7 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
@@ -159,12 +165,17 @@ public sealed class QuicSendDrainWakeTests
         Assert.IsTrue(flow.TryParkSendDrain(0, Now, out _), "the stream did not park at the mark");
         Assert.IsFalse(flow.TryFinishOffset(0, out _), "a FIN was staged with " + flow.StreamPendingForTest(0) + " bytes queued");
 
-        flow.RaiseSend(Queued, 0, Queued);
+        // The window opens for two chunks, so the queue is framed but never fully credited: the FIN must still be refused.
+        flow.RaiseSend(2UL * Chunk, 0, 2UL * Chunk);
         flow.TakeReady();
+        Assert.IsFalse(flow.TryFinishOffset(0, out _), "a FIN was staged with " + flow.StreamPendingForTest(0) + " bytes uncredited");
 
+        // The whole queue is credited and framed, and only then does the FIN leave, at the full length.
+        flow.RaiseSend(Total, 0, Total);
+        flow.TakeReady();
         Assert.AreEqual(0, flow.StreamPendingForTest(0), "the queue was not fully credited");
         Assert.IsTrue(flow.TryFinishOffset(0, out ulong final), "the FIN was still refused with nothing queued");
-        Assert.AreEqual((ulong)Queued, final, "the FIN offset is not the full byte count");
+        Assert.AreEqual((ulong)Total, final, "the FIN offset is not the full byte count");
     }
 
     /// <summary>
@@ -176,7 +187,7 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
@@ -196,38 +207,42 @@ public sealed class QuicSendDrainWakeTests
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
 
         Assert.IsTrue(flow.TryParkSendDrain(0, Now, out _), "the stream did not park at the mark");
         Assert.IsTrue(flow.TryAbandonSend(0, out ulong finalSize), "the send side was not abandoned");
-        Assert.AreEqual((ulong)(8 * Chunk), finalSize, "the abandoned final size is not the queued byte count");
+        Assert.AreEqual((ulong)Total, finalSize, "the abandoned final size is not the queued byte count");
         Assert.AreEqual(0, flow.SendDrainLevel(0), "the abandoned queue can still be framed");
         Assert.IsFalse(flow.HasSendDrain(0), "the abandoned stream kept its park");
     }
 
     /// <summary>
-    /// The gate measures bytes no frame has taken, not bytes the peer has not credited. After a pass frames part of the queue the
-    /// level falls while <c>Pending</c> does not: that single difference is why the acknowledgement can now wake a bounded reader.
+    /// The gate engages on bytes no frame has taken, not on bytes the peer has not credited. A queue the peer has fully credited but
+    /// the packer has not framed is exactly the acknowledgement-side case: <c>Pending</c> is zero there, so the old predicate would
+    /// not even park and bounded nothing at all. This one parks, and the pass that frames the debt releases it.
     /// </summary>
     [TestMethod]
-    public void TheLevelFallsWherePendingCannot()
+    public void TheGateEngagesOnUnframedBytesWherePendingIsAlreadyZero()
     {
         QuicFlow flow = NewFlow();
         var body = new byte[Chunk];
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < Chunks; i++)
         {
             Queue(flow, 0, body);
         }
 
-        Assert.IsTrue(flow.TryParkSendDrain(0, Now, out _), "the stream did not park at the mark");
-        flow.RaiseSend(null, 0, 2UL * Chunk);
-        flow.TakeReady();
+        // Credit the whole queue without framing any of it: the acknowledgement path has room, the packer has not run.
+        flow.RaiseSend(Total, 0, Total);
+        Assert.AreEqual(0L, flow.StreamPendingForTest(0), "the queue should be fully credited");
+        Assert.AreEqual((long)Total, flow.SendDrainLevel(0), "the queue is entirely unframed");
 
-        Assert.IsTrue(flow.SendDrainLevel(0) < 4 * Chunk, "the level did not fall when bytes were framed");
-        Assert.IsTrue(flow.StreamPendingForTest(0) > 0, "the old predicate is still parked, which is the proof");
+        Assert.IsTrue(flow.TryParkSendDrain(0, Now, out _), "the gate did not engage on a fully credited, unframed queue");
+        Assert.IsTrue(flow.TakeReady().Count > 0, "the pass framed nothing");
+        Assert.AreEqual(1, Release(flow, Now, out _), "the pass that cleared the debt did not release the park");
+        Assert.IsFalse(flow.HasSendDrain(0), "the park is still registered");
     }
 
     private static int Release(QuicFlow flow, DateTimeOffset now, out List<SendDrainWait> released)
