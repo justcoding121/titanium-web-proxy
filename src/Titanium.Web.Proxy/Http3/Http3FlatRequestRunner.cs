@@ -959,8 +959,9 @@ internal sealed class H3FlatRequestRunner
     ///     DATA frame larger than one relay unit. Those are streamed, so the buffer never grows to the declared size: growing it rented
     ///     the whole body exactly, which on the 4 MiB upload arm is a large-object rent per request.
     /// </summary>
-    /// <returns>False when the header is not complete yet or the frame is small enough to take whole.</returns>
-    private bool TryPeekLargeData(out int length)
+    /// <returns>False when the header is not complete yet, the frame is small enough to take whole, or its declared length is over
+    /// <paramref name="maxPayload"/> and must take the same rejection as every other frame.</returns>
+    private bool TryPeekLargeData(int maxPayload, out int length)
     {
         length = 0;
         if (_filled < 2)
@@ -971,6 +972,8 @@ internal sealed class H3FlatRequestRunner
             return false;
         if (type != Http3FrameType.Data || declared <= (ulong)Http3Frame.RelayUnitBytes || declared > int.MaxValue)
             return false;
+        if ((long)declared > maxPayload)
+            return false;
 
         length = (int)declared;
         _frameHeader = typeLen + lenLen;
@@ -980,16 +983,17 @@ internal sealed class H3FlatRequestRunner
     }
 
     /// <summary>
-    ///     Relays one DATA frame to the origin in <see cref="Http3Frame.RelayUnitBytes"/> slices, writing whatever the buffer already
-    ///     holds and then reading the rest straight from the stream. Every slice is one H1 chunk write, so the body is never held.
+    ///     Relays one DATA frame to the origin in <see cref="Http3Frame.RelayUnitBytes"/> slices, writing what the buffer already holds
+    ///     and then reading the rest straight from the client stream. No slice is held beyond its write, so the body is never resident,
+    ///     and the bytes behind the frame stay in the buffer for the next pass.
     /// </summary>
     private async Task RelayLargeDataAsync(Stream origin, int length, CancellationToken token)
     {
-        var unit = Http3Frame.RelayUnitBytes;
-        var slice = ArrayPool<byte>.Shared.Rent(unit);
+        int unit = Http3Frame.RelayUnitBytes;
+        byte[] slice = ArrayPool<byte>.Shared.Rent(unit);
+        int payloadAt = _frameHeader;
         try
         {
-            int payloadAt = _frameHeader;
             int left = length;
             while (left > 0)
             {
@@ -1003,8 +1007,8 @@ internal sealed class H3FlatRequestRunner
                     continue;
                 }
 
-                // The buffer is drained. Read the next slice from the client stream directly, so nothing beyond one relay unit is
-                // ever held.
+                // The buffer is drained. Read the next slice from the client stream directly, so nothing beyond one relay unit is ever
+                // held.
                 int want = Math.Min(unit, left);
                 int got = await ReadClientExactlyAsync(slice.AsMemory(0, want), token).ConfigureAwait(false);
                 if (got <= 0)
@@ -1016,15 +1020,27 @@ internal sealed class H3FlatRequestRunner
                 await WriteH1ChunkAsync(origin, slice.AsMemory(0, got)).ConfigureAwait(false);
                 left -= got;
             }
-
-            _filled = 0;
-            _frameHeader = 0;
-            _frameLength = -1;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(slice);
+            // Consume exactly the frame. Whatever a read already pulled behind it belongs to the next pass, not the wastebasket.
+            ConsumeFromFront(payloadAt);
         }
+    }
+
+    /// <summary>Drops the first <paramref name="count"/> bytes of the buffer and keeps the rest in front of the next pass.</summary>
+    private void ConsumeFromFront(int count)
+    {
+        int rest = _filled - count;
+        if (rest > 0 && count > 0)
+        {
+            Buffer.BlockCopy(_buf, count, _buf, 0, rest);
+        }
+
+        _filled = rest > 0 ? rest : 0;
+        _frameHeader = 0;
+        _frameLength = -1;
     }
 
     /// <summary>Fills <paramref name="destination"/> from the client stream, or reports what arrived before the stream ended.</summary>
@@ -1056,7 +1072,7 @@ internal sealed class H3FlatRequestRunner
                 // A DATA frame larger than the relay unit is streamed straight to the origin in relay-unit slices. Growing the read
                 // buffer to the declared length instead rented the whole body (4 MiB on the upload arm) exactly, which is a
                 // large-object rent per upload and the whole reason that arm's resident set moved.
-                if (TryPeekLargeData(out int largeLength) && largeLength > 0)
+                if (TryPeekLargeData(1024 * 1024, out int largeLength))
                 {
                     if (filled > 0)
                     {
