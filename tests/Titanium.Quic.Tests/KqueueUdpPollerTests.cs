@@ -810,6 +810,7 @@ public sealed class KqueueUdpPollerTests
 
         // And the fault path is distinct from the close path, which is the first layer of the fix.
         KqueueUdpRegistration faulted = shard.Register(103)!;
+        faulted.ClearPending();
         var victim = new RecordingWaiter();
         Assert.IsTrue(faulted.TryPark(victim));
         faulted.Retire(new InvalidOperationException("a continuation faulted"));
