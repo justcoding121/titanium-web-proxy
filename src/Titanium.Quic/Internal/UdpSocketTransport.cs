@@ -1891,9 +1891,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _macRegistration = null;
             _macCancel = default;
             Volatile.Write(ref _macSettled, 0);
-            // The shard thread publishes this operation's result; the connection loop's continuation resumes on the pool so
-            // one connection's work cannot hold the shard that serves every other socket on it.
-            _core.RunContinuationsAsynchronously = _owner._kqueue is not null && !coalesced;
+            // The shard thread drains the datagram and publishes the result inline, exactly as the Linux reactor does for a
+            // completion that arrives on its poll thread. A completion that posted to the pool instead leaves a gap
+            // between the publish and the next park, and a datagram that arrives in that gap is only picked up by the
+            // shard's idle pass — a wider window than the portable read ever had.
+            _core.RunContinuationsAsynchronously = false;
             SocketAddress address = _owner.RentAddress();
             _address = address;
             short version = _core.Version;
