@@ -2,6 +2,9 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 
 namespace Titanium.Quic;
 
@@ -33,6 +36,19 @@ internal sealed class QuicFlow
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
 
+    /// <summary>
+    /// Bytes one stream may queue that no frame has taken before its reader parks. The bound is on the reader that refills the
+    /// queue, never on the write: a parked reader can only be slow, while the last write of a response carries <c>FIN</c> and has
+    /// nothing after it that a wait could be released by.
+    /// </summary>
+    internal const int SendDrainMarkBytes = 256 * 1024;
+
+    /// <summary>The reader is not parked.</summary>
+    internal const byte DrainOpen = 0;
+
+    /// <summary>The reader is parked, waiting for a pass to frame the bytes it already queued.</summary>
+    internal const byte DrainAwaiting = 1;
+
     /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
     internal const ulong ReceiveWindowBytes = 2UL << 20;
 
@@ -55,6 +71,19 @@ internal sealed class QuicFlow
     // list instead of the whole map, so the cost of a pass follows the work and not the number of streams the connection has
     // ever carried. A stream joins it when it has bytes to send and leaves it when it has none.
     private readonly List<StreamFlow> _sending = [];
+
+    // Streams whose reader is parked at the send-drain mark. The reader is the bound, never the write: a parked reader can only
+    // be slow, while a write that waits is the one carrying FIN and has nothing after it that could release it.
+    private readonly List<StreamFlow> _drainParked = [];
+
+    // Parks a pass released that the connection has not dispatched yet. The connection turns each into one write signal, so a
+    // parked reader wakes on the pass that framed its bytes, on the pool item the connection already uses for completions.
+    private readonly List<SendDrainWait> _drainReady = [];
+
+    // Set when room to send opened while a reader was parked at the mark. The listener then sends in that turn instead of waiting
+    // out max_ack_delay, which is the pass that frames the parked reader's bytes and so the pass that releases it. This is the wake
+    // the previous attempt lacked: the acknowledgement path calls NoteSendRoomOpened where it already computes that it freed room.
+    private bool _sendDrainPending;
 
     // Streams this endpoint has closed, with what closed them. A late duplicate STREAM or RESET_STREAM frame for one of these
     // is checked against the record instead of reopening the stream, which is what keeps RFC 9000 section 4.5 (a final size
@@ -1157,6 +1186,9 @@ internal sealed class QuicFlow
         }
 
         stream.Retired = true;
+        // A reader parked at the send-drain mark has no stream left to wait for. Releasing it here means a recycled shell never
+        // carries an armed waiter into its next lease.
+        ReleaseDrain(stream);
         _streams.Remove(streamId);
         RemoveSending(stream);
         Record(streamId, stream);
@@ -1459,6 +1491,249 @@ internal sealed class QuicFlow
 
     internal bool FinishPending(ulong streamId) =>
         _streams.TryGetValue(streamId, out StreamFlow? stream) && stream.FinishRequested && stream.Send.Pending == 0;
+
+    /// <summary>
+    /// Records that room to send opened: an acknowledgement freed congestion window, or the peer raised a send limit. While a
+    /// reader is parked at the mark, the latch makes the listener send in this turn instead of waiting out <c>max_ack_delay</c>,
+    /// which is the pass that frames the parked reader's bytes and so the pass that releases it.
+    /// </summary>
+    internal void NoteSendRoomOpened()
+    {
+        if (_drainParked.Count > 0)
+        {
+            _sendDrainPending = true;
+        }
+    }
+
+    /// <summary>True once after room to send opened while a reader was parked.</summary>
+    internal bool TakeSendDrainPending()
+    {
+        if (!_sendDrainPending)
+        {
+            return false;
+        }
+
+        _sendDrainPending = false;
+        return true;
+    }
+
+    /// <summary>
+    /// Parks this stream's reader at the send-drain mark. False when nothing is parked: the stream is gone, a park is already
+    /// outstanding, or the bytes queued and not yet framed are below the mark, which is the common case.
+    /// </summary>
+    internal bool TryParkSendDrain(ulong streamId, DateTimeOffset now, out ValueTask pending)
+    {
+        pending = default;
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || stream.DrainState != DrainOpen)
+        {
+            return false;
+        }
+
+        if (stream.Send.DrainLevel < SendDrainMarkBytes)
+        {
+            return false;
+        }
+
+        SendDrainWait wait = stream.Drain ??= new SendDrainWait();
+        if (!wait.TryArm())
+        {
+            return false;
+        }
+
+        stream.DrainState = DrainAwaiting;
+        stream.DrainSince = now;
+        stream.DrainFramedAtPark = stream.Send.Framed;
+        _drainParked.Add(stream);
+        pending = wait.Pending;
+        return true;
+    }
+
+    /// <summary>
+    /// Releases every park this pass can serve. A park is served once the bytes the reader queued have fallen back under the mark,
+    /// which is exactly what a pass that the acknowledgement made possible does by framing them, or once the park is older than
+    /// <paramref name="stale"/>, so a wake this pass did not raise costs one probe timeout rather than a hang. Called under the
+    /// connection gate, so the completion rides the write-signal batch the pass dispatches anyway.
+    /// </summary>
+    /// <remarks>
+    /// The condition is progress, never the arrival of room. Releasing on room alone would free a reader whose bytes a pass could
+    /// not frame, and the reader would queue another slice straight back past the mark: a spin paid for by every acknowledgement,
+    /// with the bound no longer bounding anything.
+    /// </remarks>
+    internal void CollectSendDrains(DateTimeOffset now, TimeSpan stale)
+    {
+        int count = _drainParked.Count;
+        if (count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            StreamFlow stream = _drainParked[i];
+            if (stream.DrainState != DrainAwaiting)
+            {
+                continue;
+            }
+
+            // The packer's cursor moving means a pass had room and framed bytes for this stream: the credit, congestion window or
+            // stream limit that was missing arrived. Comparing a monotone cursor cannot spin, because a pass with no room frames
+            // nothing and leaves it alone.
+            bool framed = stream.Send.Framed > stream.DrainFramedAtPark;
+            bool expired = stale > TimeSpan.Zero && now - stream.DrainSince >= stale;
+            if (!framed && !expired)
+            {
+                continue;
+            }
+
+            ReleaseDrain(stream);
+        }
+
+        PruneDrains();
+    }
+
+    private void ReleaseDrain(StreamFlow stream)
+    {
+        stream.DrainState = DrainOpen;
+        if (stream.Drain is SendDrainWait wait && wait.IsArmed)
+        {
+            _drainReady.Add(wait);
+        }
+    }
+
+    /// <summary>
+    /// The earliest moment a park must be released on, or null when no reader is parked. The connection publishes it as its own
+    /// deadline, so the loop wakes for a park the send path could not serve.
+    /// </summary>
+    internal DateTimeOffset? SendDrainDeadline(TimeSpan stale)
+    {
+        if (_drainParked.Count == 0 || stale <= TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        DateTimeOffset? earliest = null;
+        for (int i = 0; i < _drainParked.Count; i++)
+        {
+            StreamFlow stream = _drainParked[i];
+            if (stream.DrainState != DrainAwaiting)
+            {
+                continue;
+            }
+
+            DateTimeOffset due = stream.DrainSince + stale;
+            if (earliest is null || due < earliest.Value)
+            {
+                earliest = due;
+            }
+        }
+
+        return earliest;
+    }
+
+    /// <summary>
+    /// Fails every park. A closed connection has no reader that could be served slowly, so every park completes with
+    /// <paramref name="error"/> in the caller's own turn.
+    /// </summary>
+    internal void FailAllSendDrains(Exception error)
+    {
+        if (_drainParked.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _drainParked.Count; i++)
+        {
+            StreamFlow stream = _drainParked[i];
+            if (stream.DrainState == DrainAwaiting)
+            {
+                stream.DrainState = DrainOpen;
+                stream.Drain?.Fail(error);
+            }
+        }
+
+        _drainParked.Clear();
+        _sendDrainPending = false;
+    }
+
+    /// <summary>Fails one stream's park, for the reset and stop-sending paths that end a send side.</summary>
+    internal void FailSendDrain(ulong streamId, Exception? error)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || stream.DrainState != DrainAwaiting)
+        {
+            return;
+        }
+
+        stream.DrainState = DrainOpen;
+        if (error is null)
+        {
+            if (stream.Drain is SendDrainWait released && released.IsArmed)
+            {
+                _drainReady.Add(released);
+            }
+        }
+        else
+        {
+            stream.Drain?.Fail(error);
+        }
+
+        PruneDrains();
+    }
+
+    /// <summary>True while this stream's reader is parked, so a caller builds the abort exception only when it is needed.</summary>
+    internal bool HasSendDrain(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) && stream.DrainState == DrainAwaiting;
+
+    /// <summary>True while a reader is parked at the mark, so a pass knows whether it owes a release at all.</summary>
+    internal bool HasParkedSendDrains => _drainParked.Count > 0;
+
+    /// <summary>Bytes <paramref name="streamId"/> queued that no frame has taken yet. Zero for a stream that is gone.</summary>
+    internal int SendDrainLevel(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.DrainLevel : 0;
+
+    /// <summary>Test hook. Bytes queued and not yet counted against the peer's limits, which is the old park's predicate.</summary>
+    internal int StreamPendingForTest(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.Pending : 0;
+
+    /// <summary>The parks a pass released, appended in the order they were served. Emptied by the take.</summary>
+    internal void TakeSendDrains(List<SendDrainWait> destination)
+    {
+        if (_drainReady.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _drainReady.Count; i++)
+        {
+            destination.Add(_drainReady[i]);
+        }
+
+        _drainReady.Clear();
+    }
+
+    private void PruneDrains()
+    {
+        int write = 0;
+        for (int read = 0; read < _drainParked.Count; read++)
+        {
+            StreamFlow stream = _drainParked[read];
+            if (stream.DrainState != DrainAwaiting)
+            {
+                continue;
+            }
+
+            if (write != read)
+            {
+                _drainParked[write] = stream;
+            }
+
+            write++;
+        }
+
+        if (write < _drainParked.Count)
+        {
+            _drainParked.RemoveRange(write, _drainParked.Count - write);
+        }
+    }
 
     /// <summary>
     /// Whether this endpoint has already closed its send side of <paramref name="streamId"/>, either on the live stream or on the
@@ -1936,6 +2211,8 @@ internal sealed class QuicFlow
             PeerFinished = false;
             InSending = false;
             WakeQueued = false;
+            DrainState = DrainOpen;
+            DrainSince = default;
         }
 
         internal void Rebind(ulong id, ulong receiveLimit, ulong sendLimit)
@@ -2037,6 +2314,26 @@ internal sealed class QuicFlow
 
         internal bool PeerFinished;
 
+        /// <summary>
+        /// Send-drain gate. <see cref="QuicFlow.DrainOpen"/> until the stream's reader parks at
+        /// <see cref="QuicFlow.SendDrainMarkBytes"/>, and <see cref="QuicFlow.DrainAwaiting"/> until a pass frames enough of the
+        /// queued bytes for the level to fall back under the mark.
+        /// </summary>
+        internal byte DrainState;
+
+        /// <summary>When the reader parked, so a park a whole probe timeout old is released rather than held.</summary>
+        internal DateTimeOffset DrainSince;
+
+        /// <summary>
+        /// The packer's frame cursor when the reader parked. The park is released once it advances, which happens exactly when a pass
+        /// had room to frame bytes: an acknowledgement freeing congestion window, or the peer raising a send limit. Comparing a
+        /// monotone cursor also means a pass that framed nothing leaves the park alone, so the bound cannot spin.
+        /// </summary>
+        internal long DrainFramedAtPark;
+
+        /// <summary>The one waiter this stream's reader parks on. Allocated on the first park and reused for the stream's life.</summary>
+        internal SendDrainWait? Drain;
+
         /// <summary>True while this stream is on <see cref="QuicFlow._sending"/>.</summary>
         internal bool InSending;
 
@@ -2087,6 +2384,78 @@ internal sealed class QuicFlow
 
         internal FinalSize WithLimit(ulong limit) => new(Size, Reset, Finished, limit, ApplicationError);
     }
+}
+
+/// <summary>
+/// One stream's send-drain park. The reader awaits this instead of a write, and the connection completes it from the same
+/// write-signal batch that completes captured writes, so a park costs no rent and no extra pool item. It lives on the stream's
+/// flow record and is reused for that stream's life, the way the reusable read and write operations are.
+/// </summary>
+internal sealed class SendDrainWait : IValueTaskSource
+{
+    private ManualResetValueTaskSourceCore<bool> _core;
+
+    private int _armed;
+
+    /// <summary>The await a reader parked on. Only valid while <see cref="IsArmed"/>.</summary>
+    internal ValueTask Pending { get; private set; }
+
+    /// <summary>True while a reader is parked on this waiter.</summary>
+    internal bool IsArmed => Volatile.Read(ref _armed) != 0;
+
+    /// <summary>Arms this waiter for one await. False when a park is already outstanding on it.</summary>
+    internal bool TryArm()
+    {
+        if (Interlocked.CompareExchange(ref _armed, 1, 0) != 0)
+        {
+            Pending = default;
+            return false;
+        }
+
+        Pending = new ValueTask(this, _core.Version);
+        return true;
+    }
+
+    /// <summary>Completes a park. Safe to call more than once, and a no-op on a waiter nobody is parked on.</summary>
+    internal void Succeed()
+    {
+        if (Interlocked.Exchange(ref _armed, 0) == 0)
+        {
+            return;
+        }
+
+        _core.RunContinuationsAsynchronously = true;
+        _core.SetResult(true);
+    }
+
+    /// <summary>Fails a park, which is what a reset, an abort and a connection close do to it.</summary>
+    internal void Fail(Exception error)
+    {
+        if (Interlocked.Exchange(ref _armed, 0) == 0)
+        {
+            return;
+        }
+
+        _core.RunContinuationsAsynchronously = true;
+        _core.SetException(error);
+    }
+
+    void IValueTaskSource.GetResult(short token)
+    {
+        try
+        {
+            _core.GetResult(token);
+        }
+        finally
+        {
+            _core.Reset();
+        }
+    }
+
+    ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
+
+    void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(continuation, state, token, flags);
 }
 
 /// <summary>Bytes a STREAM frame still has to send, held as views over the stream's pooled blocks.</summary>
@@ -2158,6 +2527,20 @@ internal sealed class QuicSendBuffer
     }
 
     internal int Pending => (int)(_end - _credited);
+
+    /// <summary>
+    /// Bytes the application queued that no frame has taken yet. This is what bounds the reader: it falls when the packer
+    /// frames bytes onto the wire, which an acknowledgement and a congestion-window update both make possible, and it does
+    /// not need the peer's flow-control credit to fall the way <see cref="Pending"/> does.
+    /// </summary>
+    internal int DrainLevel
+    {
+        get
+        {
+            long level = _end - _framed;
+            return level <= 0 ? 0 : level > int.MaxValue ? int.MaxValue : (int)level;
+        }
+    }
 
     internal int Ready => (int)(_credited - _framed);
 
@@ -2287,8 +2670,7 @@ internal sealed class QuicSendBuffer
 
     /// <summary>Puts bytes a frame refused back at the front of the ready region.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Rewind(long offset)
-    {
+    internal void Rewind(long offset)    {
         if (_blocks.Count > 0 && offset < _framed && offset >= _blocks[0].Start)
         {
             _framed = offset;

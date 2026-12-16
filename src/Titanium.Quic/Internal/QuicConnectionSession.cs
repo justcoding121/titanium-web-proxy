@@ -765,12 +765,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
-    /// <summary>True once after an acknowledgement opened another send flight, so the listener sends it in this turn.</summary>
+    /// <summary>
+    /// True once after an acknowledgement opened another send flight, or after room to send opened while a reader was parked at
+    /// the send-drain mark, so the listener sends it in this turn.
+    /// </summary>
     internal bool TakeSendRoomOpened()
     {
         lock (_gate)
         {
-            return !_disposed && _core.TakeSendRoomOpened();
+            if (_disposed)
+            {
+                return false;
+            }
+
+            bool room = _core.TakeSendRoomOpened();
+            bool drain = _core.TakeSendDrainPending();
+            return room || drain;
         }
     }
 
@@ -836,6 +846,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Timeout(DateTimeOffset now)
     {
+        bool releaseDrains;
         lock (_gate)
         {
             if (_disposed)
@@ -855,7 +866,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
             }
 
+            // The deadline that fired may have been a send-drain park's, so the release happens on the turn it arms. A park is
+            // never held past one probe timeout even when the wake that should have served it was missed.
+            releaseDrains = _core.SendDrainDeadline(_core.CurrentProbeTimeout()) is DateTimeOffset parkAt && parkAt <= now;
             PublishNextTimeoutLocked();
+        }
+
+        if (releaseDrains)
+        {
+            ScheduleActor();
         }
     }
 
@@ -881,7 +900,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
     {
-        DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
+        if (_disposed)
+        {
+            Volatile.Write(ref _nextTimeoutTicks, 0);
+            return;
+        }
+
+        // A park is released a whole probe timeout after it was taken even when the wake that should have served it was missed, so
+        // a lost wake is a latency blip and never a hang. The connection publishes that moment as its own deadline, so the loop
+        // wakes for it.
+        TimeSpan stale = _core.CurrentProbeTimeout();
+        DateTimeOffset? due = _core.NextTimeout();
+        if (_core.SendDrainDeadline(stale) is DateTimeOffset parkAt && (due is null || parkAt < due.Value))
+        {
+            due = parkAt;
+        }
+
         Volatile.Write(ref _nextTimeoutTicks, due is DateTimeOffset value ? value.UtcTicks : 0);
     }
 
@@ -891,6 +925,16 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             _core.Close(errorCode < 0 ? 0 : (ulong)errorCode);
             Volatile.Write(ref _alive, 0);
+            if (_core.HasParkedSendDrains)
+            {
+                // A reader parked at the send-drain mark resumes here instead of waiting out its probe timeout. Built only when a
+                // park is there, so an ordinary close allocates nothing.
+                _core.FailAllSendDrains(new QuicException(
+                    QuicError.ConnectionAborted,
+                    (long)_core.CloseError,
+                    "The connection closed with error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + "."));
+            }
+
             FailPeerWaiter();
             ReleaseStreamCreditWaiters();
             PublishNextTimeoutLocked();
@@ -1187,8 +1231,87 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     internal void CaptureWriteSignal(ManagedQuicStream stream, Exception? error) =>
         _writeSignals.Add(new WriteSignal(stream, error));
 
+    /// <summary>
+    /// Parks this stream's reader at the send-drain mark and arms a turn in the same acquisition, so a reader that parks always has
+    /// a pass scheduled that can release it. Returns immediately when the stream is under the mark, which is the common case and
+    /// costs one lookup and one comparison.
+    /// </summary>
+    internal ValueTask WaitSendDrainAsync(ulong streamId, CancellationToken cancellationToken)
+    {
+        ValueTask pending;
+        lock (_gate)
+        {
+            if (_disposed || !_core.TryParkSendDrain(streamId, TimeProvider.System.GetUtcNow(), out pending))
+            {
+                return default;
+            }
+
+            PublishNextTimeoutLocked();
+        }
+
+        // The turn is armed after the park is visible, so the pass it runs sees the park and can release it.
+        ScheduleActor();
+        return AwaitSendDrainAsync(pending, cancellationToken);
+    }
+
+    private static async ValueTask AwaitSendDrainAsync(ValueTask pending, CancellationToken cancellationToken)
+    {
+        await pending.ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>Fails a stream's park with the reason its reader would have observed on a write.</summary>
+    internal void FailSendDrain(ulong streamId, Exception error)
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.FailSendDrain(streamId, error);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails a stream's park as an abort, building the exception only when a park is actually there. A completed request disposes
+    /// its stream on every exchange, so this cannot allocate one per request the way an unconditional call would.
+    /// </summary>
+    internal void FailSendDrainAborted(ulong streamId, long errorCode)
+    {
+        lock (_gate)
+        {
+            if (!_disposed && _core.HasSendDrain(streamId))
+            {
+                _core.FailSendDrain(streamId, new QuicException(QuicError.OperationAborted, errorCode, "The stream was aborted."));
+            }
+        }
+    }
+
+    /// <summary>Fails a stream's park for a terminal frame we sent, so its reader observes the abort in that turn.</summary>
+    internal void FailSendDrainForStream(ulong streamId, Exception error) => FailSendDrain(streamId, error);
+
+    // Caller holds _gate. A released park rides the same batch as a captured write: one pool item and no extra allocation.
+    private void CollectSendDrainsLocked()
+    {
+        if (!_core.HasParkedSendDrains)
+        {
+            return;
+        }
+
+        _core.CollectSendDrains(TimeProvider.System.GetUtcNow(), _core.CurrentProbeTimeout());
+        _drainScratch.Clear();
+        _core.TakeSendDrains(_drainScratch);
+        for (int i = 0; i < _drainScratch.Count; i++)
+        {
+            _writeSignals.Add(new WriteSignal(null, null, _drainScratch[i]));
+        }
+    }
+
+    private readonly List<SendDrainWait> _drainScratch = new(4);
+
     private WriteSignal[]? TakeWriteSignalsLocked()
     {
+        CollectSendDrainsLocked();
         int count = _writeSignals.Count;
         if (count == 0)
         {
@@ -3270,7 +3393,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             _disposed = true;
             Volatile.Write(ref _disposedFlag, 1);
             Volatile.Write(ref _alive, 0);
-            DropDirtyLocked(new ObjectDisposedException(nameof(QuicConnectionSession)));
+            var disposedError = new ObjectDisposedException(nameof(QuicConnectionSession));
+            // A reader parked at the send-drain mark resumes here rather than waiting for a pass the session will never run.
+            _core.FailAllSendDrains(disposedError);
+            DropDirtyLocked(disposedError);
             wakes = new List<ManagedQuicStream.ReadOp>();
             lock (_streamsLock)
             {
@@ -4122,11 +4248,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal int Count { get; } = count;
     }
 
-    private readonly struct WriteSignal(ManagedQuicStream stream, Exception? error)
+    private readonly struct WriteSignal(ManagedQuicStream? stream, Exception? error, SendDrainWait? drain = null)
     {
-        internal ManagedQuicStream Stream { get; } = stream;
+        internal ManagedQuicStream? Stream { get; } = stream;
 
         internal Exception? Error { get; } = error;
+
+        /// <summary>A send-drain park this pass released, completed instead of a write.</summary>
+        internal SendDrainWait? Drain { get; } = drain;
     }
 
     private sealed class WriteSignalBatch(WriteSignal[] items) : IThreadPoolWorkItem
@@ -4135,7 +4264,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             for (int i = 0; i < items.Length; i++)
             {
-                items[i].Stream.CompleteCapturedWrite(items[i].Error);
+                SendDrainWait? drain = items[i].Drain;
+                if (drain is not null)
+                {
+                    // A park released by a pass that framed its bytes resumes the origin reader on this pool item.
+                    drain.Succeed();
+                    continue;
+                }
+
+                items[i].Stream!.CompleteCapturedWrite(items[i].Error);
             }
         }
     }

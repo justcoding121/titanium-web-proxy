@@ -806,6 +806,50 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal void InjectApplicationPayload(ReadOnlySpan<byte> payload) => TakePayload(QuicPacketKind.OneRtt, payload);
 
+    /// <summary>The probe timeout a stale send-drain park is released on, so a missed wake costs a blip and not a hang.</summary>
+    internal TimeSpan CurrentProbeTimeout() => _loss.CurrentProbeTimeout();
+
+    internal bool HasParkedSendDrains => _flow.HasParkedSendDrains;
+
+    /// <summary>True while this stream's reader is parked at the send-drain mark.</summary>
+    internal bool HasSendDrain(ulong streamId) => _flow.HasSendDrain(streamId);
+
+    /// <summary>Test hook. Bytes queued and not yet framed, which is what the send-drain mark bounds.</summary>
+    internal int SendDrainLevelForTest(ulong streamId) => _flow.SendDrainLevel(streamId);
+
+    /// <summary>Test hook. Frames the ready bytes once, so a test drives one pass.</summary>
+    internal void StageReadyForTest() => StageReady();
+
+    /// <summary>Test hook. Runs one drain-release pass and reports the parks it released.</summary>
+    internal int CollectSendDrainsForTest(DateTimeOffset now, TimeSpan stale, List<SendDrainWait> destination)
+    {
+        CollectSendDrains(now, stale);
+        destination.Clear();
+        TakeSendDrains(destination);
+        return destination.Count;
+    }
+
+    /// <summary>Bytes a stream queued that no frame has taken yet. Zero for a stream that is gone.</summary>
+    internal int SendDrainLevel(ulong streamId) => _flow.SendDrainLevel(streamId);
+
+    /// <summary>Parks a stream's reader at the send-drain mark. The caller holds the connection gate.</summary>
+    internal bool TryParkSendDrain(ulong streamId, DateTimeOffset now, out ValueTask pending) =>
+        _flow.TryParkSendDrain(streamId, now, out pending);
+
+    /// <summary>True once after room to send opened while a reader was parked at the mark.</summary>
+    internal bool TakeSendDrainPending() => _flow.TakeSendDrainPending();
+
+    internal void CollectSendDrains(DateTimeOffset now, TimeSpan stale) => _flow.CollectSendDrains(now, stale);
+
+    internal void TakeSendDrains(List<SendDrainWait> destination) => _flow.TakeSendDrains(destination);
+
+    internal void FailSendDrain(ulong streamId, Exception? error) => _flow.FailSendDrain(streamId, error);
+
+    internal void FailAllSendDrains(Exception error) => _flow.FailAllSendDrains(error);
+
+    /// <summary>When the oldest send-drain park must be released, or null when nothing is parked.</summary>
+    internal DateTimeOffset? SendDrainDeadline(TimeSpan stale) => _flow.SendDrainDeadline(stale);
+
     internal bool StreamSendBlocked => _flow.SendBlocked;
 
     internal int ReceivedStreamLength => _flow.ReceivedCount;
@@ -1407,6 +1451,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (kind == QuicPacketKind.OneRtt && _loss.BytesInFlight < flightBefore)
         {
             _sendRoomOpened = true;
+            _flow.NoteSendRoomOpened();
         }
 
         if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
@@ -1468,6 +1513,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (_flow.HasReady())
         {
             _sendRoomOpened = true;
+            _flow.NoteSendRoomOpened();
         }
     }
 

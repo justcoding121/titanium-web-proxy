@@ -368,6 +368,22 @@ public sealed class ManagedQuicStream : Stream
         return _session.FlushAsync();
     }
 
+    /// <summary>
+    /// Waits, when the bytes this stream queued and no frame has taken yet are at the send-drain mark, until a pass frames them. The
+    /// flow-control bound the HTTP/3 relay applies to its origin reader, so a slow client slows the reader and never stalls the
+    /// write: the write that carries <c>FIN</c> has nothing after it that a wait could be released by.
+    /// </summary>
+    /// <param name="cancellationToken">A token that stops the wait.</param>
+    /// <returns>A task that completes once this stream is under the mark again, or at once when it already was.</returns>
+    /// <remarks>
+    /// The level is the connection's, so this is one gate acquisition per relayed slice. A slice is a socket read and a write either
+    /// way, and the check is a lookup and a comparison against a mark the stream reached only if its reader outran the packer.
+    /// </remarks>
+    internal ValueTask WaitSendDrainAsync(CancellationToken cancellationToken = default) =>
+        cancellationToken.IsCancellationRequested
+            ? ValueTask.FromCanceled(cancellationToken)
+            : _session.WaitSendDrainAsync((ulong)Id, cancellationToken);
+
     /// <summary>Sends the end of the stream.</summary>
     /// <param name="cancellationToken">A token that cancels the send.</param>
     /// <returns>A task that completes when the final frame has been accepted into the connection send buffer.</returns>
@@ -419,7 +435,10 @@ public sealed class ManagedQuicStream : Stream
         }
 
         _abortError = errorCode;
-        FailPending(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
+        QuicException abort = new(QuicError.OperationAborted, errorCode, StreamAborted);
+        FailPending(abort);
+        // A reader parked at the send-drain mark resumes in this turn, not on the next pass that would have served it.
+        _session.FailSendDrain((ulong)Id, abort);
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
             AbortRead(errorCode);
@@ -509,6 +528,10 @@ public sealed class ManagedQuicStream : Stream
             {
                 FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             }
+
+            // A reader parked at the send-drain mark has no stream left to wait for. The session builds the exception only when
+            // a park is actually there, so a completed request disposes without allocating one.
+            _session.FailSendDrainAborted((ulong)Id, _abortError);
 
             ReleaseReadAhead();
             // QuicStream.DisposeAsync ends a send side the app did not abort with FIN. RESET is Abort. A reader

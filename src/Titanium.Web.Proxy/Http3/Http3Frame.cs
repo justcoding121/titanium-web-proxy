@@ -141,6 +141,13 @@ internal sealed class Http3Frame
         => FrameCodec.StreamsPastFrameCap(frameType, length, frameCap, captureWholeFrame);
 
     /// <summary>
+    ///     Frames one DATA frame payload no larger than this in <see cref="RelayUnitBytes"/> slices, so a relay
+    ///     that only forwards bytes never rents the declared length. Zero means the frame is not past this cap.
+    /// </summary>
+    internal static long StreamCapFor(long declaredLength, bool captureWholeFrame) =>
+        captureWholeFrame || declaredLength <= RelayUnitBytes ? 0 : declaredLength;
+
+    /// <summary>
     ///     Copies a DATA payload in slices without renting the declared length. Used by the no-hook
     ///     relay so a frame larger than the whole-frame cap can still stream.
     /// </summary>

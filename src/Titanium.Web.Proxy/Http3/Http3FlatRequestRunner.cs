@@ -640,6 +640,11 @@ internal sealed class H3FlatRequestRunner
         WriteStatus(503);
     }
 
+    /// <summary>
+    /// Reads one whole buffered response body. A body that takes this path is at most
+    /// <see cref="CoalescedResponseBytes"/>, well under the send-drain mark, so it is one write and one FIN and needs no bound on
+    /// its reader: the small-body path deliberately never parks, because the only write it makes is the one carrying <c>FIN</c>.
+    /// </summary>
     private void ReadBody()
     {
         var stream = _origin!.Stream;
@@ -1159,6 +1164,10 @@ internal sealed class H3FlatRequestRunner
 
     private async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
     {
+        // Before every origin read, never on the write. This is the bound on the reader, and it is the only safe place for one: the
+        // write that ends the body carries FIN, so a write parked on send credit has nothing after it that could release it.
+        await _stream.WaitSendDrainAsync(token).ConfigureAwait(false);
+
         var got = 0;
         while (got < dest.Length)
         {

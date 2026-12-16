@@ -302,6 +302,14 @@ internal sealed class Http3QuicStream : Stream
         return _managed!.WriteAsync(buffer, cancellationToken);
     }
 
+    /// <summary>
+    ///     Waits, when the bytes this stream queued and no frame has taken yet are at the send-drain mark, for a pass to frame them.
+    ///     The managed stack bounds the reader this way; the platform stack applies its own send-buffer backpressure, and a sink has
+    ///     no connection at all, so both are a no-op here.
+    /// </summary>
+    internal ValueTask WaitSendDrainAsync(CancellationToken cancellationToken) =>
+        _managed is null ? default : _managed.WaitSendDrainAsync(cancellationToken);
+
     public override ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
