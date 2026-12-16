@@ -231,20 +231,18 @@ internal sealed class KqueueUdpRegistration : IDisposable
     internal void NotifyClosed()
     {
         Volatile.Write(ref _registered, 0);
-        IKqueueWaiter? waiter;
+        IKqueueWaiter[] waiters;
         lock (_gate)
         {
-            waiter = _waiter;
-            _waiter = null;
+            waiters = [.. _waiters];
+            _waiters.Clear();
         }
 
-        if (waiter is null)
+        foreach (IKqueueWaiter waiter in waiters)
         {
-            return;
+            Shard.NoteUnparked();
+            waiter.OnShardClosed();
         }
-
-        Shard.NoteUnparked();
-        waiter.OnShardClosed();
     }
 
     /// <summary>Removes the filter from the shard and releases the waiter, if any.</summary>
