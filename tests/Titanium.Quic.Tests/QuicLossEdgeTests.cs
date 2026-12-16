@@ -182,7 +182,7 @@ public sealed class QuicLossEdgeTests
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
         // The flight cap is a byte bound, not a buffer.
-        Assert.AreEqual(4 * 1024 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
         long governed = Math.Min(wideWindow.CongestionWindow, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(capped.Allows(governed), "bytes in flight stay inside the smaller of the window and the flight cap");
         Assert.IsFalse(capped.Allows(governed + 1));

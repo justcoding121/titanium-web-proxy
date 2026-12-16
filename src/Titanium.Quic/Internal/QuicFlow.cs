@@ -24,11 +24,12 @@ internal sealed class QuicFlow
     internal const int ReassemblyCap = 16384;
 
     // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
-    // 4 MiB is one BDP of a local 40 Gbit link and covers a 256 KiB body plus a duplex upload several times over once
-    // slow start passes a few hundred KiB, so a wide window is not clamped to a fraction of what the path carries.
+    // 256 KiB lets a 256 KiB body and a duplex upload share one window once slow start passes 64 KiB.
     // This is a byte limit, not a buffer: packet copies stay small (a 2 KiB slab slot, a 64 KiB flight, 65536-byte
     // receive slots), and the congestion window remains the real governor.
-    internal const int ApplicationFlightCap = 4 * 1024 * 1024;
+    // A 4 MiB cap was measured on the h3-h1c-lossy row on macmini and rejected: it put 55 rps against 403-511 rps for
+    // this 256 KiB cap on the same host, because a wide flight on a dropping path is a deeper queue to drop.
+    internal const int ApplicationFlightCap = 256 * 1024;
 
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
