@@ -529,13 +529,18 @@ public class H2Track5bWriterAndFlowTests
         await writer.DisposeAsync();
 
         var frames = ParseFrames(capture.ToArray());
-        CollectionAssert.AreEqual(new[]
-        {
-            (byte)Http2FrameType.Headers, (byte)Http2FrameType.Data, (byte)Http2FrameType.Headers
-        }, frames.Select(f => f.Type).ToArray());
+        Assert.AreEqual((byte)Http2FrameType.Headers, frames[0].Type, "the response HEADERS frame");
+        Assert.AreEqual((byte)Http2FrameType.Data, frames[1].Type);
         Assert.AreEqual(7, frames[1].Length, "the body is still one short DATA frame");
         Assert.AreEqual(0, frames[1].Flags & 0x1, "DATA must not set END_STREAM when trailers follow");
-        Assert.AreEqual(0x1, frames[^1].Flags & 0x1, "the trailer block still carries END_STREAM");
+        // A 70 KB value needs several frame payloads, so the trailer block is HEADERS + CONTINUATIONs.
+        Assert.AreEqual((byte)Http2FrameType.Headers, frames[2].Type, "the trailer HEADERS frame");
+        Assert.AreEqual((byte)Http2FrameType.Continuation, frames[3].Type,
+            "the oversized trailer block continues across frames");
+        Assert.AreEqual(0, frames[2].Flags & 0x1,
+            "END_STREAM rides the first trailer frame, not a CONTINUATION: [" +
+            string.Join(',', frames.Select(f => f.Type)) + "]");
+        Assert.AreEqual(0x1, frames[^1].Flags & 0x4, "the last trailer frame closes the header block");
 
         var dataLength = frames[1].Length;
         foreach (var segment in capture.WriteSegments)
