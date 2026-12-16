@@ -352,7 +352,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         _session.SendDatagram(payload.Span);
-        await _session.FlushAsync().ConfigureAwait(false);
+        await _session.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Waits for the next RFC 9221 datagram payload.</summary>
@@ -368,7 +368,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         _session.Ping();
-        await _session.FlushAsync().ConfigureAwait(false);
+        await _session.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Sends <c>CONNECTION_CLOSE</c> with the application error code.</summary>
@@ -379,7 +379,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         _session.Close(errorCode);
-        await _session.FlushAsync().ConfigureAwait(false);
+        await _session.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Scrubbed client-initiated bidirectional stream shells cached on this connection.</summary>

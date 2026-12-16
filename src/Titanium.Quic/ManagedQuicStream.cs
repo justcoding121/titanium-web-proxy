@@ -365,7 +365,7 @@ public sealed class ManagedQuicStream : Stream
     internal ValueTask FlushBufferedAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return _session.FlushAsync();
+        return _session.FlushAsync(cancellationToken);
     }
 
     /// <summary>Sends the end of the stream.</summary>

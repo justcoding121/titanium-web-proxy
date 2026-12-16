@@ -2904,6 +2904,50 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(120_000)]
+    public async Task CloseAfterResponseLargerThanASendBuffer_ArrivesWithItsExactContentLength()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+
+        // A small receive window is what makes the relay's send to the client short. Without one, the whole response
+        // could leave in the origin read's first send and the staged-remainder path would never run.
+        client.ReceiveBufferSize = 8 * 1024;
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The response is close-delimited by its head (Connection: close) but framed by an exact Content-Length that is
+        // far larger than one send buffer. That combination is what the relay has to keep apart: the head says the pair
+        // ends after this response, and the Content-Length says when the response itself ends. Dropping the pair as soon
+        // as the first staged chunk drained cut the body off, and the client saw a 200 with a short body and an orderly
+        // close, which no client can distinguish from a complete response.
+        await WriteAsync(stream, "GET /close-after-large HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(InlineOrigin.CloseAfterLargeBodyLength, response.Body.Length,
+            "a close-after response must deliver every byte its Content-Length promised");
+        for (var i = 0; i < response.Body.Length; i++)
+        {
+            if (response.Body[i] != (byte)('a' + (i % 26)))
+            {
+                Assert.Fail("body byte " + i + " of " + response.Body.Length + " was " + response.Body[i]);
+            }
+        }
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the exchange was relayed inline, so the truncation path is the one under test");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task CloseDelimitedResponse_StreamsUntilTheOriginCloses()
     {
@@ -3375,6 +3419,27 @@ public class H1InlineReactorTests
         /// <summary>The last request head the origin received, so a test can assert on the bytes that crossed.</summary>
         public string LastRequestText { get; private set; } = string.Empty;
 
+        /// <summary>
+        ///     Body length of the <c>/close-after-large</c> shape. Far past the relay's read buffer and past what one
+        ///     socket send buffer can absorb, so the relay has to stage remainders and wait for writability.
+        /// </summary>
+        internal const int CloseAfterLargeBodyLength = 8 * 1024 * 1024;
+
+        /// <summary>
+        ///     The <c>/close-after-large</c> body: a deterministic, position-dependent byte pattern so a truncated or
+        ///     misordered body cannot accidentally match.
+        /// </summary>
+        private static byte[] CloseAfterLargeBody()
+        {
+            var body = new byte[CloseAfterLargeBodyLength];
+            for (var i = 0; i < body.Length; i++)
+            {
+                body[i] = (byte)('a' + (i % 26));
+            }
+
+            return body;
+        }
+
         public static Task<InlineOrigin> Start() => Task.FromResult(new InlineOrigin());
 
         public async ValueTask DisposeAsync()
@@ -3535,6 +3600,25 @@ public class H1InlineReactorTests
                         await stream.WriteAsync("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"u8.ToArray());
                         await stream.WriteAsync(bulk);
                         await stream.FlushAsync();
+                        client.Close();
+                        return;
+                    }
+
+                    if (path == "/close-after-large")
+                    {
+                        // A close-after response that still declares an exact Content-Length, far larger than one
+                        // send buffer, and writes it in several pieces. The relay must not treat the head's
+                        // Connection: close as "the body ends with the first staged send".
+                        var body = CloseAfterLargeBody();
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n"));
+                        await stream.FlushAsync();
+                        for (var written = 0; written < body.Length; written += 16 * 1024)
+                        {
+                            await stream.WriteAsync(body.AsMemory(written, Math.Min(16 * 1024, body.Length - written)));
+                            await stream.FlushAsync();
+                        }
+
                         client.Close();
                         return;
                     }

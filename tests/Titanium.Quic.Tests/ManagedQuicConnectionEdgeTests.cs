@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -206,11 +207,152 @@ public sealed class ManagedQuicConnectionEdgeTests
         await server.CloseAsync(0, cancel.Token);
     }
 
+    [TestMethod]
+    public async Task AFlushedStreamSendsItsBufferedBytes()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 7 }, cancel.Token);
+        await outbound.FlushBufferedAsync(cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] one = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(one, cancel.Token));
+        Assert.AreEqual(7, one[0]);
+        await client.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AStalledFlushDoesNotIgnoreTheCloseToken()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = ConnectedClientCore(certificate);
+        using var transport = new StalledSendTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        await using var connection = new ManagedQuicConnection(session);
+
+        // Park the actor turn inside a send so a second flush joins the in-flight turn.
+        session.Close(0);
+        Task firstFlush = session.FlushAsync().AsTask();
+        await transport.SendStarted.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var cancel = new CancellationTokenSource();
+        Task close = connection.CloseAsync(0, cancel.Token).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(close.IsCompleted, "the close flush joins the in-flight actor turn");
+        cancel.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await close.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        transport.Release();
+        await firstFlush.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private static QuicConnectionCore ConnectedClientCore(X509Certificate2 certificate)
+    {
+        var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        byte[] clientId = [0xC1, 0xC1, 0xC1, 0xC1];
+        byte[] serverId = [0x51, 0x51, 0x51, 0x51];
+        var path = new PathInfo([10, 0, 0, 1], 443, [10, 0, 0, 2], 50000);
+        client.StartClient(path, clientId, serverId, HandshakeParameters(client: true));
+        server.StartServer(serverId, certificate, HandshakeParameters(client: false));
+        byte[] buffer = new byte[16384];
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        for (int i = 0; i < 16; i++)
+        {
+            int count = client.PollTransmit(now, buffer, out PathInfo sentPath);
+            if (count > 0)
+            {
+                server.HandleDatagram(now, buffer.AsSpan(0, count), sentPath);
+            }
+
+            count = server.PollTransmit(now, buffer, out sentPath);
+            if (count > 0)
+            {
+                client.HandleDatagram(now, buffer.AsSpan(0, count), sentPath);
+            }
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        return client;
+    }
+
+    private static byte[] HandshakeParameters(bool client)
+    {
+        byte[] clientId = [0xC1, 0xC1, 0xC1, 0xC1];
+        byte[] serverId = [0x51, 0x51, 0x51, 0x51];
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = client ? clientId : serverId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = 4,
+            InitialMaxStreamsUni = 4,
+        };
+        if (!client)
+        {
+            parameters.OriginalDestinationConnectionId = serverId;
+        }
+
+        byte[] buffer = new byte[512];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
+    }
+
     private static int FreePort()
     {
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         return ((IPEndPoint)socket.LocalEndPoint!).Port;
+    }
+
+    private sealed class StalledSendTransport : IUdpPacketTransport
+    {
+        private readonly TaskCompletionSource _sendStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task SendStarted => _sendStarted.Task;
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 1200;
+
+        public bool DatagramPending => false;
+
+        public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            _sendStarted.TrySetResult();
+            await _release.Task.ConfigureAwait(false);
+            return datagram.Length;
+        }
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken) =>
+            SendAsync(datagrams.Span[0], destination, cancellationToken);
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public void Release() => _release.TrySetResult();
+
+        public void Dispose() => _release.TrySetResult();
     }
 
     private sealed class IdleTransport : IUdpPacketTransport

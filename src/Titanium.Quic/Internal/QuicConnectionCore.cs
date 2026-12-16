@@ -501,6 +501,10 @@ internal sealed partial class QuicConnectionCore
         internal int Offset { get; init; }
 
         internal bool Shared { get; init; }
+
+        internal byte[]? DestinationId { get; init; }
+
+        internal bool KeyPhase { get; init; }
     }
 
     /// <summary>
@@ -543,6 +547,8 @@ internal sealed partial class QuicConnectionCore
             Exempt = exempt,
             Unreliable = unreliable,
             Shared = shared,
+            DestinationId = sealedPacket.DestinationId,
+            KeyPhase = sealedPacket.KeyPhase,
         });
         return true;
     }
@@ -1218,5 +1224,9 @@ internal sealed partial class QuicConnectionCore
         internal bool Unreliable;
 
         internal bool Shared;
+
+        internal byte[]? DestinationId;
+
+        internal bool KeyPhase;
     }
 }

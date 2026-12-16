@@ -415,10 +415,23 @@ public class Http2CopyRstAndOriginPushFatGapTests
         {
             var frame = await raw.Connection.ReadFrameAsync()
                 .WaitAsync(deadline - DateTime.UtcNow);
-            if (frame.Type is Http2FrameType.Headers or Http2FrameType.Continuation)
+            if (frame.Type is not (Http2FrameType.Headers or Http2FrameType.Continuation))
             {
-                var status = raw.Connection.DecodeHeaders(frame.Payload)
-                    .FirstOrDefault(h => h.Name == ":status").Value;
+                continue;
+            }
+
+            // Every header block is decoded, whichever stream it belongs to. HPACK is a per-connection dynamic table, so
+            // decoding only stream 3 left the table missing stream 1's insertions and the next block then failed with
+            // "illegal index value" — a test-harness desync reported as the proxy's error.
+            var headers = raw.Connection.DecodeHeaders(frame.Payload);
+
+            // Only stream 3 proves the defect. Stream 1 was reset by this client, but the origin had already been asked
+            // for it, so its response can still be relayed before the reset is processed. Counting that response made
+            // the test fail intermittently with "Second stream must reach the origin" on a run where the proxy was
+            // still finishing stream 1 — the assertion was reading the wrong stream's success.
+            if (frame.StreamId == 3)
+            {
+                var status = headers.FirstOrDefault(h => h.Name == ":status").Value;
                 if (status == "200")
                 {
                     Assert.IsTrue(hits >= 2, "Second stream must reach the origin after SETTINGS_TIMEOUT RST.");

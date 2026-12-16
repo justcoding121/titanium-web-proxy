@@ -1634,6 +1634,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // sent what was queued for them.
     internal ValueTask FlushAsync() => StartFlush(wait: true);
 
+    // A flush whose wait can be abandoned when the caller's token fires. The actor turn keeps running; only the wait ends.
+    internal ValueTask FlushAsync(CancellationToken cancellationToken) =>
+        AwaitFlush(StartFlush(wait: true), cancellationToken);
+
+    private static ValueTask AwaitFlush(ValueTask flush, CancellationToken cancellationToken) =>
+        flush.IsCompleted || !cancellationToken.CanBeCanceled
+            ? flush
+            : new ValueTask(flush.AsTask().WaitAsync(cancellationToken));
+
     /// <summary>
     /// Queues a send without waiting. Bytes are already in the connection send buffer; a synchronous socket send finishes
     /// before this returns, and a send that has to wait is finished by the actor after the caller has moved on.
@@ -3320,6 +3329,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    private static readonly TimeSpan LoopShutdownTimeout = TimeSpan.FromSeconds(5);
+
+    // A receive loop that ignores cancellation must not hang disposal. The bound is generous enough for a healthy
+    // shutdown, and a timeout is swallowed so the caller can still release the session.
+    internal static async Task AwaitLoopShutdownAsync(Task loop, TimeSpan timeout)
+    {
+        try
+        {
+            await loop.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // The loop did not observe cancellation in time; disposal continues.
+        }
+    }
+
     internal async Task StopAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
@@ -3328,7 +3353,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             try
             {
-                await _loop.ConfigureAwait(false);
+                await AwaitLoopShutdownAsync(_loop, LoopShutdownTimeout).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -3553,7 +3578,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool hasCarried = false;
         try
         {
-            await FlushAsync().ConfigureAwait(false);
+            await FlushAsync(cancellationToken).ConfigureAwait(false);
             while (!cancellationToken.IsCancellationRequested)
             {
                 // A close from the application side moves the closed flag but wakes nobody, and a wake path is what wakes the
@@ -3588,10 +3613,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     carried = taken.Carried;
                     hasCarried = taken.HasCarried;
                     ValueTask flush = AcceptClientDatagram(buffer, taken.Received, wakes, ref spare);
-                    if (!flush.IsCompleted)
-                    {
-                        await flush.ConfigureAwait(false);
-                    }
+                    await AwaitFlush(flush, cancellationToken).ConfigureAwait(false);
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -3671,13 +3693,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool ready = race.Watching ? race.Ready : carried.IsCompleted;
         if (ready)
         {
-            (immediate, inlineCount) = await ApplyReadyClientTimerAsync(timerDue, now, inlineCount).ConfigureAwait(false);
+            (immediate, inlineCount) = await ApplyReadyClientTimerAsync(timerDue, now, inlineCount, cancellationToken).ConfigureAwait(false);
         }
         else if (timerDue && immediate < MaxImmediateTimeouts)
         {
             immediate++;
             Timeout(now);
-            await FlushAsync().ConfigureAwait(false);
+            await FlushAsync(cancellationToken).ConfigureAwait(false);
             return new ClientLoop(true, immediate, inlineCount, carried, true);
         }
         else if (timerDue)
@@ -3697,7 +3719,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             && !_transport.DatagramPending)
         {
             Timeout(TimeProvider.System.GetUtcNow());
-            await FlushAsync().ConfigureAwait(false);
+            await FlushAsync(cancellationToken).ConfigureAwait(false);
             return new ClientLoop(true, immediate, inlineCount, carried, true);
         }
 
@@ -3724,7 +3746,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return null;
     }
 
-    private async Task<(int Immediate, int InlineCount)> ApplyReadyClientTimerAsync(bool timerDue, DateTimeOffset now, int inlineCount)
+    private async Task<(int Immediate, int InlineCount)> ApplyReadyClientTimerAsync(bool timerDue, DateTimeOffset now, int inlineCount, CancellationToken cancellationToken)
     {
         if (timerDue)
         {
@@ -3733,11 +3755,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             // and idle would stall for the whole burst. Timeout reads NextTimeout under the gate and does not cancel
             // the datagram already copied into the buffer.
             Timeout(now);
-            ValueTask flushed = FlushAsync();
+            ValueTask flushed = FlushAsync(cancellationToken);
             if (!flushed.IsCompletedSuccessfully)
             {
                 inlineCount = 0;
-                await flushed.ConfigureAwait(false);
+                await AwaitFlush(flushed, cancellationToken).ConfigureAwait(false);
             }
         }
 

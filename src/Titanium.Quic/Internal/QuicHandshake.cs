@@ -1535,12 +1535,95 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
+        if (retire.Count > 0)
+        {
+            ResealStagedForRetiredDestination();
+        }
+
         foreach (ulong sequence in retire)
         {
             StageRetire(sequence);
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Re-seals staged packets that were sealed with a peer connection ID that has just been retired.
+    /// An exempt (ACK-only) packet can be sent after the RETIRE_CONNECTION_ID packet that retires its
+    /// destination ID, and the peer answers a packet on a retired ID with a stateless reset.
+    /// </summary>
+    private void ResealStagedForRetiredDestination()
+    {
+        byte[]? active = _ids.ActivePeer();
+        if (active is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _stagedCount; i++)
+        {
+            int physical = StagedSlot(i);
+            Staged staged = _staged[physical];
+            if (staged.Buffer is null || staged.Payload is null || staged.DestinationId is null)
+            {
+                continue;
+            }
+
+            if (staged.DestinationId.AsSpan().SequenceEqual(active) || !_ids.IsRetiredPeer(staged.DestinationId))
+            {
+                continue;
+            }
+
+            ResealStaged(physical, staged, active);
+        }
+    }
+
+    private void ResealStaged(int physical, Staged staged, byte[] destinationId)
+    {
+        QuicPacketProtector? protector = Protector(staged.Kind, send: true);
+        if (protector is null)
+        {
+            return;
+        }
+
+        if (staged.Kind == QuicPacketKind.OneRtt && _keys is { Ready: true } && _keys.SendPhase != staged.KeyPhase)
+        {
+            return;
+        }
+
+        byte[] buffer = _buffers.Rent(staged.Length + 64);
+        ReadOnlySpan<byte> payload = staged.Payload.AsSpan(0, staged.PayloadLength);
+        int written = staged.Kind == QuicPacketKind.OneRtt
+            ? QuicPackets.SealShort(buffer, destinationId, staged.Number, payload, protector, staged.KeyPhase)
+            : QuicPackets.SealLong(buffer, staged.Kind, new QuicPackets.LongHeaderIds(destinationId, _localId, staged.Kind == QuicPacketKind.Initial ? _initialToken : default), staged.Number, payload, protector, 0);
+        if (written == 0)
+        {
+            _buffers.Return(buffer);
+            return;
+        }
+
+        if (staged.Shared)
+        {
+            _stagedSharedCount--;
+        }
+        else if (staged.Buffer is not null)
+        {
+            _buffers.Return(staged.Buffer);
+        }
+
+        bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+        if (counts && !staged.Pmtu)
+        {
+            _stagedCountedBytes += written - staged.Length;
+        }
+
+        staged.Buffer = buffer;
+        staged.Offset = 0;
+        staged.Length = written;
+        staged.Shared = false;
+        staged.DestinationId = destinationId;
+        _staged[physical] = staged;
     }
 
     private bool ApplyRetireConnectionIdFrame(in QuicFrame frame)
@@ -2209,9 +2292,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] packet = buffer.Packet!;
         Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
+        byte[] destinationId = DestinationId();
         int written = kind == QuicPacketKind.OneRtt
-            ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector, keyPhase)
-            : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(DestinationId(), _localId, _initialToken), number, payload, protector, minimumDatagram);
+            ? QuicPackets.SealShort(sealDest, destinationId, number, payload, protector, keyPhase)
+            : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(destinationId, _localId, _initialToken), number, payload, protector, minimumDatagram);
         if (written == 0)
         {
             if (buffer.Shared)
@@ -2227,7 +2311,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CommitFlight(buffer.FlightAt, written);
         }
 
-        if (!StageSealedCopy(kind, number, payload, extras, ref buffer, written))
+        if (!StageSealedCopy(kind, number, payload, extras, ref buffer, written, destinationId, keyPhase))
         {
             return 0;
         }
@@ -2304,7 +2388,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ReadOnlySpan<byte> payload,
         SealExtras extras,
         ref SealBuffer buffer,
-        int written)
+        int written,
+        byte[] destinationId,
+        bool keyPhase)
     {
         // Application packets keep their retransmission copy in the connection's slab. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
         byte[] copy = QuicPayloadCopies.Copy(_buffers, payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
@@ -2321,6 +2407,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Unreliable = extras.Unreliable,
             Offset = buffer.FlightAt,
             Shared = buffer.Shared,
+            DestinationId = destinationId,
+            KeyPhase = keyPhase,
         };
         byte[] packet = buffer.Packet!;
         if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
@@ -2788,7 +2876,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    internal void IssueConnectionId()
+    internal void IssueConnectionId(ulong retirePriorTo = 0)
     {
         if (_applicationSend is null)
         {
@@ -2801,6 +2889,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             Kind = QuicFrameKind.NewConnectionId,
             Sequence = sequence,
+            RetirePriorTo = retirePriorTo,
             Data = id,
             Token = token,
         };
