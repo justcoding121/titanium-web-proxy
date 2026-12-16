@@ -55,15 +55,17 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(6600L, controller.CongestionWindow);
 
         var pmtu = new QuicLossRecovery(new QuicNewReno());
+        // The PMTU probe packet is older than the two behind it, so acknowledging the newest declares the probe lost.
         pmtu.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, [9], pmtu: true);
-        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, Now, [5]);
-        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, [3]);
+        DateTimeOffset behind = Now + TimeSpan.FromMilliseconds(300);
+        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, behind, [5]);
+        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, behind, [3]);
         Assert.AreEqual(2400L, pmtu.BytesInFlight);
-        pmtu.OnTimeout(Now);
+        pmtu.OnTimeout(behind);
         Assert.AreEqual(1, pmtu.Pending.Count);
         CollectionAssert.AreEqual(new byte[] { 3 }, pmtu.Pending[0].Payload);
 
-        Assert.IsTrue(pmtu.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
+        Assert.IsTrue(pmtu.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, behind));
         CollectionAssert.AreEqual(new ulong[] { 0 }, pmtu.LostPmtu.ToArray());
         Assert.AreEqual(13200L, pmtu.Controller.CongestionWindow);
 
@@ -284,7 +286,9 @@ public sealed class QuicLossEdgeTests
         var ranges = new QuicAckRange[2];
         ranges[0] = new QuicAckRange { Length = 63 };
         ranges[1] = new QuicAckRange { Gap = 0, Length = 4 };
-        Assert.IsTrue(wide.OnAck(QuicPacketKind.OneRtt, 69, TimeSpan.Zero, ranges, 2, Now));
+        // The whole flight left at one instant, so the count threshold applies once the packets have been out of flight
+        // for half the loss delay: the initial loss delay is 375 ms, so 200 ms is past its half.
+        Assert.IsTrue(wide.OnAck(QuicPacketKind.OneRtt, 69, TimeSpan.Zero, ranges, 2, Now + TimeSpan.FromMilliseconds(200)));
         Assert.AreEqual(0, wide.InFlight);
         Assert.AreEqual(1, wide.DeclaredLost);
         Assert.AreEqual(6034L, grown.CongestionWindow);
