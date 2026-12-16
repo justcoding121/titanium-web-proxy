@@ -1248,6 +1248,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         _writeSignals.Add(new WriteSignal(stream, error));
 
     /// <summary>
+    /// True when a stream on this connection holds more unframed bytes than the send-drain mark. Read without the gate: the count is a
+    /// volatile published under it, and a stale high value costs one gate acquisition while a stale zero is not possible, because the
+    /// only thing that raises it is the write that queued the bytes this reader is about to check for.
+    /// </summary>
+    internal bool OverSendDrainMark => _core.OverSendDrainMark;
+
+    /// <summary>
     /// Parks this stream's reader at the send-drain mark and arms a turn in the same acquisition, so a reader that parks always has
     /// a pass scheduled that can release it. Returns immediately when the stream is under the mark, which is the common case and
     /// costs one lookup and one comparison.

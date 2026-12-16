@@ -376,13 +376,20 @@ public sealed class ManagedQuicStream : Stream
     /// <param name="cancellationToken">A token that stops the wait.</param>
     /// <returns>A task that completes once this stream is under the mark again, or at once when it already was.</returns>
     /// <remarks>
-    /// The level is the connection's, so this is one gate acquisition per relayed slice. A slice is a socket read and a write either
-    /// way, and the check is a lookup and a comparison against a mark the stream reached only if its reader outran the packer.
+    /// The common case costs one volatile read and no gate: when no stream on the connection holds more unframed bytes than the mark,
+    /// this stream cannot be over it. Only a reader that has actually outrun the packer takes the connection gate.
     /// </remarks>
-    internal ValueTask WaitSendDrainAsync(CancellationToken cancellationToken = default) =>
-        cancellationToken.IsCancellationRequested
+    internal ValueTask WaitSendDrainAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_session.OverSendDrainMark)
+        {
+            return default;
+        }
+
+        return cancellationToken.IsCancellationRequested
             ? ValueTask.FromCanceled(cancellationToken)
             : _session.WaitSendDrainAsync((ulong)Id, cancellationToken);
+    }
 
     /// <summary>Sends the end of the stream.</summary>
     /// <param name="cancellationToken">A token that cancels the send.</param>

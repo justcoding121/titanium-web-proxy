@@ -85,6 +85,11 @@ internal sealed class QuicFlow
     // the previous attempt lacked: the acknowledgement path calls NoteSendRoomOpened where it already computes that it freed room.
     private bool _sendDrainPending;
 
+    // How many streams currently hold more unframed bytes than the mark. Published so the relay's per-slice check is one volatile
+    // read and no gate: zero, which is every connection whose responses fit a window, means the reader cannot be over the mark and
+    // nothing needs to be parked.
+    private int _drainOverMark;
+
     // Streams this endpoint has closed, with what closed them. A late duplicate STREAM or RESET_STREAM frame for one of these
     // is checked against the record instead of reopening the stream, which is what keeps RFC 9000 section 4.5 (a final size
     // never changes, and a stream never reopens).
@@ -1153,6 +1158,7 @@ internal sealed class QuicFlow
         RemoveSending(stream);
         // A reader parked at the mark has nothing left to wait for: the queue it was bounded on is gone.
         ReleaseDrain(stream);
+        RecomputeDrainPressure();
         ConsiderRetirement(streamId, stream);
         return true;
     }
@@ -1688,6 +1694,13 @@ internal sealed class QuicFlow
     /// <summary>True while a reader is parked at the mark, so a pass knows whether it owes a release at all.</summary>
     internal bool HasParkedSendDrains => _drainParked.Count > 0;
 
+    /// <summary>
+    /// True when some stream on this connection holds more unframed bytes than the mark, which is the only case a relay's reader can
+    /// be over the mark. Read without the gate: zero means the reader has nothing to wait for, and it is the answer for every
+    /// connection whose responses fit a window.
+    /// </summary>
+    internal bool OverSendDrainMark => Volatile.Read(ref _drainOverMark) > 0;
+
     /// <summary>Bytes <paramref name="streamId"/> queued that no frame has taken yet. Zero for a stream that is gone.</summary>
     internal int SendDrainLevel(ulong streamId) =>
         _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.DrainLevel : 0;
@@ -1797,6 +1810,13 @@ internal sealed class QuicFlow
             ready.Add(new Outgoing(stream.Id, stream.Send, offset, count));
         }
 
+        // The pass just took bytes off these streams' queues, so the pressure a relay's reader reads has to follow. Republished here
+        // rather than at the end of the drain: a rewind returns the bytes and the next pass sees them again.
+        if (ready.Count > 0)
+        {
+            RecomputeDrainPressure();
+        }
+
         return ready;
     }
 
@@ -1841,6 +1861,26 @@ internal sealed class QuicFlow
                 }
             }
         }
+
+        RecomputeDrainPressure();
+    }
+
+    /// <summary>
+    /// Republishes how many streams hold more unframed bytes than the mark. A relay asks this once per slice and, on a connection where
+    /// nothing is over the mark, that is one volatile read and no gate.
+    /// </summary>
+    private void RecomputeDrainPressure()
+    {
+        int over = 0;
+        for (int i = 0; i < _sending.Count; i++)
+        {
+            if (_sending[i].Send.DrainLevel >= SendDrainMarkBytes)
+            {
+                over++;
+            }
+        }
+
+        Volatile.Write(ref _drainOverMark, over);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

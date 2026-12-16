@@ -811,6 +811,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool HasParkedSendDrains => _flow.HasParkedSendDrains;
 
+    /// <summary>
+    /// True when a stream on this connection holds more unframed bytes than the send-drain mark, the only case a relay's reader can be
+    /// over it. Read without the gate, so the steady path is one volatile read.
+    /// </summary>
+    internal bool OverSendDrainMark => _flow.OverSendDrainMark;
+
     /// <summary>True while this stream's reader is parked at the send-drain mark.</summary>
     internal bool HasSendDrain(ulong streamId) => _flow.HasSendDrain(streamId);
 
