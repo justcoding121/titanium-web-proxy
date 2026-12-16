@@ -938,6 +938,13 @@ internal sealed class MacH1InlineReactor
         /// <inheritdoc />
         public void ShutdownWrite(int descriptor) => MacKqueueInterop.Shutdown(descriptor, MacKqueueInterop.ShutWr);
 
+        /// <inheritdoc />
+        /// <remarks>
+        ///     Darwin expresses the same option pair through its own wrapper and its own option number, so the shared
+        ///     relay's close decision stays one decision on both hosts.
+        /// </remarks>
+        public bool SetLinger(int descriptor, int seconds) => MacKqueueInterop.SetLinger(descriptor, seconds);
+
         /// <summary>
         ///     Re-keys a connection that dialed a replacement origin descriptor, so a later event for the new
         ///     descriptor resolves to this connection.

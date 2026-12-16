@@ -403,7 +403,7 @@ internal sealed class H1InlineConnection
                 // A close-after response may still be arriving. This staged buffer is only one send-buffer's worth, so
                 // draining it is not the end of the exchange: closing here would cut the body off mid-response.
                 // CompleteResponse owns the close, and it runs when the framed body has actually finished.
-                Drop();
+                CloseAfterDelivery();
                 return;
             }
         }
@@ -511,6 +511,36 @@ internal sealed class H1InlineConnection
     {
         _kernel.Detach(this, _client, _origin);
         Close();
+    }
+
+    /// <summary>
+    ///     Ends a connection the client asked to close, once its whole response is queued.
+    /// </summary>
+    /// <remarks>
+    ///     A bare <c>close</c> is not enough here. The response bytes are only in the socket's send queue, and
+    ///     <c>_clientCloseAfter</c> means "queued", never "acknowledged". Closing while those bytes are unsent, with the
+    ///     client's own final request still unread in the receive queue, is the condition the kernel answers with a
+    ///     reset, and the peer reports it as a connection reset instead of reading a complete response. A linger with a
+    ///     positive timeout followed by a write-side shutdown is what turns that into an orderly FIN.
+    /// </remarks>
+    private void CloseAfterDelivery()
+    {
+        if (_client >= 0)
+        {
+            try
+            {
+                // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
+                // enough that a peer which stopped reading cannot hold this shard's thread.
+                _kernel.SetLinger(_client, 1);
+                _kernel.ShutdownWrite(_client);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+                // The peer is already gone; the close below is still the right end state.
+            }
+        }
+
+        Drop();
     }
 
     // ---- client -> origin -------------------------------------------------
@@ -1421,10 +1451,10 @@ internal sealed class H1InlineConnection
 
         if (_clientCloseAfter)
         {
-            // Everything is queued; the send path closes once it drains.
+            // Everything is queued; the connection is ended once it drains.
             if (_toClientLength <= _toClientOffset)
             {
-                Drop();
+                CloseAfterDelivery();
             }
 
             return;

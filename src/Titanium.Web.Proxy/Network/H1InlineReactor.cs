@@ -449,7 +449,7 @@ internal sealed class H1InlineReactor
         }
 
         /// <summary>Sets <c>SO_LINGER</c> on a descriptor, for the close paths that must not reset a peer.</summary>
-        private static bool SetLinger(int descriptor, int seconds)
+        internal static bool SetLinger(int descriptor, int seconds)
         {
             // struct linger { int l_onoff; int l_linger; } — a graceful close waits up to the given seconds for the
             // peer to take what was already written instead of discarding it.
