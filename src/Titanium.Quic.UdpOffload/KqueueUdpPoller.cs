@@ -105,15 +105,7 @@ internal sealed class KqueueUdpRegistration : IDisposable
         }
     }
 
-    internal void MarkRegistered()
-    {
-        Volatile.Write(ref _registered, 1);
-        // A socket may already hold a datagram when it is registered, and the shard's first report for it is not until the
-        // next wait. Starting the flag set means the first receive drains the socket instead of parking on a report for
-        // bytes that are already queued, so a queued datagram can never read as "none pending" and drive a spurious
-        // connection timeout. The first drain that finds the socket empty clears it, so this costs one no-op receive.
-        Volatile.Write(ref _pending, 1);
-    }
+    internal void MarkRegistered() => Volatile.Write(ref _registered, 1);
 
     /// <summary>
     ///     Parks <paramref name="waiter" /> for the next readable report. Returns false when a datagram already arrived and

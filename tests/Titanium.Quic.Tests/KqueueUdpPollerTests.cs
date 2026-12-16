@@ -565,26 +565,21 @@ public sealed class KqueueUdpPollerTests
     [TestMethod]
     public void ADatagramQueuedBeforeADrainIsReportedPending()
     {
-        // A datagram that is already in the socket when its first receive runs must read as pending, not "none". Reading
-        // "none" makes the connection loop fire a timeout for a datagram it is holding, which is a spurious timeout on the
-        // hot path. The flag starts set at registration for exactly this window, so the first receive drains instead of
-        // parking on a report for bytes that are already queued.
+        // A datagram that arrives with nobody parked must read as pending, not "none": reading "none" makes the connection
+        // loop fire a timeout for a datagram it is holding. The shard records that report on its own idle pass, which is
+        // what keeps the flag truthful without a poll(2) and without pretending a fresh socket already holds bytes.
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(61)!;
 
-        Assert.IsTrue(registration.HasBuffered,
-            "a freshly registered socket may already hold a datagram, so it reads as pending until a drain proves otherwise");
+        Assert.IsFalse(registration.HasBuffered,
+            "a freshly registered socket reports nothing until the shard sees a report for it");
 
-        // The drain that finds the socket empty clears it; the park then waits for a report as usual.
-        registration.ClearPending();
-        Assert.IsFalse(registration.HasBuffered);
         var waiter = new RecordingWaiter();
-        Assert.IsTrue(registration.TryPark(waiter), "an emptied socket parks");
+        Assert.IsTrue(registration.TryPark(waiter), "an idle socket parks its reader");
 
         // A report recorded with nobody parked sets it, and the park that follows drains at once instead of waiting.
         registration.Unpark(waiter);
-        registration.ClearPending();
         hook.Deliver(61);
         Assert.IsTrue(SpinWait.SpinUntil(() => registration.HasBuffered, TimeSpan.FromSeconds(3)));
         var next = new RecordingWaiter();
