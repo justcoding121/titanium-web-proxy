@@ -65,24 +65,50 @@ public sealed class MacPollerHandshakeStressTests
                 clients.Add(await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token));
             }
 
+            // All six clients open their stream first, so every server has exactly one to accept. Matching by position
+            // would be wrong: the listener's accept queue does not promise the same order the clients connected in.
+            var outbound = new ManagedQuicStream[peers];
+            var servers = new ManagedQuicConnection[peers];
             for (int i = 0; i < peers; i++)
             {
-                await using ManagedQuicConnection server = await accepting[i];
-                Assert.IsTrue(clients[i].HandshakeCompleted, "peer " + i + " completed its handshake");
+                outbound[i] = await clients[i].OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+                await outbound[i].WriteAsync(new byte[] { 1, 2, 3 }, completeWrites: true, cancel.Token);
+            }
 
-                // One bidirectional stream carrying a payload in each direction, which is the exchange a proxy makes.
-                ManagedQuicStream outbound = await clients[i].OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
-                ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            try
+            {
+                int total = 0;
+                for (int i = 0; i < peers; i++)
+                {
+                    servers[i] = await accepting[i];
+                    Assert.IsTrue(servers[i].HandshakeCompleted, "server " + i + " completed its handshake");
 
-                await outbound.WriteAsync(new byte[] { 1, 2, 3 }, completeWrites: true, cancel.Token);
-                byte[] buffer = new byte[16];
-                int read = await inbound.ReadAsync(buffer, cancel.Token);
-                Assert.AreEqual(3, read, "peer " + i + " read the three bytes its client sent");
-                CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, buffer.AsSpan(0, 3).ToArray());
+                    ManagedQuicStream inbound = await servers[i].AcceptPeerInitiatedStreamAsync(cancel.Token);
+                    byte[] buffer = new byte[16];
+                    int read = await inbound.ReadAsync(buffer, cancel.Token);
+                    Assert.AreEqual(3, read, "server " + i + " read the three bytes a client sent");
+                    CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, buffer.AsSpan(0, 3).ToArray());
+                    inbound.Dispose();
+                    total++;
+                }
 
-                inbound.Dispose();
-                outbound.Dispose();
-                await server.CloseAsync(0, cancel.Token);
+                Assert.AreEqual(peers, total, "every server carried its client's payload");
+            }
+            finally
+            {
+                foreach (ManagedQuicConnection server in servers)
+                {
+                    if (server is not null)
+                    {
+                        await server.CloseAsync(0, CancellationToken.None);
+                        await server.DisposeAsync();
+                    }
+                }
+
+                foreach (ManagedQuicStream stream in outbound)
+                {
+                    stream?.Dispose();
+                }
             }
         }
         finally

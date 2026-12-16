@@ -41,6 +41,10 @@ internal sealed class KqueueUdpRegistration : IDisposable
     // hold more than one; each report goes to the reader that has waited longest.
     private readonly Queue<IKqueueWaiter> _waiters = new();
 
+    // The waiter taken off the queue and being served right now. A retirement caused by that very callback has to fail it
+    // too: it has already left the queue, so it would otherwise be the one reader a fault never reaches.
+    private IKqueueWaiter? _inFlight;
+
     private int _registered;
 
     // Set when a report arrived and no reader took it, which happens between the drain that emptied the socket and the
@@ -225,10 +229,24 @@ internal sealed class KqueueUdpRegistration : IDisposable
             }
 
             waiter = _waiters.Dequeue();
+
+            // Recorded while it is being served, so a retirement caused by this very callback can fail it too. The waiter
+            // that threw has already left the queue, and without this it would be the one reader a fault never reaches.
+            // It is deliberately not cleared on the way out: the unwinding path is exactly the one that needs it, and
+            // Retire clears it once it has failed the reader.
+            _inFlight = waiter;
         }
 
         Shard.NoteUnparked();
         waiter.OnReadable();
+
+        lock (_gate)
+        {
+            if (ReferenceEquals(_inFlight, waiter))
+            {
+                _inFlight = null;
+            }
+        }
     }
 
     /// <summary>
@@ -271,14 +289,22 @@ internal sealed class KqueueUdpRegistration : IDisposable
         // No shard will report this descriptor again, so nothing would ever drain the queued datagram and clear the flag.
         Volatile.Write(ref _pending, 0);
 
-        IKqueueWaiter[] waiters;
+        IKqueueWaiter? inFlight;
+        IKqueueWaiter[] parked;
         lock (_gate)
         {
-            waiters = [.. _waiters];
+            // The reader whose callback caused this retirement has already left the queue, so it is failed from here too —
+            // otherwise the one reader that actually saw the fault would be the one reader never told about it. Its parked
+            // count was already released by Deliver, so only the queued readers are released here.
+            inFlight = _inFlight;
+            _inFlight = null;
+            parked = [.. _waiters];
             _waiters.Clear();
         }
 
-        foreach (IKqueueWaiter waiter in waiters)
+        inFlight?.OnShardFaulted(error);
+
+        foreach (IKqueueWaiter waiter in parked)
         {
             Shard.NoteUnparked();
             waiter.OnShardFaulted(error);
