@@ -1,7 +1,7 @@
 {
   "entries": [
     {
-      "file": "tests/Titanium.Web.Proxy.UnitTests/Udp/UdpRelayListenerTests.cs",
+      "file": "tests/Titanium.Web.Proxy.UnitTests/Network/Udp/UdpRelayListenerTests.cs",
       "contains": "IPAddress.IPv6Any",
       "reason": "A dual-mode UDP socket is only observable on IPv6Any. The test is inconclusive on Windows."
     },
