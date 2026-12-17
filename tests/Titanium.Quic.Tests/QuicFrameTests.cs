@@ -38,7 +38,7 @@ public sealed class QuicFrameTests
     [TestMethod]
     public void AckWithMoreRangesThanTheReaderBufferIsValid()
     {
-        // The shape of the 1-RTT payload the Kestrel origin actually sent on linuxmini when a run produced the
+        // The shape of the 1-RTT payload the Kestrel origin actually sent on a local x64 Linux test host when a run produced the
         // "Expected HEADERS frame as first frame on origin response stream" 502s: one ACK frame whose gap count put
         // 36 ranges on the wire, followed by another frame. RFC 9000 section 19.3 puts no limit on the range count, and
         // the reader only holds <see cref="QuicFrameReader.MaxAckRanges"/>. Treating the count as a framing error closed

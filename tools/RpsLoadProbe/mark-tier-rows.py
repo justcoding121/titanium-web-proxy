@@ -31,8 +31,11 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Set, Tuple
 
 EXOTIC_MARK = "\u25c7"
+# Neutral marker for a row measured on a local Apple Silicon macOS runner when hosted
+# GitHub Actions macOS runners were unavailable. Never collides with the exotic diamond.
+LOCAL_FALLBACK_MARK = "\u00b0"
 # Older pastes used U+2020 / U+2021. Strip those so a re-run does not add a second mark.
-_MARK_CHARS = "\u25c7\u2020\u2021"
+_MARK_CHARS = "\u25c7\u00b0\u2020\u2021"
 GHADL = Path("tools/RpsLoadProbe/results/gha-dl")
 WIKI = Path("wiki/Performance.md")
 PROBE = Path("tools/RpsLoadProbe")
@@ -86,6 +89,43 @@ def spec_rows(text: str, name: str, min_parts: int) -> List[List[str]]:
             continue
         rows.append(parts)
     return rows
+
+
+def mark_local_fallback_rows(
+    text: str,
+    row_labels: Sequence[str],
+    marked: List[str],
+) -> str:
+    """Append the neutral local-fallback mark to rows measured on a local macOS runner.
+
+    ``row_labels`` are the first-cell labels (without any existing mark) of rows that
+    were measured on a local Apple Silicon macOS runner because hosted GitHub Actions
+    macOS runners were unavailable. Idempotent: a row already carrying the mark is left
+    alone, and a row that already carries the exotic diamond is not double-marked.
+    """
+    wanted = {label.strip() for label in row_labels if label.strip()}
+    if not wanted:
+        return text
+    out = []
+    for line in text.splitlines(keepends=True):
+        if not line.startswith("|"):
+            out.append(line)
+            continue
+        cells = line.strip().strip("|").split("|")
+        if not cells:
+            out.append(line)
+            continue
+        label = cells[0].strip().rstrip(_MARK_CHARS).strip()
+        if label not in wanted or LOCAL_FALLBACK_MARK in cells[0]:
+            out.append(line)
+            continue
+        body = line.rstrip("\r\n")
+        eol = line[len(body):] or "\n"
+        cut = body.find("|", 1)
+        first = body[1:cut].rstrip()
+        out.append(body[:1] + f"{first} {LOCAL_FALLBACK_MARK} " + body[cut:] + eol)
+        marked.append(f"{label!r} -> local macOS fallback")
+    return "".join(out)
 
 
 def mark_rows(
@@ -166,6 +206,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--core-run", action="append", type=int, default=[], help="core-tier run id")
     ap.add_argument("--exotic-run", action="append", type=int, default=[], help="exotic-tier run id")
+    ap.add_argument(
+        "--local-macos-fallback-row",
+        action="append",
+        default=[],
+        help="first-cell label of a row measured on a local Apple Silicon macOS runner",
+    )
     ap.add_argument("--gha-dl", type=Path, default=GHADL)
     ap.add_argument("--probe-dir", type=Path, default=PROBE)
     ap.add_argument("--wiki", type=Path, default=WIKI)
@@ -236,11 +282,13 @@ def main() -> None:
             block = block[:i] + mark_rows(block[i:j], key_len, mapping, exotic_only[osf], marked) + block[j:]
         text = text[:start] + block + text[end:]
 
+    if args.local_macos_fallback_row:
+        text = mark_local_fallback_rows(text, args.local_macos_fallback_row, marked)
     text = add_tier_clause(text)
     args.wiki.write_text(text, encoding="utf-8", newline="\n")
-    print(f"marked {len(marked)} exotic-tier row(s)")
+    print(f"marked {len(marked)} row(s)")
     for line in marked:
-        print(f"  {EXOTIC_MARK} {line}")
+        print(f"  {line}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 # Nothing is pushed. The remote checkout is ~/work/twp and the SDK is ~/.dotnet/dotnet.
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('macmini', 'linuxmini')]
+    # SSH host alias of the local macOS or Linux runner.
     [string] $Machine,
     [string] $Project = 'tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj',
     [string] $Filter = ''

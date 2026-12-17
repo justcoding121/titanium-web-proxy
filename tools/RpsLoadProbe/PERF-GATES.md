@@ -101,7 +101,7 @@ an H1-only origin) refused to offer `h2` at all, which a `RequestVersionExact = 
 
 `listeners[].forwardHttps: true` selects the re-encrypting shape (`ForwardCleartext = false`), so the
 origin leg keeps its own TLS and its own ALPN and `h2` stays negotiable end to end. The default is
-unchanged, so no existing file means anything different. Verified on linuxmini at c=8, one rep:
+unchanged, so no existing file means anything different. Verified on a local x64 Linux test host at c=8, one rep:
 `twp-cli-reverse-http2` 49,361 RPS and `twp-cli-reverse-http3-cleartext` 30,853 RPS, both at
 `0.0000` errors.
 

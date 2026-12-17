@@ -66,7 +66,7 @@ public sealed class QuicBufferCacheTests
         // flight and hands a whole batch to the socket before any is acknowledged. A slab smaller than that working set does
         // not save memory: it moves the same traffic to the shared pool, which refills by allocating arrays it then keeps.
         //
-        // Measured on the 256 KiB body cell at c=64 on macmini, median of 3 repeats:
+        // Measured on the 256 KiB body cell at c=64 on a local Apple Silicon macOS runner, median of 3 repeats:
         //   48 slots -> 1584 MiB RSS, 379 rps
         //  256 slots ->  668 MiB RSS, 389 rps
         //  512 slots ->  594 MiB RSS, 393 rps

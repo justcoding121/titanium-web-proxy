@@ -30,7 +30,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// <item>
 /// <b>The load generator and the origin are not included,</b> because only the proxy subtree is walked.
 /// On a loopback benchmark at c=32 those two processes can consume as much CPU as the proxy itself
-/// (measured at 4.8 of 12 cores on linuxmini), so this figure must never be presented as "machine
+/// (measured at 4.8 of 12 cores on a local x64 Linux test host), so this figure must never be presented as "machine
 /// utilisation", and an arm's headroom cannot be inferred from it alone.
 /// </item>
 /// </list>

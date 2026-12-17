@@ -30,6 +30,7 @@ The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default.
 - **MITM** is published on Linux only (Titanium-only, no peer medal). **Lite÷Reverse** / **Full÷Reverse** = Titanium MITM sustain ÷ Titanium reverse sustain on the same Client×Origin pair — the overhead of decrypting and intercepting versus bare reverse, not versus nginx or YARP.
 - *Not possible* = cannot do that path. *Not measured* = path exists but no published number yet. When every row would be *Not possible* for a peer, that column is omitted and a note above the table explains why.
 - **◇** marks a row whose cells come from an earlier run than the one named in its table intro: either an `exotic`-tier tail measured once at c = 64, or a row a `tier=core` dispatch does not cover. Read those cells as directional evidence and prefer the ratio columns over absolute RPS. A **0** sustain with a `peak` in the same cell is a real zero: the arm ran and completed no requests that met the SLO. That is the finding, not a missing sample.
+- **°** marks a row measured on a local Apple Silicon macOS runner when hosted GitHub Actions `macos-*` runners were unavailable. It is still a Release build on the same harness and loopback shape; the footnote names neutral CPU/OS specs only. Read it as a fallback measurement, not a hosted-runner median.
 
 ## Contents
 

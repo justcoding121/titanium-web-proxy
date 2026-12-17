@@ -20,7 +20,7 @@ Six reverse protocol shapes with **tiny keep-alive GET (~56 B)**, plus WebSocket
 
 ### macOS
 
-macOS runs with the **managed client TLS stack** (`--client-tls managed`), so the TCP TLS wires measure normally. The platform `Network.framework` backend cannot sustain the TCP TLS 1.3 handshakes ([dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774)), which is why the suite selects the managed stack on that runner.
+macOS runs with the **managed client TLS stack** (`--client-tls managed`), so the TCP TLS wires measure normally. The platform `Network.framework` backend cannot sustain the TCP TLS 1.3 handshakes ([dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774)), which is why the suite selects the managed stack on that runner. When hosted GitHub Actions `macos-*` runners are unavailable, a row may be measured on a local Apple Silicon macOS runner and is marked with **°** in the wiki tables; the footnote names neutral CPU/OS specs only.
 
 ![Benchmark reverse RPS on macOS](../../wiki/images/rps-benchmark-macos.png)
 
