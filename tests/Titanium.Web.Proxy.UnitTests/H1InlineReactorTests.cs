@@ -346,6 +346,56 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task TlsClient_InlineExchangeCompletesWithIoUringReadAhead()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        // With TITANIUM_IO_URING=1 this exercises the io_uring read-ahead drain on handoff; with the
+        // variable unset it exercises the epoll path. Both must complete the inline TLS exchange.
+        proxy.LinuxTransport = LinuxIoUringProbe.IsEnvRequested()
+            ? LinuxTransportMode.IoUring
+            : LinuxTransportMode.Epoll;
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+
+            await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var response = await ReadResponseAsync(ssl);
+            Assert.AreEqual(200, response.Status);
+            Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body));
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+                $"the TLS exchange should be relayed inline, saw {H1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, H1InlineReactor.Handoffs);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task TlsClient_PipelinedRequests_EachGetsItsOwnResponse()
     {
         if (!RequireInlineHost())

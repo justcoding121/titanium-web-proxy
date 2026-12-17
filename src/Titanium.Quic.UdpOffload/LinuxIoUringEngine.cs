@@ -1839,6 +1839,40 @@ internal static class LinuxIoUringEngine
 
         internal void Dispose(Socket? ownedSocketToClose)
         {
+            DisposeCore(ownedSocketToClose, out _);
+        }
+
+        /// <summary>
+        ///     Captures any bytes already received into the held queue and disposes the registration without
+        ///     closing the socket. Used when the descriptor is handed to the inline reactor: the held bytes
+        ///     arrived after the TLS stream's last read and must be replayed to the reactor.
+        /// </summary>
+        internal byte[] DisposeForHandoff()
+        {
+            if (!_shard.IsReactorThread && Volatile.Read(ref _finalized) == 0)
+            {
+                try
+                {
+                    _idle.Reset();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Already finalized.
+                }
+            }
+
+            DisposeCore(null, out byte[] buffered);
+            if (!_shard.IsReactorThread)
+            {
+                WaitForFinalize();
+            }
+
+            return buffered;
+        }
+
+        private void DisposeCore(Socket? ownedSocketToClose, out byte[] buffered)
+        {
+            buffered = Array.Empty<byte>();
             if (ownedSocketToClose != null)
             {
                 Interlocked.CompareExchange(ref _ownedSocket, ownedSocketToClose, null);
@@ -1854,7 +1888,7 @@ internal static class LinuxIoUringEngine
                 return;
             }
 
-            if (!TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending))
+            if (!TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending, out buffered))
             {
                 CloseLateSocket();
                 return;
@@ -1884,6 +1918,21 @@ internal static class LinuxIoUringEngine
             if (Volatile.Read(ref _inFlight) == 0 || _shard.IsStopped)
             {
                 FinishDispose(closeInline: true);
+            }
+        }
+
+        private void WaitForFinalize()
+        {
+            while (Volatile.Read(ref _finalized) == 0)
+            {
+                try
+                {
+                    _idle.Wait(50);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // FinishDispose disposes the event after setting _finalized.
+                }
             }
         }
 
@@ -1959,11 +2008,12 @@ internal static class LinuxIoUringEngine
             internal Action<int>? Step { get; }
         }
 
-        private bool TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending)
+        private bool TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending, out byte[] buffered)
         {
             recvCancel = 0;
             sendCancels = [];
             pending = [];
+            buffered = Array.Empty<byte>();
             CancellationTokenRegistration detached = default;
             CancellationTokenRegistration sticky = default;
             bool started = false;
@@ -1987,6 +2037,7 @@ internal static class LinuxIoUringEngine
                         pending = _writes.ToArray();
                         _writes.Clear();
                         Volatile.Write(ref _sendQueued, 0);
+                        buffered = CaptureHeld();
                         ReleaseHeld();
                         sendCancels = SendCancels(pending);
                         started = true;
@@ -2196,6 +2247,50 @@ internal static class LinuxIoUringEngine
             }
 
             return filled;
+        }
+
+        private byte[] CaptureHeld()
+        {
+            if (_count == 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            int total = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                int index = _head + i;
+                if (index >= _held.Length)
+                {
+                    index -= _held.Length;
+                }
+
+                Held held = _held[index];
+                total += held.Length - held.Offset;
+            }
+
+            if (total == 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            var buffered = new byte[total];
+            int written = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                int index = _head + i;
+                if (index >= _held.Length)
+                {
+                    index -= _held.Length;
+                }
+
+                Held held = _held[index];
+                int have = held.Length - held.Offset;
+                new ReadOnlySpan<byte>(_shard.Buffer(held.Bid) + held.Offset, have).CopyTo(buffered.AsSpan(written));
+                written += have;
+            }
+
+            return buffered;
         }
 
         private void ReleaseHeld()

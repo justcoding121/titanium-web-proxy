@@ -75,6 +75,25 @@ public partial class ProxyServer
         detach.CiphertextTail.Span.CopyTo(cipher);
         var plain = new byte[detach.PlaintextTail.Length];
         detach.PlaintextTail.Span.CopyTo(plain);
+
+        // The io_uring registration may have read ahead into its held queue after the TLS stream's last
+        // read. Drain those bytes and cancel the multishot receive before the reactor starts reading the
+        // descriptor, or io_uring would consume the client's next record and the reactor would never see
+        // readiness. The held bytes arrived after CiphertextTail, so they follow it in the handoff.
+        byte[] drained = Array.Empty<byte>();
+        if (detach.Transport is LinuxIoUringStream uring)
+        {
+            uring.ReleaseRegistrationForHandoff(out drained);
+        }
+
+        if (drained.Length > 0)
+        {
+            var combined = new byte[cipher.Length + drained.Length];
+            cipher.CopyTo(combined, 0);
+            drained.CopyTo(combined, cipher.Length);
+            cipher = combined;
+        }
+
         var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
 
         var offered = reactor is not null
@@ -83,24 +102,26 @@ public partial class ProxyServer
         if (!offered)
         {
             // The reactor declined the descriptor; the session path keeps ownership and continues on the
-            // original socket through the detached record layer.
+            // original socket through the detached record layer. If the io_uring registration was already
+            // released for the handoff, re-open a transport over the still-open socket.
+            if (detach.Transport is LinuxIoUringStream)
+            {
+                detach.ReplaceTransport(TcpTransportFactory.CreateTcpTransport(
+                    socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers()));
+            }
+
             fallbackStream = new TlsRecordLayerStream(detach);
             return false;
         }
 
         // The reactor now owns the descriptor. Prevent TcpClientConnection.Dispose and the Socket
-        // finalizer from closing it, then release any session epoll/io_uring registration without
-        // disposing the socket (disposing an invalidated Socket hangs).
+        // finalizer from closing it, then release any session epoll registration without disposing the
+        // socket (disposing an invalidated Socket hangs).
         clientConnection.SocketOwnershipTransferred = true;
         socket.SafeHandle.SetHandleAsInvalid();
-        switch (detach.Transport)
+        if (detach.Transport is LinuxEpollStream epoll)
         {
-            case LinuxEpollStream epoll:
-                epoll.ReleaseRegistrationForHandoff();
-                break;
-            case LinuxIoUringStream uring:
-                uring.ReleaseRegistrationForHandoff();
-                break;
+            epoll.ReleaseRegistrationForHandoff();
         }
 
         detach.TakeKeys();

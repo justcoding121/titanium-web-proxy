@@ -658,11 +658,12 @@ public sealed class LinuxIoUringTests
             registration.SendProbeForTests = static buffer => buffer.Length;
             var stream = new LinuxIoUringStream(client, ownsSocket: true, _ => registration);
             stream.Write(new byte[] { 1, 2 }, 0, 2);
-            stream.ReleaseRegistrationForHandoff();
+            stream.ReleaseRegistrationForHandoff(out byte[] buffered);
+            Assert.AreEqual(0, buffered.Length);
             Assert.IsFalse(client.SafeHandle.IsClosed, "handoff must not close the socket");
             Assert.AreEqual(1, registration.FinalizedForTests);
             // A second release is a no-op and still leaves the socket open.
-            stream.ReleaseRegistrationForHandoff();
+            stream.ReleaseRegistrationForHandoff(out _);
             Assert.IsFalse(client.SafeHandle.IsClosed);
             stream.Dispose();
             Assert.IsFalse(client.SafeHandle.IsClosed, "dispose after handoff must not close the socket");

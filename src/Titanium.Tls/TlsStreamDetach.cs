@@ -50,7 +50,17 @@ internal sealed class TlsStreamDetach : IDisposable
 
     internal TlsTrafficKeys Keys { get; }
 
-    internal Stream Transport { get; }
+    internal Stream Transport { get; private set; }
+
+    /// <summary>
+    ///     Replaces the transport after a handoff was declined and the original transport was already
+    ///     released. The caller owns the replacement and the detach disposes it as usual.
+    /// </summary>
+    internal void ReplaceTransport(Stream transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        Transport = transport;
+    }
 
     internal bool LeaveTransportOpen { get; }
 
