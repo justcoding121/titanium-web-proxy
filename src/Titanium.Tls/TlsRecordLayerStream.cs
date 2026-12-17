@@ -13,6 +13,10 @@ namespace Titanium.Tls;
 /// </summary>
 internal sealed class TlsRecordLayerStream : Stream
 {
+    // Largest ciphertext buffer this fallback will allocate on the small object heap. A combined
+    // tail above this is streamed from the detach's memory instead of being copied into one array.
+    private const int MaxCiphertextBuffer = 65_536;
+
     private readonly TlsStreamDetach _detach;
     private readonly TlsRecordProtector _read;
     private readonly TlsRecordProtector _write;
@@ -22,6 +26,8 @@ internal sealed class TlsRecordLayerStream : Stream
     private byte[]? _ciphertext;
     private int _ciphertextCount;
     private int _ciphertextUsed;
+    private ReadOnlyMemory<byte> _pendingCiphertext;
+    private int _pendingCiphertextOffset;
     private byte[]? _encrypt;
     private byte[]? _plaintext;
     private int _plaintextOffset;
@@ -36,12 +42,30 @@ internal sealed class TlsRecordLayerStream : Stream
         _write = detach.Keys.Write;
         _transport = detach.Transport;
         _plaintextTail = detach.PlaintextTail;
-        if (!detach.CiphertextTail.IsEmpty)
+        ReadOnlyMemory<byte> tail = detach.CiphertextTail;
+        if (!tail.IsEmpty)
         {
-            byte[] buffer = InboundBufferPool.Rent();
-            detach.CiphertextTail.Span.CopyTo(buffer);
-            _ciphertext = buffer;
-            _ciphertextCount = detach.CiphertextTail.Length;
+            if (tail.Length <= InboundBufferPool.BufferLength)
+            {
+                byte[] buffer = InboundBufferPool.Rent();
+                tail.Span.CopyTo(buffer);
+                _ciphertext = buffer;
+                _ciphertextCount = tail.Length;
+            }
+            else if (tail.Length <= MaxCiphertextBuffer)
+            {
+                // io_uring read-ahead can push the combined tail past one record buffer. Size the
+                // buffer to the full tail so the fallback decrypts it instead of throwing.
+                byte[] buffer = new byte[tail.Length];
+                tail.Span.CopyTo(buffer);
+                _ciphertext = buffer;
+                _ciphertextCount = tail.Length;
+            }
+            else
+            {
+                // Above the SOH ceiling, stream the tail through the pooled working buffer.
+                _pendingCiphertext = tail;
+            }
         }
     }
 
@@ -108,13 +132,11 @@ internal sealed class TlsRecordLayerStream : Stream
                 continue;
             }
 
-            int read = _transport.Read(Ciphertext.AsSpan(_ciphertextCount));
+            int read = FillCiphertext();
             if (read == 0)
             {
                 return 0;
             }
-
-            _ciphertextCount += read;
         }
     }
 
@@ -161,14 +183,61 @@ internal sealed class TlsRecordLayerStream : Stream
                 continue;
             }
 
-            int read = await _transport.ReadAsync(Ciphertext.AsMemory(_ciphertextCount), cancellationToken).ConfigureAwait(false);
+            int read = await FillCiphertextAsync(cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 return 0;
             }
-
-            _ciphertextCount += read;
         }
+    }
+
+    private int FillCiphertext()
+    {
+        int pending = DrainPendingCiphertext();
+        if (pending > 0)
+        {
+            return pending;
+        }
+
+        int read = _transport.Read(Ciphertext.AsSpan(_ciphertextCount));
+        _ciphertextCount += read;
+        return read;
+    }
+
+    private async ValueTask<int> FillCiphertextAsync(CancellationToken cancellationToken)
+    {
+        int pending = DrainPendingCiphertext();
+        if (pending > 0)
+        {
+            return pending;
+        }
+
+        int read = await _transport.ReadAsync(Ciphertext.AsMemory(_ciphertextCount), cancellationToken).ConfigureAwait(false);
+        _ciphertextCount += read;
+        return read;
+    }
+
+    private int DrainPendingCiphertext()
+    {
+        int remaining = _pendingCiphertext.Length - _pendingCiphertextOffset;
+        if (remaining <= 0)
+        {
+            return 0;
+        }
+
+        byte[] buffer = Ciphertext;
+        int space = buffer.Length - _ciphertextCount;
+        if (space == 0)
+        {
+            CompactCiphertext();
+            space = buffer.Length - _ciphertextCount;
+        }
+
+        int count = remaining < space ? remaining : space;
+        _pendingCiphertext.Span.Slice(_pendingCiphertextOffset, count).CopyTo(buffer.AsSpan(_ciphertextCount));
+        _pendingCiphertextOffset += count;
+        _ciphertextCount += count;
+        return count;
     }
 
     /// <inheritdoc />
