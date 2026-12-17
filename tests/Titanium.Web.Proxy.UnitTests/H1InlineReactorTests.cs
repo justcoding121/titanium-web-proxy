@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -284,6 +287,59 @@ public class H1InlineReactorTests
         Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
             "a chunked request must be handed to the session path, not relayed inline");
         Assert.AreEqual(0, H1InlineReactor.Exchanges);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_RelaysInlineAndFallsBackOnChunkedRequest()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+
+            await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var response = await ReadResponseAsync(ssl);
+            Assert.AreEqual(200, response.Status);
+            Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body));
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+                $"the TLS exchange should be relayed inline, saw {H1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, H1InlineReactor.Handoffs);
+
+            // A chunked request is refused by the inline relay and handed back to the session path.
+            await WriteAsync(ssl, "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                                  "5\r\nhello\r\n0\r\n\r\n");
+            var chunked = await ReadResponseAsync(ssl);
+            Assert.AreEqual(200, chunked.Status);
+            Assert.AreEqual("hello", Encoding.ASCII.GetString(chunked.Body));
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+                "a chunked request must fall back to the session path");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
     }
 
     [TestMethod]
@@ -1845,8 +1901,37 @@ public class H1InlineReactorTests
         Assert.IsFalse(H1InlineEndpoint.IsEligible(server, new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
             out _, out _, out _));
 
-        // Transparent, but terminating TLS: the inline relay is cleartext only.
+        // Transparent TLS terminating to a cleartext origin on the managed stack is eligible on an inline host:
+        // the reactor decrypts the client leg with the detached traffic keys.
+        if (IsInlineHost)
+        {
+            Assert.IsTrue(H1InlineEndpoint.IsEligible(server,
+                new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+                {
+                    ForwardHost = "127.0.0.1",
+                    ForwardPort = 80,
+                    ForwardCleartext = true,
+                },
+                out _, out _, out _));
+        }
+
+        // A TLS listener that re-encrypts to the origin is not: the reactor only dials cleartext.
         Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+            },
+            out _, out _, out _));
+
+        // A TLS listener on the platform stack has no detachable traffic keys.
+        using var platformServer = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = false,
+        };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(platformServer,
             new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
             {
                 ForwardHost = "127.0.0.1",
@@ -3216,6 +3301,20 @@ public class H1InlineReactorTests
         await WriteAsync(stream, "GET /malformed HTTP/1.1\r\nHost: h\r\n\r\n");
         var response = await ReadResponseAsync(stream);
         Assert.AreEqual(502, response.Status);
+    }
+
+    private static X509Certificate2 CreateOriginCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
+        var pfx = created.Export(X509ContentType.Pfx);
+        return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
     }
 
     private static StartedInlineProxy StartInline(int originPort)

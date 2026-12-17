@@ -17,6 +17,8 @@ internal sealed class TlsStreamDetach : IDisposable
     private byte[]? _ciphertextBuffer;
     private byte[]? _plaintextBuffer;
     private int _disposed;
+    private int _keysTaken;
+    private int _transportReleased;
 
     internal TlsStreamDetach(
         TlsTrafficKeys keys,
@@ -62,6 +64,25 @@ internal sealed class TlsStreamDetach : IDisposable
 
     internal TlsCipherSuite CipherSuite { get; }
 
+    /// <summary>
+    ///     Transfers ownership of the traffic protectors to the caller. After this the detach's
+    ///     <see cref="Dispose" /> no longer disposes them.
+    /// </summary>
+    internal TlsTrafficKeys TakeKeys()
+    {
+        if (Interlocked.Exchange(ref _keysTaken, 1) != 0)
+        {
+            return default;
+        }
+
+        return Keys;
+    }
+
+    /// <summary>
+    ///     Leaves the transport open on dispose, for a caller that owns the underlying socket separately.
+    /// </summary>
+    internal void ReleaseTransportOwnership() => Interlocked.Exchange(ref _transportReleased, 1);
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -69,8 +90,12 @@ internal sealed class TlsStreamDetach : IDisposable
             return;
         }
 
-        Keys.Read?.Dispose();
-        Keys.Write?.Dispose();
+        if (Interlocked.Exchange(ref _keysTaken, 1) == 0)
+        {
+            Keys.Read?.Dispose();
+            Keys.Write?.Dispose();
+        }
+
         if (_ciphertextBuffer is not null)
         {
             InboundBufferPool.Return(_ciphertextBuffer);
@@ -83,7 +108,7 @@ internal sealed class TlsStreamDetach : IDisposable
             _plaintextBuffer = null;
         }
 
-        if (!LeaveTransportOpen)
+        if (!LeaveTransportOpen && Interlocked.Exchange(ref _transportReleased, 1) == 0)
         {
             Transport.Dispose();
         }

@@ -156,6 +156,15 @@ public partial class ProxyServer
 
         var endpoint = new Network.H1InlineEndpoint(
             this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
+        if (endpoint.IsTls)
+        {
+            // The session path owns the listener and the TLS handshake; the reactor only receives
+            // detached connections through its intake queue.
+            inlineReactor = Network.H1InlineReactor.TryStartHandoffOnly(this, endpoint,
+                Network.H1InlineReactor.RecommendedShardCount());
+            return false;
+        }
+
         inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint,
             Network.H1InlineReactor.RecommendedShardCount());
         return inlineReactor != null;
@@ -174,6 +183,13 @@ public partial class ProxyServer
 
         var endpoint = new Network.MacH1InlineEndpoint(
             this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
+        if (endpoint.EndPoint.DecryptSsl)
+        {
+            macInlineReactor = Network.MacH1InlineReactor.TryStartHandoffOnly(this, endpoint,
+                Network.MacH1InlineReactor.RecommendedShardCount());
+            return false;
+        }
+
         macInlineReactor = Network.MacH1InlineReactor.TryStart(this, endpoint,
             Network.MacH1InlineReactor.RecommendedShardCount());
         return macInlineReactor != null;

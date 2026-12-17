@@ -64,6 +64,9 @@ internal sealed class H1InlineEndpoint
 
     internal int Port => _endPoint.Port;
 
+    /// <summary>True when this listener terminates TLS and the reactor decrypts the client leg inline.</summary>
+    internal bool IsTls => _endPoint.DecryptSsl;
+
     /// <summary>
     ///     True when this listener can run without user code: a cleartext transparent reverse listener with a
     ///     fixed literal-address forward target, no callback, and no policy the session path owns.
@@ -88,8 +91,14 @@ internal sealed class H1InlineEndpoint
         }
 
         if (endPoint is not TransparentBaseProxyEndPoint transparent
-            || transparent.DecryptSsl
             || transparent.ForwardHost is not { Length: > 0 } host)
+        {
+            return false;
+        }
+
+        // A TLS listener is admitted only when it terminates the managed stack and forwards cleartext:
+        // the reactor decrypts the client leg with the detached traffic keys and dials a cleartext origin.
+        if (transparent.DecryptSsl && (!transparent.ForwardCleartext || !server.UseManagedTlsStack))
         {
             return false;
         }

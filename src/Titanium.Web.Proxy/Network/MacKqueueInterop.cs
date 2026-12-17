@@ -221,6 +221,10 @@ internal static partial class MacKqueueInterop
     [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
     internal static partial int Close(int descriptor);
 
+    /// <summary>Duplicates a descriptor so the reactor owns its own handle to the same socket.</summary>
+    [LibraryImport("libc", EntryPoint = "dup", SetLastError = true)]
+    internal static partial int Dup(int descriptor);
+
     /// <summary>
     ///     Darwin has no <c>fcntl</c> we can call safely: it is variadic, and Apple's arm64 ABI passes variadic
     ///     arguments on the stack, so a fixed-arity import reports success while the kernel reads garbage instead of

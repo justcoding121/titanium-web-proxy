@@ -34,6 +34,9 @@ internal static partial class H1InlineNative
 
     internal const int FSetFl = 4;
 
+    /// <summary><c>F_DUPFD_CLOEXEC</c>: duplicate a descriptor with close-on-exec set.</summary>
+    internal const int FDupFdCloExec = 1030;
+
     internal const int ONonBlock = 0x800;
 
     /// <summary>Bytes of <c>struct sockaddr_in</c> the reactor ever has to hand the kernel.</summary>
@@ -79,6 +82,9 @@ internal static partial class H1InlineNative
 
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     internal static partial int Fcntl(int descriptor, int command, int argument);
+
+    /// <summary>Duplicates a descriptor so the reactor owns its own handle to the same socket.</summary>
+    internal static int Dup(int descriptor) => Fcntl(descriptor, FDupFdCloExec, 0);
 
     [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
     internal static partial int GetSockName(int descriptor, Span<byte> address, ref int length);
