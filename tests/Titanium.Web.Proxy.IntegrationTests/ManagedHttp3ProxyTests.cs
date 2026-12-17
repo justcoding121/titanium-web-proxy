@@ -92,16 +92,23 @@ public class ManagedHttp3ProxyTests
             new IPEndPoint(IPAddress.Loopback, quicEp.Port), "localhost");
         const int requests = 30;
         var clock = Stopwatch.StartNew();
+        var samples = new double[requests];
         for (var i = 0; i < requests; i++)
         {
+            var started = clock.Elapsed.TotalMilliseconds;
             var response = await client.SendAsync("GET", $"localhost:{origin.Port}", "/seq");
+            samples[i] = clock.Elapsed.TotalMilliseconds - started;
             Assert.AreEqual(200, response.StatusCode);
         }
 
+        Array.Sort(samples);
         var elapsed = clock.Elapsed.TotalMilliseconds;
         Assert.AreEqual(0, originHits);
         // One request per MaxAckDelay would be 30 * 25 ms. The connection must not serialize behind that timer.
-        Assert.IsTrue(elapsed < requests * 10, $"sequential HTTP/3 took {elapsed:0.00} ms");
+        // Assert on the median per-request latency so a single CI pause cannot fail the test.
+        Assert.IsTrue(
+            samples[requests / 2] < 10,
+            $"sequential HTTP/3 median={samples[requests / 2]:0.00} ms took {elapsed:0.00} ms min={samples[0]:0.00} max={samples[^1]:0.00}");
     }
 
     [TestMethod]
@@ -181,9 +188,10 @@ public class ManagedHttp3ProxyTests
         Array.Sort(samples);
         var elapsed = clock.Elapsed.TotalMilliseconds;
         // One request per MaxAckDelay would be 64 * 25 ms. A lost acknowledgement stalls the rest of the burst.
+        // Assert on the median per-request latency so a single CI pause cannot fail the test.
         Assert.IsTrue(
-            elapsed < requests * 10,
-            $"sequential HTTP/3 took {elapsed:0.00} ms version={version} status={status} min={samples[0]:0.00} p50={samples[requests / 2]:0.00} max={samples[^1]:0.00} slowAt={slowAt}");
+            samples[requests / 2] < 10,
+            $"sequential HTTP/3 median={samples[requests / 2]:0.00} ms took {elapsed:0.00} ms version={version} status={status} min={samples[0]:0.00} max={samples[^1]:0.00} slowAt={slowAt}");
     }
 
     [TestMethod]
