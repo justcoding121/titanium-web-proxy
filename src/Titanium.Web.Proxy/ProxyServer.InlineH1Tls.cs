@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -140,9 +139,6 @@ public partial class ProxyServer
         return true;
     }
 
-    /// <summary>In-flight handoff tasks, so a stop can observe them and none is left untracked.</summary>
-    private readonly ConcurrentDictionary<Task, byte> inlineTlsHandOffTasks = new();
-
     /// <summary>
     ///     Returns a detached TLS connection from an inline shard to the session path, which continues it
     ///     through a <see cref="TlsRecordLayerStream" />.
@@ -159,20 +155,9 @@ public partial class ProxyServer
             cancellationTokenSource.Cancel();
         }
 
-        var task = Task.Run(
+        _ = Task.Run(
             () => HandleInlineTlsHandOffAsync(endPoint, descriptor, handoff, cancellationTokenSource),
             CancellationToken.None);
-        inlineTlsHandOffTasks[task] = 0;
-        _ = task.ContinueWith(
-            static (completed, state) =>
-            {
-                var (server, tasks) = ((ProxyServer, ConcurrentDictionary<Task, byte>))state!;
-                tasks.TryRemove(completed, out _);
-            },
-            (this, inlineTlsHandOffTasks),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
     }
 
     private async Task HandleInlineTlsHandOffAsync(ProxyEndPoint endPoint, int descriptor,
@@ -182,6 +167,7 @@ public partial class ProxyServer
         Socket? socket = null;
         TcpClientConnection? clientConnection = null;
         HttpClientStream? clientStream = null;
+        TlsStreamDetach? detach = null;
         var keysTransferred = false;
         try
         {
@@ -193,7 +179,7 @@ public partial class ProxyServer
             socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
             clientConnection = new TcpClientConnection(this, socket);
             var networkStream = clientConnection.GetStream();
-            var detach = new TlsStreamDetach(
+            detach = new TlsStreamDetach(
                 handoff.Keys,
                 networkStream,
                 leaveTransportOpen: false,
@@ -226,6 +212,12 @@ public partial class ProxyServer
             if (clientStream != null)
             {
                 await clientStream.DisposeAsync();
+            }
+            else
+            {
+                // The stream was never constructed, so nothing else owns the detached record layer.
+                // Dispose it here to release the TLS key protectors and transport exactly once.
+                detach?.Dispose();
             }
 
             if (clientConnection != null)
