@@ -161,11 +161,33 @@ public class ForwardOriginSchemeTests
 
     private static int FreePort()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        // The listener opens both a TCP socket and a QUIC (UDP) endpoint on the same port. A TCP-only
+        // probe can hand back a port inside a Windows excluded/reserved range (Hyper-V / WinNAT), where
+        // the UDP bind then fails with WSAEACCES. Probe UDP first and confirm TCP is free on the same
+        // port while the UDP socket is still held, so the chosen port is bindable for both transports.
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var port = ((IPEndPoint)udp.LocalEndPoint!).Port;
+
+            var tcp = new TcpListener(IPAddress.Loopback, port);
+            try
+            {
+                tcp.Start();
+            }
+            catch (SocketException)
+            {
+                tcp.Stop();
+                continue;
+            }
+
+            tcp.Stop();
+            return port;
+        }
+
+        Assert.Fail("Could not find a loopback port that is bindable for both TCP and UDP.");
+        return 0;
     }
 
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout, Func<string> describe)

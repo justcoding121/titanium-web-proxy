@@ -243,6 +243,7 @@ public partial class ProxyServer : IDisposable
                 "ProxyServer.Start failed; rolling back and rethrowing", startEx);
             foreach (var quicEndPoint in startedQuicEndPoints) SafeRollback(() => QuitListenQuic(quicEndPoint));
             foreach (var endPoint in startedTcpEndPoints) SafeRollback(() => QuitListen(endPoint));
+            SafeRollback(() => StopInlineReactor());
 
             if (createdQuicListenerCts)
             {

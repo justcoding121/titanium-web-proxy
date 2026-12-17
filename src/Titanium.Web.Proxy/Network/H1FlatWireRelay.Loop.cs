@@ -2168,18 +2168,35 @@ internal static partial class H1FlatWireRelay
         Task originToClient = originStream.Transport.CopyToNoTapAsync(client.Transport, linked.Token, WebSocketTunnelBytes).AsTask();
         try
         {
-            // Whichever direction ends first, carry its EOF across instead of just cancelling the other
-            // pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it can
-            // observe the close is a half-close on the socket it is reading from. Cancelling both pumps
-            // alone leaves the peer waiting for an end that is never signalled.
-            Task first = await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
-            Stream peer = first == clientToOrigin ? origin.Stream.Transport : client.Transport;
-            await ProxyServer.TryHalfCloseWriteAsync(peer).ConfigureAwait(false);
+            // Whichever direction ends first, carry EOF to the opposite peer instead of just cancelling
+            // the other pump. A tunnelled peer reads raw bytes with no message boundary, so the only way
+            // it can observe the close is a half-close on the socket it is reading from.
+            await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
 
-            // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
-            // transport fault observed here rather than unobserved on a returned task.
-            await Task.WhenAll(clientToOrigin, originToClient)
-                .WaitAsync(TunnelDrainTimeout, cancellationToken).ConfigureAwait(false);
+            // Always deliver a FIN to the origin first: half-closing the proxy->origin write side is safe
+            // (it does not affect the origin->proxy direction) and guarantees the origin's read side
+            // observes EOF even when cancellation wins the Task.WhenAny race.
+            await ProxyServer.TryHalfCloseWriteAsync(origin.Stream.Transport).ConfigureAwait(false);
+            if (originToClient.IsCompleted)
+            {
+                // Origin already finished sending: deliver its FIN to the client promptly.
+                await ProxyServer.TryHalfCloseWriteAsync(client.Transport).ConfigureAwait(false);
+            }
+
+            try
+            {
+                // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps
+                // a transport fault observed here rather than unobserved on a returned task.
+                await Task.WhenAll(clientToOrigin, originToClient)
+                    .WaitAsync(TunnelDrainTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                // After the drain (or on timeout), the origin is done sending: deliver its FIN to the
+                // client. Half-closing the client transport earlier would drop the origin's remaining
+                // frames when the client half-closed its write side first.
+                await ProxyServer.TryHalfCloseWriteAsync(client.Transport).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (IsTransportFault(ex) || ex is OperationCanceledException or TimeoutException)
         {

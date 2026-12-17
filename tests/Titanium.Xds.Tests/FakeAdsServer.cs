@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Titanium.Xds.Tests;
 
@@ -77,7 +78,8 @@ internal sealed class FakeAdsServer : IAsyncDisposable
     public FakeAdsServer(FakeAdsState? state = null)
     {
         State = state ?? DefaultClusterOnlyState();
-        var builder = WebApplication.CreateBuilder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders(); // no EventLog/Console/Debug/EventSource; avoids the Windows EventLog lock in StartAsync/StopAsync
         builder.Services.AddSingleton(State);
         builder.Services.AddGrpc();
         builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(2));
@@ -90,6 +92,8 @@ internal sealed class FakeAdsServer : IAsyncDisposable
     }
 
     public FakeAdsState State { get; }
+
+    internal IEnumerable<ILoggerProvider> LoggerProviders => _app.Services.GetServices<ILoggerProvider>();
 
     public string Address { get; private set; } = string.Empty;
 
@@ -105,7 +109,7 @@ internal sealed class FakeAdsServer : IAsyncDisposable
 
     public async Task StartAsync()
     {
-        await _app.StartAsync();
+        await _app.StartAsync().WaitAsync(TimeSpan.FromSeconds(10));
         Address = _app.Urls.First();
     }
 
@@ -128,7 +132,7 @@ internal sealed class FakeAdsServer : IAsyncDisposable
         {
         }
 
-        await _app.DisposeAsync().ConfigureAwait(false);
+        await _app.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         State.Stop.Dispose();
     }
 

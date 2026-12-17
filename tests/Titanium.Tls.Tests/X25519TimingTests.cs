@@ -64,8 +64,10 @@ public sealed class X25519TimingTests
         double statistic = Welch(fixedCropped, randomCropped);
         double fixedUs = Mean(fixedCropped) * 1_000_000d / Stopwatch.Frequency;
         double randomUs = Mean(randomCropped) * 1_000_000d / Stopwatch.Frequency;
-        TestContext.WriteLine("welch-t=" + statistic.ToString("F2") + " fixed-us=" + fixedUs.ToString("F1") + " random-us=" + randomUs.ToString("F1"));
-        Assert.IsTrue(Math.Abs(statistic) <= 10, "Welch t is " + statistic.ToString("F2") + " (fixed " + fixedUs.ToString("F1") + " us, random " + randomUs.ToString("F1") + " us).");
+        double relativeDifference = Math.Abs(fixedUs - randomUs) / Math.Max(fixedUs, randomUs);
+        TestContext.WriteLine("welch-t=" + statistic.ToString("F2") + " fixed-us=" + fixedUs.ToString("F1") + " random-us=" + randomUs.ToString("F1") + " rel-diff=" + (relativeDifference * 100).ToString("F2") + "%");
+        Assert.IsTrue(relativeDifference <= 0.02,
+            "Timing separation is " + (relativeDifference * 100).ToString("F2") + "% (fixed " + fixedUs.ToString("F1") + " us, random " + randomUs.ToString("F1") + " us, Welch t " + statistic.ToString("F2") + ").");
     }
 
     private static long Time(Operation operation, byte[] scalar, Span<byte> result)

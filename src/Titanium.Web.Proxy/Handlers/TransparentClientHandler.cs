@@ -166,8 +166,14 @@ public partial class ProxyServer
                                 RecordClientHandshakeSuccess(httpsHostName);
                                 clientConnection.NegotiatedApplicationProtocol = managed.NegotiatedApplicationProtocol;
                                 clientConnection.SslProtocol = managed.SslProtocol;
-                                clientStream = new HttpClientStream(this, clientConnection, managed, BufferPool,
-                                    cancellationToken);
+                                if (TryHandOffManagedTlsToInline(endPoint, clientConnection, managed, out var inlineFallback))
+                                {
+                                    await managed.DisposeAsync();
+                                    return;
+                                }
+
+                                clientStream = new HttpClientStream(this, clientConnection,
+                                    inlineFallback ?? (Stream)managed, BufferPool, cancellationToken);
                                 isHttps = !endPoint.ForwardCleartext;
                             }
                             catch

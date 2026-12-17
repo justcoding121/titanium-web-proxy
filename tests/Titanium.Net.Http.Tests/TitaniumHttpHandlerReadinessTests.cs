@@ -307,41 +307,41 @@ public sealed class TitaniumHttpHandlerReadinessTests
     }
 
     /// <summary>
-    ///     Starts a loopback HTTPS origin and binds a UDP probe to the same port number, retrying while
-    ///     Windows refuses it.
+    ///     Starts a loopback HTTPS origin on a UDP-bindable port and keeps the UDP probe bound to that
+    ///     same port number, retrying while Windows refuses it.
     /// </summary>
     /// <remarks>
-    ///     Kestrel picks an ephemeral TCP port, and the probe then binds the same number over UDP. On
-    ///     Windows an ephemeral port can land in the reserved excluded-port range, and binding it over
-    ///     UDP fails with WSAEACCES (10013) even though the TCP listener owns it. That is an environment
-    ///     refusal, not a result: start a fresh origin and try again, the same way the H3 tunnel tests
-    ///     handle a paired TCP+UDP bind.
+    ///     A TCP-only ephemeral port can land in a Windows excluded/reserved range (Hyper-V / WinNAT),
+    ///     where binding the same number over UDP fails with WSAEACCES (10013). Pick the port by binding
+    ///     a UDP socket to loopback port 0 first, keep that socket bound as the probe, and start the
+    ///     origin on the same port number. TCP and UDP are separate namespaces, so the origin's TCP
+    ///     listener does not conflict with the held UDP probe. The retry stays as a safety net for a
+    ///     TCP port that is already in use.
     /// </remarks>
     private static async Task<OriginWithUdpProbe> StartOriginWithUdpProbeAsync(Action onConnection, int maxAttempts = 20)
     {
         Exception? last = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            MiniServer server = await MiniServer.StartAsync(
-                static app => app.MapGet("/hello", () => Results.Text("proxied")),
-                onConnection);
             var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             try
             {
-                udp.Bind(new IPEndPoint(IPAddress.Loopback, server.Port));
+                udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                int port = ((IPEndPoint)udp.LocalEndPoint!).Port;
+                MiniServer server = await MiniServer.StartAsync(
+                    static app => app.MapGet("/hello", () => Results.Text("proxied")),
+                    onConnection,
+                    port);
                 return new OriginWithUdpProbe(server, udp);
             }
-            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied
-                || ex.NativeErrorCode is 10013 or 13)
+            catch (Exception ex) when (ex is SocketException or IOException)
             {
                 last = ex;
                 udp.Dispose();
-                await server.DisposeAsync();
             }
             catch
             {
                 udp.Dispose();
-                await server.DisposeAsync();
                 throw;
             }
         }
@@ -687,7 +687,7 @@ public sealed class TitaniumHttpHandlerReadinessTests
 
         public int Port { get; }
 
-        public static async Task<MiniServer> StartAsync(Action<WebApplication> map, Action? onConnection = null)
+        public static async Task<MiniServer> StartAsync(Action<WebApplication> map, Action? onConnection = null, int port = 0)
         {
             X509Certificate2 certificate = CreateCertificate();
             try
@@ -696,7 +696,7 @@ public sealed class TitaniumHttpHandlerReadinessTests
                 builder.Logging.ClearProviders();
                 builder.WebHost.ConfigureKestrel(options =>
                 {
-                    options.Listen(IPAddress.Loopback, 0, listen =>
+                    options.Listen(IPAddress.Loopback, port, listen =>
                     {
                         if (onConnection is not null)
                         {

@@ -79,6 +79,7 @@ public sealed class TlsStream : Stream
     private bool _readClosed;
     private bool _disposed;
     private bool _broken;
+    private bool _detached;
     private int _disposeStarted;
 
     /// <summary>Creates a stream that closes <paramref name="inner"/> on dispose.</summary>
@@ -884,7 +885,7 @@ public sealed class TlsStream : Stream
         if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
             _disposed = true;
-            if (!_leaveInnerOpen)
+            if (!_leaveInnerOpen && !_detached)
             {
                 await _inner.DisposeAsync().ConfigureAwait(false);
             }
@@ -907,7 +908,7 @@ public sealed class TlsStream : Stream
         if (disposing && Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
             _disposed = true;
-            if (!_leaveInnerOpen)
+            if (!_leaveInnerOpen && !_detached)
             {
                 _inner.Dispose();
             }
@@ -922,6 +923,57 @@ public sealed class TlsStream : Stream
         }
 
         base.Dispose(disposing);
+    }
+
+    /// <summary>
+    /// Transfers the record-layer state to the caller so the inline reactor or a
+    /// <see cref="TlsRecordLayerStream"/> can take over. Returns null when the stream is not in a
+    /// detachable state. On success this stream leaves the transport open on dispose and no longer
+    /// disposes the traffic protectors.
+    /// </summary>
+    internal TlsStreamDetach? TryDetach()
+    {
+        if (!_authenticated
+            || _disposed
+            || _broken
+            || _shutdown
+            || _readClosed
+            || _ciphertextBatchOutstanding
+            || _engine is null
+            || _engine.KeyUpdateResponseNeeded
+            || _engine.WriteKeyUpdateDue
+            || _engine.SendKeyUpdate)
+        {
+            return null;
+        }
+
+        TlsTrafficKeys? keys = _engine.DetachTraffic();
+        if (keys is null)
+        {
+            return null;
+        }
+
+        byte[]? ciphertext = _inboundStorage;
+        int ciphertextOffset = _inboundUsed;
+        int ciphertextLength = _inboundCount - _inboundUsed;
+        _inboundStorage = null;
+        _inboundCount = 0;
+        _inboundUsed = 0;
+
+        byte[]? plaintext = _engine.DetachPlaintext(out int plaintextOffset, out int plaintextLength);
+        _detached = true;
+        return new TlsStreamDetach(
+            keys.Value,
+            _inner,
+            _leaveInnerOpen,
+            ciphertext,
+            ciphertextOffset,
+            ciphertextLength,
+            plaintext,
+            plaintextOffset,
+            plaintextLength,
+            _engine.NegotiatedProtocol,
+            (TlsCipherSuite)_engine.SelectedCipher);
     }
 
     internal void UpdateKeys()

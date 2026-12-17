@@ -331,6 +331,40 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport, IPendingBy
         }
     }
 
+    /// <summary>
+    ///     Releases the session io_uring registration and any fallback stream without closing the socket.
+    ///     Used when the descriptor is handed to the inline reactor, which now owns and closes it.
+    ///     Any bytes the multishot receive already read into the held queue are returned in
+    ///     <paramref name="buffered" /> so the reactor can replay them; the receive is cancelled and
+    ///     finalized before this returns.
+    /// </summary>
+    internal void ReleaseRegistrationForHandoff(out byte[] buffered)
+    {
+        buffered = Array.Empty<byte>();
+        LinuxIoUringEngine.Registration? registration;
+        Stream? fallback;
+        lock (_gate)
+        {
+            if (_mode == 3)
+            {
+                return;
+            }
+
+            registration = _registration;
+            fallback = _fallback;
+            _registration = null;
+            _fallback = null;
+            Volatile.Write(ref _mode, 3);
+        }
+
+        if (registration != null)
+        {
+            buffered = registration.DisposeForHandoff();
+        }
+
+        fallback?.Dispose();
+    }
+
     private void DisposeCore()
     {
         LinuxIoUringEngine.Registration? registration;

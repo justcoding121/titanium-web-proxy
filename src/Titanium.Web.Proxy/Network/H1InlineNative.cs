@@ -34,6 +34,9 @@ internal static partial class H1InlineNative
 
     internal const int FSetFl = 4;
 
+    /// <summary><c>F_DUPFD_CLOEXEC</c>: duplicate a descriptor with close-on-exec set.</summary>
+    internal const int FDupFdCloExec = 1030;
+
     internal const int ONonBlock = 0x800;
 
     /// <summary>Bytes of <c>struct sockaddr_in</c> the reactor ever has to hand the kernel.</summary>
@@ -44,6 +47,18 @@ internal static partial class H1InlineNative
 
     /// <summary><c>EINVAL</c>: the descriptor is not in the set (or the set rejects the request). Not an error here.</summary>
     internal const int Einval = 22;
+
+    /// <summary><c>EINPROGRESS</c>: a non-blocking connect is still in flight.</summary>
+    internal const int EinProgress = 115;
+
+    /// <summary><c>EALREADY</c>: a non-blocking connect is already in flight.</summary>
+    internal const int EAlready = 114;
+
+    /// <summary><c>POLLOUT</c>: the descriptor is writable, which for a connecting socket means the dial finished.</summary>
+    internal const short PollOut = 0x0004;
+
+    /// <summary>How long a non-blocking origin dial may wait for the kernel to finish the handshake.</summary>
+    internal const int ConnectTimeoutMilliseconds = 2000;
 
     /// <summary>
     ///     True when an <c>epoll_ctl(DEL)</c> error means the entry is not there. <c>ENOENT</c> is documented and
@@ -74,11 +89,29 @@ internal static partial class H1InlineNative
     [LibraryImport("libc", EntryPoint = "connect", SetLastError = true)]
     internal static partial int Connect(int descriptor, ReadOnlySpan<byte> address, uint length);
 
+    /// <summary><c>struct pollfd</c> for the bounded connect wait.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PollFd
+    {
+        internal int Fd;
+        internal short Events;
+        internal short Revents;
+    }
+
+    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
+    internal static partial int Poll(ref PollFd fds, nuint nfds, int timeout);
+
+    [LibraryImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
+    internal static partial int GetSockOpt(int descriptor, int level, int name, ref int value, ref uint length);
+
     [LibraryImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
     internal static partial int SetSockOpt(int descriptor, int level, int name, ref int value, uint length);
 
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     internal static partial int Fcntl(int descriptor, int command, int argument);
+
+    /// <summary>Duplicates a descriptor so the reactor owns its own handle to the same socket.</summary>
+    internal static int Dup(int descriptor) => Fcntl(descriptor, FDupFdCloExec, 0);
 
     [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
     internal static partial int GetSockName(int descriptor, Span<byte> address, ref int length);

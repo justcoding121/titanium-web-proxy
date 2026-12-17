@@ -8,12 +8,22 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls.Tests.Support;
 
 namespace Titanium.Tls.Tests;
 
 [TestClass]
 public sealed class ServerHandshakeTests
 {
+    private static readonly byte[] HelloRetryRequestRandom =
+    [
+        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+        0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+    ];
+
+    private static bool IsHelloRetryRequest(TlsOutput output) =>
+        output.Bytes.Length >= 43 && output.Bytes.Slice(11, 32).SequenceEqual(HelloRetryRequestRandom);
+
     [TestMethod]
     public void ClientAndServerFinishTheHandshake()
     {
@@ -218,7 +228,33 @@ public sealed class ServerHandshakeTests
         }, output);
 
         Assert.AreEqual(NamedGroup.X25519, server.NegotiatedGroup);
-        Assert.AreNotEqual(0xCF, output.Bytes[11], "A HelloRetryRequest was sent for a group the client already shared.");
+        Assert.IsFalse(IsHelloRetryRequest(output), "A HelloRetryRequest was sent for a group the client already shared.");
+        Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+    }
+
+    [TestMethod]
+    public void ServerHelloRandomStartingWithCfIsNotMistakenForHelloRetryRequest()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        client.FingerprintProfile = new ChromeFingerprintProfile(new SystemEntropy(), TlsFingerprintFidelity.Full);
+        byte[] script = new byte[64];
+        script.AsSpan(0, 32).Fill(0x42);
+        script[32] = 0xCF;
+        script.AsSpan(33, 31).Fill(0x5A);
+        using var server = new TlsEngine(TlsRole.Server, entropy: new FixedEntropy(script));
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection
+        {
+            Certificate = certificate,
+            Groups = [NamedGroup.Secp256r1, NamedGroup.X25519],
+        }, output);
+
+        Assert.AreEqual(NamedGroup.X25519, server.NegotiatedGroup);
+        Assert.AreEqual(0xCF, output.Bytes[11], "the scripted ServerHello random must start with 0xCF");
+        Assert.IsFalse(IsHelloRetryRequest(output), "A HelloRetryRequest was sent for a group the client already shared.");
         Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
     }
 
@@ -238,7 +274,7 @@ public sealed class ServerHandshakeTests
         }, output);
 
         // The default client shares only X25519, so P-256 needs the retry the earlier test relies on.
-        Assert.AreEqual(0xCF, output.Bytes[11]);
+        Assert.IsTrue(IsHelloRetryRequest(output));
     }
 
     [TestMethod]
@@ -251,7 +287,7 @@ public sealed class ServerHandshakeTests
         client.Advance([], out _, output);
         server.Advance(output.Bytes.ToArray(), out _, output);
         server.Resume(_ => new TlsServerSelection { Certificate = certificate, Groups = [NamedGroup.Secp256r1] }, output);
-        Assert.AreEqual(0xCF, output.Bytes[11]);
+        Assert.IsTrue(IsHelloRetryRequest(output));
         client.Advance(output.Bytes.ToArray(), out _, output);
         Assert.AreEqual(TlsEngineState.WaitServerHelloOrHrr, client.State);
         server.Advance(output.Bytes.ToArray(), out _, output);
@@ -323,7 +359,7 @@ public sealed class ServerHandshakeTests
             Groups = [NamedGroup.Secp256r1],
             CipherSuites = [cipher],
         }, output);
-        Assert.AreEqual(0xCF, output.Bytes[11]);
+        Assert.IsTrue(IsHelloRetryRequest(output));
         for (int i = 0; i < 4 && client.State != TlsEngineState.Connected; i++)
         {
             byte[] toClient = output.Bytes.ToArray();

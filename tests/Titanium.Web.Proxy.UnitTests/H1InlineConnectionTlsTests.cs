@@ -1,0 +1,471 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Text;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+/// <summary>
+///     Drives the inline TLS relay state machine directly through <see cref="IH1InlineKernel" /> so the
+///     failure and staging branches that a healthy socket exchange never reaches are exercised deterministically.
+///     The tests that only hand off or stage bytes never call <see cref="H1InlineConnection.Close" />, so they run
+///     on every host; the tests that drop a pair close a descriptor through libc and are gated to the inline hosts.
+/// </summary>
+[TestClass]
+[DoNotParallelize]
+public class H1InlineConnectionTlsTests
+{
+    private const int ClientDescriptor = 10;
+    private const int OriginDescriptor = 11;
+
+    private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+
+    private static void RequireInlineHost()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+        }
+    }
+
+    private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget(byte[]? hostOverride)
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(hostOverride, null, null);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 8080, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => OriginDescriptor);
+        return (proxy, target);
+    }
+
+    private static (TlsRecordProtector Read, TlsRecordProtector Write, TlsRecordProtector Sender, byte[] Key,
+        byte[] Iv) CreateKeys()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 31;
+        iv[0] = 32;
+        var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var sender = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        return (read, write, sender, key, iv);
+    }
+
+    private static byte[] ProtectRecords(TlsRecordProtector sender, byte contentType, params byte[][] plaintexts)
+    {
+        var output = new List<byte>();
+        byte[] buffer = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        foreach (byte[] plaintext in plaintexts)
+        {
+            int written = sender.Protect(contentType, plaintext, buffer);
+            output.AddRange(buffer.AsSpan(0, written).ToArray());
+        }
+
+        return output.ToArray();
+    }
+
+    private static H1InlineTlsHandoff Handoff(TlsRecordProtector read, TlsRecordProtector write, byte[] ciphertext) =>
+        new(new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm), ciphertext, Array.Empty<byte>(),
+            SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+    [TestMethod]
+    public void TlsPipelinedRequest_WithoutHostOverride_StagesVerbatimRequestForOrigin()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const string first = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                const string second = "GET /b HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(first + second));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count);
+                Assert.AreEqual(first, Encoding.ASCII.GetString(kernel.SentToOrigin[0]),
+                    "a pipelined request with no Host rewrite is staged verbatim for the origin");
+                CompletePipelinedExchanges(connection, kernel);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsPipelinedRequest_WithEqualLengthHostOverride_StagesRewrittenRequestForOrigin()
+    {
+        byte[] hostOverride = Encoding.ASCII.GetBytes("127.0.0.1:8080");
+        var (proxy, target) = CreateTarget(hostOverride);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const string first = "GET /a HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
+                const string second = "GET /b HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(first + second));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.SentToOrigin.Count);
+                Assert.AreEqual("GET /a HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+                    Encoding.ASCII.GetString(kernel.SentToOrigin[0]),
+                    "an equal-length Host substitution is applied in place in the staged copy");
+                CompletePipelinedExchanges(connection, kernel);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_NonApplicationDataRecord_HandsOffToSessionPath()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // A post-handshake control record (inner content type 22) is not application data; the session
+                // path owns that state machine, so the pair must be handed back untouched.
+                byte[] ciphertext = ProtectRecords(sender, 22, "handshake"u8.ToArray());
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount, "the non-application record must hand the pair off");
+                Assert.AreEqual(1, kernel.ReleaseCount, "the client descriptor is released to the session path");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is relayed inline");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_PlaintextOverflow_HandsOffToSessionPath()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] chunk = new byte[TlsRecordProtector.MaxPlaintext];
+                for (int i = 0; i < chunk.Length; i++)
+                {
+                    chunk[i] = (byte)(i * 7 + 3);
+                }
+
+                // Five full records decrypt to more plaintext than the relay buffer can hold.
+                byte[] ciphertext = ProtectRecords(sender, 23, chunk, chunk, chunk, chunk, chunk);
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount, "plaintext beyond the relay buffer must hand off");
+                Assert.AreEqual(1, kernel.ReleaseCount);
+                Assert.AreEqual(0, kernel.SentToOrigin.Count);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_ResponseSendRetry_ArmsWriteInterestAndResumes()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                const string request = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count);
+
+                // The origin answers; the first client send hits EAGAIN and must arm a write interest.
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.IsTrue(kernel.LastClientWriteWanted, "a retried send must arm a writable interest");
+                Assert.AreEqual(0, kernel.SentToClient.Count, "nothing reached the client while the send was retried");
+
+                // The writable event resumes the pending ciphertext.
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+
+                Assert.AreEqual(1, kernel.SentToClient.Count);
+                RecordResult result = receiver.TryUnprotect(kernel.SentToClient[0]);
+                Assert.IsTrue(result.Success, "the resumed send must be a valid TLS record");
+                Assert.AreEqual(23, result.ContentType);
+                Assert.AreEqual("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+                    Encoding.ASCII.GetString(kernel.SentToClient[0], result.ContentOffset, result.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_ResponseSendFatal_DropsConnection()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (sender)
+            {
+                const string request = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+
+                // A non-retry send error is fatal for the pair; the connection closes both descriptors.
+                kernel.EnqueueSendError(ClientDescriptor, 32);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal send drops the pair");
+                Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_PendingClientWriteThenSecondSend_FailsAndDrops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (sender)
+            {
+                const string request = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+
+                // First origin read: head plus half the body; the client send is retried and stays pending.
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastClientWriteWanted);
+
+                // Second origin read: the rest of the body. SendTls sees the pending write, retries it,
+                // still cannot drain it, and fails the pair rather than reordering bytes.
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("67890"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.DetachCount, "the pair is dropped after the second blocked send");
+                Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Completes the two pipelined exchanges this directly-constructed pair staged, so the process-wide in-flight
+    ///     counter returns to zero for later tests. The pair is not closed here because <see cref="H1InlineConnection.Close" />
+    ///     touches libc and these tests run on every host.
+    /// </summary>
+    private static void CompletePipelinedExchanges(H1InlineConnection connection, ScriptedInlineKernel kernel)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+        }
+    }
+
+    private sealed class ScriptedInlineKernel : IH1InlineKernel
+    {
+        private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
+        private readonly Dictionary<int, Queue<SendStep>> _send = new();
+
+        internal readonly List<byte[]> SentToOrigin = new();
+        internal readonly List<byte[]> SentToClient = new();
+        internal int DetachCount;
+        internal int ReleaseCount;
+        internal int CloseCount;
+        internal bool LastClientWriteWanted;
+
+        public bool WriteInterestIsOneShot => false;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0x02;
+
+        public int RecvFlags => 0;
+
+        internal void EnqueueRecv(int descriptor, byte[] data)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Data = data });
+        }
+
+        internal void EnqueueSendError(int descriptor, int error)
+        {
+            if (!_send.TryGetValue(descriptor, out Queue<SendStep>? queue))
+            {
+                queue = new Queue<SendStep>();
+                _send[descriptor] = queue;
+            }
+
+            queue.Enqueue(new SendStep { Error = error });
+        }
+
+        public bool RegisterRead(int descriptor) => true;
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted)
+        {
+            if (descriptor == ClientDescriptor)
+            {
+                LastClientWriteWanted = writeWanted;
+            }
+
+            return true;
+        }
+
+        public void Detach(H1InlineConnection connection, int client, int origin) => DetachCount++;
+
+        public void Release(int descriptor) => ReleaseCount++;
+
+        public void ShutdownWrite(int descriptor)
+        {
+        }
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            if (_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue) && queue.Count > 0)
+            {
+                RecvStep step = queue.Peek();
+                int remaining = step.Data.Length - step.Offset;
+                if (remaining <= 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(0, 0);
+                }
+
+                int count = Math.Min(remaining, buffer.Length);
+                step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
+                step.Offset += count;
+                if (step.Offset >= step.Data.Length)
+                {
+                    queue.Dequeue();
+                }
+
+                return new H1InlineIoResult(count, 0);
+            }
+
+            return new H1InlineIoResult(0, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            if (_send.TryGetValue(descriptor, out Queue<SendStep>? queue) && queue.Count > 0)
+            {
+                SendStep step = queue.Dequeue();
+                return new H1InlineIoResult(-1, step.Error);
+            }
+
+            Capture(descriptor, buffer);
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int Close(int descriptor)
+        {
+            CloseCount++;
+            return 0;
+        }
+
+        private void Capture(int descriptor, ReadOnlySpan<byte> buffer)
+        {
+            if (descriptor == OriginDescriptor)
+            {
+                SentToOrigin.Add(buffer.ToArray());
+            }
+            else if (descriptor == ClientDescriptor)
+            {
+                SentToClient.Add(buffer.ToArray());
+            }
+        }
+
+        private sealed class RecvStep
+        {
+            internal byte[] Data = Array.Empty<byte>();
+            internal int Offset;
+        }
+
+        private sealed class SendStep
+        {
+            internal int Error;
+        }
+    }
+}

@@ -32,5 +32,4 @@ Each entry is a row in the table below. Keep it sorted by test name.
 
 | test | owner | expires | root_cause |
 | --- | --- | --- | --- |
-
-_No entries. Every known flake from the 8.0.11 work was fixed at the source rather than deferred._
+| `Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Transparent_WebSocketUpgrade_RelaysThe101AndBothDirectionsRaw` | justcoding121 | 2027-01-16 | Flat-relay 101 tunnel teardown race: `RelayWebSocketTunnelAsync` half-closed only one peer, so a cancellation racing the client FIN could leave the origin un-half-closed and its socket leaked, hanging the origin's `ReadAsync` until the test's fixed 5s `WaitAsync` (H1FlatWireRelayTests.cs:2077) expired. Pre-existing on develop (#1376); not touched by PR #1407. |

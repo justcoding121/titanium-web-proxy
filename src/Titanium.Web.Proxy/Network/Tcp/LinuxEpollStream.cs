@@ -307,6 +307,32 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         }
     }
 
+    /// <summary>
+    ///     Releases the session epoll registration and any fallback stream without closing the socket.
+    ///     Used when the descriptor is handed to the inline reactor, which now owns and closes it.
+    /// </summary>
+    internal void ReleaseRegistrationForHandoff()
+    {
+        LinuxEpollEngine.Registration? registration;
+        Stream? fallback;
+        lock (_gate)
+        {
+            if (_mode == 3)
+            {
+                return;
+            }
+
+            registration = _registration;
+            fallback = _fallback;
+            _registration = null;
+            _fallback = null;
+            Volatile.Write(ref _mode, 3);
+        }
+
+        registration?.Dispose();
+        fallback?.Dispose();
+    }
+
     private void DisposeCore()
     {
         LinuxEpollEngine.Registration? registration;

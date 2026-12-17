@@ -2082,6 +2082,81 @@ public class H1FlatWireRelayTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task Transparent_WebSocketUpgrade_OriginEndsFirstStillHalfClosesOrigin()
+    {
+        // The origin answers the handshake, sends one frame, then half-closes its write side while
+        // keeping its read side open. That makes originToClient complete first, which is the branch
+        // where a single-peer half-close used to half-close only the client and leave the origin
+        // waiting for a FIN that never came.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        bool originSawEof = false;
+        Task originTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var stream = accepted.GetStream();
+                var pending = new MemoryStream();
+                var scratch = new byte[4096];
+                byte[]? head = await ReadHeadersAsync(stream, pending, scratch);
+                if (head is null)
+                    return;
+
+                const string response = "HTTP/1.1 101 Switching Protocols\r\n" +
+                                        "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(response));
+
+                byte[] frame = { 0x81, 0x03, (byte)'a', (byte)'b', (byte)'c' };
+                await stream.WriteAsync(frame);
+
+                // Half-close only the origin's write side: originToClient ends first while the origin
+                // stays open to observe the FIN the proxy must deliver on its read side.
+                accepted.Client.Shutdown(SocketShutdown.Send);
+
+                byte[] tail = new byte[64];
+                int read = await stream.ReadAsync(tail);
+                if (read == 0)
+                    originSawEof = true;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = StartTransparent(port);
+            await using var client = await Connect(proxy.Port);
+            byte[] request = Encoding.ASCII.GetBytes(
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n" +
+                "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+            await client.WriteAsync(request);
+
+            var pending = new MemoryStream();
+            var headScratch = new byte[4096];
+            byte[]? responseHead = await ReadHeadersAsync(client, pending, headScratch);
+            Assert.IsNotNull(responseHead, "The proxy closed before answering the upgrade.");
+            StringAssert.StartsWith(Encoding.ASCII.GetString(responseHead), "HTTP/1.1 101");
+
+            // Keep the client open: the origin's half-close must be what ends originToClient, not a
+            // client FIN that would let clientToOrigin win the race instead. The bounded wait is
+            // shorter than the relay's 5s drain timeout so a single-peer half-close cannot pass by
+            // waiting for the origin connection to be disposed later.
+            await originTask.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.IsTrue(originSawEof,
+                "The origin never observed EOF: the 101 tunnel half-closed only the client when the origin ended first.");
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task Transparent_WebSocketUpgrade_KeepsTheOriginsFirstFramePastThe101Head()
     {
         // An origin may answer the handshake and start talking in the same segment. Those bytes are

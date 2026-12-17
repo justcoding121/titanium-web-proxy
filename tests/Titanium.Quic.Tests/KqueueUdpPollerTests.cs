@@ -521,7 +521,8 @@ public sealed class KqueueUdpPollerTests
         // The faulted socket is retired: its filter goes and it leaves the shard.
         Assert.IsTrue(SpinWait.SpinUntil(() => shard.RegistrationCount == 1, TimeSpan.FromSeconds(3)),
             "only the faulting registration is dropped");
-        Assert.IsFalse(faulted.IsRegistered);
+        Assert.IsTrue(SpinWait.SpinUntil(() => !faulted.IsRegistered, TimeSpan.FromSeconds(3)),
+            "the faulted registration is retired");
         Assert.IsTrue(sibling.IsRegistered, "its sibling on the same shard stays registered");
 
         // The sibling is still served, which is the whole point: the shard did not close its queue.

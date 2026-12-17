@@ -189,6 +189,44 @@ internal sealed class MacH1InlineReactor
         return reactor;
     }
 
+    /// <summary>
+    ///     Starts a reactor that owns no listener: the session path accepts and completes the TLS handshake,
+    ///     then hands each detached connection to a shard through its intake queue.
+    /// </summary>
+    internal static MacH1InlineReactor? TryStartHandoffOnly(ProxyServer server, MacH1InlineEndpoint endpoint,
+        int shardCount)
+    {
+        if (!OperatingSystem.IsMacOS() || shardCount <= 0)
+        {
+            return null;
+        }
+
+        var reactor = new MacH1InlineReactor(server, endpoint, shardCount);
+        for (var i = 0; i < shardCount; i++)
+        {
+            if (!reactor._shards[i].TryCreateQueue(ownsListener: false))
+            {
+                reactor.CloseResources();
+                return null;
+            }
+        }
+
+        foreach (var shard in reactor._shards)
+        {
+            shard.StartThread();
+        }
+
+        Volatile.Write(ref lastStarted, reactor);
+        return reactor;
+    }
+
+    /// <summary>Hands a detached TLS connection to a shard by round-robin.</summary>
+    internal bool OfferTls(int client, H1InlineTlsHandoff handoff)
+    {
+        var shard = _shards[NextShardIndex()];
+        return shard.Offer(new H1InlineIntake(client, handoff));
+    }
+
     private int _listener = -1;
 
     /// <summary>The shared listening descriptor, or <c>-1</c> once it has been closed for a drain.</summary>
@@ -365,7 +403,7 @@ internal sealed class MacH1InlineReactor
         ///     Clients the accepting shard has handed to this one, in acceptance order. Written by the accepting thread
         ///     and drained by this shard's own thread, so it is a lock-free queue rather than the shard-local table.
         /// </summary>
-        private readonly ConcurrentQueue<int> _intake = new();
+        private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
 
         private int _pendingChanges;
         private int _listener = -1;
@@ -488,7 +526,9 @@ internal sealed class MacH1InlineReactor
         ///     client is served on this shard's own thread. Safe from the accepting shard's thread.
         /// </summary>
         /// <returns><see langword="false" /> when the shard has no queue to wake, so the caller can refuse instead.</returns>
-        internal bool Offer(int client)
+        internal bool Offer(int client) => Offer(new H1InlineIntake(client, null));
+
+        internal bool Offer(H1InlineIntake intake)
         {
             var queue = _queue;
             if (queue < 0)
@@ -496,7 +536,7 @@ internal sealed class MacH1InlineReactor
                 return false;
             }
 
-            _intake.Enqueue(client);
+            _intake.Enqueue(intake);
             MacKqueueInterop.TriggerIntake(queue);
             return true;
         }
@@ -679,8 +719,12 @@ internal sealed class MacH1InlineReactor
             // descriptor, and the shard it was handed to no longer has a thread to serve it.
             while (_intake.TryDequeue(out var stranded))
             {
-                MacKqueueInterop.Close(stranded);
-                _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
+                stranded.Handoff?.DisposeKeys();
+                MacKqueueInterop.Close(stranded.Client);
+                if (stranded.Handoff is null)
+                {
+                    _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
+                }
             }
         }
 
@@ -755,9 +799,27 @@ internal sealed class MacH1InlineReactor
         {
             // A client that was admitted before the drain flip is still served, matching the Linux shard, where a
             // connect that already reached the listener is relayed. Only new connects are refused.
-            while (_intake.TryDequeue(out var client))
+            while (_intake.TryDequeue(out var intake))
             {
-                StartConnection(client);
+                if (intake.Handoff is not null)
+                {
+                    if (!_reactor.Server.TryAdmitInlineClient(_reactor._endpoint.EndPoint))
+                    {
+                        intake.Handoff.DisposeKeys();
+                        MacKqueueInterop.Close(intake.Client);
+                        continue;
+                    }
+
+                    if (!_reactor._endpoint.LaneStillApplies())
+                    {
+                        ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                        _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, intake.Client,
+                            intake.Handoff, H1InlineHandoffReason.RequiresRewrite);
+                        continue;
+                    }
+                }
+
+                StartConnection(intake.Client, intake.Handoff);
             }
 
             if (_reactor.Server.IsDrainingNewConnections)
@@ -839,7 +901,7 @@ internal sealed class MacH1InlineReactor
                 // The accepting shard hands off even to itself: its queue is drained by the same loop, one intake event
                 // later, so accepting never waits behind a relay it could have started inline. That keeps accept latency
                 // independent of whatever the round-robin happens to pick while a large response is mid-write.
-                if (target.Offer(client))
+                if (target.Offer(new H1InlineIntake(client, null)))
                 {
                     continue;
                 }
@@ -849,10 +911,18 @@ internal sealed class MacH1InlineReactor
         }
 
         /// <summary>Starts a relay for one already-admitted, already-prepared client on this shard's thread.</summary>
-        private void StartConnection(int client)
+        private void StartConnection(int client, H1InlineTlsHandoff? handoff = null)
         {
+            if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
+            {
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
+                    H1InlineHandoffReason.BodyTooLarge);
+                return;
+            }
+
             Interlocked.Increment(ref _startedConnections);
-            var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client);
+            var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client, handoff);
             _connections[client] = connection;
             if (!connection.Register())
             {

@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
+using Titanium.Web.Proxy.Logging;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -19,6 +21,7 @@ internal sealed class H1InlineReactor
     private readonly H1InlineEndpoint _endpoint;
     private readonly Shard[] _shards;
     private int _stop;
+    private int _nextShard = -1;
 
     /// <summary>
     ///     Exchanges the inline path relayed end to end, and connections it refused and handed to the session path.
@@ -175,6 +178,47 @@ internal sealed class H1InlineReactor
     }
 
     /// <summary>
+    ///     Starts a reactor that owns no listener: the session path accepts and completes the TLS handshake,
+    ///     then hands each detached connection to a shard through its intake queue.
+    /// </summary>
+    internal static H1InlineReactor? TryStartHandoffOnly(ProxyServer server, H1InlineEndpoint endpoint, int shardCount)
+    {
+        if (!OperatingSystem.IsLinux() || shardCount <= 0)
+        {
+            return null;
+        }
+
+        var reactor = new H1InlineReactor(server, endpoint, shardCount);
+        for (var i = 0; i < reactor._shards.Length; i++)
+        {
+            if (!reactor._shards[i].TryCreateHandoffOnly())
+            {
+                for (var j = 0; j <= i; j++)
+                {
+                    reactor._shards[j].CloseResources();
+                }
+
+                return null;
+            }
+        }
+
+        foreach (var shard in reactor._shards)
+        {
+            shard.StartThread();
+        }
+
+        return reactor;
+    }
+
+    /// <summary>Hands a detached TLS connection to a shard by round-robin.</summary>
+    internal bool OfferTls(int client, H1InlineTlsHandoff handoff)
+    {
+        var next = (uint)Interlocked.Increment(ref _nextShard);
+        var shard = _shards[(int)(next % (uint)_shards.Length)];
+        return shard.Offer(new H1InlineIntake(client, handoff));
+    }
+
+    /// <summary>
     ///     Binds every shard, releasing the ones already bound when one fails. An ephemeral port (port 0) is resolved
     ///     by the first bind and then pinned for the rest, or the listener would appear on N different ports.
     /// </summary>
@@ -236,6 +280,7 @@ internal sealed class H1InlineReactor
     internal sealed class Shard
     {
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
+        private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
         private readonly H1InlineReactor _reactor;
         private readonly int _index;
         private readonly byte[] _events;
@@ -292,6 +337,40 @@ internal sealed class H1InlineReactor
 
             // An ephemeral bind (port 0) resolves here; the reactor then pins every other shard to this port.
             BoundPort = H1InlineNative.BoundPort(listener);
+            return true;
+        }
+
+        /// <summary>Creates the epoll set and wake event without a listener, for a handoff-only shard.</summary>
+        internal bool TryCreateHandoffOnly()
+        {
+            var epoll = LinuxEpollNative.EpollCreate(LinuxEpollNative.EpollCloExec);
+            if (epoll < 0)
+            {
+                return false;
+            }
+
+            var wake = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
+            if (wake < 0 || !RegisterOnNewSet(epoll, wake))
+            {
+                CloseEpollSet(epoll, wake);
+                return false;
+            }
+
+            _epoll = epoll;
+            _wake = wake;
+            return true;
+        }
+
+        /// <summary>Queues a handed-off connection and wakes the shard to start it.</summary>
+        internal bool Offer(H1InlineIntake intake)
+        {
+            if (_wake < 0)
+            {
+                return false;
+            }
+
+            _intake.Enqueue(intake);
+            Wake();
             return true;
         }
 
@@ -369,12 +448,23 @@ internal sealed class H1InlineReactor
             _thread.Start();
         }
 
+        /// <summary>How long <c>Stop()</c> waits for a shard thread to exit before giving up on it.</summary>
+        internal const int JoinTimeoutMilliseconds = 5000;
+
         internal void JoinThread()
         {
             var thread = _thread;
-            if (thread is not null && thread != Thread.CurrentThread)
+            if (thread is null || thread == Thread.CurrentThread)
             {
-                thread.Join();
+                return;
+            }
+
+            if (!thread.Join(JoinTimeoutMilliseconds))
+            {
+                // A shard that will not exit must not hang Stop() and leak the caller's thread too. The shard is a
+                // background thread, so the process can still exit; report the wedge so it is visible.
+                ProxyDiagnostics.ReportWarning(_reactor.Server.Logger,
+                    $"Inline H1 shard {_index} did not exit within {JoinTimeoutMilliseconds} ms during stop.");
             }
         }
 
@@ -547,6 +637,12 @@ internal sealed class H1InlineReactor
                 LinuxEpollNative.Close(_listener);
                 _listener = -1;
             }
+
+            while (_intake.TryDequeue(out var stranded))
+            {
+                stranded.Handoff?.DisposeKeys();
+                LinuxEpollNative.Close(stranded.Client);
+            }
         }
 
         private void Dispatch(int descriptor, uint mask)
@@ -576,9 +672,42 @@ internal sealed class H1InlineReactor
         private void DrainWake()
         {
             DrainEventFd();
+            DrainIntake();
             if (_reactor.Server.IsDrainingNewConnections)
             {
                 CloseListenerForDrain();
+            }
+        }
+
+        private void DrainIntake()
+        {
+            while (_intake.TryDequeue(out var intake))
+            {
+                if (!_reactor.Server.TryAdmitInlineClient(_reactor._endpoint.EndPoint))
+                {
+                    intake.Handoff?.DisposeKeys();
+                    LinuxEpollNative.Close(intake.Client);
+                    continue;
+                }
+
+                if (!_reactor._endpoint.LaneStillApplies())
+                {
+                    if (intake.Handoff is not null)
+                    {
+                        ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                        _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, intake.Client,
+                            intake.Handoff, H1InlineHandoffReason.RequiresRewrite);
+                    }
+                    else
+                    {
+                        LinuxEpollNative.Close(intake.Client);
+                        _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
+                    }
+
+                    continue;
+                }
+
+                StartConnection(intake.Client, intake.Handoff);
             }
         }
 
@@ -676,10 +805,18 @@ internal sealed class H1InlineReactor
             return true;
         }
 
-        private void StartConnection(int client)
+        private void StartConnection(int client, H1InlineTlsHandoff? handoff = null)
         {
+            if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
+            {
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
+                    H1InlineHandoffReason.BodyTooLarge);
+                return;
+            }
+
             H1InlineNative.PrepareDescriptor(client);
-            var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client);
+            var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client, handoff);
             _connections[client] = connection;
             if (!connection.Register())
             {

@@ -1,7 +1,10 @@
 using System;
 using System.IO;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
 
 namespace Titanium.Web.Proxy.Network;
@@ -106,6 +109,21 @@ internal sealed class H1InlineConnection
     ///     response bytes are read *from* that buffer; staging into it would overlap the very range being copied.
     /// </summary>
     private readonly byte[] _clientWrite = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
+
+    // TLS mode: the detached traffic protectors and the ciphertext buffers. Null on the cleartext path.
+    private readonly TlsRecordProtector? _tlsRead;
+    private readonly TlsRecordProtector? _tlsWrite;
+    private readonly byte[]? _clientCipher;
+    private readonly byte[]? _tlsCipherOut;
+    private readonly SslProtocols _tlsProtocol;
+    private readonly TlsCipherSuite _tlsCipherSuite;
+    private int _cipherLength;
+    private int _cipherOffset;
+    private int _plainLength;
+    private int _tlsPendingCipherLength;
+    private int _tlsPendingCipherOffset;
+    private int _tlsDisposed;
+    private bool _tlsKeysTransferred;
 
     private int _client;
     private int _origin;
@@ -231,6 +249,12 @@ internal sealed class H1InlineConnection
     }
 
     internal H1InlineConnection(IH1InlineKernel kernel, ProxyServer server, H1InlineRelayTarget target, int client)
+        : this(kernel, server, target, client, null)
+    {
+    }
+
+    internal H1InlineConnection(IH1InlineKernel kernel, ProxyServer server, H1InlineRelayTarget target, int client,
+        H1InlineTlsHandoff? handoff)
     {
         _kernel = kernel;
         _server = server;
@@ -238,6 +262,34 @@ internal sealed class H1InlineConnection
         _client = client;
         _origin = -1;
         _toOriginBuffer = _clientRead;
+        if (handoff is null)
+        {
+            return;
+        }
+
+        _tlsRead = handoff.Keys.Read;
+        _tlsWrite = handoff.Keys.Write;
+        _tlsProtocol = handoff.Protocol;
+        _tlsCipherSuite = handoff.CipherSuite;
+        _clientCipher = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > _clientCipher.Length)
+        {
+            InboundBufferPool.Return(_clientCipher);
+            _clientCipher = new byte[handoff.Ciphertext.Length];
+        }
+
+        _tlsCipherOut = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > 0)
+        {
+            handoff.Ciphertext.CopyTo(_clientCipher, 0);
+            _cipherLength = handoff.Ciphertext.Length;
+        }
+
+        if (handoff.Plaintext.Length > 0)
+        {
+            handoff.Plaintext.CopyTo(_clientRead, 0);
+            _plainLength = handoff.Plaintext.Length;
+        }
     }
 
     internal int Client => _client;
@@ -255,7 +307,26 @@ internal sealed class H1InlineConnection
 
         _clientInterest = ReadInterest;
         _originInterest = 0;
+        if ((_cipherLength > 0 || _plainLength > 0) && !HasPendingSocketData())
+        {
+            // The handoff may carry bytes already read from the socket (io_uring read-ahead). The socket
+            // is empty, so no readiness event will arrive for them; process them now. On the epoll path
+            // the socket can still hold unread bytes; leave those to the level-triggered event so the
+            // shard does not process a synthetic read while the descriptor stays readable.
+            OnEvent(_client, H1InlineReady.Read);
+        }
+
         return true;
+    }
+
+    /// <summary>
+    ///     True when the client socket still has unread bytes. A non-blocking peek leaves them in place for the
+    ///     level-triggered event that will deliver them.
+    /// </summary>
+    private bool HasPendingSocketData()
+    {
+        Span<byte> probe = stackalloc byte[1];
+        return _kernel.Recv(_client, probe, _kernel.PeekFlags).Count > 0;
     }
 
     internal void Close()
@@ -264,6 +335,13 @@ internal sealed class H1InlineConnection
         SettleInFlight();
         if (_client >= 0)
         {
+            if (_tlsRead is not null)
+            {
+                // The session path's TcpClientConnection.Dispose sets SO_LINGER(0) on the shared socket; clear it
+                // before the last descriptor closes so the peer reads a FIN rather than a reset.
+                ClearLinger(_client);
+            }
+
             _kernel.Close(_client);
             _client = -1;
         }
@@ -274,11 +352,47 @@ internal sealed class H1InlineConnection
             _origin = -1;
         }
 
+        if (Interlocked.Exchange(ref _tlsDisposed, 1) == 0)
+        {
+            if (!_tlsKeysTransferred)
+            {
+                _tlsRead?.Dispose();
+                _tlsWrite?.Dispose();
+            }
+
+            if (_clientCipher is not null)
+            {
+                InboundBufferPool.Return(_clientCipher);
+            }
+
+            if (_tlsCipherOut is not null)
+            {
+                InboundBufferPool.Return(_tlsCipherOut);
+            }
+        }
+
         // Admission is released exactly once: a connection can be closed by its own path and again by the shard's
         // shutdown sweep, and a second release would decrement the server counters twice.
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
             _server.ReleaseInlineClient(_target.EndPoint);
+        }
+    }
+
+    private static void ClearLinger(int descriptor)
+    {
+        Span<int> option = stackalloc int[2];
+        option[0] = 0;
+        option[1] = 0;
+        if (OperatingSystem.IsMacOS())
+        {
+            MacKqueueInterop.SetSockOpt(descriptor, MacKqueueInterop.SolSocket, MacKqueueInterop.SoLinger,
+                ref option[0], sizeof(int) * 2);
+        }
+        else
+        {
+            H1InlineNative.SetSockOpt(descriptor, H1InlineNative.SolSocket, H1InlineNative.SoLinger,
+                ref option[0], sizeof(int) * 2);
         }
     }
 
@@ -300,7 +414,7 @@ internal sealed class H1InlineConnection
             {
                 // Flush anything already queued for the client first: those bytes are part of a response the drain
                 // promised to let finish, and a FIN in front of them would truncate it.
-                if (_toClientLength > _toClientOffset)
+                if (HasPendingClientWrite)
                 {
                     FlushToClient();
                 }
@@ -370,6 +484,7 @@ internal sealed class H1InlineConnection
             if (_requestPending)
             {
                 ReadOrigin();
+                DrainBufferedPlaintext();
             }
             else
             {
@@ -388,7 +503,7 @@ internal sealed class H1InlineConnection
 
     private void OnClientEvent(H1InlineReady ready)
     {
-        if ((ready & H1InlineReady.Write) != 0 && _toClientLength > _toClientOffset)
+        if ((ready & H1InlineReady.Write) != 0 && HasPendingClientWrite)
         {
             // A one-shot writable signal is spent the moment it fires, so the stored interest drops it here and the
             // recompute at the end of this method re-arms only if the client is still blocked.
@@ -398,7 +513,7 @@ internal sealed class H1InlineConnection
             }
 
             FlushToClient();
-            if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter && !_requestPending)
+            if (_client >= 0 && !HasPendingClientWrite && _clientCloseAfter && !_requestPending)
             {
                 // A staged remainder drains once per short write, so this site runs several times in the middle of a
                 // large body. Only the drain that follows the response's completion ends the connection: closing on
@@ -410,7 +525,7 @@ internal sealed class H1InlineConnection
             }
         }
 
-        if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && _toClientLength <= _toClientOffset)
+        if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && !HasPendingClientWrite)
         {
             if (_requestPending)
             {
@@ -426,9 +541,24 @@ internal sealed class H1InlineConnection
             }
         }
 
+        DrainBufferedPlaintext();
+
         if (_client >= 0)
         {
             UpdateInterest();
+        }
+    }
+
+    /// <summary>
+    ///     Processes a pipelined TLS request that was already decrypted into the plaintext buffer while the previous
+    ///     response was outstanding. The client socket is empty, so no readiness event will arrive for it; the buffered
+    ///     bytes must be consumed directly once the exchange is over and nothing is still queued to the client.
+    /// </summary>
+    private void DrainBufferedPlaintext()
+    {
+        if (_tlsRead is not null && _client >= 0 && !_requestPending && !HasPendingClientWrite && _plainLength > 0)
+        {
+            ReadClient();
         }
     }
 
@@ -458,7 +588,7 @@ internal sealed class H1InlineConnection
         // until the response completes, because re-arming it would only re-report the pipelined bytes. While response
         // bytes are still queued the read must stay off too: the relay cannot consume a request mid-response, so a
         // readable byte would re-fire on every wait. The flush recomputes this and re-arms the read.
-        var clientWrite = _toClientLength > _toClientOffset;
+        var clientWrite = HasPendingClientWrite;
         var clientRead = !clientWrite && !_clientReadParked;
         if (!ApplyInterest(_client, ref _clientInterest, clientRead, clientWrite))
         {
@@ -546,6 +676,12 @@ internal sealed class H1InlineConnection
         // One request in flight per connection: a pipelined second request waits for this response.
         if (_requestPending)
         {
+            return;
+        }
+
+        if (_tlsRead is not null)
+        {
+            ReadClientTls();
             return;
         }
 
@@ -756,6 +892,12 @@ internal sealed class H1InlineConnection
 
     private void BeginExchange(in H1FlatRequestHead head, int total)
     {
+        var buffer = BuildRequestForOrigin(head, total, out var sendLength);
+        BeginExchange(head, total, buffer, sendLength);
+    }
+
+    private void BeginExchange(in H1FlatRequestHead head, int total, byte[] toOriginBuffer, int sendLength)
+    {
         // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
@@ -774,7 +916,7 @@ internal sealed class H1InlineConnection
         _responseStatus = 0;
         _exchangeRecorded = false;
         MarkInFlight();
-        _toOriginBuffer = BuildRequestForOrigin(head, total, out var sendLength);
+        _toOriginBuffer = toOriginBuffer;
         _toOriginLength = sendLength;
         _toOriginOffset = 0;
         FlushToOrigin();
@@ -814,7 +956,7 @@ internal sealed class H1InlineConnection
         _kernel.Close(stale);
     }
 
-    private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength)
+    private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength, bool stage = false)
     {
         sendLength = length;
         var hostOverride = EffectiveHostOverride(head);
@@ -825,15 +967,29 @@ internal sealed class H1InlineConnection
         var stripConnection = _stripConnectionForOrigin && head.ConnectionLineOffset >= 0;
         if (hostOverride.IsEmpty && !stripConnection)
         {
-            return _clientRead;
+            if (!stage)
+            {
+                return _clientRead;
+            }
+
+            // A pipelined request is about to overwrite _clientRead, so the verbatim request is staged out of it.
+            Buffer.BlockCopy(_clientRead, 0, _originWrite, 0, length);
+            return _originWrite;
         }
 
         // An equal-length Host substitution with nothing to remove is applied in place: that preserves the head
         // length, every later offset, and the single-send shape.
         if (!hostOverride.IsEmpty && !stripConnection && head.HostValueLength == hostOverride.Length)
         {
-            hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
-            return _clientRead;
+            if (!stage)
+            {
+                hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
+                return _clientRead;
+            }
+
+            Buffer.BlockCopy(_clientRead, 0, _originWrite, 0, length);
+            hostOverride.CopyTo(_originWrite.AsSpan(head.HostValueOffset, hostOverride.Length));
+            return _originWrite;
         }
 
         var message = _clientRead.AsSpan(0, length);
@@ -1447,8 +1603,8 @@ internal sealed class H1InlineConnection
 
         if (_clientCloseAfter)
         {
-            // Everything is queued; the connection is ended once it drains.
-            if (_toClientLength <= _toClientOffset)
+            // Everything is queued; the send path closes once it drains.
+            if (!HasPendingClientWrite)
             {
                 CloseAfterDelivery();
             }
@@ -1472,6 +1628,12 @@ internal sealed class H1InlineConnection
         }
 
         _responseBytes += count;
+
+        if (_tlsWrite is not null)
+        {
+            SendTls(buffer, offset, count);
+            return;
+        }
 
         // A previous batch must drain before anything new is written, or the client would see bytes out of order.
         if (_toClientLength > _toClientOffset)
@@ -1533,6 +1695,12 @@ internal sealed class H1InlineConnection
 
     private void FlushToClient()
     {
+        if (_tlsWrite is not null)
+        {
+            FlushToClientTls();
+            return;
+        }
+
         while (_toClientOffset < _toClientLength)
         {
             var remaining = _toClientLength - _toClientOffset;
@@ -1559,18 +1727,345 @@ internal sealed class H1InlineConnection
     private void Fail()
     {
         var status = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
-        _kernel.Send(_client, status, _kernel.SendFlags);
+        if (_tlsWrite is not null)
+        {
+            var written = _tlsWrite.Protect(23, status, _tlsCipherOut);
+            _kernel.Send(_client, _tlsCipherOut.AsSpan(0, written), _kernel.SendFlags);
+        }
+        else
+        {
+            _kernel.Send(_client, status, _kernel.SendFlags);
+        }
 
         // The exchange ended without a usable origin response, so record it as a failure rather than losing it.
         _responseStatus = 502;
         Drop();
     }
 
+    private bool HasPendingClientWrite =>
+        _toClientLength > _toClientOffset || _tlsPendingCipherLength > _tlsPendingCipherOffset;
+
+    // ---- TLS client leg ----------------------------------------------------
+
+    private void ReadClientTls()
+    {
+        if (!EnsurePlaintext())
+        {
+            return;
+        }
+
+        if (_plainLength == 0)
+        {
+            return;
+        }
+
+        var head = H1FlatWireRelay.TryScanRequestHead(_clientRead.AsSpan(0, _plainLength));
+        if (head.Kind == H1FlatHeadKind.Fallback)
+        {
+            HandOff(H1InlineHandoffReason.ProtocolError);
+            return;
+        }
+
+        if (head.Kind == H1FlatHeadKind.NeedMore)
+        {
+            if (_plainLength >= ReadBufferBytes)
+            {
+                HandOff(H1InlineHandoffReason.SplitHead);
+            }
+
+            return;
+        }
+
+        if (!RequestIsRelayable(head, _plainLength))
+        {
+            return;
+        }
+
+        if (_origin < 0 && !TryDialOriginNow())
+        {
+            HandOff(H1InlineHandoffReason.OriginUnavailable);
+            return;
+        }
+
+        ConsumeClientRequestTls(head);
+    }
+
+    private bool EnsurePlaintext()
+    {
+        if (!DecryptBufferedRecords())
+        {
+            return false;
+        }
+
+        // Always try to drain the socket, so a request head split across TLS records completes even when
+        // an earlier record already produced some plaintext.
+        while (true)
+        {
+            CompactCipher();
+            if (_cipherLength >= _clientCipher!.Length)
+            {
+                if (_plainLength > 0)
+                {
+                    return true;
+                }
+
+                HandOff(H1InlineHandoffReason.ProtocolError);
+                return false;
+            }
+
+            var result = _kernel.Recv(_client, _clientCipher.AsSpan(_cipherLength), _kernel.RecvFlags);
+            if (result.Count > 0)
+            {
+                _cipherLength += (int)result.Count;
+                if (!DecryptBufferedRecords())
+                {
+                    return false;
+                }
+
+                if (_plainLength > 0)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (result.Count == 0)
+            {
+                if (_plainLength > 0)
+                {
+                    return true;
+                }
+
+                Drop();
+                return false;
+            }
+
+            if (H1InlineErrors.IsRetry(result.Error))
+            {
+                return _plainLength > 0;
+            }
+
+            Drop();
+            return false;
+        }
+    }
+
+    private void CompactCipher()
+    {
+        if (_cipherOffset == 0)
+        {
+            return;
+        }
+
+        var remaining = _cipherLength - _cipherOffset;
+        if (remaining > 0)
+        {
+            Buffer.BlockCopy(_clientCipher!, _cipherOffset, _clientCipher!, 0, remaining);
+        }
+
+        _cipherLength = remaining;
+        _cipherOffset = 0;
+    }
+
+    private bool DecryptBufferedRecords()
+    {
+        while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
+        {
+            var recordLength = (_clientCipher![_cipherOffset + 3] << 8) | _clientCipher[_cipherOffset + 4];
+            if (recordLength > TlsRecordProtector.MaxCiphertext)
+            {
+                Drop();
+                return false;
+            }
+
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            if (_cipherLength - _cipherOffset < total)
+            {
+                break;
+            }
+
+            var recordStart = _cipherOffset;
+            var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
+            _cipherOffset += total;
+            if (!result.Success)
+            {
+                Drop();
+                return false;
+            }
+
+            if (result.ContentType != 23)
+            {
+                // A post-handshake control record (KeyUpdate, etc.) is not application data; the session path
+                // owns that state machine, so hand the connection back.
+                HandOff(H1InlineHandoffReason.ProtocolError);
+                return false;
+            }
+
+            if (result.ContentLength > 0)
+            {
+                if (_plainLength + result.ContentLength > ReadBufferBytes)
+                {
+                    HandOff(H1InlineHandoffReason.BodyTooLarge);
+                    return false;
+                }
+
+                _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+                    .CopyTo(_clientRead.AsSpan(_plainLength));
+                _plainLength += result.ContentLength;
+            }
+        }
+
+        return true;
+    }
+
+    private void ConsumeClientRequestTls(in H1FlatRequestHead head)
+    {
+        var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
+        if (total > _plainLength)
+        {
+            HandOff(H1InlineHandoffReason.PartialBody);
+            return;
+        }
+
+        var remaining = _plainLength - total;
+        if (remaining == 0)
+        {
+            _plainLength = 0;
+            BeginExchange(head, total);
+            return;
+        }
+
+        // A pipelined request follows this one in the same plaintext buffer. The request bytes must stay valid for
+        // the origin send (and a possible replay), so build them into the staging buffer before moving the next
+        // request to the front of _clientRead. Building first is what keeps the head's offsets pointing at this
+        // request rather than the one that follows it.
+        var buffer = BuildRequestForOrigin(head, total, out var sendLength, stage: true);
+        Buffer.BlockCopy(_clientRead, total, _clientRead, 0, remaining);
+        _plainLength = remaining;
+        BeginExchange(head, total, buffer, sendLength);
+    }
+
+    private void SendTls(byte[] buffer, int offset, int count)
+    {
+        if (HasPendingClientWrite)
+        {
+            FlushToClientTls();
+            if (HasPendingClientWrite)
+            {
+                Fail();
+                return;
+            }
+        }
+
+        Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
+        _toClientLength = count;
+        _toClientOffset = 0;
+        FlushToClientTls();
+    }
+
+    private void FlushToClientTls()
+    {
+        while (true)
+        {
+            if (_tlsPendingCipherLength > _tlsPendingCipherOffset)
+            {
+                var remaining = _tlsPendingCipherLength - _tlsPendingCipherOffset;
+                var result = _kernel.Send(_client, _tlsCipherOut.AsSpan(_tlsPendingCipherOffset, remaining),
+                    _kernel.SendFlags);
+                switch (ClassifySend(result.Count, remaining, result.Error))
+                {
+                    case H1InlineIoOutcome.Complete:
+                    case H1InlineIoOutcome.Partial:
+                        _tlsPendingCipherOffset += (int)result.Count;
+                        if (_tlsPendingCipherLength > _tlsPendingCipherOffset)
+                        {
+                            return;
+                        }
+
+                        _tlsPendingCipherLength = 0;
+                        _tlsPendingCipherOffset = 0;
+                        break;
+                    case H1InlineIoOutcome.Retry:
+                        return;
+                    default:
+                        Drop();
+                        return;
+                }
+            }
+
+            if (_toClientOffset >= _toClientLength)
+            {
+                return;
+            }
+
+            var chunk = Math.Min(_toClientLength - _toClientOffset, TlsRecordProtector.MaxPlaintext);
+            var written = _tlsWrite!.Protect(23, _clientWrite.AsSpan(_toClientOffset, chunk), _tlsCipherOut);
+            _toClientOffset += chunk;
+            _tlsPendingCipherLength = written;
+            _tlsPendingCipherOffset = 0;
+        }
+    }
+
+    private void HandOff(H1InlineHandoffReason reason)
+    {
+        if (_tlsRead is not null)
+        {
+            HandOffTls(reason);
+            return;
+        }
+
+        HandOffCleartext(reason);
+    }
+
+    private void HandOffTls(H1InlineHandoffReason reason)
+    {
+        Interlocked.Increment(ref H1InlineCounters.Handoffs);
+        var client = _client;
+        var origin = _origin;
+        _client = -1;
+        _origin = -1;
+        _kernel.Detach(this, client, origin);
+        if (origin >= 0)
+        {
+            _kernel.Release(origin);
+            _kernel.Close(origin);
+        }
+
+        if (client >= 0)
+        {
+            _kernel.Release(client);
+        }
+
+        if (Interlocked.Exchange(ref _released, 1) == 0)
+        {
+            ProxyServer.TransferInlineAdmissionToSessionPath(_server);
+        }
+
+        var cipher = new byte[_cipherLength - _cipherOffset];
+        if (cipher.Length > 0)
+        {
+            Buffer.BlockCopy(_clientCipher!, _cipherOffset, cipher, 0, cipher.Length);
+        }
+
+        var plain = new byte[_plainLength];
+        if (plain.Length > 0)
+        {
+            Buffer.BlockCopy(_clientRead, 0, plain, 0, plain.Length);
+        }
+
+        _tlsKeysTransferred = true;
+        var handoff = new H1InlineTlsHandoff(
+            new TlsTrafficKeys(_tlsRead!, _tlsWrite!, _tlsRead!.IsTls12, _tlsRead.Suite),
+            cipher, plain, _tlsProtocol, _tlsCipherSuite);
+        _server.QueueInlineTlsHandOff(_target.EndPoint, client, handoff, reason);
+    }
+
     /// <summary>
     ///     Returns the untouched client descriptor to the session path. Only reached before any request byte was
     ///     consumed, so the session relay reads the stream from its first byte.
     /// </summary>
-    private void HandOff(H1InlineHandoffReason reason)
+    private void HandOffCleartext(H1InlineHandoffReason reason)
     {
         // Inline's own counter: the shared flat counter measures the asynchronous relay's handoffs, and a test that
         // asserts it stayed at zero must not be perturbed by this path declining a connection.

@@ -106,6 +106,12 @@ internal class TcpClientConnection : IDisposable
     /// </summary>
     internal Socket? ClientSocket => tcpClientSocket;
 
+    /// <summary>
+    ///     True once the client descriptor has been handed to the inline reactor, which now owns and closes it.
+    ///     The session path must not touch or close the socket after this point.
+    /// </summary>
+    internal bool SocketOwnershipTransferred { get; set; }
+
     public EndPoint RemoteEndPoint => ForwardedRemoteEndPoint
                                       ?? RemoteEndPointOverride
                                       ?? tcpClientSocket?.RemoteEndPoint
@@ -201,6 +207,7 @@ internal class TcpClientConnection : IDisposable
     private void CloseClientSocket(int lingerSeconds)
     {
         if (tcpClientSocket == null) return;
+        if (SocketOwnershipTransferred) return;
         try
         {
             // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
@@ -261,6 +268,7 @@ internal class TcpClientConnection : IDisposable
             ProxyServer.UpdateClientConnectionCount(false);
 
         if (tcpClientSocket == null) return;
+        if (SocketOwnershipTransferred) return;
         try
         {
             tcpClientSocket.LingerState = new LingerOption(false, 0);
