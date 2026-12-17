@@ -11,8 +11,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -339,6 +341,639 @@ public class H1InlineReactorTests
         finally
         {
             proxy.Stop();
+        }
+    }
+
+    private static (ProxyServer Proxy, TransparentProxyEndPoint Endpoint) StartTlsInline(int originPort,
+        X509Certificate2 cert)
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = originPort,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        return (proxy, endpoint);
+    }
+
+    private static async Task<(TcpClient Tcp, SslStream Ssl)> ConnectTlsAsync(int port)
+    {
+        var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: true,
+            static (_, _, _, _) => true);
+        await ssl.AuthenticateAsClientAsync("localhost");
+        return (tcp, ssl);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ConnectionCloseResponse_ClosesInlineConnectionAndClearsLinger()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GET /close-body HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual("until-close", Encoding.ASCII.GetString(response.Body));
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
+            // The reactor owns the descriptor and closes it once the close-delimited response ends.
+            Assert.IsTrue(await WaitFor(() => proxy.ClientConnectionCount, 0),
+                $"the reactor must release the connection, saw {proxy.ClientConnectionCount}");
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task TlsClient_LargeResponseToSlowClient_ResumesOnWritable()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GET /huge HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                // Stall before reading so the relay fills the send buffer and parks on writable.
+                await Task.Delay(300);
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual(4 * 1024 * 1024, response.Body.Length);
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_UnframeableOriginResponse_IsAnsweredWith502()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GET /malformed HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(502, response.Status);
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_OriginUnavailable_HandsOffToSessionPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        var deadPort = GetFreePort();
+        var (proxy, endpoint) = StartTlsInline(deadPort, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(502, response.Status);
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+                "an unreachable origin must hand the connection back to the session path");
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_InvalidTlsRecord_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            // A record header claiming a length past the maximum ciphertext is dropped.
+            await SendRawAfterHandshakeAsync(endpoint.Port, new byte[] { 0x17, 0x03, 0x03, 0xFF, 0xFF });
+            // A well-sized record whose authentication tag is garbage is dropped too.
+            await SendRawAfterHandshakeAsync(endpoint.Port,
+                new byte[] { 0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5 });
+            Assert.AreEqual(0, H1InlineReactor.Exchanges);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    private static async Task SendRawAfterHandshakeAsync(int port, byte[] raw)
+    {
+        var (tcp, ssl) = await ConnectTlsAsync(port);
+        using (tcp)
+        {
+            _ = ssl;
+            // Let the session path finish handing the descriptor to the reactor before writing raw bytes.
+            await Task.Delay(100);
+            var stream = tcp.GetStream();
+            await stream.WriteAsync(raw);
+            await stream.FlushAsync();
+            var buffer = new byte[64];
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                while (true)
+                {
+                    var read = await stream.ReadAsync(buffer, timeout.Token);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+            {
+                // A reset or a read that never completes is also a dropped connection.
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_MalformedRequestHead_HandsOffToSessionPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GARBAGE\r\n\r\n");
+                Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+                    "a malformed request head must hand the connection back to the session path");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_RequestHeadLargerThanBuffer_HandsOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                var big = "GET /ping HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + new string('p', 70_000) + "\r\n\r\n";
+                await WriteAsync(ssl, big);
+                Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+                    "a request head larger than the relay buffer must hand off");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ListenerWithAHandler_StaysOnSessionPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var requests = 0;
+        proxy.BeforeRequest += (_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.CompletedTask;
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+            }
+
+            Assert.AreEqual(1, requests, "the configured handler must run");
+            Assert.AreEqual(0, H1InlineReactor.Exchanges, "a listener with a handler is not eligible for inline");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ClientClosesAfterResponse_ClosesInlineConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var response = await ReadResponseAsync(ssl);
+            Assert.AreEqual(200, response.Status);
+            await ssl.DisposeAsync();
+            tcp.Dispose();
+
+            Assert.IsTrue(await WaitFor(() => proxy.ClientConnectionCount, 0),
+                $"the reactor must release the connection, saw {proxy.ClientConnectionCount}");
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void TryHandOffManagedTlsToInline_ReturnsFalseForIneligibleGuards()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        // Not a TLS forward-cleartext listener.
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server.TryHandOffManagedTlsToInline(cleartext, null!, null!, out var fallback));
+        Assert.IsNull(fallback);
+
+        // A blocking feature (a request handler) keeps the session path.
+        server.BeforeRequest += (_, _) => Task.CompletedTask;
+        var tls = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server.TryHandOffManagedTlsToInline(tls, null!, null!, out _));
+
+        // An ineligible listener (no forward host).
+        using var server2 = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var noHost = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server2.TryHandOffManagedTlsToInline(noHost, null!, null!, out _));
+
+        // No inline reactor started.
+        var eligible = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server2.TryHandOffManagedTlsToInline(eligible, null!, null!, out _));
+
+        // A socket-less client connection.
+        using var cert = CreateOriginCert();
+        using var server3 = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var started = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        server3.AddEndPoint(started);
+        server3.Start();
+        try
+        {
+            using var socketless = new SocketlessClientConnection(server3);
+            Assert.IsFalse(server3.TryHandOffManagedTlsToInline(started, socketless, null!, out _));
+
+            // A managed stream that cannot detach (not authenticated).
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            using var pairAccepted = pairListener.AcceptTcpClient();
+            using var unauth = new TlsStream(pairAccepted.GetStream(), leaveInnerStreamOpen: true);
+            using var realConnection = new TcpClientConnection(server3, pairAccepted.Client);
+            Assert.IsFalse(server3.TryHandOffManagedTlsToInline(started, realConnection, unauth, out _));
+
+            // A lane that no longer applies after the reactor started.
+            started.ForwardPort = 81;
+            Assert.IsFalse(server3.TryHandOffManagedTlsToInline(started, socketless, null!, out _));
+        }
+        finally
+        {
+            server3.Stop();
+        }
+    }
+
+    [TestMethod]
+    public void TcpClientConnection_OwnershipTransferred_CloseGracefullyAndDisposeDoNotCloseSocket()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        // CloseGracefully must leave a transferred descriptor open for the reactor.
+        using (var client = new TcpClient())
+        {
+            client.Connect(IPAddress.Loopback, port);
+            using var accepted = listener.AcceptTcpClient();
+            var connection = new TcpClientConnection(server, accepted.Client);
+            connection.SocketOwnershipTransferred = true;
+            connection.CloseGracefully();
+            Assert.IsFalse(accepted.Client.SafeHandle.IsClosed,
+                "CloseGracefully must not close a transferred socket");
+            accepted.Client.Close();
+        }
+
+        // Dispose must leave a transferred descriptor open too.
+        using (var client = new TcpClient())
+        {
+            client.Connect(IPAddress.Loopback, port);
+            using var accepted = listener.AcceptTcpClient();
+            var connection = new TcpClientConnection(server, accepted.Client);
+            connection.SocketOwnershipTransferred = true;
+            connection.Dispose();
+            Assert.IsFalse(accepted.Client.SafeHandle.IsClosed,
+                "Dispose must not close a transferred socket");
+            accepted.Client.Close();
+        }
+    }
+
+    [TestMethod]
+    public void LinuxEpollStream_ReleaseRegistrationForHandoff_IsIdempotentAndKeepsSocketOpen()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("epoll is Linux-only.");
+            return;
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = new TcpClient();
+        client.Connect(IPAddress.Loopback, port);
+        using var accepted = listener.AcceptTcpClient();
+        var stream = new LinuxEpollStream(accepted.Client, ownsSocket: false);
+        stream.ReleaseRegistrationForHandoff();
+        Assert.IsFalse(accepted.Client.SafeHandle.IsClosed, "handoff must not close the socket");
+        stream.ReleaseRegistrationForHandoff();
+        Assert.IsFalse(accepted.Client.SafeHandle.IsClosed, "a second handoff release must be a no-op");
+        stream.Dispose();
+        Assert.IsFalse(accepted.Client.SafeHandle.IsClosed, "dispose after handoff must not close the socket");
+    }
+
+    [TestMethod]
+    public void TryStartHandoffOnly_WithNoShards_ReturnsNull()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        Assert.IsNull(H1InlineReactor.TryStartHandoffOnly(server, null!, 0));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ClientResetAfterHandshake_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            await Task.Delay(100);
+            tcp.Client.LingerState = new LingerOption(true, 0);
+            tcp.Client.Close();
+            tcp.Dispose();
+            _ = ssl;
+
+            Assert.IsTrue(await WaitFor(() => proxy.ClientConnectionCount, 0),
+                $"the reactor must release a reset connection, saw {proxy.ClientConnectionCount}");
+            Assert.AreEqual(0, H1InlineReactor.Exchanges);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ClientResetDuringLargeResponse_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            await WriteAsync(ssl, "GET /huge HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            await Task.Delay(200);
+            tcp.Client.LingerState = new LingerOption(true, 0);
+            tcp.Client.Close();
+            tcp.Dispose();
+            _ = ssl;
+
+            Assert.IsTrue(await WaitFor(() => proxy.ClientConnectionCount, 0),
+                $"the reactor must release a reset connection, saw {proxy.ClientConnectionCount}");
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineNative_Dup_ReturnsANewDescriptorForTheSameSocket()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("fcntl F_DUPFD_CLOEXEC is Linux-only.");
+            return;
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = new TcpClient();
+        client.Connect(IPAddress.Loopback, port);
+        using var accepted = listener.AcceptTcpClient();
+        var fd = (int)accepted.Client.Handle;
+        var dup = H1InlineNative.Dup(fd);
+        Assert.IsTrue(dup > 0, $"Dup returned {dup}");
+        Assert.AreNotEqual(fd, dup);
+        LinuxEpollNative.Close(dup);
+    }
+
+    [TestMethod]
+    public void H1InlineTlsHandoff_DisposeKeys_ToleratesAbsentProtectors()
+    {
+        var handoff = new H1InlineTlsHandoff(
+            new TlsTrafficKeys(null!, null!, false, default),
+            Array.Empty<byte>(), Array.Empty<byte>(), default, default);
+        handoff.DisposeKeys();
+    }
+
+    private sealed class SocketlessClientConnection : TcpClientConnection
+    {
+        public SocketlessClientConnection(ProxyServer server)
+            : base(server, new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.Loopback, 0), false)
+        {
         }
     }
 

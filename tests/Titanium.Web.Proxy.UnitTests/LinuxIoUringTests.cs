@@ -644,6 +644,32 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public void ReleaseRegistrationForHandoff_ReleasesRegistrationWithoutClosingTheSocket()
+    {
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket client, Socket server) = Pair();
+        using (server)
+        using (client)
+        {
+            LinuxIoUringEngine.Registration registration = Adopt(shard, client);
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            var stream = new LinuxIoUringStream(client, ownsSocket: true, _ => registration);
+            stream.Write(new byte[] { 1, 2 }, 0, 2);
+            stream.ReleaseRegistrationForHandoff();
+            Assert.IsFalse(client.SafeHandle.IsClosed, "handoff must not close the socket");
+            Assert.AreEqual(1, registration.FinalizedForTests);
+            // A second release is a no-op and still leaves the socket open.
+            stream.ReleaseRegistrationForHandoff();
+            Assert.IsFalse(client.SafeHandle.IsClosed);
+            stream.Dispose();
+            Assert.IsFalse(client.SafeHandle.IsClosed, "dispose after handoff must not close the socket");
+        }
+    }
+
+    [TestMethod]
     public void RingSetup_WakesABlockedReactorWithoutCooperativeTaskRun()
     {
         Assert.AreEqual(LinuxIoUringNative.SetupSingleIssuer, IoUringRing.RingSetupFlags);

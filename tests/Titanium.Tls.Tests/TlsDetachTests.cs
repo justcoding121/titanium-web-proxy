@@ -273,6 +273,34 @@ public sealed class TlsDetachTests
     }
 
     [TestMethod]
+    public void TakeKeys_ReturnsDefaultOnSecondCall()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var detach = new TlsStreamDetach(
+            new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+            new MemoryStream(),
+            leaveTransportOpen: true,
+            Array.Empty<byte>(),
+            0,
+            0,
+            Array.Empty<byte>(),
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        var first = detach.TakeKeys();
+        Assert.IsNotNull(first.Read);
+        Assert.IsNotNull(first.Write);
+        var second = detach.TakeKeys();
+        Assert.IsNull(second.Read);
+        Assert.IsNull(second.Write);
+        detach.Dispose();
+    }
+
+    [TestMethod]
     public async Task TlsRecordLayerStreamSplitsLargeWritesAndStashesRemainders()
     {
         byte[] key = new byte[16];
