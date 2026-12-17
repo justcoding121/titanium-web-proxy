@@ -67,43 +67,45 @@ public partial class ProxyServer
             return false;
         }
 
+        // Hand the original descriptor to the reactor rather than a dup. The reactor owns and closes it
+        // when the connection ends; the session path relinquishes ownership below so it never closes the
+        // shared socket out from under the reactor.
         var fd = (int)socket.Handle;
-        var dup = OperatingSystem.IsMacOS() ? MacKqueueInterop.Dup(fd) : H1InlineNative.Dup(fd);
-        if (dup < 0)
-        {
-            fallbackStream = new TlsRecordLayerStream(detach);
-            return false;
-        }
-
-        var keys = detach.TakeKeys();
-        detach.ReleaseTransportOwnership();
         var cipher = new byte[detach.CiphertextTail.Length];
         detach.CiphertextTail.Span.CopyTo(cipher);
         var plain = new byte[detach.PlaintextTail.Length];
         detach.PlaintextTail.Span.CopyTo(plain);
-        var protocol = detach.Protocol;
-        var suite = detach.CipherSuite;
-        detach.Dispose();
+        var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
 
-        var handoff = new H1InlineTlsHandoff(keys, cipher, plain, protocol, suite);
         var offered = reactor is not null
-            ? reactor.OfferTls(dup, handoff)
-            : macReactor!.OfferTls(dup, handoff);
+            ? reactor.OfferTls(fd, handoff)
+            : macReactor!.OfferTls(fd, handoff);
         if (!offered)
         {
-            handoff.DisposeKeys();
-            if (OperatingSystem.IsMacOS())
-            {
-                MacKqueueInterop.Close(dup);
-            }
-            else
-            {
-                LinuxEpollNative.Close(dup);
-            }
-
+            // The reactor declined the descriptor; the session path keeps ownership and continues on the
+            // original socket through the detached record layer.
+            fallbackStream = new TlsRecordLayerStream(detach);
             return false;
         }
 
+        // The reactor now owns the descriptor. Prevent TcpClientConnection.Dispose and the Socket
+        // finalizer from closing it, then release any session epoll/io_uring registration without
+        // disposing the socket (disposing an invalidated Socket hangs).
+        clientConnection.SocketOwnershipTransferred = true;
+        socket.SafeHandle.SetHandleAsInvalid();
+        switch (detach.Transport)
+        {
+            case LinuxEpollStream epoll:
+                epoll.ReleaseRegistrationForHandoff();
+                break;
+            case LinuxIoUringStream uring:
+                uring.ReleaseRegistrationForHandoff();
+                break;
+        }
+
+        detach.TakeKeys();
+        detach.ReleaseTransportOwnership();
+        detach.Dispose();
         return true;
     }
 
