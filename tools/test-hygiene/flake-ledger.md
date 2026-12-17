@@ -32,4 +32,4 @@ Each entry is a row in the table below. Keep it sorted by test name.
 
 | test | owner | expires | root_cause |
 | --- | --- | --- | --- |
-| `Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Transparent_WebSocketUpgrade_RelaysThe101AndBothDirectionsRaw` | justcoding121 | 2027-01-16 | Session-path 101 tunnel teardown race: after the client disposes, TcpHelper.SendRawNoTap cancels the origin->client copy and disposes the origin connection; the origin's pending ReadAsync can miss the FIN within the test's fixed 5s WaitAsync (H1FlatWireRelayTests.cs:2077), so originTask never observes EOF. Pre-existing on develop (#1376); not touched by PR #1407. |
+| `Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Transparent_WebSocketUpgrade_RelaysThe101AndBothDirectionsRaw` | justcoding121 | 2027-01-16 | Flat-relay 101 tunnel teardown race: `RelayWebSocketTunnelAsync` half-closed only one peer, so a cancellation racing the client FIN could leave the origin un-half-closed and its socket leaked, hanging the origin's `ReadAsync` until the test's fixed 5s `WaitAsync` (H1FlatWireRelayTests.cs:2077) expired. Pre-existing on develop (#1376); not touched by PR #1407. |

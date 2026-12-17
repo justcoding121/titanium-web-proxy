@@ -2168,13 +2168,15 @@ internal static partial class H1FlatWireRelay
         Task originToClient = originStream.Transport.CopyToNoTapAsync(client.Transport, linked.Token, WebSocketTunnelBytes).AsTask();
         try
         {
-            // Whichever direction ends first, carry its EOF across instead of just cancelling the other
-            // pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it can
-            // observe the close is a half-close on the socket it is reading from. Cancelling both pumps
-            // alone leaves the peer waiting for an end that is never signalled.
-            Task first = await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
-            Stream peer = first == clientToOrigin ? origin.Stream.Transport : client.Transport;
-            await ProxyServer.TryHalfCloseWriteAsync(peer).ConfigureAwait(false);
+            // Whichever direction ends first, carry EOF to both peers instead of just cancelling the
+            // other pump. A tunnelled peer reads raw bytes with no message boundary, so the only way it
+            // can observe the close is a half-close on the socket it is reading from. On a concurrent
+            // cancellation both pumps can finish at once and Task.WhenAny may return originToClient even
+            // though the client closed; half-closing both is idempotent and guarantees the origin
+            // observes a clean FIN.
+            await Task.WhenAny(clientToOrigin, originToClient).ConfigureAwait(false);
+            await ProxyServer.TryHalfCloseWriteAsync(origin.Stream.Transport).ConfigureAwait(false);
+            await ProxyServer.TryHalfCloseWriteAsync(client.Transport).ConfigureAwait(false);
 
             // Let the other pump finish on the EOF the half-close just delivered. Awaiting both keeps a
             // transport fault observed here rather than unobserved on a returned task.

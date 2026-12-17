@@ -2595,10 +2595,20 @@ internal partial class TcpConnectionFactory : IDisposable
 
     private void ScheduleDisposal(TcpServerConnection connection)
     {
-        if (connection.TryScheduleDisposal())
+        if (!connection.TryScheduleDisposal())
         {
-            disposalBag.Add(connection);
+            return;
         }
+
+        if (disposed)
+        {
+            // The cleanup loop has already stopped and the bag will never be drained again, so a late
+            // release after Dispose must dispose the socket here instead of leaking it.
+            connection.Dispose();
+            return;
+        }
+
+        disposalBag.Add(connection);
     }
 
     private void DrainDisposalBag()
