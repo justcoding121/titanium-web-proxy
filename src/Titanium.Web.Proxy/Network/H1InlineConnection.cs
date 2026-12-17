@@ -301,6 +301,13 @@ internal sealed class H1InlineConnection
 
         _clientInterest = ReadInterest;
         _originInterest = 0;
+        if (_cipherLength > 0 || _plainLength > 0)
+        {
+            // The handoff may carry bytes already read from the socket (io_uring read-ahead). The socket
+            // is empty, so no readiness event will arrive for them; process them now.
+            OnEvent(_client, H1InlineReady.Read);
+        }
+
         return true;
     }
 
