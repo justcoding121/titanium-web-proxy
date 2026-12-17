@@ -102,6 +102,7 @@ public class H1InlineConnectionTlsTests
                 Assert.AreEqual(1, kernel.SentToOrigin.Count);
                 Assert.AreEqual(first, Encoding.ASCII.GetString(kernel.SentToOrigin[0]),
                     "a pipelined request with no Host rewrite is staged verbatim for the origin");
+                CompletePipelinedExchanges(connection, kernel);
             }
         }
     }
@@ -130,6 +131,7 @@ public class H1InlineConnectionTlsTests
                 Assert.AreEqual("GET /a HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
                     Encoding.ASCII.GetString(kernel.SentToOrigin[0]),
                     "an equal-length Host substitution is applied in place in the staged copy");
+                CompletePipelinedExchanges(connection, kernel);
             }
         }
     }
@@ -309,6 +311,21 @@ public class H1InlineConnectionTlsTests
                 Assert.AreEqual(1, kernel.DetachCount, "the pair is dropped after the second blocked send");
                 Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
             }
+        }
+    }
+
+    /// <summary>
+    ///     Completes the two pipelined exchanges this directly-constructed pair staged, so the process-wide in-flight
+    ///     counter returns to zero for later tests. The pair is not closed here because <see cref="H1InlineConnection.Close" />
+    ///     touches libc and these tests run on every host.
+    /// </summary>
+    private static void CompletePipelinedExchanges(H1InlineConnection connection, ScriptedInlineKernel kernel)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
         }
     }
 

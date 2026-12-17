@@ -2056,25 +2056,8 @@ public class H1InlineReactorTests
     [TestMethod]
     public async Task BeginInlineDrainAndAwaitQuiescence_ReturnsFalseOnlyWhenWorkRemains()
     {
-        // The in-flight counter is process-wide, so a connection from an earlier test can still be settling when this
-        // test starts. Wait for that observable end state (bounded) before asserting the quiescent path, rather than
-        // sampling the counter while it is still draining.
-        var quiesceDeadline = Environment.TickCount64 + 10_000;
-        while (Volatile.Read(ref H1InlineCounters.InFlightExchanges) != 0 && Environment.TickCount64 < quiesceDeadline)
-        {
-            await Task.Delay(10);
-        }
-
-        Assert.AreEqual(0, Volatile.Read(ref H1InlineCounters.InFlightExchanges),
-            "the inline reactor must be quiescent before the drain assertions begin");
-
-        // Nothing in flight is immediate success, and it must not sleep for the whole budget.
-        var started = Environment.TickCount64;
-        Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(5)));
-        Assert.IsTrue(Environment.TickCount64 - started < 1000,
-            "a drain with nothing in flight returns at once rather than sleeping out its budget");
-
-        // A zero budget with work outstanding reports honestly rather than waiting.
+        // The in-flight counter is process-wide and shared with other tests, so this test must not assume it starts
+        // at zero. It drives its own contribution and asserts on the method's behavior while that work is outstanding.
         Interlocked.Increment(ref H1InlineCounters.InFlightExchanges);
         try
         {
@@ -2086,7 +2069,20 @@ public class H1InlineReactorTests
             Interlocked.Decrement(ref H1InlineCounters.InFlightExchanges);
         }
 
-        Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(1)));
+        // Once this test's work is gone, wait (bounded) for any other test's work to settle, then assert the
+        // quiescent path. The wait is on the observable end state rather than a fixed sleep.
+        var quiesceDeadline = Environment.TickCount64 + 10_000;
+        while (Volatile.Read(ref H1InlineCounters.InFlightExchanges) != 0 && Environment.TickCount64 < quiesceDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        // Nothing in flight is immediate success, and it must not sleep for the whole budget.
+        var started = Environment.TickCount64;
+        Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(5)),
+            "the inline reactor must be quiescent once the work has settled");
+        Assert.IsTrue(Environment.TickCount64 - started < 1000,
+            "a drain with nothing in flight returns at once rather than sleeping out its budget");
     }
 
     [TestMethod]
