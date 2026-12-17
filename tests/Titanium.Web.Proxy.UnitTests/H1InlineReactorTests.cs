@@ -2308,9 +2308,10 @@ public class H1InlineReactorTests
         var endpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
             new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
 
+        var baseline = H1InlineReactor.RunningThreads;
         var reactor = H1InlineReactor.TryStart(server, endpoint, 4);
         Assert.IsNull(reactor, "a port that cannot be bound must not produce a reactor");
-        Assert.AreEqual(0, H1InlineReactor.RunningThreads,
+        Assert.AreEqual(baseline, H1InlineReactor.RunningThreads,
             "a failed start must not leave shard threads behind");
 
         // The squatter still owns the port, which proves the failed reactor released its own binds.

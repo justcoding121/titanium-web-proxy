@@ -307,14 +307,26 @@ internal sealed class H1InlineConnection
 
         _clientInterest = ReadInterest;
         _originInterest = 0;
-        if (_cipherLength > 0 || _plainLength > 0)
+        if ((_cipherLength > 0 || _plainLength > 0) && !HasPendingSocketData())
         {
             // The handoff may carry bytes already read from the socket (io_uring read-ahead). The socket
-            // is empty, so no readiness event will arrive for them; process them now.
+            // is empty, so no readiness event will arrive for them; process them now. On the epoll path
+            // the socket can still hold unread bytes; leave those to the level-triggered event so the
+            // shard does not process a synthetic read while the descriptor stays readable.
             OnEvent(_client, H1InlineReady.Read);
         }
 
         return true;
+    }
+
+    /// <summary>
+    ///     True when the client socket still has unread bytes. A non-blocking peek leaves them in place for the
+    ///     level-triggered event that will deliver them.
+    /// </summary>
+    private bool HasPendingSocketData()
+    {
+        Span<byte> probe = stackalloc byte[1];
+        return _kernel.Recv(_client, probe, _kernel.PeekFlags).Count > 0;
     }
 
     internal void Close()
