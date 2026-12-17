@@ -168,7 +168,7 @@ public sealed class QuicUdpOffloadTests
     {
         // XNU struct msghdr_x: a pointer, a socklen_t, the iovec pointer aligned to 8, an int, then control, controllen, flags, and the
         // byte count the kernel writes back. arm64 and x64 Darwin agree on every offset, so one declaration serves both, and the probe
-        // compiled against the real kernel header on macmini reported exactly these numbers.
+        // compiled against the real kernel header on a local Apple Silicon macOS runner reported exactly these numbers.
         Assert.AreEqual(56, MacUdpNative.MessageHeaderX.Size);
         Assert.AreEqual(56, Marshal.SizeOf<MacUdpNative.MessageHeaderX>());
         Assert.AreEqual(0, Offset<MacUdpNative.MessageHeaderX>(nameof(MacUdpNative.MessageHeaderX.Name)));
@@ -214,7 +214,7 @@ public sealed class QuicUdpOffloadTests
     [TestMethod]
     public void TheDarwinErrnosAndSizesMatchXnu()
     {
-        // These are the values a probe compiled against the real Darwin headers reported on macmini, and the ones the managed code uses.
+        // These are the values a probe compiled against the real Darwin headers reported on a local Apple Silicon macOS runner, and the ones the managed code uses.
         Assert.AreEqual(4, MacUdpNative.Interrupted);
         Assert.AreEqual(35, MacUdpNative.Again);
         Assert.AreEqual(78, MacUdpNative.NoSystemCall);

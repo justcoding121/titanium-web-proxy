@@ -132,7 +132,7 @@ def main() -> None:
     for line in block[table_at:].splitlines():
         if line.startswith("| `"):
             arm = line.split("|")[1]
-            for mark in ("\u25c7", "\u2020", "\u2021"):
+            for mark in ("\u25c7", "\u00b0", "\u2020", "\u2021"):
                 arm = arm.replace(mark, "")
             existing_rows[arm.strip()] = line
 

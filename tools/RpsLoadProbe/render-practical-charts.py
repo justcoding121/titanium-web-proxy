@@ -257,8 +257,9 @@ HEADING_TO_OS = {
 }
 
 CELL_RE = re.compile(r"\*{0,2}(\d[\d,]*)")
-# Exotic rows carry ◇. Older pastes used U+2020 / U+2021. Strip them before matching a wire.
-_TIER_MARKS = "\u25c7\u2020\u2021"
+# Exotic rows carry ◇ and local macOS fallback rows carry °. Older pastes used U+2020 / U+2021.
+# Strip them before matching a wire.
+_TIER_MARKS = "\u25c7\u00b0\u2020\u2021"
 
 
 def strip_tier_marks(text: str) -> str:
