@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -139,6 +140,9 @@ public partial class ProxyServer
         return true;
     }
 
+    /// <summary>In-flight handoff tasks, so a stop can observe them and none is left untracked.</summary>
+    private readonly ConcurrentDictionary<Task, byte> inlineTlsHandOffTasks = new();
+
     /// <summary>
     ///     Returns a detached TLS connection from an inline shard to the session path, which continues it
     ///     through a <see cref="TlsRecordLayerStream" />.
@@ -146,20 +150,48 @@ public partial class ProxyServer
     internal void QueueInlineTlsHandOff(ProxyEndPoint endPoint, int descriptor, H1InlineTlsHandoff handoff,
         H1InlineHandoffReason reason)
     {
-        _ = Task.Run(() => HandleInlineTlsHandOffAsync(endPoint, descriptor, handoff), CancellationToken.None);
+        // Rent and register the session cancellation before the task is scheduled, so a Stop() that lands between
+        // queueing and the task's first line still cancels it instead of leaving it untracked.
+        var cancellationTokenSource = RentSessionCancellation();
+        RegisterSessionCancellation(cancellationTokenSource);
+        if (!ProxyRunning)
+        {
+            cancellationTokenSource.Cancel();
+        }
+
+        var task = Task.Run(
+            () => HandleInlineTlsHandOffAsync(endPoint, descriptor, handoff, cancellationTokenSource),
+            CancellationToken.None);
+        inlineTlsHandOffTasks[task] = 0;
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var (server, tasks) = ((ProxyServer, ConcurrentDictionary<Task, byte>))state!;
+                tasks.TryRemove(completed, out _);
+            },
+            (this, inlineTlsHandOffTasks),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task HandleInlineTlsHandOffAsync(ProxyEndPoint endPoint, int descriptor,
-        H1InlineTlsHandoff handoff)
+        H1InlineTlsHandoff handoff, CancellationTokenSource cancellationTokenSource)
     {
-        var socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
-        using var clientConnection = new TcpClientConnection(this, socket);
-        var cancellationTokenSource = RentSessionCancellation();
         var cancellationToken = cancellationTokenSource.Token;
-        RegisterSessionCancellation(cancellationTokenSource);
+        Socket? socket = null;
+        TcpClientConnection? clientConnection = null;
         HttpClientStream? clientStream = null;
+        var keysTransferred = false;
         try
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
+            clientConnection = new TcpClientConnection(this, socket);
             var networkStream = clientConnection.GetStream();
             var detach = new TlsStreamDetach(
                 handoff.Keys,
@@ -173,6 +205,7 @@ public partial class ProxyServer
                 handoff.Plaintext.Length,
                 handoff.Protocol,
                 handoff.CipherSuite);
+            keysTransferred = true;
             var recordStream = new TlsRecordLayerStream(detach);
             clientStream = new HttpClientStream(this, clientConnection, recordStream, BufferPool, cancellationToken);
             await HandleHttpSessionRequest(endPoint, clientStream, cancellationTokenSource,
@@ -193,6 +226,25 @@ public partial class ProxyServer
             if (clientStream != null)
             {
                 await clientStream.DisposeAsync();
+            }
+
+            if (clientConnection != null)
+            {
+                clientConnection.Dispose();
+            }
+            else if (socket != null)
+            {
+                socket.Dispose();
+            }
+            else
+            {
+                // The descriptor was never wrapped in a socket (cancelled before start or construction failed).
+                LinuxEpollNative.Close(descriptor);
+            }
+
+            if (!keysTransferred)
+            {
+                handoff.DisposeKeys();
             }
 
             ReleaseClientConnection(endPoint);

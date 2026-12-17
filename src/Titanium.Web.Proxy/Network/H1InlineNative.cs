@@ -48,6 +48,18 @@ internal static partial class H1InlineNative
     /// <summary><c>EINVAL</c>: the descriptor is not in the set (or the set rejects the request). Not an error here.</summary>
     internal const int Einval = 22;
 
+    /// <summary><c>EINPROGRESS</c>: a non-blocking connect is still in flight.</summary>
+    internal const int EinProgress = 115;
+
+    /// <summary><c>EALREADY</c>: a non-blocking connect is already in flight.</summary>
+    internal const int EAlready = 114;
+
+    /// <summary><c>POLLOUT</c>: the descriptor is writable, which for a connecting socket means the dial finished.</summary>
+    internal const short PollOut = 0x0004;
+
+    /// <summary>How long a non-blocking origin dial may wait for the kernel to finish the handshake.</summary>
+    internal const int ConnectTimeoutMilliseconds = 2000;
+
     /// <summary>
     ///     True when an <c>epoll_ctl(DEL)</c> error means the entry is not there. <c>ENOENT</c> is documented and
     ///     <c>EINVAL</c> is what an older kernel answers for a descriptor it never registered; both are the state a
@@ -76,6 +88,21 @@ internal static partial class H1InlineNative
 
     [LibraryImport("libc", EntryPoint = "connect", SetLastError = true)]
     internal static partial int Connect(int descriptor, ReadOnlySpan<byte> address, uint length);
+
+    /// <summary><c>struct pollfd</c> for the bounded connect wait.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PollFd
+    {
+        internal int Fd;
+        internal short Events;
+        internal short Revents;
+    }
+
+    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
+    internal static partial int Poll(ref PollFd fds, nuint nfds, int timeout);
+
+    [LibraryImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
+    internal static partial int GetSockOpt(int descriptor, int level, int name, ref int value, ref uint length);
 
     [LibraryImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
     internal static partial int SetSockOpt(int descriptor, int level, int name, ref int value, uint length);

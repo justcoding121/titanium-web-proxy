@@ -347,6 +347,69 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(120_000)]
+    public async Task TlsClient_RepeatedHandoffs_StopIsBoundedAndLeavesNoShardThreads()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var baselineThreads = H1InlineReactor.RunningThreads;
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            const int iterations = 12;
+            for (var i = 0; i < iterations; i++)
+            {
+                var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+                using (tcp)
+                await using (ssl)
+                {
+                    // A chunked request is refused by the inline relay and handed back to the session path,
+                    // exercising the inline TLS handoff task on every iteration.
+                    await WriteAsync(ssl, "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                                          "5\r\nhello\r\n0\r\n\r\n");
+                    var response = await ReadResponseAsync(ssl);
+                    Assert.AreEqual(200, response.Status, $"iteration {i}");
+                    Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body), $"iteration {i}");
+                }
+
+                Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, i + 1),
+                    $"iteration {i} must hand off to the session path");
+            }
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            proxy.Stop();
+            stopwatch.Stop();
+
+            Assert.IsTrue(stopwatch.Elapsed < TimeSpan.FromSeconds(5),
+                $"proxy.Stop() must be bounded, took {stopwatch.Elapsed}");
+
+            var deadline = Environment.TickCount64 + 10_000;
+            while (H1InlineReactor.RunningThreads > baselineThreads && Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.AreEqual(baselineThreads, H1InlineReactor.RunningThreads,
+                "every shard thread must be joined after repeated inline TLS handoffs");
+        }
+        finally
+        {
+            if (proxy.ProxyRunning)
+            {
+                proxy.Stop();
+            }
+
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task TlsClient_InlineExchangeCompletesWithIoUringReadAhead()
     {

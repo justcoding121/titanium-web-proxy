@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
+using Titanium.Web.Proxy.Logging;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -447,12 +448,23 @@ internal sealed class H1InlineReactor
             _thread.Start();
         }
 
+        /// <summary>How long <c>Stop()</c> waits for a shard thread to exit before giving up on it.</summary>
+        internal const int JoinTimeoutMilliseconds = 5000;
+
         internal void JoinThread()
         {
             var thread = _thread;
-            if (thread is not null && thread != Thread.CurrentThread)
+            if (thread is null || thread == Thread.CurrentThread)
             {
-                thread.Join();
+                return;
+            }
+
+            if (!thread.Join(JoinTimeoutMilliseconds))
+            {
+                // A shard that will not exit must not hang Stop() and leak the caller's thread too. The shard is a
+                // background thread, so the process can still exit; report the wedge so it is visible.
+                ProxyDiagnostics.ReportWarning(_reactor.Server.Logger,
+                    $"Inline H1 shard {_index} did not exit within {JoinTimeoutMilliseconds} ms during stop.");
             }
         }
 

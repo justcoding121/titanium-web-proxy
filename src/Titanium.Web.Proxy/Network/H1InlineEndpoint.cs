@@ -186,12 +186,55 @@ internal sealed class H1InlineEndpoint
             return -1;
         }
 
-        if (H1InlineNative.Connect(origin, _originAddress, H1InlineNative.SockAddrInBytes) != 0)
+        if (!ConnectWithTimeout(origin))
         {
             LinuxEpollNative.Close(origin);
             return -1;
         }
 
         return origin;
+    }
+
+    /// <summary>
+    ///     Connects the descriptor without ever parking the shard thread in the kernel. A blocking <c>connect</c> to a
+    ///     slow or unreachable origin can wait for the full SYN retry window, which wedges the epoll shard and makes
+    ///     <c>Stop()</c> block in <c>JoinThread()</c>. The socket is switched to non-blocking, the connect is started,
+    ///     and the wait for completion is bounded by <see cref="H1InlineNative.ConnectTimeoutMilliseconds" />.
+    /// </summary>
+    private bool ConnectWithTimeout(int origin)
+    {
+        var flags = H1InlineNative.Fcntl(origin, H1InlineNative.FGetFl, 0);
+        if (flags < 0
+            || H1InlineNative.Fcntl(origin, H1InlineNative.FSetFl, flags | H1InlineNative.ONonBlock) < 0)
+        {
+            return false;
+        }
+
+        if (H1InlineNative.Connect(origin, _originAddress, H1InlineNative.SockAddrInBytes) == 0)
+        {
+            return true;
+        }
+
+        var error = Marshal.GetLastPInvokeError();
+        if (error != H1InlineNative.EinProgress && error != H1InlineNative.EAlready)
+        {
+            return false;
+        }
+
+        var poll = new H1InlineNative.PollFd { Fd = origin, Events = H1InlineNative.PollOut };
+        if (H1InlineNative.Poll(ref poll, 1, H1InlineNative.ConnectTimeoutMilliseconds) <= 0)
+        {
+            return false;
+        }
+
+        var socketError = 0;
+        uint length = sizeof(int);
+        if (H1InlineNative.GetSockOpt(origin, H1InlineNative.SolSocket, H1InlineNative.SoError,
+                ref socketError, ref length) != 0)
+        {
+            return false;
+        }
+
+        return socketError == 0;
     }
 }
