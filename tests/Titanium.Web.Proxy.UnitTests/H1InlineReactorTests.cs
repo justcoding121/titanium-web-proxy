@@ -2056,6 +2056,18 @@ public class H1InlineReactorTests
     [TestMethod]
     public async Task BeginInlineDrainAndAwaitQuiescence_ReturnsFalseOnlyWhenWorkRemains()
     {
+        // The in-flight counter is process-wide, so a connection from an earlier test can still be settling when this
+        // test starts. Wait for that observable end state (bounded) before asserting the quiescent path, rather than
+        // sampling the counter while it is still draining.
+        var quiesceDeadline = Environment.TickCount64 + 10_000;
+        while (Volatile.Read(ref H1InlineCounters.InFlightExchanges) != 0 && Environment.TickCount64 < quiesceDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(0, Volatile.Read(ref H1InlineCounters.InFlightExchanges),
+            "the inline reactor must be quiescent before the drain assertions begin");
+
         // Nothing in flight is immediate success, and it must not sleep for the whole budget.
         var started = Environment.TickCount64;
         Assert.IsTrue(await H1InlineReactor.BeginInlineDrainAndAwaitQuiescence(TimeSpan.FromSeconds(5)));
