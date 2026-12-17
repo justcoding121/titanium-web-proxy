@@ -101,6 +101,12 @@ internal interface IH1InlineKernel
     /// <summary>Shuts the descriptor's write side so the peer reads an orderly FIN rather than a reset.</summary>
     void ShutdownWrite(int descriptor);
 
+    /// <summary>
+    ///     Sets <c>SO_LINGER</c> for the given seconds, so a close that follows waits for what was already written to
+    ///     leave instead of discarding it. Used by the paths that must end a connection without resetting the peer.
+    /// </summary>
+    bool SetLinger(int descriptor, int seconds);
+
     /// <summary>Re-keys a connection after it dialed a replacement origin descriptor.</summary>
     void Attach(H1InlineConnection connection, int client, int origin);
 

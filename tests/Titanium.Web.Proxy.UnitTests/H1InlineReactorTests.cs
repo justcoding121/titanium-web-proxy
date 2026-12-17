@@ -1272,7 +1272,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task ConnectionCloseRequest_IsStrippedInlineAndStaysOnTheFastPath()
+    public async Task Http10CloseRequest_HandsOffInsteadOfDrainingTheReactorPerRequest()
     {
         if (!RequireInlineHost())
         {
@@ -1287,20 +1287,88 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // The session path removes the client's Connection header before dialing a cleartext forward origin, and the
-        // relay reproduces exactly that one line removal. Without it the shape the churn workload sends on every
-        // request — an HTTP/1.0 close request — paid a session handoff per request.
+        // A close-after request is a connection-per-request shape. This relay owns one origin descriptor per pair and
+        // dials and closes it on its own shard thread, serially and with no pool and no overlap, which measured at a
+        // third of the session path's throughput for the churn workload. The shape must hand off, and the session path
+        // must still answer it.
         await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: close\r\n\r\n");
         var response = await ReadResponseAsync(stream);
 
         Assert.AreEqual(200, response.Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
-            "an HTTP/1.0 close request is relayed inline, not handed off");
-        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the relay must not hand off a header it can splice itself");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a close-after request must hand off to the session path, which owns the pooled origin");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges,
+            "the inline relay must not serve a close-after request itself");
+        Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
+            "the session path still substitutes the Host of the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http11KeepAliveRequest_IsStrippedInlineAndStaysOnTheFastPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The shape the reactor actually wins on: one connection, many exchanges. The session path removes the
+        // client's Connection header before dialing a cleartext forward origin, and the relay reproduces exactly that
+        // one line removal, so a keep-alive request carrying one is still relayed here rather than handed off.
+        for (var i = 0; i < 2; i++)
+        {
+            await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status, $"exchange {i}");
+        }
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2),
+            "a keep-alive request is relayed inline on both exchanges");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs,
+            "a keep-alive request must not pay a handoff for a header the relay can splice itself");
         Assert.IsFalse(origin.LastRequestText.Contains("Connection:", StringComparison.OrdinalIgnoreCase),
             "the origin must not see the client's Connection header, exactly as through the session path");
         Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
             "the Host substitution still applies to the same request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http10KeepAliveRequest_KeepsItsConnectionHeaderAndStaysOnTheFastPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // An HTTP/1.0 client that opts into keep-alive is the one HTTP/1.0 shape the session path forwards without
+        // touching its Connection header, so the relay keeps the header too and the connection stays inline.
+        for (var i = 0; i < 2; i++)
+        {
+            await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+            Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status, $"exchange {i}");
+        }
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2),
+            "an HTTP/1.0 keep-alive request is relayed inline, not handed off");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+        StringAssert.Contains(origin.LastRequestText, "Connection: keep-alive",
+            "an HTTP/1.0 keep-alive request keeps its Connection header, as it does through the session path");
     }
 
     [TestMethod]
@@ -1362,7 +1430,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task Http11CloseRequest_KeepsTheConnectionAliveForTheNextExchange()
+    public async Task Http11CloseRequest_IsAnsweredByTheSessionPathAndEndsTheClientConnection()
     {
         if (!RequireInlineHost())
         {
@@ -1377,14 +1445,15 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // An HTTP/1.1 request that carries Connection: close is stripped on the origin leg but still ends the client
-        // connection once its response is delivered. The relay has to keep those two decisions apart.
+        // An HTTP/1.1 request carrying Connection: close asks the same question as the HTTP/1.0 form — one exchange,
+        // then the connection ends — so it takes the same decision: the session path serves it on a pooled origin.
         await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
         Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1));
-        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a close-after request hands off whatever its version");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
 
-        // The relay closes the client once the response drains, which is what the client asked for.
+        // The connection still ends once the response is delivered, which is what the client asked for.
         var buffer = new byte[64];
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var closed = false;
@@ -2973,6 +3042,111 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task ResponseThatCloses_EndsTheClientConnectionWithAFinAfterTheBody()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The request is keep-alive, so the relay serves it inline; the origin's response is what ends the exchange.
+        // Once that body is queued the relay ends the client connection, and it must do that with a FIN behind the body
+        // rather than a reset that could discard bytes the kernel had not delivered yet.
+        await WriteAsync(stream, "GET /close-response HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(response.Body), "the body arrives before the connection ends");
+
+        var buffer = new byte[64];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ended = false;
+        try
+        {
+            ended = await stream.ReadAsync(buffer, timeout.Token) == 0;
+        }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            Assert.Fail($"a close-after response must end with a FIN, not {ex.GetType().Name}: {ex.Message}");
+        }
+
+        Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task ResponseThatClosesAfterAShortWrite_EndsTheClientConnectionWithAFin()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A close-after response whose body is far past any socket send buffer, read slowly: the relay's send hits a
+        // short write, stages the remainder and resumes on a writable signal, so the connection ends from the resume
+        // path rather than from the head-completion path. That second close site has to end the connection the same
+        // way — a FIN behind the last body byte, never a reset that could discard it.
+        await WriteAsync(stream, "GET /close-big-response HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        var received = new MemoryStream();
+        var scratch = new byte[4096];
+        var deadline = Environment.TickCount64 + 60_000;
+        var ended = false;
+        while (Environment.TickCount64 < deadline)
+        {
+            int read;
+            try
+            {
+                read = await stream.ReadAsync(scratch);
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                Assert.Fail($"a close-after response must end with a FIN, not {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+
+            if (read == 0)
+            {
+                ended = true;
+                break;
+            }
+
+            received.Write(scratch, 0, read);
+
+            // Slow enough that the socket buffer fills and the relay's own send is forced to stage a remainder.
+            await Task.Delay(2);
+        }
+
+        var all = received.ToArray();
+        var text = Encoding.ASCII.GetString(all, 0, Math.Min(all.Length, 256));
+        StringAssert.Contains(text, "200 OK", "the head arrives before the connection ends");
+        Assert.IsTrue(ended, "the client reads an orderly end of stream after the body");
+        // The body is Content-Length delimited, so the byte count after the head is exact. A threshold would let a
+        // truncation that happens to land past it slip through; the end of the body is the only acceptable length,
+        // and it is what catches a close site ending the connection before the last staged chunk is out.
+        var headerEnd = all.AsSpan().IndexOf("\r\n\r\n"u8);
+        var bodyLength = all.Length - headerEnd - 4;
+        Assert.AreEqual(2 * 1024 * 1024, bodyLength,
+            $"the whole body is delivered before the end, saw {all.Length} bytes ({bodyLength} of body)");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task ResponseHeadSplitAcrossReads_IsCompletedRatherThanFailed()
     {
         if (!RequireInlineHost())
@@ -3620,6 +3794,52 @@ public class H1InlineReactorTests
                         }
 
                         client.Close();
+                        return;
+                    }
+
+                    if (path == "/close-response")
+                    {
+                        // The client asked to keep the connection; the origin ends it instead. The relay has to pass
+                        // that decision on, which means ending the client connection once the body is queued — with a
+                        // FIN, so the client reads the whole body and then a clean end rather than a reset.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello"u8.ToArray());
+                        await stream.FlushAsync();
+
+                        // Stay open: only the header says the connection ends, so the relay's own close is what the
+                        // client observes. Holding the descriptor makes a reset the only thing that could cut it short.
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
+                        return;
+                    }
+
+                    if (path == "/close-big-response")
+                    {
+                        // The same close-after decision with a body far past a 64 KiB relay buffer and any socket send
+                        // buffer, so the relay's send short-writes and the connection ends from the write-resume path.
+                        const int bodyBytes = 2 * 1024 * 1024;
+                        var bulk = new byte[bodyBytes];
+                        bulk.AsSpan().Fill((byte)'B');
+                        await stream.WriteAsync(
+                            Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {bodyBytes}\r\n\r\n"));
+                        await stream.WriteAsync(bulk);
+                        await stream.FlushAsync();
+
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
                         return;
                     }
 

@@ -56,8 +56,15 @@ internal sealed class LinuxEpollKernel : IH1InlineKernel
     /// </summary>
     public void Release(int descriptor) => _shard.ReleaseDescriptor(descriptor);
 
-    /// <summary>Shuts the descriptor's write side so the peer reads a FIN instead of a reset.</summary>
+    /// <summary>Shuts the descriptor's write side so the peer reads an orderly FIN rather than a reset.</summary>
     public void ShutdownWrite(int descriptor) => H1InlineNative.Shutdown(descriptor, H1InlineNative.ShutWr);
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     One implementation of the <c>struct linger</c> pair, shared with the drain's refusal path, so the two close
+    ///     paths cannot end up asking for different options.
+    /// </remarks>
+    public bool SetLinger(int descriptor, int seconds) => H1InlineReactor.Shard.SetLinger(descriptor, seconds);
 
     public void Attach(H1InlineConnection connection, int client, int origin) =>
         _shard.Attach(connection, client, origin);

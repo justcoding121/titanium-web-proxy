@@ -400,10 +400,12 @@ internal sealed class H1InlineConnection
             FlushToClient();
             if (_client >= 0 && _toClientLength <= _toClientOffset && _clientCloseAfter && !_requestPending)
             {
-                // A close-after response may still be arriving. This staged buffer is only one send-buffer's worth, so
-                // draining it is not the end of the exchange: closing here would cut the body off mid-response.
-                // CompleteResponse owns the close, and it runs when the framed body has actually finished.
-                Drop();
+                // A staged remainder drains once per short write, so this site runs several times in the middle of a
+                // large body. Only the drain that follows the response's completion ends the connection: closing on
+                // any earlier one truncates the body at whichever chunk the client's buffer first filled, which is
+                // exactly what a slow client produces. The completion itself clears <see cref="_requestPending" />,
+                // so it is the "whole body is queued" signal this site needs.
+                CloseAfterDelivery();
                 return;
             }
         }
@@ -511,6 +513,30 @@ internal sealed class H1InlineConnection
     {
         _kernel.Detach(this, _client, _origin);
         Close();
+    }
+
+    /// <summary>
+    ///     Ends a connection the client asked to close, once its whole response is queued.
+    /// </summary>
+    /// <remarks>
+    ///     A bare <c>close</c> is not enough here. The response bytes are only in the socket's send queue, and
+    ///     <c>_clientCloseAfter</c> means "queued", never "acknowledged". Closing while those bytes are unsent, with the
+    ///     client's own final request still unread in the receive queue, is the condition the kernel answers with a
+    ///     reset, and the peer reports it as a connection reset instead of reading a complete response. A linger with a
+    ///     positive timeout followed by a write-side shutdown is what turns that into an orderly FIN.
+    /// </remarks>
+    private void CloseAfterDelivery()
+    {
+        if (_client >= 0)
+        {
+            // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
+            // enough that a peer which stopped reading cannot hold this shard's thread. Both calls report a failure
+            // through their return value rather than by throwing, so a peer that already went away needs no guard here.
+            _kernel.SetLinger(_client, 1);
+            _kernel.ShutdownWrite(_client);
+        }
+
+        Drop();
     }
 
     // ---- client -> origin -------------------------------------------------
@@ -632,11 +658,23 @@ internal sealed class H1InlineConnection
         // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
         var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
 
+        // A request that asks to close is a connection-per-request shape, and the session path is what serves it well:
+        // one pooled origin dialled once and reused, overlapped across pool threads. This relay owns one origin
+        // descriptor per pair, dialled and closed per request on a single shard thread with no overlap, so relaying
+        // that shape spent the shard's whole serial budget on connect and close rather than on the exchange. Handing
+        // it over costs one admission transfer and buys the pooled origin back, so the lane keeps only the keep-alive
+        // shape it genuinely wins on.
+        if (head.CloseAfter)
+        {
+            HandOff(H1InlineHandoffReason.CloseRequested);
+            return false;
+        }
+
         // The lane's one permitted edit is the removal of the client's Connection header, which is exactly what the
         // session path does for a cleartext forward listener. It is reproduced byte for byte in
-        // BuildRequestForOrigin, so an HTTP/1.0 close request stays here instead of paying a session handoff for a
-        // single line. A Connection field that also names hop-by-hop headers is a different edit — those headers have
-        // to disappear too — so that shape still hands off.
+        // BuildRequestForOrigin, so a keep-alive request whose Connection field the session path would delete stays
+        // here instead of paying a session handoff for a single line. A Connection field that also names hop-by-hop
+        // headers is a different edit — those headers have to disappear too — so that shape still hands off.
         var stripsConnection = rewrite.StripConnection
                                && _target.Lane.StripsCloseConnection
                                && head.HopCount == 0;
@@ -1409,10 +1447,10 @@ internal sealed class H1InlineConnection
 
         if (_clientCloseAfter)
         {
-            // Everything is queued; the send path closes once it drains.
+            // Everything is queued; the connection is ended once it drains.
             if (_toClientLength <= _toClientOffset)
             {
-                Drop();
+                CloseAfterDelivery();
             }
 
             return;
