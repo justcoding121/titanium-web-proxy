@@ -1927,7 +1927,7 @@ internal static class LinuxIoUringEngine
             {
                 try
                 {
-                    _idle.Wait(50);
+                    _idle.Wait(50, CancellationToken.None);
                 }
                 catch (ObjectDisposedException)
                 {
