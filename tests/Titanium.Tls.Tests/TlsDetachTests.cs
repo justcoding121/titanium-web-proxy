@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -630,6 +631,216 @@ public sealed class TlsDetachTests
         CollectionAssert.AreEqual("one"u8.ToArray(), buffer);
         Assert.AreEqual(3, stream.Read(buffer));
         CollectionAssert.AreEqual("two"u8.ToArray(), buffer);
+    }
+
+    [TestMethod]
+    public void TlsStreamDetach_ReplaceTransportAndPrependCiphertext()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 19;
+        iv[0] = 20;
+        using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+
+        byte[] pooled = InboundBufferPool.Rent();
+        "tail"u8.CopyTo(pooled);
+        var detach = new TlsStreamDetach(
+            new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+            new MemoryStream(),
+            leaveTransportOpen: true,
+            pooled,
+            0,
+            4,
+            null,
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+        var replacement = new MemoryStream();
+        detach.ReplaceTransport(replacement);
+        Assert.AreSame(replacement, detach.Transport);
+
+        detach.PrependCiphertext(ReadOnlySpan<byte>.Empty);
+        CollectionAssert.AreEqual("tail"u8.ToArray(), detach.CiphertextTail.ToArray());
+
+        detach.PrependCiphertext([5, 6, 7]);
+        CollectionAssert.AreEqual(
+            new byte[] { (byte)'t', (byte)'a', (byte)'i', (byte)'l', 5, 6, 7 },
+            detach.CiphertextTail.ToArray());
+        detach.Dispose();
+
+        using var read2 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var write2 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var emptyDetach = new TlsStreamDetach(
+            new TlsTrafficKeys(read2, write2, false, TlsAeadSuite.Aes128Gcm),
+            new MemoryStream(),
+            leaveTransportOpen: true,
+            null,
+            0,
+            0,
+            null,
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        emptyDetach.PrependCiphertext([9, 8]);
+        CollectionAssert.AreEqual(new byte[] { 9, 8 }, emptyDetach.CiphertextTail.ToArray());
+        emptyDetach.Dispose();
+    }
+
+    [TestMethod]
+    public void TlsRecordLayerStream_SizesBufferForTailAboveOneRecord()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 21;
+        iv[0] = 22;
+        using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+
+        byte[] plaintext = new byte[10_000];
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            plaintext[i] = (byte)(i * 13 + 5);
+        }
+
+        byte[] first = new byte[plaintext.Length + 64];
+        int firstLength = write.Protect(23, plaintext, first);
+        byte[] second = new byte[plaintext.Length + 64];
+        int secondLength = write.Protect(23, plaintext, second);
+        byte[] combined = new byte[firstLength + secondLength];
+        first.AsSpan(0, firstLength).CopyTo(combined);
+        second.AsSpan(0, secondLength).CopyTo(combined.AsSpan(firstLength));
+        Assert.IsTrue(combined.Length > InboundBufferPool.BufferLength);
+        Assert.IsTrue(combined.Length <= 65_536);
+
+        var detach = new TlsStreamDetach(
+            new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+            new MemoryStream(),
+            leaveTransportOpen: true,
+            combined,
+            0,
+            combined.Length,
+            null,
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        using var stream = new TlsRecordLayerStream(detach);
+        byte[] received = new byte[plaintext.Length * 2];
+        int offset = 0;
+        while (offset < received.Length)
+        {
+            int n = stream.Read(received.AsSpan(offset, Math.Min(4096, received.Length - offset)));
+            Assert.AreNotEqual(0, n);
+            offset += n;
+        }
+
+        CollectionAssert.AreEqual(plaintext, received.AsSpan(0, plaintext.Length).ToArray());
+        CollectionAssert.AreEqual(plaintext, received.AsSpan(plaintext.Length).ToArray());
+    }
+
+    [TestMethod]
+    public async Task TlsRecordLayerStream_StreamsTailAboveTheSohCeiling()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 23;
+        iv[0] = 24;
+
+        byte[] plaintext = new byte[16_000];
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            plaintext[i] = (byte)(i * 7 + 1);
+        }
+
+        byte[] combined;
+        using (var writer = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+        {
+            var parts = new List<byte[]>();
+            int total = 0;
+            for (int i = 0; i < 5; i++)
+            {
+                byte[] record = new byte[plaintext.Length + 64];
+                int length = writer.Protect(23, plaintext, record);
+                parts.Add(record.AsSpan(0, length).ToArray());
+                total += length;
+            }
+
+            combined = new byte[total];
+            int offset = 0;
+            foreach (byte[] part in parts)
+            {
+                part.CopyTo(combined, offset);
+                offset += part.Length;
+            }
+        }
+
+        Assert.IsTrue(combined.Length > 65_536);
+
+        using (var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+        using (var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+        {
+            var detach = new TlsStreamDetach(
+                new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                new MemoryStream(),
+                leaveTransportOpen: true,
+                combined,
+                0,
+                combined.Length,
+                null,
+                0,
+                0,
+                SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            using var stream = new TlsRecordLayerStream(detach);
+            byte[] received = new byte[plaintext.Length * 5];
+            int offset = 0;
+            while (offset < received.Length)
+            {
+                int n = stream.Read(received.AsSpan(offset, Math.Min(1000, received.Length - offset)));
+                Assert.AreNotEqual(0, n);
+                offset += n;
+            }
+
+            for (int i = 0; i < 5; i++)
+            {
+                CollectionAssert.AreEqual(plaintext, received.AsSpan(i * plaintext.Length, plaintext.Length).ToArray());
+            }
+        }
+
+        using (var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+        using (var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+        {
+            var detach = new TlsStreamDetach(
+                new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                new MemoryStream(),
+                leaveTransportOpen: true,
+                combined,
+                0,
+                combined.Length,
+                null,
+                0,
+                0,
+                SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            using var stream = new TlsRecordLayerStream(detach);
+            byte[] received = new byte[plaintext.Length * 5];
+            int offset = 0;
+            while (offset < received.Length)
+            {
+                int n = await stream.ReadAsync(received.AsMemory(offset, Math.Min(1000, received.Length - offset)));
+                Assert.AreNotEqual(0, n);
+                offset += n;
+            }
+
+            for (int i = 0; i < 5; i++)
+            {
+                CollectionAssert.AreEqual(plaintext, received.AsSpan(i * plaintext.Length, plaintext.Length).ToArray());
+            }
+        }
     }
 
     private static async Task<(TlsStream Client, TlsStream Server, TrackingStream ClientTransport)> PairWithTracking(X509Certificate2 certificate)

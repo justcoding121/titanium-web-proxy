@@ -1382,6 +1382,173 @@ public class H1InlineReactorTests
         handoff.DisposeKeys();
     }
 
+    [TestMethod]
+    public void H1InlineConnection_HandoffConstructorAndRegisterCoverBufferedTails()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, endpoint, out var host, out var port, out var lane));
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Parse(host), port, lane);
+        var target = new H1InlineRelayTarget(inlineEndpoint.Lane, inlineEndpoint.EndPoint, static () => -1);
+        var kernel = new FakeInlineKernel();
+
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 31;
+        iv[0] = 32;
+        using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+
+        (Socket client, Socket server) = PairSockets();
+        using (server)
+        using (client)
+        {
+            int descriptor = (int)client.Handle;
+
+            // The four-argument constructor delegates to the handoff overload with no TLS state.
+            var cleartext = new H1InlineConnection(kernel, proxy, target, descriptor);
+            cleartext.Close();
+
+            // A ciphertext tail larger than one pooled record buffer forces a dedicated allocation.
+            byte[] largeCipher = new byte[20_000];
+            for (int i = 0; i < largeCipher.Length; i++)
+            {
+                largeCipher[i] = (byte)(i * 3 + 1);
+            }
+
+            byte[] plainTail = "GET / HTTP/1.1\r\n"u8.ToArray();
+            var handoff = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                largeCipher, plainTail, SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            var connection = new H1InlineConnection(kernel, proxy, target, descriptor, handoff);
+            connection.Close();
+
+            // Register with buffered plaintext and an empty socket processes the tail immediately.
+            using var read2 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var write2 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            var registerHandoff = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read2, write2, false, TlsAeadSuite.Aes128Gcm),
+                Array.Empty<byte>(), "GET / HTTP/1.1\r\n"u8.ToArray(), SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            var registered = new H1InlineConnection(kernel, proxy, target, descriptor, registerHandoff);
+            Assert.IsTrue(registered.Register());
+            Assert.IsTrue(kernel.RecvCount >= 2, "peek and drain both probe the socket");
+            registered.Close();
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineReactor_OfferAndCloseResourcesDrainStrandedIntake()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("The epoll shard is Linux-only.");
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, endpoint, out var host, out var port, out var lane));
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Parse(host), port, lane);
+        var reactor = CreateUnstartedReactor(proxy, inlineEndpoint, createWake: false);
+
+        var rejected = new H1InlineTlsHandoff(
+            new TlsTrafficKeys(null!, null!, false, default),
+            Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        Assert.IsFalse(reactor.OfferTls(123, rejected), "a shard without a wake event refuses the intake");
+        rejected.DisposeKeys();
+
+        (Socket client, Socket server) = PairSockets();
+        using (server)
+        using (client)
+        {
+            byte[] key = new byte[16];
+            byte[] iv = new byte[12];
+            using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            var stranded = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            object shard = GetShard(reactor);
+            object queue = shard.GetType().GetField("_intake", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(shard)!;
+            int duplicate = H1InlineNative.Dup((int)client.Handle);
+            Assert.IsTrue(duplicate > 0, $"Dup returned {duplicate}");
+            queue.GetType().GetMethod("Enqueue")!.Invoke(queue, [new H1InlineIntake(duplicate, stranded)]);
+            CloseReactor(reactor);
+            Assert.AreEqual(0, ((System.Collections.ICollection)queue).Count,
+                "a stranded intake is drained on shutdown");
+        }
+    }
+
+    private sealed class FakeInlineKernel : IH1InlineKernel
+    {
+        internal int RecvCount;
+
+        public bool WriteInterestIsOneShot => false;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0;
+
+        public int RecvFlags => 0;
+
+        public bool RegisterRead(int descriptor) => true;
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted) => true;
+
+        public void Detach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public void Release(int descriptor)
+        {
+        }
+
+        public void ShutdownWrite(int descriptor)
+        {
+        }
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            RecvCount++;
+            return new H1InlineIoResult(0, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags) => new(0, 0);
+
+        public int Close(int descriptor) => 0;
+    }
+
     private sealed class SocketlessClientConnection : TcpClientConnection
     {
         public SocketlessClientConnection(ProxyServer server)

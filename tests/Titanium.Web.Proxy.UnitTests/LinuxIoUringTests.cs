@@ -671,6 +671,104 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public void DisposeForHandoff_CapturesHeldBytesInFifoOrderAndWaitsForFinalize()
+    {
+        if (!OperatingSystem.IsLinux() || !LinuxIoUringProbe.TryProbeTcp())
+        {
+            Assert.Inconclusive("io_uring TCP is not available.");
+            return;
+        }
+
+        IoUringRing? ring = IoUringRing.TryCreate(8, 8, 4096, 1, out int errno);
+        Assert.IsNotNull(ring, "errno " + errno);
+        using (ring)
+        using (var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true))
+        {
+            shard.AttachRingForTests(ring);
+            (Socket client, Socket server) = Pair();
+            using (server)
+            using (client)
+            {
+                LinuxIoUringEngine.Registration registration = Adopt(shard, client);
+                registration.SendProbeForTests = static buffer => buffer.Length;
+                shard.RequestArm(registration);
+                Assert.IsTrue(shard.DrainForTests());
+                Assert.AreEqual(1, registration.InFlightForTests);
+
+                // Consume one held entry so the ring head advances past zero.
+                byte[] first = [1, 2, 3, 4];
+                ring.WriteBufferForTests(0, first);
+                shard.DeliverForTests(registration.ArmedRecvUserDataForTests, first.Length,
+                    LinuxIoUringNative.CqeBuffer | LinuxIoUringNative.CqeMore);
+                byte[] consumed = new byte[first.Length];
+                Assert.AreEqual(first.Length, registration.Read(consumed, CancellationToken.None));
+                CollectionAssert.AreEqual(first, consumed);
+
+                // Fill the ring from head 1 so the capture wraps past the end of the array.
+                byte[][] held = new byte[8][];
+                for (int i = 0; i < held.Length; i++)
+                {
+                    held[i] = [(byte)(10 + i), (byte)(20 + i), (byte)(30 + i)];
+                    ring.WriteBufferForTests((ushort)i, held[i]);
+                    shard.DeliverForTests(registration.ArmedRecvUserDataForTests, held[i].Length,
+                        LinuxIoUringNative.CqeBuffer | LinuxIoUringNative.CqeMore
+                        | ((uint)i << LinuxIoUringNative.CqeBufferShift));
+                }
+
+                int closed = 0;
+                registration.ObserveCloseForTests(step =>
+                {
+                    if (step == 2)
+                    {
+                        Volatile.Write(ref closed, 1);
+                    }
+                });
+
+                byte[]? buffered = null;
+                Exception? failure = null;
+                var disposer = new Thread(() =>
+                {
+                    try
+                    {
+                        buffered = registration.DisposeForHandoff();
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                    }
+                });
+                disposer.IsBackground = true;
+                disposer.Start();
+
+                // Let WaitForFinalize enter its wait loop before the cancel completion retires the flight.
+                Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsDisposed, TimeSpan.FromSeconds(2)));
+                Thread.Sleep(120);
+
+                LinuxIoUringNative.Unpack(registration.ArmedRecvUserDataForTests, out _, out int generation, out int id);
+                ulong cancelUserData = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelRecv, generation, id);
+                shard.DeliverForTests(cancelUserData, 0, 0);
+
+                Assert.IsTrue(disposer.Join(TimeSpan.FromSeconds(5)),
+                    "DisposeForHandoff must return after the cancel retires");
+                Assert.IsNull(failure);
+                Assert.AreEqual(1, registration.FinalizedForTests);
+                Assert.IsTrue(SpinWait.SpinUntil(() => Volatile.Read(ref closed) == 1, TimeSpan.FromSeconds(2)));
+
+                byte[] expected = new byte[held.Length * held[0].Length];
+                int written = 0;
+                for (int i = 0; i < held.Length; i++)
+                {
+                    held[i].CopyTo(expected, written);
+                    written += held[i].Length;
+                }
+
+                CollectionAssert.AreEqual(expected, buffered);
+            }
+        }
+    }
+
+    [TestMethod]
     public void RingSetup_WakesABlockedReactorWithoutCooperativeTaskRun()
     {
         Assert.AreEqual(LinuxIoUringNative.SetupSingleIssuer, IoUringRing.RingSetupFlags);

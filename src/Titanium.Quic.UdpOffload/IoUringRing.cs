@@ -296,6 +296,12 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         return _slab + ((uint)bid * (uint)_bufferLength);
     }
 
+    /// <summary>Writes bytes into a provided buffer so a synthetic completion can carry them.</summary>
+    internal void WriteBufferForTests(ushort bid, ReadOnlySpan<byte> data)
+    {
+        data.CopyTo(new Span<byte>(BufferAddress(bid), data.Length));
+    }
+
     internal void Recycle(ushort bid)
     {
         if (_buffers == null || bid >= _bufferCount)
