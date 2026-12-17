@@ -96,7 +96,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
     private volatile bool _shuttingDown;
 
-    private bool disposed;
+    private volatile bool disposed;
 
     private volatile bool runCleanUpTask = true;
 
