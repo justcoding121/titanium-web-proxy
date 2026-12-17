@@ -716,33 +716,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ValueTask<Tracked?>(tracked);
     }
 
-    // An established short-header datagram is handled inline on the listener when the connection's queue is idle: no drain is
-    // running and nothing is queued. That skips the per-datagram copy and the thread-pool hop for the uncontended case. When a
-    // drain is already active or the queue has a backlog, the datagram is copied onto the connection's bounded queue and drained
-    // on the thread pool, so one connection that is slow to decrypt or send cannot hold the listener for every other connection.
-    // Handshake datagrams, the certificate callback and the injected listener path stay on the listener, which is where their
-    // ordering and replies belong.
+    // Copies the datagram onto the connection's queue and returns at once, so the listener posts its next receive without waiting
+    // for this connection. The copy is the price of leaving the listener thread: the receive buffer is reused by the next read.
+    // An established short-header datagram is copied onto the connection's bounded queue and drained on the thread pool, so one
+    // connection that is slow to decrypt or send cannot hold the listener for every other connection. Handshake datagrams, the
+    // certificate callback and the injected listener path stay on the listener, which is where their ordering and replies belong.
     private ValueTask<Tracked?> AcceptShortHeaderAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
     {
         ShortHeaderQueue queue = tracked.Queue ??= NewQueue(tracked);
-        if (queue.TryBeginInline())
-        {
-            bool handoff = false;
-            try
-            {
-                handoff = DeliverInline(queue, datagram);
-            }
-            finally
-            {
-                if (!handoff)
-                {
-                    queue.EndInline();
-                }
-            }
-
-            return new ValueTask<Tracked?>((Tracked?)null);
-        }
-
         ValueTask<bool> reserved = queue.ReserveAsync(cancellationToken);
         byte[] copy = ArrayPool<byte>.Shared.Rent(datagram.Length);
         datagram.CopyTo(copy);
@@ -760,66 +741,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         return ReserveThenQueueAsync(reserved, queue, copy, length);
-    }
-
-    // Handles one datagram on the listener thread while the queue's exclusive claim is held. Mirrors the drain's post-handle
-    // work (acknowledgement release, inbound collection, bulk progress, flush and pending delivery) without a rented copy.
-    // Returns true when a flush did not complete synchronously and the drain continuation now owns the claim.
-    private static bool DeliverInline(ShortHeaderQueue queue, ReadOnlySpan<byte> datagram)
-    {
-        if (queue.Session.IsDisposed)
-        {
-            return false;
-        }
-
-        bool held = false;
-        try
-        {
-            PathInfo path = queue.Session.CurrentPath();
-            queue.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-            held = true;
-            if (queue.Session.IsDisposed)
-            {
-                return false;
-            }
-
-            queue.Session.ReleaseAcknowledgement();
-            held = false;
-            queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
-            NoteBulkProgress(queue, 1, waitForFollowOn: false);
-            bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
-            bool flowCreditPending = queue.Session.TakeFlowCreditPending();
-            bool uploadFlowActive = queue.Session.TakeUploadFlowActive();
-            bool sendRoomOpened = queue.Session.TakeSendRoomOpened();
-            if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
-            {
-                DeliverPending(queue);
-                return false;
-            }
-
-            ValueTask flush = queue.Session.FlushAsync();
-            if (flush.IsCompletedSuccessfully)
-            {
-                flush.GetAwaiter().GetResult();
-                DeliverPending(queue);
-                return false;
-            }
-
-            DrainAfterFlush(queue, Array.Empty<byte[]>(), 0, flush);
-            return true;
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            DeliverPending(queue);
-            return false;
-        }
-        finally
-        {
-            if (held)
-            {
-                TryRelease(queue);
-            }
-        }
     }
 
     private static async ValueTask<Tracked?> ReserveThenQueueAsync(ValueTask<bool> reserved, ShortHeaderQueue queue, byte[] copy, int length)
@@ -906,16 +827,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
         // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
-        // The post-drain work runs before Stop so the claim is released only once the drain has fully exited; otherwise an
-        // inline datagram could enter Session.Handle while this thread is still finishing the bulk read or pending delivery.
-        if (!queue.IsEmpty())
+        if (!queue.Stop())
         {
             return false;
         }
 
         FinishBulk(queue, force: true);
         DeliverPending(queue);
-        return queue.Stop();
+        return true;
     }
 
     private static bool ProcessDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken)
@@ -944,14 +863,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         ReturnBatch(queue, batch, taken);
-        if (taken < DrainBatch && queue.IsEmpty())
+        if (taken < DrainBatch && queue.Stop())
         {
             FinishBulk(queue, force: true);
             DeliverPending(queue);
-            if (queue.Stop())
-            {
-                return true;
-            }
+            return true;
         }
 
         return false;
@@ -1028,7 +944,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         DeliverPending(queue);
     }
 
-    private static void NoteBulkProgress(ShortHeaderQueue queue, int taken, bool waitForFollowOn = true)
+    private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
     {
         if (queue.DeferredBulk.Count == 0)
         {
@@ -1038,7 +954,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         queue.DatagramsSinceBulk += taken;
         bool queueEmpty = queue.Count == 0;
-        if (waitForFollowOn && queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
+        if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
         {
             // The next datagram of this burst is usually already on its way, so the parked bulk read is left parked for one
             // short window rather than completed and re-parked.
@@ -1560,14 +1476,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
-        internal bool IsEmpty()
-        {
-            lock (_gate)
-            {
-                return _items.Count == 0;
-            }
-        }
-
         /// <summary>Takes one of the connection's slots, waiting when the connection is at its cap.</summary>
         internal ValueTask<bool> ReserveAsync(CancellationToken cancellationToken)
         {
@@ -1649,49 +1557,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 QuicPathCounters.QueueSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: false);
-        }
-
-        /// <summary>
-        /// Claims the queue for inline handling on the listener thread when no drain is running and nothing is queued.
-        /// The claim is the same <see cref="_running" /> flag the drain uses, so at most one thread is ever inside
-        /// <see cref="Session" />'s handle path for this connection.
-        /// </summary>
-        internal bool TryBeginInline()
-        {
-            lock (_gate)
-            {
-                if (_closed || _running || _items.Count != 0)
-                {
-                    return false;
-                }
-
-                _running = true;
-                return true;
-            }
-        }
-
-        /// <summary>
-        /// Releases an inline claim. If datagrams arrived while the listener was handling inline, the drain is scheduled
-        /// so they are not lost; otherwise the claim is dropped and the next datagram can go inline again.
-        /// </summary>
-        internal void EndInline()
-        {
-            lock (_gate)
-            {
-                if (_closed || _items.Count == 0)
-                {
-                    _running = false;
-                    return;
-                }
-            }
-
-            if (QuicPathCounters.Enabled)
-            {
-                QuicPathCounters.QueueSchedule();
-            }
-
-            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: false);
+            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
         }
 
         /// <summary>Takes the next datagram. An empty queue does not end the drain: <see cref="Stop"/> does, under the same gate.</summary>
