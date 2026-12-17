@@ -284,10 +284,24 @@ public class H1H2SessionlessFastPathTests
         Assert.AreEqual(1, left.Requests);
         Assert.AreEqual(1, right.Requests);
         Assert.IsTrue(left.SawMark || right.SawMark);
-        Assert.IsTrue(sink.Records.Count >= 2);
-        Assert.IsTrue(sink.Records.Any(r => r.DestinationId == "a"));
-        Assert.IsTrue(sink.Records.Any(r => r.DestinationId == "b"));
-        Assert.AreEqual("all", sink.Records[0].RouteId);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        List<LiteAccessLogRecord> records;
+        while (true)
+        {
+            lock (sink.Records)
+                records = sink.Records.ToList();
+            if (records.Count >= 2
+                && records.Any(r => r.DestinationId == "a")
+                && records.Any(r => r.DestinationId == "b"))
+                break;
+            if (DateTime.UtcNow >= deadline)
+                break;
+            await Task.Delay(10);
+        }
+        Assert.IsTrue(records.Count >= 2, $"access records={records.Count}");
+        Assert.IsTrue(records.Any(r => r.DestinationId == "a"));
+        Assert.IsTrue(records.Any(r => r.DestinationId == "b"));
+        Assert.AreEqual("all", records[0].RouteId);
     }
 
     [TestMethod]
