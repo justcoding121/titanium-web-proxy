@@ -769,6 +769,93 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public void DisposeForHandoff_StoppedShardFinalizesInsteadOfHanging()
+    {
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        (Socket client, Socket server) = Pair();
+        using (server)
+        using (client)
+        {
+            using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+            shard.AttachRingForTests(ring);
+            LinuxIoUringEngine.Registration registration = Adopt(shard, client);
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            shard.RequestArm(registration);
+            Assert.IsTrue(shard.DrainForTests());
+            Assert.AreEqual(1, registration.InFlightForTests);
+
+            Exception? failure = null;
+            var disposer = new Thread(() =>
+            {
+                try
+                {
+                    registration.DisposeForHandoff();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+            disposer.IsBackground = true;
+            disposer.Start();
+
+            // Wait until DisposeCore has passed its IsStopped check and the thread is parked in
+            // WaitForFinalize, then stop the shard without finalizing the registration.
+            Assert.IsTrue(SpinWait.SpinUntil(
+                () => (disposer.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(2)),
+                "DisposeForHandoff must reach WaitForFinalize");
+            shard.MarkStoppedForTests();
+
+            Assert.IsTrue(disposer.Join(TimeSpan.FromSeconds(1)),
+                "a stopped shard must finalize the waiter instead of hanging");
+            Assert.IsNull(failure);
+            Assert.AreEqual(1, registration.FinalizedForTests);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void DisposeForHandoff_BoundedDeadlineReturnsWhenFlightNeverRetires()
+    {
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        (Socket client, Socket server) = Pair();
+        using (server)
+        using (client)
+        {
+            using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+            shard.AttachRingForTests(ring);
+            LinuxIoUringEngine.Registration registration = Adopt(shard, client);
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            registration.FinalizeDeadlineMilliseconds = 200;
+            shard.RequestArm(registration);
+            Assert.IsTrue(shard.DrainForTests());
+            Assert.AreEqual(1, registration.InFlightForTests);
+
+            Exception? failure = null;
+            var disposer = new Thread(() =>
+            {
+                try
+                {
+                    registration.DisposeForHandoff();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+            disposer.IsBackground = true;
+            disposer.Start();
+
+            Assert.IsTrue(disposer.Join(TimeSpan.FromSeconds(3)),
+                "WaitForFinalize must return at its bounded deadline when the flight never retires");
+            Assert.IsNull(failure);
+            Assert.AreEqual(0, registration.FinalizedForTests);
+        }
+    }
+
+    [TestMethod]
     public void RingSetup_WakesABlockedReactorWithoutCooperativeTaskRun()
     {
         Assert.AreEqual(LinuxIoUringNative.SetupSingleIssuer, IoUringRing.RingSetupFlags);

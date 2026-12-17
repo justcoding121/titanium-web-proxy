@@ -194,6 +194,9 @@ internal static class LinuxIoUringEngine
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "The shard posts io_uring SQEs into a kernel-shared ring. Offsets stay inside that ring.")]
     internal sealed unsafe class Shard : IDisposable // NOSONAR S6640 -- SQEs stay inside the kernel-shared ring.
     {
+        /// <summary>Linux <c>EALREADY</c>: the cancel target is still running in the kernel.</summary>
+        private const int Ealready = 114;
+
         private const int SlotBytes = 16 * 1024;
 
         private const int SendSlots = 128;
@@ -975,6 +978,22 @@ internal static class LinuxIoUringEngine
 
         private void ReleaseRecvCancel(int id, int generation, int result)
         {
+            if (result == -Ealready)
+            {
+                // The target is still running in the kernel. Re-enqueue the cancel so a multishot
+                // receive that stays armed eventually retires the flight instead of dropping the hold.
+                if ((uint)id < (uint)_slots.Length)
+                {
+                    Registration? pending = _slots[id];
+                    if (pending != null && pending.Generation == generation)
+                    {
+                        RequestCancel(LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, generation, id));
+                    }
+                }
+
+                return;
+            }
+
             if (!CancelDropsHold(result) || (uint)id >= (uint)_slots.Length)
             {
                 return;
@@ -991,6 +1010,16 @@ internal static class LinuxIoUringEngine
 
         private void ReleaseSendCancel(int id, int generation, int result)
         {
+            if (result == -Ealready)
+            {
+                if (_live.TryGetValue(id, out Ticket? pending) && pending.Generation == generation)
+                {
+                    RequestCancel(LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, generation, id));
+                }
+
+                return;
+            }
+
             if (!CancelDropsHold(result) || !_live.TryGetValue(id, out Ticket? ticket) || ticket.Generation != generation)
             {
                 return;
@@ -1090,6 +1119,8 @@ internal static class LinuxIoUringEngine
         internal void ClearStarved(Registration registration) => _starved.TryRemove(registration, out _);
         internal void AttachRingForTests(IoUringRing ring) => _ring = ring;
 
+        internal void MarkStoppedForTests() => Volatile.Write(ref _stop, 1);
+
         internal bool DrainForTests() => Drain();
 
         internal bool ReapForTests() => Reap();
@@ -1151,6 +1182,9 @@ internal static class LinuxIoUringEngine
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "Completion records are read from the kernel-shared ring. The index is masked to the queue length.")]
     internal sealed unsafe class Registration : IDisposable // NOSONAR S6640 -- completion records stay inside the ring.
     {
+        /// <summary>Upper bound on <see cref="WaitForFinalize" /> so a lost wake cannot hang the handoff forever.</summary>
+        internal int FinalizeDeadlineMilliseconds = 5_000;
+
         private readonly Shard _shard;
 
         private readonly SafeSocketHandle _handle;
@@ -1914,7 +1948,7 @@ internal static class LinuxIoUringEngine
             PublishStagedReader();
             AbandonWrites(pending);
             CancelInFlight(recvCancel, sendCancels);
-            Volatile.Write(ref _disposeArmed, 1);
+            Interlocked.Exchange(ref _disposeArmed, 1);
             if (Volatile.Read(ref _inFlight) == 0 || _shard.IsStopped)
             {
                 FinishDispose(closeInline: true);
@@ -1923,8 +1957,27 @@ internal static class LinuxIoUringEngine
 
         private void WaitForFinalize()
         {
+            long deadline = Environment.TickCount64 + FinalizeDeadlineMilliseconds;
             while (Volatile.Read(ref _finalized) == 0)
             {
+                if (_shard.IsStopped)
+                {
+                    // The shard stopped after DisposeCore's check. A stopped shard will never retire
+                    // the remaining flight, so finalize here instead of waiting for a completion that
+                    // cannot come.
+                    FinishDispose(closeInline: true);
+                    return;
+                }
+
+                if (Environment.TickCount64 >= deadline)
+                {
+                    // Safety net: never spin forever on a lost wake. FinishDispose finalizes when the
+                    // shard is stopped or the flight is gone; otherwise the handoff returns without
+                    // finalizing rather than hanging.
+                    FinishDispose(closeInline: true);
+                    return;
+                }
+
                 try
                 {
                     _idle.Wait(50, CancellationToken.None);
