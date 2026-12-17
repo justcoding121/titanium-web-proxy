@@ -344,6 +344,52 @@ public class H1InlineReactorTests
         }
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_PipelinedRequests_EachGetsItsOwnResponse()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // Both requests in one write, so the reactor decrypts them into the same plaintext buffer. The
+                // first exchange must use the first request's head, not the second request that follows it.
+                await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                                      "GET /pong HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var first = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, first.Status);
+                Assert.AreEqual("ping", Encoding.ASCII.GetString(first.Body),
+                    "the first pipelined request must get its own response");
+
+                var second = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, second.Status);
+                Assert.AreEqual("pong", Encoding.ASCII.GetString(second.Body),
+                    "the second pipelined request must get its own response");
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2),
+                $"both pipelined TLS exchanges should be relayed inline, saw {H1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, H1InlineReactor.Handoffs, "pipelined TLS requests must not hand off");
+            Assert.AreEqual(2, origin.RequestCount, "every pipelined request reaches the origin exactly once");
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
     private static (ProxyServer Proxy, TransparentProxyEndPoint Endpoint) StartTlsInline(int originPort,
         X509Certificate2 cert)
     {

@@ -459,6 +459,7 @@ internal sealed class H1InlineConnection
             if (_requestPending)
             {
                 ReadOrigin();
+                DrainBufferedPlaintext();
             }
             else
             {
@@ -515,9 +516,24 @@ internal sealed class H1InlineConnection
             }
         }
 
+        DrainBufferedPlaintext();
+
         if (_client >= 0)
         {
             UpdateInterest();
+        }
+    }
+
+    /// <summary>
+    ///     Processes a pipelined TLS request that was already decrypted into the plaintext buffer while the previous
+    ///     response was outstanding. The client socket is empty, so no readiness event will arrive for it; the buffered
+    ///     bytes must be consumed directly once the exchange is over and nothing is still queued to the client.
+    /// </summary>
+    private void DrainBufferedPlaintext()
+    {
+        if (_tlsRead is not null && _client >= 0 && !_requestPending && !HasPendingClientWrite && _plainLength > 0)
+        {
+            ReadClient();
         }
     }
 
@@ -851,6 +867,12 @@ internal sealed class H1InlineConnection
 
     private void BeginExchange(in H1FlatRequestHead head, int total)
     {
+        var buffer = BuildRequestForOrigin(head, total, out var sendLength);
+        BeginExchange(head, total, buffer, sendLength);
+    }
+
+    private void BeginExchange(in H1FlatRequestHead head, int total, byte[] toOriginBuffer, int sendLength)
+    {
         // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
@@ -869,7 +891,7 @@ internal sealed class H1InlineConnection
         _responseStatus = 0;
         _exchangeRecorded = false;
         MarkInFlight();
-        _toOriginBuffer = BuildRequestForOrigin(head, total, out var sendLength);
+        _toOriginBuffer = toOriginBuffer;
         _toOriginLength = sendLength;
         _toOriginOffset = 0;
         FlushToOrigin();
@@ -909,7 +931,7 @@ internal sealed class H1InlineConnection
         _kernel.Close(stale);
     }
 
-    private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength)
+    private byte[] BuildRequestForOrigin(in H1FlatRequestHead head, int length, out int sendLength, bool stage = false)
     {
         sendLength = length;
         var hostOverride = EffectiveHostOverride(head);
@@ -920,15 +942,29 @@ internal sealed class H1InlineConnection
         var stripConnection = _stripConnectionForOrigin && head.ConnectionLineOffset >= 0;
         if (hostOverride.IsEmpty && !stripConnection)
         {
-            return _clientRead;
+            if (!stage)
+            {
+                return _clientRead;
+            }
+
+            // A pipelined request is about to overwrite _clientRead, so the verbatim request is staged out of it.
+            Buffer.BlockCopy(_clientRead, 0, _originWrite, 0, length);
+            return _originWrite;
         }
 
         // An equal-length Host substitution with nothing to remove is applied in place: that preserves the head
         // length, every later offset, and the single-send shape.
         if (!hostOverride.IsEmpty && !stripConnection && head.HostValueLength == hostOverride.Length)
         {
-            hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
-            return _clientRead;
+            if (!stage)
+            {
+                hostOverride.CopyTo(_clientRead.AsSpan(head.HostValueOffset, hostOverride.Length));
+                return _clientRead;
+            }
+
+            Buffer.BlockCopy(_clientRead, 0, _originWrite, 0, length);
+            hostOverride.CopyTo(_originWrite.AsSpan(head.HostValueOffset, hostOverride.Length));
+            return _originWrite;
         }
 
         var message = _clientRead.AsSpan(0, length);
@@ -1868,13 +1904,21 @@ internal sealed class H1InlineConnection
         }
 
         var remaining = _plainLength - total;
-        if (remaining > 0)
+        if (remaining == 0)
         {
-            Buffer.BlockCopy(_clientRead, total, _clientRead, 0, remaining);
+            _plainLength = 0;
+            BeginExchange(head, total);
+            return;
         }
 
+        // A pipelined request follows this one in the same plaintext buffer. The request bytes must stay valid for
+        // the origin send (and a possible replay), so build them into the staging buffer before moving the next
+        // request to the front of _clientRead. Building first is what keeps the head's offsets pointing at this
+        // request rather than the one that follows it.
+        var buffer = BuildRequestForOrigin(head, total, out var sendLength, stage: true);
+        Buffer.BlockCopy(_clientRead, total, _clientRead, 0, remaining);
         _plainLength = remaining;
-        BeginExchange(head, total);
+        BeginExchange(head, total, buffer, sendLength);
     }
 
     private void SendTls(byte[] buffer, int offset, int count)
