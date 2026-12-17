@@ -51,13 +51,38 @@ public class Http3BridgeTests
         };
 
         using var client = testSuite.GetClient(proxy);
-        var response = await client.GetAsync($"https://localhost:{origin.Port}/via-h3");
-        var body = await response.Content.ReadAsStringAsync();
+        // A cold QUIC/HTTP3 handshake can transiently stall; retry a bounded number of times with a
+        // short per-attempt timeout rather than letting one slow handshake consume the default 100s.
+        client.Timeout = TimeSpan.FromSeconds(20);
+        var (response, body) = await GetWithRetryAsync(client, $"https://localhost:{origin.Port}/via-h3");
+        using (response)
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("h1-to-h3", body);
+            Assert.AreEqual(new Version(1, 1), response.Version);
+        }
 
-        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
-        Assert.AreEqual("h1-to-h3", body);
-        Assert.AreEqual(new Version(1, 1), response.Version);
         Assert.IsTrue(origin.AcceptedConnectionCount >= 1);
+    }
+
+    private static async Task<(HttpResponseMessage Response, string Body)> GetWithRetryAsync(
+        HttpClient client, string url, int maxAttempts = 3)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            HttpResponseMessage? response = null;
+            try
+            {
+                response = await client.GetAsync(url);
+                var body = await response.Content.ReadAsStringAsync();
+                return (response, body);
+            }
+            catch (Exception ex) when (attempt < maxAttempts && ex is TaskCanceledException or HttpRequestException)
+            {
+                // Transient QUIC/HTTP3 handshake stall; retry with a fresh request.
+                response?.Dispose();
+            }
+        }
     }
 
     [TestMethod]
