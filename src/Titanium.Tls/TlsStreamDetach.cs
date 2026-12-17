@@ -65,7 +65,32 @@ internal sealed class TlsStreamDetach : IDisposable
     internal bool LeaveTransportOpen { get; }
 
     /// <summary>Unconsumed ciphertext bytes already read from the transport.</summary>
-    internal ReadOnlyMemory<byte> CiphertextTail { get; }
+    internal ReadOnlyMemory<byte> CiphertextTail { get; private set; }
+
+    /// <summary>
+    ///     Prepends bytes to the transport stream by appending them after the existing ciphertext tail.
+    ///     Used when a handoff is declined after the transport already read ahead: the drained bytes arrived
+    ///     after the tail and must be decrypted in that order.
+    /// </summary>
+    internal void PrependCiphertext(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> tail = CiphertextTail.Span;
+        var combined = new byte[tail.Length + bytes.Length];
+        tail.CopyTo(combined);
+        bytes.CopyTo(combined.AsSpan(tail.Length));
+        if (_ciphertextBuffer is not null)
+        {
+            InboundBufferPool.Return(_ciphertextBuffer);
+        }
+
+        _ciphertextBuffer = combined;
+        CiphertextTail = combined.AsMemory(0, combined.Length);
+    }
 
     /// <summary>Decrypted plaintext bytes not yet returned to the caller.</summary>
     internal ReadOnlyMemory<byte> PlaintextTail { get; }

@@ -272,6 +272,12 @@ internal sealed class H1InlineConnection
         _tlsProtocol = handoff.Protocol;
         _tlsCipherSuite = handoff.CipherSuite;
         _clientCipher = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > _clientCipher.Length)
+        {
+            InboundBufferPool.Return(_clientCipher);
+            _clientCipher = new byte[handoff.Ciphertext.Length];
+        }
+
         _tlsCipherOut = InboundBufferPool.Rent();
         if (handoff.Ciphertext.Length > 0)
         {

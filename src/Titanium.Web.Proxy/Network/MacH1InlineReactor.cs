@@ -913,6 +913,14 @@ internal sealed class MacH1InlineReactor
         /// <summary>Starts a relay for one already-admitted, already-prepared client on this shard's thread.</summary>
         private void StartConnection(int client, H1InlineTlsHandoff? handoff = null)
         {
+            if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
+            {
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
+                    H1InlineHandoffReason.BodyTooLarge);
+                return;
+            }
+
             Interlocked.Increment(ref _startedConnections);
             var connection = new H1InlineConnection(this, _reactor.Server, _reactor._target, client, handoff);
             _connections[client] = connection;

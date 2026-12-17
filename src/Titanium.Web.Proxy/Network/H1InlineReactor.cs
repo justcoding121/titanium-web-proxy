@@ -795,6 +795,14 @@ internal sealed class H1InlineReactor
 
         private void StartConnection(int client, H1InlineTlsHandoff? handoff = null)
         {
+            if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
+            {
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
+                    H1InlineHandoffReason.BodyTooLarge);
+                return;
+            }
+
             H1InlineNative.PrepareDescriptor(client);
             var connection = new H1InlineConnection(Kernel, _reactor.Server, Target, client, handoff);
             _connections[client] = connection;

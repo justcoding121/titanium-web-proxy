@@ -4,6 +4,8 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -954,6 +956,321 @@ public class H1InlineReactorTests
         Assert.IsFalse(accepted.Client.SafeHandle.IsClosed, "a second handoff release must be a no-op");
         stream.Dispose();
         Assert.IsFalse(accepted.Client.SafeHandle.IsClosed, "dispose after handoff must not close the socket");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task IoUringHandoff_WithReadAhead_PreservesDrainedBytesOnAcceptAndDecline()
+    {
+        if (!IsLinux || !LinuxIoUringProbe.IsEnvRequested())
+        {
+            Assert.Inconclusive("Set TITANIUM_IO_URING=1 on Linux to run the io_uring handoff test.");
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await RunIoUringHandoffAsync(cert, HandoffMode.Accept, 128);
+        await RunIoUringHandoffAsync(cert, HandoffMode.Decline, 128);
+        await RunIoUringHandoffAsync(cert, HandoffMode.Overflow, 20_000);
+    }
+
+    private enum HandoffMode
+    {
+        Accept,
+        Decline,
+        Overflow,
+    }
+
+    private static async Task RunIoUringHandoffAsync(X509Certificate2 cert, HandoffMode mode, int payloadLength)
+    {
+        using var shard = LinuxIoUringEngine.StartPrivate(8, 16 * 1024);
+        Assert.IsNotNull(shard);
+        (Socket clientSocket, Socket serverSocket) = PairSockets();
+        using var clientNetwork = new NetworkStream(clientSocket, ownsSocket: true);
+        var recording = new RecordingStream(clientNetwork);
+        using var clientSsl = new SslStream(recording, leaveInnerStreamOpen: true, static (_, _, _, _) => true);
+
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, endpoint, out var host, out var port, out var lane));
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Parse(host), port, lane);
+        var reactor = CreateUnstartedReactor(proxy, inlineEndpoint, createWake: mode != HandoffMode.Decline);
+        SetInlineReactor(proxy, reactor);
+
+        LinuxIoUringEngine.Registration? registration = null;
+        var transport = new LinuxIoUringStream(serverSocket, ownsSocket: false,
+            socket => registration = shard.Register(socket));
+        using var connection = new TcpClientConnection(proxy, serverSocket);
+        SetClientTransport(connection, transport);
+        var serverTls = new TlsStream(transport, leaveInnerStreamOpen: false);
+
+        try
+        {
+            var serverAuth = serverTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+            });
+            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            recording.Reset();
+            byte[] payload = new byte[payloadLength];
+            for (int i = 0; i < payload.Length; i++)
+            {
+                payload[i] = (byte)(i * 31 + 7);
+            }
+
+            await clientSsl.WriteAsync(payload);
+            await clientSsl.FlushAsync();
+
+            Assert.IsNotNull(registration);
+            int required = mode == HandoffMode.Overflow ? payloadLength : 1;
+            Assert.IsTrue(SpinWait.SpinUntil(() => HeldBytes(registration) >= required, TimeSpan.FromSeconds(10)),
+                $"the io_uring receive must hold the read-ahead bytes (mode={mode}, held={HeldBytes(registration)})");
+
+            byte[] recorded = recording.Captured;
+            Assert.IsTrue(recorded.Length > 0, "the client must have written a TLS record");
+
+            bool handedOff = proxy.TryHandOffManagedTlsToInline(endpoint, connection, serverTls, out var fallback);
+            if (mode == HandoffMode.Accept)
+            {
+                Assert.IsTrue(handedOff, "the reactor must accept the handoff");
+                Assert.IsNull(fallback);
+                object? intake = DequeueIntake(reactor);
+                Assert.IsNotNull(intake);
+                H1InlineTlsHandoff handoff = GetHandoff(intake);
+                Assert.IsTrue(handoff.Ciphertext.Length >= recorded.Length,
+                    $"handoff ciphertext ({handoff.Ciphertext.Length}) must include the drained record ({recorded.Length})");
+                CollectionAssert.AreEqual(recorded, handoff.Ciphertext[^recorded.Length..],
+                    "the drained read-ahead record must follow the ciphertext tail in the handoff");
+                handoff.DisposeKeys();
+                LinuxEpollNative.Close(GetClient(intake));
+            }
+            else
+            {
+                Assert.IsFalse(handedOff, $"the handoff must be declined (mode={mode})");
+                Assert.IsNotNull(fallback, "a declined handoff must return a fallback stream");
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                byte[] got = new byte[payload.Length];
+                int filled = 0;
+                while (filled < got.Length)
+                {
+                    int read = await fallback.ReadAsync(got.AsMemory(filled), cts.Token);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    filled += read;
+                }
+
+                Assert.AreEqual(payload.Length, filled,
+                    $"the fallback must decrypt every drained byte (mode={mode})");
+                CollectionAssert.AreEqual(payload, got);
+                await fallback.DisposeAsync();
+            }
+        }
+        finally
+        {
+            await serverTls.DisposeAsync();
+            CloseReactor(reactor);
+        }
+    }
+
+    private static H1InlineReactor CreateUnstartedReactor(ProxyServer proxy, H1InlineEndpoint endpoint, bool createWake)
+    {
+        var ctor = typeof(H1InlineReactor).GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            null,
+            [typeof(ProxyServer), typeof(H1InlineEndpoint), typeof(int)],
+            null)!;
+        var reactor = (H1InlineReactor)ctor.Invoke([proxy, endpoint, 1]);
+        if (createWake)
+        {
+            object shard = GetShard(reactor);
+            var create = shard.GetType().GetMethod("TryCreateHandoffOnly",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            Assert.IsTrue((bool)create.Invoke(shard, null)!);
+        }
+
+        return reactor;
+    }
+
+    private static object GetShard(H1InlineReactor reactor)
+    {
+        var shards = (Array)typeof(H1InlineReactor)
+            .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(reactor)!;
+        return shards.GetValue(0)!;
+    }
+
+    private static void SetInlineReactor(ProxyServer proxy, H1InlineReactor reactor) =>
+        typeof(ProxyServer).GetField("inlineReactor", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(proxy, reactor);
+
+    private static void SetClientTransport(TcpClientConnection connection, Stream transport) =>
+        typeof(TcpClientConnection).GetField("_transport", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, transport);
+
+    private static object? DequeueIntake(H1InlineReactor reactor)
+    {
+        object shard = GetShard(reactor);
+        object queue = shard.GetType().GetField("_intake", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(shard)!;
+        var tryDequeue = queue.GetType().GetMethod("TryDequeue")!;
+        object?[] args = [null];
+        return (bool)tryDequeue.Invoke(queue, args)! ? args[0] : null;
+    }
+
+    private static H1InlineTlsHandoff GetHandoff(object intake) =>
+        (H1InlineTlsHandoff)intake.GetType()
+            .GetProperty("Handoff", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+            .GetValue(intake)!;
+
+    private static int GetClient(object intake) =>
+        (int)intake.GetType()
+            .GetProperty("Client", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+            .GetValue(intake)!;
+
+    private static void CloseReactor(H1InlineReactor reactor)
+    {
+        object shard = GetShard(reactor);
+        shard.GetType().GetMethod("CloseResources", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+            .Invoke(shard, null);
+    }
+
+    private static int HeldBytes(LinuxIoUringEngine.Registration registration)
+    {
+        Type type = typeof(LinuxIoUringEngine.Registration);
+        var held = (Array)type.GetField("_held", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(registration)!;
+        int head = (int)type.GetField("_head", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(registration)!;
+        int count = (int)type.GetField("_count", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(registration)!;
+        int total = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int index = head + i;
+            if (index >= held.Length)
+            {
+                index -= held.Length;
+            }
+
+            object item = held.GetValue(index)!;
+            Type itemType = item.GetType();
+            int length = (int)itemType.GetProperty("Length",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(item)!;
+            int offset = (int)itemType.GetProperty("Offset",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(item)!;
+            total += length - offset;
+        }
+
+        return total;
+    }
+
+    private static (Socket Client, Socket Server) PairSockets()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.NoDelay = true;
+        client.Connect(listener.LocalEndPoint!);
+        Socket server = listener.Accept();
+        server.NoDelay = true;
+        return (client, server);
+    }
+
+    private sealed class RecordingStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly MemoryStream _written = new();
+
+        internal RecordingStream(Stream inner) => _inner = inner;
+
+        internal byte[] Captured => _written.ToArray();
+
+        internal void Reset() => _written.SetLength(0);
+
+        public override bool CanRead => _inner.CanRead;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => _inner.CanWrite;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            _written.Write(buffer, offset, count);
+            _inner.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            _written.Write(buffer);
+            _inner.Write(buffer);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _written.Write(buffer.Span);
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            _written.Write(buffer, offset, count);
+            return _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     [TestMethod]

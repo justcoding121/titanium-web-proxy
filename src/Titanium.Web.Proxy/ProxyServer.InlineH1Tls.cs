@@ -86,7 +86,10 @@ public partial class ProxyServer
             uring.ReleaseRegistrationForHandoff(out drained);
         }
 
-        if (drained.Length > 0)
+        // The reactor's ciphertext buffer is one pooled record buffer. A combined tail larger than that
+        // cannot be copied into it, so decline the handoff and let the session path decrypt the bytes.
+        bool canOffer = cipher.Length + drained.Length <= InboundBufferPool.BufferLength;
+        if (canOffer && drained.Length > 0)
         {
             var combined = new byte[cipher.Length + drained.Length];
             cipher.CopyTo(combined, 0);
@@ -94,22 +97,28 @@ public partial class ProxyServer
             cipher = combined;
         }
 
-        var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
+        var offered = false;
+        if (canOffer)
+        {
+            var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
+            offered = reactor is not null
+                ? reactor.OfferTls(fd, handoff)
+                : macReactor!.OfferTls(fd, handoff);
+        }
 
-        var offered = reactor is not null
-            ? reactor.OfferTls(fd, handoff)
-            : macReactor!.OfferTls(fd, handoff);
         if (!offered)
         {
             // The reactor declined the descriptor; the session path keeps ownership and continues on the
             // original socket through the detached record layer. If the io_uring registration was already
-            // released for the handoff, re-open a transport over the still-open socket.
+            // released for the handoff, re-open a transport over the still-open socket and re-inject the
+            // read-ahead bytes so the record layer decrypts from the correct boundary.
             if (detach.Transport is LinuxIoUringStream)
             {
                 detach.ReplaceTransport(TcpTransportFactory.CreateTcpTransport(
                     socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers()));
             }
 
+            detach.PrependCiphertext(drained);
             fallbackStream = new TlsRecordLayerStream(detach);
             return false;
         }
