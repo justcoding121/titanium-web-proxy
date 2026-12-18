@@ -52,6 +52,14 @@ public class H1InlineOriginTlsCoverageTests
         }
     }
 
+    private static void RequireLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The epoll shard and its descriptor helpers are Linux-only.");
+        }
+    }
+
     [TestCleanup]
     public void CleanupCounters()
     {
@@ -1735,7 +1743,7 @@ public class H1InlineOriginTlsCoverageTests
     [TestMethod]
     public void H1InlineReactor_OfferOriginTls_WithoutWake_ReturnsFalse()
     {
-        RequireInlineHost();
+        RequireLinux();
         var (proxy, target) = CreateTarget(originTls: true);
         using (proxy)
         {
@@ -1753,7 +1761,7 @@ public class H1InlineOriginTlsCoverageTests
     [TestMethod]
     public void H1InlineReactor_OfferOriginTls_WithWake_EnqueuesAndCloseResourcesDrains()
     {
-        RequireInlineHost();
+        RequireLinux();
         var (proxy, target) = CreateTarget(originTls: true);
         using (proxy)
         {
@@ -1784,7 +1792,7 @@ public class H1InlineOriginTlsCoverageTests
     [TestMethod]
     public void H1InlineReactor_DrainOriginIntake_DispatchesFailureAndSuccess()
     {
-        RequireInlineHost();
+        RequireLinux();
         var (proxy, target) = CreateTarget(originTls: true);
         using (proxy)
         {
@@ -1834,7 +1842,7 @@ public class H1InlineOriginTlsCoverageTests
     [TestMethod]
     public void LinuxEpollKernel_OfferOriginTls_DelegatesToShard()
     {
-        RequireInlineHost();
+        RequireLinux();
         var (proxy, target) = CreateTarget(originTls: true);
         using (proxy)
         {
