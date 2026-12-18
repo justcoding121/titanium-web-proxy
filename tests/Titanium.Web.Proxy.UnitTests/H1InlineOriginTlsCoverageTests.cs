@@ -1925,6 +1925,7 @@ public class H1InlineOriginTlsCoverageTests
     [TestMethod]
     public void IsEligible_UpstreamAuthProxyAndDefaultPort_CoverFallbacks()
     {
+        RequireInlineHost();
         using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
         proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", 8080, "user", "pass");
         var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
