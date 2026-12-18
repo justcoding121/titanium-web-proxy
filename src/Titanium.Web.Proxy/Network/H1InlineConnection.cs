@@ -183,9 +183,11 @@ internal sealed class H1InlineConnection
     private bool _tunnelClientEof;
     private bool _tunnelOriginEof;
     private bool _tunnelClientSocketEof;
+    private bool _tunnelOriginSocketEof;
     private bool _tunnelClientWriteClosed;
     private bool _tunnelOriginWriteClosed;
     private bool _tunnelOriginShutdownPending;
+    private bool _originCloseNotifySent;
     private long _tunnelDrainDeadline;
     private int _tunnelDrainCounted;
 
@@ -382,6 +384,7 @@ internal sealed class H1InlineConnection
             Interlocked.Decrement(ref H1InlineCounters.TunnelDrains);
         }
 
+        var originTls = _originTlsRead is not null;
         CancelOriginDial();
         DisposeOriginTls();
 
@@ -400,6 +403,13 @@ internal sealed class H1InlineConnection
 
         if (_origin >= 0)
         {
+            if (originTls)
+            {
+                // The origin-TLS dial shares the session path's socket disposal, which sets SO_LINGER(0); clear it
+                // before the last descriptor closes so the origin reads a FIN rather than a reset.
+                ClearLinger(_origin);
+            }
+
             _kernel.Close(_origin);
             _origin = -1;
         }
@@ -680,6 +690,12 @@ internal sealed class H1InlineConnection
             {
                 TunnelReadClient();
             }
+
+            if (_origin >= 0 && _originTlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
+                && (_originCipherLength > _originCipherOffset || _originPlainLength > 0 || _tunnelOriginSocketEof))
+            {
+                TunnelReadOrigin();
+            }
         }
 
         if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && !_tunnelClientEof && !HasPendingOriginWrite)
@@ -715,9 +731,7 @@ internal sealed class H1InlineConnection
             FlushToOrigin();
             if (_origin >= 0 && _tunnelOriginShutdownPending && !HasPendingOriginWrite)
             {
-                _tunnelOriginShutdownPending = false;
-                _tunnelOriginWriteClosed = true;
-                _kernel.ShutdownWrite(_origin);
+                FinishOriginWriteShutdown();
             }
 
             if (_origin >= 0 && !HasPendingOriginWrite)
@@ -727,6 +741,13 @@ internal sealed class H1InlineConnection
                     && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
                 {
                     TunnelReadClient();
+                }
+
+                if (_originTlsRead is not null && !HasPendingOriginWrite && !HasPendingClientWrite
+                    && (_originCipherLength > _originCipherOffset || _originPlainLength > 0
+                        || _tunnelOriginSocketEof))
+                {
+                    TunnelReadOrigin();
                 }
             }
         }
@@ -1025,6 +1046,12 @@ internal sealed class H1InlineConnection
 
     private void TunnelReadOrigin()
     {
+        if (_originTlsRead is not null)
+        {
+            TunnelReadOriginTls();
+            return;
+        }
+
         var result = _kernel.Recv(_origin, _originRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags);
         if (result.Count > 0)
         {
@@ -1042,6 +1069,220 @@ internal sealed class H1InlineConnection
         {
             Drop();
         }
+    }
+
+    /// <summary>
+    ///     Reads and decrypts the origin's TLS records for the tunnel, mirroring <see cref="TunnelReadClientTls" /> for
+    ///     the origin direction. Application data is re-encrypted to the client (or sent verbatim on a cleartext client
+    ///     leg); control records are handled by <see cref="HandleTunnelOriginControlRecord" />.
+    /// </summary>
+    private void TunnelReadOriginTls()
+    {
+        FlushTunnelOriginPlaintext();
+
+        if (!TunnelDecryptOriginRecords())
+        {
+            return;
+        }
+
+        if (_tunnelOriginSocketEof)
+        {
+            if (!HasPendingClientWrite && _originPlainLength == 0 && _originCipherLength == _originCipherOffset)
+            {
+                TunnelOriginEof();
+            }
+
+            return;
+        }
+
+        CompactOriginCipher();
+        if (_originCipherLength >= _originCipher!.Length)
+        {
+            // A record that cannot fit in the ciphertext buffer is malformed.
+            Drop();
+            return;
+        }
+
+        var result = _kernel.Recv(_origin, _originCipher.AsSpan(_originCipherLength), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            _originCipherLength += (int)result.Count;
+            TunnelDecryptOriginRecords();
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            _tunnelOriginSocketEof = true;
+            if (!TunnelDecryptOriginRecords())
+            {
+                return;
+            }
+
+            if (!HasPendingClientWrite && _originPlainLength == 0 && _originCipherLength == _originCipherOffset)
+            {
+                TunnelOriginEof();
+            }
+
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
+    ///     Decrypts buffered origin TLS records for the tunnel, streaming each application-data record straight to the
+    ///     client. Mirrors <see cref="TunnelDecryptRecords" /> for the origin direction.
+    /// </summary>
+    private bool TunnelDecryptOriginRecords()
+    {
+        while (_originCipherLength - _originCipherOffset >= TlsRecordProtector.HeaderLength)
+        {
+            if (HasPendingClientWrite || HasPendingOriginWrite)
+            {
+                return true;
+            }
+
+            var recordLength = (_originCipher![_originCipherOffset + 3] << 8) | _originCipher[_originCipherOffset + 4];
+            if (recordLength > TlsRecordProtector.MaxCiphertext)
+            {
+                Drop();
+                return false;
+            }
+
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            if (_originCipherLength - _originCipherOffset < total)
+            {
+                break;
+            }
+
+            var recordStart = _originCipherOffset;
+            var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
+            _originCipherOffset += total;
+            if (!result.Success)
+            {
+                Drop();
+                return false;
+            }
+
+            if (result.ContentType == 23)
+            {
+                if (result.ContentLength > 0)
+                {
+                    _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+                        .CopyTo(_originRead.AsSpan(0));
+                    SendTunnel(_originRead, 0, result.ContentLength);
+                    if (HasPendingClientWrite)
+                    {
+                        return true;
+                    }
+                }
+
+                continue;
+            }
+
+            if (!HandleTunnelOriginControlRecord(result, recordStart))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool HandleTunnelOriginControlRecord(in RecordResult result, int recordStart)
+    {
+        if (result.ContentType == 20)
+        {
+            // TLS 1.3 middlebox-compatibility ChangeCipherSpec: no application meaning.
+            return true;
+        }
+
+        if (result.ContentType == 21)
+        {
+            // The origin sent a TLS alert; the connection is ending.
+            Drop();
+            return false;
+        }
+
+        if (result.ContentType == 22 && result.ContentLength >= 1)
+        {
+            var content = _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength);
+            if (content[0] == 24)
+            {
+                if (content.Length < 5)
+                {
+                    Drop();
+                    return false;
+                }
+
+                // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
+                // before rotating the write key (RFC 8446 section 4.6.3).
+                if (!_originTlsRead!.TryRotateKey())
+                {
+                    Drop();
+                    return false;
+                }
+
+                if (content[4] == 1)
+                {
+                    Span<byte> message = stackalloc byte[5];
+                    message[0] = 24;
+                    message[1] = 0;
+                    message[2] = 0;
+                    message[3] = 1;
+                    message[4] = 0;
+                    var written = _originTlsWrite!.Protect(22, message, _originCipherOut);
+                    var send = _kernel.Send(_origin, _originCipherOut.AsSpan(0, written), _kernel.SendFlags);
+                    switch (ClassifySend(send.Count, written, send.Error))
+                    {
+                        case H1InlineIoOutcome.Complete:
+                            break;
+                        case H1InlineIoOutcome.Partial:
+                            _originTlsPendingCipherLength = written;
+                            _originTlsPendingCipherOffset = (int)send.Count;
+                            break;
+                        case H1InlineIoOutcome.Retry:
+                            _originTlsPendingCipherLength = written;
+                            _originTlsPendingCipherOffset = 0;
+                            break;
+                        default:
+                            Drop();
+                            return false;
+                    }
+
+                    if (!_originTlsWrite.TryRotateKey())
+                    {
+                        Drop();
+                        return false;
+                    }
+                }
+            }
+
+            // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+            return true;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Flushes any origin plaintext already decrypted into <see cref="_originRead" /> to the client. In the tunnel
+    ///     application data is streamed straight through, so this only covers a tail carried over from the HTTP phase.
+    /// </summary>
+    private void FlushTunnelOriginPlaintext()
+    {
+        if (_originPlainLength <= 0 || HasPendingClientWrite)
+        {
+            return;
+        }
+
+        var length = _originPlainLength;
+        _originPlainLength = 0;
+        SendTunnel(_originRead, 0, length);
     }
 
     /// <summary>
@@ -1091,8 +1332,7 @@ internal sealed class H1InlineConnection
         _tunnelClientEof = true;
         if (_origin >= 0 && !_tunnelOriginWriteClosed)
         {
-            _tunnelOriginWriteClosed = true;
-            _kernel.ShutdownWrite(_origin);
+            FinishOriginWriteShutdown();
         }
 
         StartTunnelDrain();
@@ -1101,6 +1341,11 @@ internal sealed class H1InlineConnection
 
     private void TunnelOriginEof()
     {
+        if (_tunnelOriginEof)
+        {
+            return;
+        }
+
         _tunnelOriginEof = true;
 
         // Mirror the asynchronous tunnel: always deliver a FIN to the origin first, so its read side observes EOF
@@ -1108,15 +1353,7 @@ internal sealed class H1InlineConnection
         // origin's stream.
         if (_origin >= 0 && !_tunnelOriginWriteClosed)
         {
-            if (HasPendingOriginWrite)
-            {
-                _tunnelOriginShutdownPending = true;
-            }
-            else
-            {
-                _tunnelOriginWriteClosed = true;
-                _kernel.ShutdownWrite(_origin);
-            }
+            FinishOriginWriteShutdown();
         }
 
         if (_client >= 0 && !_tunnelClientWriteClosed)
@@ -1127,6 +1364,46 @@ internal sealed class H1InlineConnection
 
         StartTunnelDrain();
         TryFinishTunnel();
+    }
+
+    /// <summary>
+    ///     Finishes the origin write side. For a TLS origin this sends a <c>close_notify</c> alert and flushes it
+    ///     before the transport half-close; if the alert cannot leave yet, the shutdown stays pending until the write
+    ///     drains. A cleartext origin is half-closed directly.
+    /// </summary>
+    private void FinishOriginWriteShutdown()
+    {
+        if (_origin < 0 || _tunnelOriginWriteClosed)
+        {
+            return;
+        }
+
+        if (HasPendingOriginWrite)
+        {
+            _tunnelOriginShutdownPending = true;
+            return;
+        }
+
+        if (_originTlsWrite is not null && !_originCloseNotifySent)
+        {
+            _originCloseNotifySent = true;
+            Span<byte> alert = stackalloc byte[2];
+            alert[0] = 1;
+            alert[1] = 0;
+            var written = _originTlsWrite.Protect(21, alert, _originCipherOut);
+            _originTlsPendingCipherLength = written;
+            _originTlsPendingCipherOffset = 0;
+            FlushToOriginTls();
+            if (HasPendingOriginWrite)
+            {
+                _tunnelOriginShutdownPending = true;
+                return;
+            }
+        }
+
+        _tunnelOriginShutdownPending = false;
+        _tunnelOriginWriteClosed = true;
+        _kernel.ShutdownWrite(_origin);
     }
 
     private void StartTunnelDrain()
@@ -1520,9 +1797,11 @@ internal sealed class H1InlineConnection
         _tunnelClientEof = false;
         _tunnelOriginEof = false;
         _tunnelClientSocketEof = false;
+        _tunnelOriginSocketEof = false;
         _tunnelClientWriteClosed = false;
         _tunnelOriginWriteClosed = false;
         _tunnelOriginShutdownPending = false;
+        _originCloseNotifySent = false;
         _tunnelDrainDeadline = 0;
 
         // Always stamped: the exchange counter is observable state an operator and the tests both read, so it must
@@ -1562,6 +1841,7 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        var originTls = _originTlsRead is not null;
         DisposeOriginTls();
         var stale = _origin;
         _origin = -1;
@@ -1571,6 +1851,11 @@ internal sealed class H1InlineConnection
         // The replacement dial gets a fresh number, and a filter the kernel still holds for the stale one would be
         // reported to this shard after that number is reused. Releasing explicitly is what keeps the redial clean.
         _kernel.Release(stale);
+        if (originTls)
+        {
+            ClearLinger(stale);
+        }
+
         _kernel.Close(stale);
     }
 
@@ -3107,6 +3392,7 @@ internal sealed class H1InlineConnection
     private void HandOffTls(H1InlineHandoffReason reason)
     {
         Interlocked.Increment(ref H1InlineCounters.Handoffs);
+        var originTls = _originTlsRead is not null;
         CancelOriginDial();
         DisposeOriginTls();
         var client = _client;
@@ -3117,6 +3403,11 @@ internal sealed class H1InlineConnection
         if (origin >= 0)
         {
             _kernel.Release(origin);
+            if (originTls)
+            {
+                ClearLinger(origin);
+            }
+
             _kernel.Close(origin);
         }
 

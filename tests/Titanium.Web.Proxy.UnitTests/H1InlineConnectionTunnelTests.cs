@@ -1172,6 +1172,326 @@ public class H1InlineConnectionTunnelTests
         }
     }
 
+    private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateOriginTlsTarget()
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 443, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+        return (proxy, target);
+    }
+
+    private static H1InlineConnection EnterDualTlsTunnel(
+        TunnelKernel kernel, ProxyServer proxy, H1InlineRelayTarget target,
+        TlsRecordProtector clientRead, TlsRecordProtector clientWrite, TlsRecordProtector clientSender,
+        TlsRecordProtector originRead, TlsRecordProtector originWrite, TlsRecordProtector originSender)
+    {
+        byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+            Handoff(clientRead, clientWrite, clientCiphertext));
+        var originHandoff = new H1InlineOriginTlsHandoff(
+            new TlsTrafficKeys(originRead, originWrite, false, TlsAeadSuite.Aes128Gcm),
+            Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        connection.AttachOriginTls(OriginDescriptor, originHandoff);
+        Assert.AreEqual(OriginDescriptor, connection.Origin, "the origin TLS handoff installs the origin");
+        kernel.EnqueueRecv(OriginDescriptor,
+            ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(SwitchingProtocols)));
+        connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+        return connection;
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_RelaysMaskedFrameBothWays()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                // Advance the verifiers past the request and the 101 head.
+                Assert.IsTrue(originVerifier.TryUnprotect(kernel.SentToOrigin[0]).Success,
+                    "the request is encrypted to the origin");
+                Assert.IsTrue(clientVerifier.TryUnprotect(kernel.SentToClient[0]).Success,
+                    "the 101 head is encrypted to the client");
+
+                // A masked WebSocket frame from the client crosses the client-TLS and origin-TLS legs.
+                byte[] frame = { 0x81, 0x85, 0x01, 0x02, 0x03, 0x04, 0x69, 0x67, 0x6f, 0x68, 0x6e };
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(clientSender, 23, frame));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                RecordResult toOrigin = originVerifier.TryUnprotect(kernel.SentToOrigin[^1]);
+                Assert.IsTrue(toOrigin.Success, "the client frame is re-encrypted to the origin");
+                CollectionAssert.AreEqual(frame,
+                    kernel.SentToOrigin[^1].AsSpan(toOrigin.ContentOffset, toOrigin.ContentLength).ToArray());
+
+                // The origin echoes the frame back; it crosses the origin-TLS and client-TLS legs.
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23, frame));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                RecordResult toClient = clientVerifier.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(toClient.Success, "the origin frame is re-encrypted to the client");
+                CollectionAssert.AreEqual(frame,
+                    kernel.SentToClient[^1].AsSpan(toClient.ContentOffset, toClient.ContentLength).ToArray());
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateRequestZero_RotatesReadKey()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 21;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originWrite.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(clientVerifier.TryUnprotect(kernel.SentToClient[0]).Success,
+                    "the verifier advances past the 101 head");
+                int clientCount = kernel.SentToClient.Count;
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 0 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count,
+                    "a KeyUpdate with request=0 needs no answer");
+
+                Assert.IsTrue(originSender.TryRotateKey());
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23, "after"u8.ToArray()));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                RecordResult after = clientVerifier.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(after.Success, "the rotated origin read key decrypts the next record");
+                Assert.AreEqual("after",
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], after.ContentOffset, after.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateRequestOne_AnswersAndRotatesWriteKey()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 22;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originWrite.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originVerifier.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(originVerifier.TryUnprotect(kernel.SentToOrigin[0]).Success,
+                    "the verifier advances past the request");
+                Assert.IsTrue(clientVerifier.TryUnprotect(kernel.SentToClient[0]).Success,
+                    "the verifier advances past the 101 head");
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                RecordResult answer = originVerifier.TryUnprotect(kernel.SentToOrigin[^1]);
+                Assert.IsTrue(answer.Success, "the KeyUpdate answer is encrypted under the old write key");
+                Assert.AreEqual(22, answer.ContentType);
+                CollectionAssert.AreEqual(new byte[] { 24, 0, 0, 1, 0 },
+                    kernel.SentToOrigin[^1].AsSpan(answer.ContentOffset, answer.ContentLength).ToArray(),
+                    "the answer is a KeyUpdate with request=0");
+
+                Assert.IsTrue(originSender.TryRotateKey());
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23, "after"u8.ToArray()));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                RecordResult after = clientVerifier.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(after.Success, "the rotated origin read key decrypts the next record");
+                Assert.AreEqual("after",
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], after.ContentOffset, after.ContentLength));
+
+                Assert.IsTrue(originVerifier.TryRotateKey());
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(clientSender, 23, "reply"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                RecordResult reply = originVerifier.TryUnprotect(kernel.SentToOrigin[^1]);
+                Assert.IsTrue(reply.Success, "the rotated origin write key encrypts the next client record");
+                Assert.AreEqual("reply",
+                    Encoding.ASCII.GetString(kernel.SentToOrigin[^1], reply.ContentOffset, reply.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginControlRecords_AreIgnored()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                int clientCount = kernel.SentToClient.Count;
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 20, new byte[] { 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count,
+                    "a ChangeCipherSpec record carries no application data");
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 22, new byte[] { 4, 0, 0, 1, 0 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count,
+                    "a NewSessionTicket record carries no application data");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginAlert_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 21, new byte[] { 2, 40 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a TLS alert from the origin ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_ClientEof_SendsOriginCloseNotify()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(originVerifier.TryUnprotect(kernel.SentToOrigin[0]).Success,
+                    "the verifier advances past the request");
+
+                kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                RecordResult alert = originVerifier.TryUnprotect(kernel.SentToOrigin[^1]);
+                Assert.IsTrue(alert.Success, "a client EOF sends a TLS close_notify to the origin");
+                Assert.AreEqual(21, alert.ContentType);
+                CollectionAssert.AreEqual(new byte[] { 1, 0 },
+                    kernel.SentToOrigin[^1].AsSpan(alert.ContentOffset, alert.ContentLength).ToArray(),
+                    "the alert is close_notify");
+                CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                    "the origin write side is shut down after the close_notify");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsLane_NonWebSocketRequest_HandsOffToSessionPath()
+    {
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            {
+                byte[] ciphertext = ProtectRecords(clientSender, 23,
+                    Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: h\r\n\r\n"));
+                var kernel = new TunnelKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, ciphertext));
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "a non-WebSocket request on an origin-TLS lane hands off to the session path");
+                Assert.AreEqual(1, kernel.ReleaseCount);
+            }
+        }
+    }
+
     private sealed class TunnelKernel : IH1InlineKernel
     {
         private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
