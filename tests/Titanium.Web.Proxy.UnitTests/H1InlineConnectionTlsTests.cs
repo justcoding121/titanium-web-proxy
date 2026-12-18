@@ -194,6 +194,41 @@ public class H1InlineConnectionTlsTests
     }
 
     [TestMethod]
+    public void TlsClient_OversizedIncompleteHead_HandsOffToSessionPath()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // An incomplete request head (no CRLFCRLF) that fills the plaintext buffer past
+                // ReadBufferBytes - MaxPlaintext. The decrypt guard refuses the trailing full record, so the relay
+                // must hand off instead of stalling while holding its fixed buffers.
+                byte[] full = new byte[TlsRecordProtector.MaxPlaintext];
+                Array.Fill(full, (byte)'a');
+                byte[] tail = new byte[100];
+                Array.Fill(tail, (byte)'b');
+
+                // 3 * 16384 + 100 = 49252 bytes: above 49152 (ReadBufferBytes - MaxPlaintext) but below 65536.
+                // The trailing full record is the one the decrypt guard refuses to append.
+                byte[] ciphertext = ProtectRecords(sender, 23, full, full, full, tail, full);
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "an oversized incomplete head must hand off instead of stalling");
+                Assert.AreEqual(1, kernel.ReleaseCount, "the client descriptor is released to the session path");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is relayed inline");
+            }
+        }
+    }
+
+    [TestMethod]
     public void TlsClient_ResponseSendRetry_ArmsWriteInterestAndResumes()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);

@@ -3718,7 +3718,10 @@ internal sealed class H1InlineConnection
 
         if (head.Kind == H1FlatHeadKind.NeedMore)
         {
-            if (_plainLength >= ReadBufferBytes)
+            // DecryptBufferedRecords refuses to append a record once the plaintext buffer cannot hold a full
+            // MaxPlaintext record, so an incomplete head can stall below ReadBufferBytes. Hand off as soon as the
+            // buffer is within one record of full, which is the earliest point the guard can stop progress.
+            if (_plainLength >= ReadBufferBytes - TlsRecordProtector.MaxPlaintext)
             {
                 HandOff(H1InlineHandoffReason.SplitHead);
             }
