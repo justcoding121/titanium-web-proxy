@@ -2760,6 +2760,44 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task WebSocketTunnel_HalfClose_BoundsTheReactorWaitAndSweepsDrains()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream,
+            "GET /ws-hold HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+
+        const string responseHead = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+                                    "Connection: Upgrade\r\n" +
+                                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        var head = await ReadExactAsync(stream, responseHead.Length);
+        Assert.AreEqual(responseHead, Encoding.ASCII.GetString(head));
+
+        // Half-close the client: the tunnel starts draining while the origin stays open, so the shard's
+        // bounded wait must wake on its own and sweep the drain.
+        stream.Socket.Shutdown(SocketShutdown.Send);
+        await Task.Delay(1500);
+
+        client.Close();
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the half-closed tunnel finishes once the origin closes");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task NonWebSocketUpgrade_HandsOffToSessionPath()
     {
         if (!RequireInlineHost())
@@ -5412,9 +5450,11 @@ public class H1InlineReactorTests
                         continue;
                     }
 
-                    if (path == "/ws")
+                    if (path is "/ws" or "/ws-hold")
                     {
-                        // A WebSocket upgrade: answer 101 and echo raw bytes until the client closes.
+                        // A WebSocket upgrade: answer 101 and echo raw bytes until the client closes. The hold
+                        // variant keeps the origin open after the client half-closes so the tunnel stays draining
+                        // long enough for the shard's bounded wait to sweep it.
                         await stream.WriteAsync(Encoding.ASCII.GetBytes(
                             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
                             "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"));
@@ -5430,6 +5470,11 @@ public class H1InlineReactorTests
 
                             await stream.WriteAsync(echo.AsMemory(0, read), _stop.Token);
                             await stream.FlushAsync(_stop.Token);
+                        }
+
+                        if (path == "/ws-hold")
+                        {
+                            await Task.Delay(1500, _stop.Token);
                         }
 
                         return;

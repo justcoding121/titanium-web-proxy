@@ -1,0 +1,1362 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Security;
+using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+/// <summary>
+///     Drives the inline WebSocket tunnel state machine directly through <see cref="IH1InlineKernel" /> so the
+///     half-close, backpressure, control-record, and drain branches are exercised deterministically on every host.
+///     The cleartext tunnel never touches libc, so those tests run everywhere; the TLS tunnel tests that drop a pair
+///     close a descriptor through libc and are gated to the inline hosts.
+/// </summary>
+[TestClass]
+[DoNotParallelize]
+public class H1InlineConnectionTunnelTests
+{
+    private const int ClientDescriptor = 10;
+    private const int OriginDescriptor = 11;
+
+    private const string WebSocketRequest =
+        "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+    private const string SwitchingProtocols =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+    private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+
+    private static void RequireInlineHost()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+        }
+    }
+
+    private static void ResetTunnelDrains() => Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+
+    /// <summary>
+    ///     These tests drive the state machine directly and deliberately leave TLS pairs open on hosts where
+    ///     <see cref="H1InlineConnection.Close" /> would call libc, so the process-wide in-flight and drain counters
+    ///     are reset between tests instead of leaking into the reactor drain tests.
+    /// </summary>
+    [TestCleanup]
+    public void CleanupCounters()
+    {
+        Interlocked.Exchange(ref H1InlineCounters.InFlightExchanges, 0);
+        Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+    }
+
+    private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget()
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, StripsCloseConnection: true);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 8080, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => OriginDescriptor);
+        return (proxy, target);
+    }
+
+    private static (TlsRecordProtector Read, TlsRecordProtector Write, TlsRecordProtector Sender, byte[] Key,
+        byte[] Iv) CreateKeys()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 31;
+        iv[0] = 32;
+        var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var sender = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        return (read, write, sender, key, iv);
+    }
+
+    private static byte[] ProtectRecords(TlsRecordProtector sender, byte contentType, params byte[][] plaintexts)
+    {
+        var output = new List<byte>();
+        byte[] buffer = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        foreach (byte[] plaintext in plaintexts)
+        {
+            int written = sender.Protect(contentType, plaintext, buffer);
+            output.AddRange(buffer.AsSpan(0, written).ToArray());
+        }
+
+        return output.ToArray();
+    }
+
+    private static H1InlineTlsHandoff Handoff(TlsRecordProtector read, TlsRecordProtector write, byte[] ciphertext,
+        byte[]? plaintext = null) =>
+        new(new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm), ciphertext,
+            plaintext ?? Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+    private static H1InlineConnection EnterCleartextTunnel(TunnelKernel kernel, ProxyServer proxy,
+        H1InlineRelayTarget target)
+    {
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+        kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(WebSocketRequest));
+        Assert.IsTrue(connection.Register());
+        connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+        Assert.AreEqual(OriginDescriptor, connection.Origin, "the upgrade request dials the origin");
+        kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(SwitchingProtocols));
+        connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+        Assert.AreEqual(SwitchingProtocols, Encoding.ASCII.GetString(kernel.SentToClient[^1]),
+            "the origin's 101 head reaches the client verbatim");
+        return connection;
+    }
+
+    private static H1InlineConnection EnterTlsTunnel(TunnelKernel kernel, ProxyServer proxy,
+        H1InlineRelayTarget target, TlsRecordProtector read, TlsRecordProtector write, TlsRecordProtector sender,
+        byte[]? plaintextTail = null)
+    {
+        byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+            Handoff(read, write, ciphertext, plaintextTail));
+        Assert.IsTrue(connection.Register());
+        Assert.AreEqual(OriginDescriptor, connection.Origin, "the upgrade request dials the origin");
+        kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(SwitchingProtocols));
+        connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+        return connection;
+    }
+
+    /// <summary>
+    ///     Moves the tunnel drain deadline into the past so the expiry branch runs without a five-second sleep.
+    /// </summary>
+    private static void ExpireTunnelDrain(H1InlineConnection connection)
+    {
+        typeof(H1InlineConnection)
+            .GetField("_tunnelDrainDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, Environment.TickCount64 - 1);
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_RelaysBytesBothWaysAndHalfCloses()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("hello"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual("hello", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                "client bytes cross the tunnel to the origin");
+
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual("world", Encoding.ASCII.GetString(kernel.SentToClient[^1]),
+                "origin bytes cross the tunnel to the client");
+
+            // Client half-closes: the origin's write side is shut down and a drain starts.
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                "a client EOF half-closes the origin's write side");
+            Assert.AreEqual(1, Volatile.Read(ref H1InlineCounters.TunnelDrains),
+                "a half-closed tunnel is counted as draining");
+            connection.CheckTunnelDrainDeadline();
+            Assert.AreEqual(0, kernel.DetachCount, "a drain that has not expired keeps the pair alive");
+
+            // Origin half-closes: the client's write side is shut down and the pair finishes.
+            kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            CollectionAssert.Contains(kernel.ShutdownWrites, ClientDescriptor,
+                "an origin EOF half-closes the client's write side");
+            Assert.AreEqual(1, kernel.DetachCount, "both directions closed, so the pair is dropped");
+            Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
+            Assert.AreEqual(0, Volatile.Read(ref H1InlineCounters.TunnelDrains),
+                "closing a draining tunnel releases its drain count");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ClientSendBackpressure_ResumesOnWritable()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.IsTrue(kernel.LastClientWriteWanted, "a retried client send arms a writable interest");
+
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+            Assert.AreEqual("world", Encoding.ASCII.GetString(kernel.SentToClient[^1]),
+                "the writable event resumes the pending tunnel bytes");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_OneShotWriteInterest_ClearsTheBit()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel { OneShot = true };
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+            Assert.AreEqual("world", Encoding.ASCII.GetString(kernel.SentToClient[^1]));
+
+            kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("hello"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+            Assert.AreEqual("hello", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]));
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_OriginEofAfterClientWriteDrains_ShutsDownClient()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+            Assert.AreEqual("world", Encoding.ASCII.GetString(kernel.SentToClient[^1]));
+
+            kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                "an origin EOF half-closes the origin's write side");
+            CollectionAssert.Contains(kernel.ShutdownWrites, ClientDescriptor,
+                "an origin EOF half-closes the client's write side");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ClientEofAfterOriginWriteDrains_ShutsDownOrigin()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("hello"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+            Assert.AreEqual("hello", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]));
+
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                "a client EOF half-closes the origin's write side");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_OriginSendFatal_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(ClientDescriptor, LinuxEpollNative.EPipe);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a fatal tunnel send drops the pair");
+            Assert.AreEqual(2, kernel.CloseCount);
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ClientRecvFatal_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueRecvError(ClientDescriptor, LinuxEpollNative.EConnReset);
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a fatal client read drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_OriginRecvFatal_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueRecvError(OriginDescriptor, LinuxEpollNative.EConnReset);
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a fatal origin read drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ApplyInterestFailure_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.FailApplyInterestForClient = true;
+            kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a failed interest update drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_DrainDeadlineExpired_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            ExpireTunnelDrain(connection);
+            connection.CheckTunnelDrainDeadline();
+            Assert.AreEqual(1, kernel.DetachCount, "the sweep drops a tunnel past its drain deadline");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ExpiredDrainOnClientEvent_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            ExpireTunnelDrain(connection);
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a client event past the drain deadline drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_ExpiredDrainOnOriginEvent_Drops()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            ExpireTunnelDrain(connection);
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "an origin event past the drain deadline drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_FatalSendOf101Head_DropsBeforeArmingTunnel()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(WebSocketRequest));
+            Assert.IsTrue(connection.Register());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+            kernel.EnqueueSendError(ClientDescriptor, LinuxEpollNative.EPipe);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(SwitchingProtocols));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.DetachCount, "a fatal 101 send drops the pair");
+        }
+    }
+
+    [TestMethod]
+    public void NonWebSocketUpgrade_HandsOffToSessionPath()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] ciphertext = ProtectRecords(sender, 23,
+                    Encoding.ASCII.GetBytes(
+                        "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n"));
+                var kernel = new TunnelKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount, "a non-WebSocket upgrade hands the pair off");
+                Assert.AreEqual(1, kernel.ReleaseCount);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_RelaysApplicationDataAndIgnoresControlRecords()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                RecordResult head = receiver.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(head.Success, "the 101 head is encrypted for the client");
+                Assert.AreEqual(SwitchingProtocols,
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], head.ContentOffset, head.ContentLength));
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "hello"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual("hello", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                    "a tunnel application-data record is decrypted and forwarded");
+
+                int originCount = kernel.SentToOrigin.Count;
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 20, new byte[] { 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(originCount, kernel.SentToOrigin.Count,
+                    "a ChangeCipherSpec record carries no application data");
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 4, 0, 0, 1, 0 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(originCount, kernel.SentToOrigin.Count,
+                    "a NewSessionTicket record carries no application data");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateRequestZero_RotatesReadKey()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 5;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                write.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                int clientCount = kernel.SentToClient.Count;
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 0 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count,
+                    "a KeyUpdate with request=0 needs no answer");
+
+                Assert.IsTrue(sender.TryRotateKey());
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "after"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual("after", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                    "the rotated read key decrypts the next application-data record");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateRequestOne_AnswersAndRotatesWriteKey()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 9;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                write.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                receiver.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                Assert.IsTrue(receiver.TryUnprotect(kernel.SentToClient[^1]).Success,
+                    "the receiver advances past the 101 head");
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                RecordResult answer = receiver.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(answer.Success, "the KeyUpdate answer is encrypted under the old write key");
+                Assert.AreEqual(22, answer.ContentType);
+                CollectionAssert.AreEqual(new byte[] { 24, 0, 0, 1, 0 },
+                    kernel.SentToClient[^1].AsSpan(answer.ContentOffset, answer.ContentLength).ToArray(),
+                    "the answer is a KeyUpdate with request=0");
+
+                Assert.IsTrue(sender.TryRotateKey());
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "after"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual("after", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]));
+
+                Assert.IsTrue(receiver.TryRotateKey());
+                kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("reply"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                RecordResult reply = receiver.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(reply.Success, "the rotated write key encrypts the next origin record");
+                Assert.AreEqual("reply",
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], reply.ContentOffset, reply.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_ClientWriteBackpressure_ResumesAndReadsPendingCipher()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                // Origin data cannot reach the client yet, so the client write stays pending.
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastClientWriteWanted);
+
+                // A client record arrives while the client write is pending; it is buffered, not lost.
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "hello"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                // The writable event drains the client write and then decrypts the buffered record.
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+                Assert.AreEqual("hello", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                    "the buffered client record is decrypted once the client write drains");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_OriginWriteBackpressure_ResumesAndReadsPendingCipher()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                // Two records arrive in one read; the first send to the origin is retried, leaving the second
+                // record buffered in the ciphertext buffer.
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(ClientDescriptor,
+                    ProtectRecords(sender, 23, "first"u8.ToArray(), "second"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                Assert.AreEqual("second", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                    "the buffered second record is decrypted once the origin write drains");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_ClientSocketEof_FlushesAndHalfCloses()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "bye"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual("bye", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]));
+
+                kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                    "a client socket EOF half-closes the origin's write side");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_ClientSocketEofWithPendingClientWrite_RechecksOnWritable()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                Assert.IsTrue(receiver.TryUnprotect(kernel.SentToClient[^1]).Success,
+                    "the receiver advances past the 101 head");
+
+                kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("world"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+                RecordResult world = receiver.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(world.Success, "the pending client write drains after the client socket EOF");
+                Assert.AreEqual("world",
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], world.ContentOffset, world.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_HandoffPlaintextTail_FlushedToOriginOnBeginTunnel()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] plaintext = Encoding.ASCII.GetBytes(WebSocketRequest + "frame");
+                var kernel = new TunnelKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, Array.Empty<byte>(), plaintext));
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(SwitchingProtocols));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual("frame", Encoding.ASCII.GetString(kernel.SentToOrigin[^1]),
+                    "plaintext already decrypted past the upgrade request is flushed to the origin");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_ClientRecvRetry_DoesNotDrop()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecvError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "a retryable client read keeps the tunnel alive");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_OriginRecvRetry_DoesNotDrop()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecvError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "a retryable origin read keeps the tunnel alive");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_AlertRecord_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 21, new byte[] { 2, 40 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a TLS alert ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_MalformedKeyUpdate_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a truncated KeyUpdate ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateWithoutRetainedSecret_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 0 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a KeyUpdate with no retained secret ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateAnswerSendFatal_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 3;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                write.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueSendError(ClientDescriptor, LinuxEpollNative.EPipe);
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal KeyUpdate answer send ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateWriteRotateFailure_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 4;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "a write protector with no retained secret cannot answer a KeyUpdate");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_OversizedRecordLength_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecv(ClientDescriptor, new byte[] { 23, 3, 3, 0xFF, 0xFF });
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a record longer than the maximum ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_BadRecordMac_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                byte[] record = ProtectRecords(sender, 23, "hello"u8.ToArray());
+                record[^1] ^= 0xFF;
+                kernel.EnqueueRecv(ClientDescriptor, record);
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a record that fails authentication ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_ClientRecvFatal_Drops()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+
+                kernel.EnqueueRecvError(ClientDescriptor, LinuxEpollNative.EConnReset);
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal client read ends the TLS tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateAnswerPartialSend_StagesAndResumes()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 11;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                write.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                receiver.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                Assert.IsTrue(receiver.TryUnprotect(kernel.SentToClient[^1]).Success);
+
+                kernel.EnqueueSendPartial(ClientDescriptor, 3);
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastClientWriteWanted, "a partial KeyUpdate answer arms a writable interest");
+
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+                byte[] first = kernel.SentToClient[^2];
+                byte[] second = kernel.SentToClient[^1];
+                byte[] combined = new byte[first.Length + second.Length];
+                first.CopyTo(combined, 0);
+                second.CopyTo(combined, first.Length);
+                RecordResult answer = receiver.TryUnprotect(combined);
+                Assert.IsTrue(answer.Success, "the resumed KeyUpdate answer decrypts");
+                Assert.AreEqual(22, answer.ContentType);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_KeyUpdateAnswerRetry_StagesAndResumes()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 12;
+                read.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                write.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                sender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                receiver.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                Assert.IsTrue(receiver.TryUnprotect(kernel.SentToClient[^1]).Success);
+
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastClientWriteWanted, "a retried KeyUpdate answer arms a writable interest");
+
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+                RecordResult answer = receiver.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(answer.Success, "the resumed KeyUpdate answer decrypts");
+                Assert.AreEqual(22, answer.ContentType);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsTunnel_EmptyHandshakeRecord_IsIgnored()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                var kernel = new TunnelKernel();
+                H1InlineConnection connection = EnterTlsTunnel(kernel, proxy, target, read, write, sender);
+                int originCount = kernel.SentToOrigin.Count;
+
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 22, Array.Empty<byte>()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(originCount, kernel.SentToOrigin.Count,
+                    "an empty handshake record carries no application data");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void CleartextTunnel_OriginEofWhileOriginWritePending_ShutsDownAfterFlush()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+
+            kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("hello"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+            kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            CollectionAssert.DoesNotContain(kernel.ShutdownWrites, OriginDescriptor,
+                "the origin write side waits for the pending bytes to leave");
+
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+            CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                "the origin write side is shut down once the pending bytes flush");
+        }
+    }
+
+    [TestMethod]
+    public void ReactorSweepTunnelDrains_ChecksConnectionsOnlyWhileDraining()
+    {
+        ResetTunnelDrains();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            H1InlineConnection connection = EnterCleartextTunnel(kernel, proxy, target);
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            ExpireTunnelDrain(connection);
+
+            var endpoint = new H1InlineEndpoint(proxy, new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 8080,
+                ForwardCleartext = true,
+            }, IPAddress.Loopback, 8080, target.Lane);
+            var ctor = typeof(H1InlineReactor).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
+                [typeof(ProxyServer), typeof(H1InlineEndpoint), typeof(int)], null)!;
+            var reactor = (H1InlineReactor)ctor.Invoke([proxy, endpoint, 1]);
+            var shards = (Array)typeof(H1InlineReactor)
+                .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(reactor)!;
+            object shard = shards.GetValue(0)!;
+            var connections = (System.Collections.IDictionary)shard.GetType()
+                .GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(shard)!;
+            connections[ClientDescriptor] = connection;
+            var sweep = shard.GetType()
+                .GetMethod("SweepTunnelDrains", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+            sweep.Invoke(shard, null);
+            Assert.AreEqual(0, kernel.DetachCount, "a sweep with no draining tunnels does nothing");
+
+            Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 1);
+            sweep.Invoke(shard, null);
+            Assert.AreEqual(1, kernel.DetachCount, "the sweep drops a tunnel past its drain deadline");
+        }
+    }
+
+    private sealed class TunnelKernel : IH1InlineKernel
+    {
+        private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
+        private readonly Dictionary<int, Queue<SendStep>> _send = new();
+
+        internal readonly List<byte[]> SentToOrigin = new();
+        internal readonly List<byte[]> SentToClient = new();
+        internal readonly List<int> ShutdownWrites = new();
+        internal int DetachCount;
+        internal int ReleaseCount;
+        internal int CloseCount;
+        internal bool LastClientWriteWanted;
+        internal bool OneShot;
+        internal bool FailApplyInterestForClient;
+
+        public bool WriteInterestIsOneShot => OneShot;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0x02;
+
+        public int RecvFlags => 0;
+
+        internal void EnqueueRecv(int descriptor, byte[] data)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Data = data });
+        }
+
+        internal void EnqueueRecvError(int descriptor, int error)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Error = error });
+        }
+
+        internal void EnqueueSendError(int descriptor, int error)
+        {
+            if (!_send.TryGetValue(descriptor, out Queue<SendStep>? queue))
+            {
+                queue = new Queue<SendStep>();
+                _send[descriptor] = queue;
+            }
+
+            queue.Enqueue(new SendStep { Error = error });
+        }
+
+        internal void EnqueueSendPartial(int descriptor, int count)
+        {
+            if (!_send.TryGetValue(descriptor, out Queue<SendStep>? queue))
+            {
+                queue = new Queue<SendStep>();
+                _send[descriptor] = queue;
+            }
+
+            queue.Enqueue(new SendStep { PartialCount = count });
+        }
+
+        public bool RegisterRead(int descriptor) => true;
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted)
+        {
+            if (descriptor == ClientDescriptor)
+            {
+                LastClientWriteWanted = writeWanted;
+                if (FailApplyInterestForClient)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public void Detach(H1InlineConnection connection, int client, int origin) => DetachCount++;
+
+        public void Release(int descriptor) => ReleaseCount++;
+
+        public void ShutdownWrite(int descriptor) => ShutdownWrites.Add(descriptor);
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            if (_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue) && queue.Count > 0)
+            {
+                RecvStep step = queue.Peek();
+                if (step.Error != 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(-1, step.Error);
+                }
+
+                int remaining = step.Data.Length - step.Offset;
+                if (remaining <= 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(0, 0);
+                }
+
+                int count = Math.Min(remaining, buffer.Length);
+                step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
+                if ((flags & PeekFlags) == 0)
+                {
+                    step.Offset += count;
+                    if (step.Offset >= step.Data.Length)
+                    {
+                        queue.Dequeue();
+                    }
+                }
+
+                return new H1InlineIoResult(count, 0);
+            }
+
+            return new H1InlineIoResult(0, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            if (_send.TryGetValue(descriptor, out Queue<SendStep>? queue) && queue.Count > 0)
+            {
+                SendStep step = queue.Dequeue();
+                if (step.Error != 0)
+                {
+                    return new H1InlineIoResult(-1, step.Error);
+                }
+
+                if (step.PartialCount >= 0)
+                {
+                    int sent = Math.Min(step.PartialCount, buffer.Length);
+                    Capture(descriptor, buffer[..sent]);
+                    return new H1InlineIoResult(sent, 0);
+                }
+            }
+
+            Capture(descriptor, buffer);
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int Close(int descriptor)
+        {
+            CloseCount++;
+            return 0;
+        }
+
+        private void Capture(int descriptor, ReadOnlySpan<byte> buffer)
+        {
+            if (descriptor == OriginDescriptor)
+            {
+                SentToOrigin.Add(buffer.ToArray());
+            }
+            else if (descriptor == ClientDescriptor)
+            {
+                SentToClient.Add(buffer.ToArray());
+            }
+        }
+
+        private sealed class RecvStep
+        {
+            internal byte[] Data = Array.Empty<byte>();
+            internal int Offset;
+            internal int Error;
+        }
+
+        private sealed class SendStep
+        {
+            internal int Error;
+            internal int PartialCount = -1;
+        }
+    }
+}
