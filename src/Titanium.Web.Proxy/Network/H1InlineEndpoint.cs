@@ -88,9 +88,7 @@ internal sealed class H1InlineEndpoint
         lane = default;
         originTls = false;
 
-        // Both hosts run an inline relay, each on its own readiness primitive: epoll shards on Linux, kqueue shards on
-        // Darwin. Every other platform keeps the session path, so this is the one place the two are allowed through.
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsSupportedHost())
         {
             return false;
         }
@@ -101,41 +99,13 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
-        // A TLS listener is admitted only when it terminates the managed stack: the reactor decrypts the client leg
-        // with the detached traffic keys.
-        if (transparent.DecryptSsl && !server.UseManagedTlsStack)
-        {
-            return false;
-        }
-
-        // A re-encrypting listener (ForwardCleartext=false) is admitted only for the origin-TLS WebSocket path: it
-        // must terminate TLS on the managed stack, and the reactor dials and handshakes the origin off the shard
-        // thread. A cleartext-forward listener keeps the existing shape.
         var reEncrypt = !transparent.ForwardCleartext;
-        if (reEncrypt && !transparent.DecryptSsl)
+        if (!IsTlsConfigurationEligible(server, transparent, reEncrypt))
         {
             return false;
         }
 
-        // A server that negotiates HTTP/2 to the origin would need an h2 handshake this state machine does not build.
-        // A per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
-        if (server.EnableHttp2
-            || transparent.HasBeforeSslAuthenticateHandlers
-            || transparent.HasBeforeHttpAuthenticateHandlers)
-        {
-            return false;
-        }
-
-        // One eligibility implementation: the same predicate the asynchronous relay uses to decide whether this
-        // connection can be relayed without the session path. Reusing it keeps the two paths from drifting apart.
-        if (!H1FlatWireRelay.IsConnectionEligible(server, endPoint, null, null))
-        {
-            return false;
-        }
-
-        // Any configured feature that runs user code or emits a log line has to see the session path, because the
-        // inline relay has no seam to call it. Without this check a server with handlers silently skipped them.
-        if (server.HasInlineBlockingFeature)
+        if (!IsServerFeatureEligible(server, transparent))
         {
             return false;
         }
@@ -165,6 +135,52 @@ internal sealed class H1InlineEndpoint
         originPort = transparent.ForwardPort ?? (reEncrypt ? 443 : 80);
         originTls = reEncrypt;
         return true;
+    }
+
+    private static bool IsSupportedHost()
+    {
+        // Both hosts run an inline relay, each on its own readiness primitive: epoll shards on Linux, kqueue shards on
+        // Darwin. Every other platform keeps the session path, so this is the one place the two are allowed through.
+        return OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+    }
+
+    private static bool IsTlsConfigurationEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent,
+        bool reEncrypt)
+    {
+        // A TLS listener is admitted only when it terminates the managed stack: the reactor decrypts the client leg
+        // with the detached traffic keys.
+        if (transparent.DecryptSsl && !server.UseManagedTlsStack)
+        {
+            return false;
+        }
+
+        // A re-encrypting listener (ForwardCleartext=false) is admitted only for the origin-TLS WebSocket path: it
+        // must terminate TLS on the managed stack, and the reactor dials and handshakes the origin off the shard
+        // thread. A cleartext-forward listener keeps the existing shape.
+        return !reEncrypt || transparent.DecryptSsl;
+    }
+
+    private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent)
+    {
+        // A server that negotiates HTTP/2 to the origin would need an h2 handshake this state machine does not build.
+        // A per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
+        if (server.EnableHttp2
+            || transparent.HasBeforeSslAuthenticateHandlers
+            || transparent.HasBeforeHttpAuthenticateHandlers)
+        {
+            return false;
+        }
+
+        // One eligibility implementation: the same predicate the asynchronous relay uses to decide whether this
+        // connection can be relayed without the session path. Reusing it keeps the two paths from drifting apart.
+        if (!H1FlatWireRelay.IsConnectionEligible(server, transparent, null, null))
+        {
+            return false;
+        }
+
+        // Any configured feature that runs user code or emits a log line has to see the session path, because the
+        // inline relay has no seam to call it. Without this check a server with handlers silently skipped them.
+        return !server.HasInlineBlockingFeature;
     }
 
     /// <summary>

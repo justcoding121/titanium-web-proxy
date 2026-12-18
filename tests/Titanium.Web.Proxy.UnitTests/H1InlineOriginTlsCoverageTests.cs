@@ -64,7 +64,7 @@ public class H1InlineOriginTlsCoverageTests
     public void CleanupCounters()
     {
         Interlocked.Exchange(ref H1InlineCounters.InFlightExchanges, 0);
-        Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+        H1InlineCounters.ResetTunnelDrains();
     }
 
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget(bool originTls,

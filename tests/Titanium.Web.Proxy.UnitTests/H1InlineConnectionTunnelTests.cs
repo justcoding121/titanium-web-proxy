@@ -46,7 +46,7 @@ public class H1InlineConnectionTunnelTests
         }
     }
 
-    private static void ResetTunnelDrains() => Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+    private static void ResetTunnelDrains() => H1InlineCounters.ResetTunnelDrains();
 
     /// <summary>
     ///     These tests drive the state machine directly and deliberately leave TLS pairs open on hosts where
@@ -57,7 +57,7 @@ public class H1InlineConnectionTunnelTests
     public void CleanupCounters()
     {
         Interlocked.Exchange(ref H1InlineCounters.InFlightExchanges, 0);
-        Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+        H1InlineCounters.ResetTunnelDrains();
     }
 
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget()
@@ -170,7 +170,7 @@ public class H1InlineConnectionTunnelTests
             connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
             CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
                 "a client EOF half-closes the origin's write side");
-            Assert.AreEqual(1, Volatile.Read(ref H1InlineCounters.TunnelDrains),
+            Assert.AreEqual(1, H1InlineCounters.TunnelDrains,
                 "a half-closed tunnel is counted as draining");
             connection.CheckTunnelDrainDeadline();
             Assert.AreEqual(0, kernel.DetachCount, "a drain that has not expired keeps the pair alive");
@@ -182,7 +182,7 @@ public class H1InlineConnectionTunnelTests
                 "an origin EOF half-closes the client's write side");
             Assert.AreEqual(1, kernel.DetachCount, "both directions closed, so the pair is dropped");
             Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
-            Assert.AreEqual(0, Volatile.Read(ref H1InlineCounters.TunnelDrains),
+            Assert.AreEqual(0, H1InlineCounters.TunnelDrains,
                 "closing a draining tunnel releases its drain count");
         }
     }
@@ -1162,11 +1162,11 @@ public class H1InlineConnectionTunnelTests
             var sweep = shard.GetType()
                 .GetMethod("SweepTunnelDrains", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-            Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 0);
+            H1InlineCounters.ResetTunnelDrains();
             sweep.Invoke(shard, null);
             Assert.AreEqual(0, kernel.DetachCount, "a sweep with no draining tunnels does nothing");
 
-            Interlocked.Exchange(ref H1InlineCounters.TunnelDrains, 1);
+            H1InlineCounters.IncrementTunnelDrains();
             sweep.Invoke(shard, null);
             Assert.AreEqual(1, kernel.DetachCount, "the sweep drops a tunnel past its drain deadline");
         }

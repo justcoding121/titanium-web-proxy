@@ -572,7 +572,7 @@ internal sealed class H1InlineReactor
             {
                 while (Volatile.Read(ref _reactor._stop) == 0)
                 {
-                    var timeout = Volatile.Read(ref H1InlineCounters.TunnelDrains) > 0
+                    var timeout = H1InlineCounters.TunnelDrains > 0
                         ? TunnelDrainPollMilliseconds
                         : -1;
                     var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, timeout);
@@ -615,7 +615,7 @@ internal sealed class H1InlineReactor
 
         private void SweepTunnelDrains()
         {
-            if (Volatile.Read(ref H1InlineCounters.TunnelDrains) == 0)
+            if (H1InlineCounters.TunnelDrains == 0)
             {
                 return;
             }

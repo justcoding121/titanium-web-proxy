@@ -1452,6 +1452,9 @@ public class H1InlineReactorTests
             new TlsTrafficKeys(null!, null!, false, default),
             Array.Empty<byte>(), Array.Empty<byte>(), default, default);
         handoff.DisposeKeys();
+        Assert.IsNull(handoff.Keys.Read);
+        Assert.IsNull(handoff.Keys.Write);
+        handoff.DisposeKeys();
     }
 
     [TestMethod]

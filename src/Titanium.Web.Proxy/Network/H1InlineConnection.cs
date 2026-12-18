@@ -134,8 +134,6 @@ internal sealed class H1InlineConnection
     private TlsRecordProtector? _originTlsWrite;
     private byte[]? _originCipher;
     private byte[]? _originCipherOut;
-    private SslProtocols _originTlsProtocol;
-    private TlsCipherSuite _originTlsCipherSuite;
     private int _originCipherLength;
     private int _originCipherOffset;
     private int _originPlainLength;
@@ -380,7 +378,7 @@ internal sealed class H1InlineConnection
         SettleInFlight();
         if (Interlocked.Exchange(ref _tunnelDrainCounted, 0) != 0)
         {
-            Interlocked.Decrement(ref H1InlineCounters.TunnelDrains);
+            H1InlineCounters.DecrementTunnelDrains();
         }
 
         var originTls = _originTlsRead is not null;
@@ -677,24 +675,7 @@ internal sealed class H1InlineConnection
 
         if ((ready & H1InlineReady.Write) != 0 && HasPendingClientWrite)
         {
-            if (_kernel.WriteInterestIsOneShot)
-            {
-                _clientInterest &= unchecked((byte)~WriteInterest);
-            }
-
-            FlushToClient();
-
-            if (_client >= 0 && _tlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
-                && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
-            {
-                TunnelReadClient();
-            }
-
-            if (_origin >= 0 && _originTlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
-                && (_originCipherLength > _originCipherOffset || _originPlainLength > 0 || _tunnelOriginSocketEof))
-            {
-                TunnelReadOrigin();
-            }
+            HandleTunnelClientWrite();
         }
 
         if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && !_tunnelClientEof && !HasPendingOriginWrite)
@@ -705,13 +686,37 @@ internal sealed class H1InlineConnection
         if (_client >= 0)
         {
             TryFinishTunnel();
-        }
-
-        if (_client >= 0)
-        {
             UpdateTunnelInterest();
         }
     }
+
+    private void HandleTunnelClientWrite()
+    {
+        if (_kernel.WriteInterestIsOneShot)
+        {
+            _clientInterest &= unchecked((byte)~WriteInterest);
+        }
+
+        FlushToClient();
+
+        if (CanResumeClientTlsTunnelRead())
+        {
+            TunnelReadClient();
+        }
+
+        if (CanResumeOriginTlsTunnelRead())
+        {
+            TunnelReadOrigin();
+        }
+    }
+
+    private bool CanResumeClientTlsTunnelRead() =>
+        _client >= 0 && _tlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
+        && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof);
+
+    private bool CanResumeOriginTlsTunnelRead() =>
+        _origin >= 0 && _originTlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
+        && (_originCipherLength > _originCipherOffset || _originPlainLength > 0 || _tunnelOriginSocketEof);
 
     private void OnTunnelOriginEvent(H1InlineReady ready)
     {
@@ -722,33 +727,7 @@ internal sealed class H1InlineConnection
 
         if ((ready & H1InlineReady.Write) != 0 && HasPendingOriginWrite)
         {
-            if (_kernel.WriteInterestIsOneShot)
-            {
-                _originInterest &= unchecked((byte)~WriteInterest);
-            }
-
-            FlushToOrigin();
-            if (_origin >= 0 && _tunnelOriginShutdownPending && !HasPendingOriginWrite)
-            {
-                FinishOriginWriteShutdown();
-            }
-
-            if (_origin >= 0 && !HasPendingOriginWrite)
-            {
-                FlushTunnelClientPlaintext();
-                if (_tlsRead is not null && !HasPendingOriginWrite
-                    && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
-                {
-                    TunnelReadClient();
-                }
-
-                if (_originTlsRead is not null && !HasPendingOriginWrite && !HasPendingClientWrite
-                    && (_originCipherLength > _originCipherOffset || _originPlainLength > 0
-                        || _tunnelOriginSocketEof))
-                {
-                    TunnelReadOrigin();
-                }
-            }
+            HandleTunnelOriginWrite();
         }
 
         if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && !_tunnelOriginEof && !HasPendingClientWrite)
@@ -759,13 +738,45 @@ internal sealed class H1InlineConnection
         if (_origin >= 0)
         {
             TryFinishTunnel();
-        }
-
-        if (_origin >= 0)
-        {
             UpdateTunnelInterest();
         }
     }
+
+    private void HandleTunnelOriginWrite()
+    {
+        if (_kernel.WriteInterestIsOneShot)
+        {
+            _originInterest &= unchecked((byte)~WriteInterest);
+        }
+
+        FlushToOrigin();
+        if (_origin >= 0 && _tunnelOriginShutdownPending && !HasPendingOriginWrite)
+        {
+            FinishOriginWriteShutdown();
+        }
+
+        if (_origin >= 0 && !HasPendingOriginWrite)
+        {
+            FlushTunnelClientPlaintext();
+            if (CanResumeClientTlsTunnelReadAfterOriginWrite())
+            {
+                TunnelReadClient();
+            }
+
+            if (CanResumeOriginTlsTunnelReadAfterOriginWrite())
+            {
+                TunnelReadOrigin();
+            }
+        }
+    }
+
+    private bool CanResumeClientTlsTunnelReadAfterOriginWrite() =>
+        _tlsRead is not null && !HasPendingOriginWrite
+        && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof);
+
+    private bool CanResumeOriginTlsTunnelReadAfterOriginWrite() =>
+        _originTlsRead is not null && !HasPendingOriginWrite && !HasPendingClientWrite
+        && (_originCipherLength > _originCipherOffset || _originPlainLength > 0 || _tunnelOriginSocketEof);
 
     private bool TunnelDrainExpired()
     {
@@ -908,6 +919,13 @@ internal sealed class H1InlineConnection
     ///     buffer: a long-lived tunnel can see KeyUpdate/NewSessionTicket, and a record is forwarded before the next
     ///     is decrypted so the plaintext buffer never accumulates.
     /// </summary>
+    private enum TunnelRecordOutcome
+    {
+        Continue,
+        StopSuccess,
+        StopFailure,
+    }
+
     private bool TunnelDecryptRecords()
     {
         while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
@@ -930,41 +948,55 @@ internal sealed class H1InlineConnection
                 break;
             }
 
-            var recordStart = _cipherOffset;
-            var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
-            _cipherOffset += total;
-            if (!result.Success)
+            switch (ProcessNextClientRecord(total))
             {
-                Drop();
-                return false;
-            }
-
-            if (result.ContentType == 23)
-            {
-                if (result.ContentLength > 0)
-                {
-                    _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
-                        .CopyTo(_clientRead.AsSpan(0));
-                    _toOriginBuffer = _clientRead;
-                    _toOriginLength = result.ContentLength;
-                    _toOriginOffset = 0;
-                    FlushToOrigin();
-                    if (HasPendingOriginWrite)
-                    {
-                        return true;
-                    }
-                }
-
-                continue;
-            }
-
-            if (!HandleTunnelControlRecord(result, recordStart))
-            {
-                return false;
+                case TunnelRecordOutcome.Continue:
+                    continue;
+                case TunnelRecordOutcome.StopSuccess:
+                    return true;
+                default:
+                    return false;
             }
         }
 
         return true;
+    }
+
+    private TunnelRecordOutcome ProcessNextClientRecord(int total)
+    {
+        var recordStart = _cipherOffset;
+        var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
+        _cipherOffset += total;
+        if (!result.Success)
+        {
+            Drop();
+            return TunnelRecordOutcome.StopFailure;
+        }
+
+        if (result.ContentType == 23)
+        {
+            return ForwardTunnelClientRecord(result, recordStart);
+        }
+
+        return HandleTunnelControlRecord(result, recordStart)
+            ? TunnelRecordOutcome.Continue
+            : TunnelRecordOutcome.StopFailure;
+    }
+
+    private TunnelRecordOutcome ForwardTunnelClientRecord(in RecordResult result, int recordStart)
+    {
+        if (result.ContentLength <= 0)
+        {
+            return TunnelRecordOutcome.Continue;
+        }
+
+        _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+            .CopyTo(_clientRead.AsSpan(0));
+        _toOriginBuffer = _clientRead;
+        _toOriginLength = result.ContentLength;
+        _toOriginOffset = 0;
+        FlushToOrigin();
+        return HasPendingOriginWrite ? TunnelRecordOutcome.StopSuccess : TunnelRecordOutcome.Continue;
     }
 
     private bool HandleTunnelControlRecord(in RecordResult result, int recordStart)
@@ -987,60 +1019,75 @@ internal sealed class H1InlineConnection
             var content = _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength);
             if (content[0] == 24)
             {
-                if (content.Length < 5)
-                {
-                    Drop();
-                    return false;
-                }
-
-                // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
-                // before rotating the write key (RFC 8446 section 4.6.3).
-                if (!_tlsRead!.TryRotateKey())
-                {
-                    Drop();
-                    return false;
-                }
-
-                if (content[4] == 1)
-                {
-                    Span<byte> message = stackalloc byte[5];
-                    message[0] = 24;
-                    message[1] = 0;
-                    message[2] = 0;
-                    message[3] = 1;
-                    message[4] = 0;
-                    var written = _tlsWrite!.Protect(22, message, _tlsCipherOut);
-                    var send = _kernel.Send(_client, _tlsCipherOut.AsSpan(0, written), _kernel.SendFlags);
-                    switch (ClassifySend(send.Count, written, send.Error))
-                    {
-                        case H1InlineIoOutcome.Complete:
-                            break;
-                        case H1InlineIoOutcome.Partial:
-                            _tlsPendingCipherLength = written;
-                            _tlsPendingCipherOffset = (int)send.Count;
-                            break;
-                        case H1InlineIoOutcome.Retry:
-                            _tlsPendingCipherLength = written;
-                            _tlsPendingCipherOffset = 0;
-                            break;
-                        default:
-                            Drop();
-                            return false;
-                    }
-
-                    if (!_tlsWrite.TryRotateKey())
-                    {
-                        Drop();
-                        return false;
-                    }
-                }
+                return HandleClientKeyUpdate(content);
             }
+        }
 
-            // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+        // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+        return true;
+    }
+
+    private bool HandleClientKeyUpdate(ReadOnlySpan<byte> content)
+    {
+        if (content.Length < 5)
+        {
+            Drop();
+            return false;
+        }
+
+        // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
+        // before rotating the write key (RFC 8446 section 4.6.3).
+        if (!_tlsRead!.TryRotateKey())
+        {
+            Drop();
+            return false;
+        }
+
+        if (content[4] != 1)
+        {
             return true;
         }
 
+        if (!SendClientKeyUpdateResponse())
+        {
+            return false;
+        }
+
+        if (!_tlsWrite!.TryRotateKey())
+        {
+            Drop();
+            return false;
+        }
+
         return true;
+    }
+
+    private bool SendClientKeyUpdateResponse()
+    {
+        Span<byte> message = stackalloc byte[5];
+        message[0] = 24;
+        message[1] = 0;
+        message[2] = 0;
+        message[3] = 1;
+        message[4] = 0;
+        var written = _tlsWrite!.Protect(22, message, _tlsCipherOut);
+        var send = _kernel.Send(_client, _tlsCipherOut.AsSpan(0, written), _kernel.SendFlags);
+        switch (ClassifySend(send.Count, written, send.Error))
+        {
+            case H1InlineIoOutcome.Complete:
+                return true;
+            case H1InlineIoOutcome.Partial:
+                _tlsPendingCipherLength = written;
+                _tlsPendingCipherOffset = (int)send.Count;
+                return true;
+            case H1InlineIoOutcome.Retry:
+                _tlsPendingCipherLength = written;
+                _tlsPendingCipherOffset = 0;
+                return true;
+            default:
+                Drop();
+                return false;
+        }
     }
 
     private void TunnelReadOrigin()
@@ -1158,38 +1205,52 @@ internal sealed class H1InlineConnection
                 break;
             }
 
-            var recordStart = _originCipherOffset;
-            var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
-            _originCipherOffset += total;
-            if (!result.Success)
+            switch (ProcessNextOriginRecord(total))
             {
-                Drop();
-                return false;
-            }
-
-            if (result.ContentType == 23)
-            {
-                if (result.ContentLength > 0)
-                {
-                    _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
-                        .CopyTo(_originRead.AsSpan(0));
-                    SendTunnel(_originRead, 0, result.ContentLength);
-                    if (HasPendingClientWrite)
-                    {
-                        return true;
-                    }
-                }
-
-                continue;
-            }
-
-            if (!HandleTunnelOriginControlRecord(result, recordStart))
-            {
-                return false;
+                case TunnelRecordOutcome.Continue:
+                    continue;
+                case TunnelRecordOutcome.StopSuccess:
+                    return true;
+                default:
+                    return false;
             }
         }
 
         return true;
+    }
+
+    private TunnelRecordOutcome ProcessNextOriginRecord(int total)
+    {
+        var recordStart = _originCipherOffset;
+        var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
+        _originCipherOffset += total;
+        if (!result.Success)
+        {
+            Drop();
+            return TunnelRecordOutcome.StopFailure;
+        }
+
+        if (result.ContentType == 23)
+        {
+            return ForwardTunnelOriginRecord(result, recordStart);
+        }
+
+        return HandleTunnelOriginControlRecord(result, recordStart)
+            ? TunnelRecordOutcome.Continue
+            : TunnelRecordOutcome.StopFailure;
+    }
+
+    private TunnelRecordOutcome ForwardTunnelOriginRecord(in RecordResult result, int recordStart)
+    {
+        if (result.ContentLength <= 0)
+        {
+            return TunnelRecordOutcome.Continue;
+        }
+
+        _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+            .CopyTo(_originRead.AsSpan(0));
+        SendTunnel(_originRead, 0, result.ContentLength);
+        return HasPendingClientWrite ? TunnelRecordOutcome.StopSuccess : TunnelRecordOutcome.Continue;
     }
 
     private bool HandleTunnelOriginControlRecord(in RecordResult result, int recordStart)
@@ -1212,60 +1273,75 @@ internal sealed class H1InlineConnection
             var content = _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength);
             if (content[0] == 24)
             {
-                if (content.Length < 5)
-                {
-                    Drop();
-                    return false;
-                }
-
-                // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
-                // before rotating the write key (RFC 8446 section 4.6.3).
-                if (!_originTlsRead!.TryRotateKey())
-                {
-                    Drop();
-                    return false;
-                }
-
-                if (content[4] == 1)
-                {
-                    Span<byte> message = stackalloc byte[5];
-                    message[0] = 24;
-                    message[1] = 0;
-                    message[2] = 0;
-                    message[3] = 1;
-                    message[4] = 0;
-                    var written = _originTlsWrite!.Protect(22, message, _originCipherOut);
-                    var send = _kernel.Send(_origin, _originCipherOut.AsSpan(0, written), _kernel.SendFlags);
-                    switch (ClassifySend(send.Count, written, send.Error))
-                    {
-                        case H1InlineIoOutcome.Complete:
-                            break;
-                        case H1InlineIoOutcome.Partial:
-                            _originTlsPendingCipherLength = written;
-                            _originTlsPendingCipherOffset = (int)send.Count;
-                            break;
-                        case H1InlineIoOutcome.Retry:
-                            _originTlsPendingCipherLength = written;
-                            _originTlsPendingCipherOffset = 0;
-                            break;
-                        default:
-                            Drop();
-                            return false;
-                    }
-
-                    if (!_originTlsWrite.TryRotateKey())
-                    {
-                        Drop();
-                        return false;
-                    }
-                }
+                return HandleOriginKeyUpdate(content);
             }
+        }
 
-            // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+        // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+        return true;
+    }
+
+    private bool HandleOriginKeyUpdate(ReadOnlySpan<byte> content)
+    {
+        if (content.Length < 5)
+        {
+            Drop();
+            return false;
+        }
+
+        // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
+        // before rotating the write key (RFC 8446 section 4.6.3).
+        if (!_originTlsRead!.TryRotateKey())
+        {
+            Drop();
+            return false;
+        }
+
+        if (content[4] != 1)
+        {
             return true;
         }
 
+        if (!SendOriginKeyUpdateResponse())
+        {
+            return false;
+        }
+
+        if (!_originTlsWrite!.TryRotateKey())
+        {
+            Drop();
+            return false;
+        }
+
         return true;
+    }
+
+    private bool SendOriginKeyUpdateResponse()
+    {
+        Span<byte> message = stackalloc byte[5];
+        message[0] = 24;
+        message[1] = 0;
+        message[2] = 0;
+        message[3] = 1;
+        message[4] = 0;
+        var written = _originTlsWrite!.Protect(22, message, _originCipherOut);
+        var send = _kernel.Send(_origin, _originCipherOut.AsSpan(0, written), _kernel.SendFlags);
+        switch (ClassifySend(send.Count, written, send.Error))
+        {
+            case H1InlineIoOutcome.Complete:
+                return true;
+            case H1InlineIoOutcome.Partial:
+                _originTlsPendingCipherLength = written;
+                _originTlsPendingCipherOffset = (int)send.Count;
+                return true;
+            case H1InlineIoOutcome.Retry:
+                _originTlsPendingCipherLength = written;
+                _originTlsPendingCipherOffset = 0;
+                return true;
+            default:
+                Drop();
+                return false;
+        }
     }
 
     /// <summary>
@@ -1418,7 +1494,7 @@ internal sealed class H1InlineConnection
         _tunnelDrainDeadline = Environment.TickCount64 + TunnelDrainTimeoutMilliseconds;
         if (Interlocked.Exchange(ref _tunnelDrainCounted, 1) == 0)
         {
-            Interlocked.Increment(ref H1InlineCounters.TunnelDrains);
+            H1InlineCounters.IncrementTunnelDrains();
         }
     }
 
@@ -1633,10 +1709,29 @@ internal sealed class H1InlineConnection
     /// </summary>
     private bool RequestIsRelayable(in H1FlatRequestHead head, int peeked)
     {
+        if (RejectUnsupportedRequestShape(head, peeked))
+        {
+            return false;
+        }
+
+        if (RejectRewriteRequired(head, out var stripsConnection))
+        {
+            return false;
+        }
+
+        // Remembered for the build below: the session path strips Connection only when BaseRewrite says so, which is a
+        // per-request decision (an HTTP/1.0 keep-alive request keeps the header, a close request loses it).
+        _stripConnectionForOrigin = stripsConnection;
+
+        return !RejectOversizedRequest(head, peeked, stripsConnection);
+    }
+
+    private bool RejectUnsupportedRequestShape(in H1FlatRequestHead head, int peeked)
+    {
         if (head.IsChunked)
         {
             HandOff(H1InlineHandoffReason.ChunkedRequest);
-            return false;
+            return true;
         }
 
         // The asterisk form (`OPTIONS *`) names the server, not a resource, and the asynchronous relay hands it to the
@@ -1644,7 +1739,7 @@ internal sealed class H1InlineConnection
         if (IsAsteriskTarget(head, peeked))
         {
             HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return false;
+            return true;
         }
 
         // A WebSocket upgrade is the one protocol switch this relay carries itself: the 101 and the raw frames are
@@ -1653,7 +1748,7 @@ internal sealed class H1InlineConnection
         if (head.HasUpgrade && !head.IsWebSocketUpgrade)
         {
             HandOff(H1InlineHandoffReason.Upgrade);
-            return false;
+            return true;
         }
 
         // The origin-TLS leg is admitted only for the WebSocket upgrade shape: the HTTP phase dials and handshakes
@@ -1662,21 +1757,26 @@ internal sealed class H1InlineConnection
         if (_target.Lane.OriginHttps && !head.IsWebSocketUpgrade)
         {
             HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return false;
+            return true;
         }
 
         if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
         {
             HandOff(H1InlineHandoffReason.BodyTooLarge);
-            return false;
+            return true;
         }
 
         if (_server.InlineHeaderCountExceeded(head.HeaderCount))
         {
             HandOff(H1InlineHandoffReason.ProtocolError);
-            return false;
+            return true;
         }
 
+        return false;
+    }
+
+    private bool RejectRewriteRequired(in H1FlatRequestHead head, out bool stripsConnection)
+    {
         // Exactly one rewrite implementation decides whether the head can leave verbatim. With no Connection
         // header on an HTTP/1.1 request this is all-false, which is the shape the reverse-proxy workloads send.
         var rewrite = H1FlatWireRelay.BaseRewrite(_server, head, H1FlatModeKind.Transparent);
@@ -1690,7 +1790,8 @@ internal sealed class H1InlineConnection
         if (head.CloseAfter)
         {
             HandOff(H1InlineHandoffReason.CloseRequested);
-            return false;
+            stripsConnection = false;
+            return true;
         }
 
         // The lane's one permitted edit is the removal of the client's Connection header, which is exactly what the
@@ -1698,22 +1799,23 @@ internal sealed class H1InlineConnection
         // BuildRequestForOrigin, so a keep-alive request whose Connection field the session path would delete stays
         // here instead of paying a session handoff for a single line. A Connection field that also names hop-by-hop
         // headers is a different edit — those headers have to disappear too — so that shape still hands off.
-        var stripsConnection = rewrite.StripConnection
-                               && _target.Lane.StripsCloseConnection
-                               && head.HopCount == 0;
+        stripsConnection = rewrite.StripConnection
+                           && _target.Lane.StripsCloseConnection
+                           && head.HopCount == 0;
         if ((rewrite.StripConnection && !stripsConnection)
             || (rewrite.StripHopByHop && head.HopCount > 0)
             || rewrite.ForceHttp11
             || rewrite.AddKeepAlive)
         {
             HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return false;
+            return true;
         }
 
-        // Remembered for the build below: the session path strips Connection only when BaseRewrite says so, which is a
-        // per-request decision (an HTTP/1.0 keep-alive request keeps the header, a close request loses it).
-        _stripConnectionForOrigin = stripsConnection;
+        return false;
+    }
 
+    private bool RejectOversizedRequest(in H1FlatRequestHead head, int peeked, bool stripsConnection)
+    {
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
         if (total > peeked)
         {
@@ -1721,7 +1823,7 @@ internal sealed class H1InlineConnection
             // origin's early response before the body finishes; this relay cannot, and waiting here would deadlock a
             // client that is waiting for that early response. Nothing has been consumed, so hand the connection over.
             HandOff(H1InlineHandoffReason.PartialBody);
-            return false;
+            return true;
         }
 
         // The staged head is the request minus its Connection line, plus the lane's Host value. A Host override longer
@@ -1731,10 +1833,10 @@ internal sealed class H1InlineConnection
         if (H1InlineOriginHead.Length(head, total, stagedHost, stripsConnection) > ReadBufferBytes)
         {
             HandOff(H1InlineHandoffReason.BodyTooLarge);
-            return false;
+            return true;
         }
 
-        return true;
+        return false;
     }
 
     /// <summary>
@@ -1983,14 +2085,16 @@ internal sealed class H1InlineConnection
         FrameFromOriginRead(read);
     }
 
+    private enum OriginPlaintextOutcome
+    {
+        Ready,
+        NeedMore,
+        Failed,
+    }
+
     private bool EnsureOriginPlaintext()
     {
-        // Preserve an incomplete response head carried over from the previous read at the front of _originRead.
-        if (_originPlainLength == 0 && _pendingOriginStart > 0)
-        {
-            _originPlainLength = _pendingOriginStart;
-            _pendingOriginStart = 0;
-        }
+        PreservePendingOriginHead();
 
         if (!DecryptOriginBufferedRecords())
         {
@@ -2002,41 +2106,26 @@ internal sealed class H1InlineConnection
             CompactOriginCipher();
             if (_originCipherLength >= _originCipher!.Length)
             {
-                if (_originPlainLength > 0)
-                {
-                    return true;
-                }
-
-                Drop();
-                return false;
+                return FinishOriginPlaintextOrDrop();
             }
 
             var result = _kernel.Recv(_origin, _originCipher.AsSpan(_originCipherLength), _kernel.RecvFlags);
             if (result.Count > 0)
             {
-                _originCipherLength += (int)result.Count;
-                if (!DecryptOriginBufferedRecords())
+                switch (ReceiveOriginCiphertext((int)result.Count))
                 {
-                    return false;
+                    case OriginPlaintextOutcome.Ready:
+                        return true;
+                    case OriginPlaintextOutcome.NeedMore:
+                        continue;
+                    default:
+                        return false;
                 }
-
-                if (_originPlainLength > 0)
-                {
-                    return true;
-                }
-
-                continue;
             }
 
             if (result.Count == 0)
             {
-                if (_originPlainLength > 0)
-                {
-                    return true;
-                }
-
-                HandleOriginClose();
-                return false;
+                return HandleOriginPlaintextClose();
             }
 
             if (H1InlineErrors.IsRetry(result.Error))
@@ -2047,6 +2136,49 @@ internal sealed class H1InlineConnection
             Drop();
             return false;
         }
+    }
+
+    private void PreservePendingOriginHead()
+    {
+        // Preserve an incomplete response head carried over from the previous read at the front of _originRead.
+        if (_originPlainLength == 0 && _pendingOriginStart > 0)
+        {
+            _originPlainLength = _pendingOriginStart;
+            _pendingOriginStart = 0;
+        }
+    }
+
+    private OriginPlaintextOutcome ReceiveOriginCiphertext(int count)
+    {
+        _originCipherLength += count;
+        if (!DecryptOriginBufferedRecords())
+        {
+            return OriginPlaintextOutcome.Failed;
+        }
+
+        return _originPlainLength > 0 ? OriginPlaintextOutcome.Ready : OriginPlaintextOutcome.NeedMore;
+    }
+
+    private bool FinishOriginPlaintextOrDrop()
+    {
+        if (_originPlainLength > 0)
+        {
+            return true;
+        }
+
+        Drop();
+        return false;
+    }
+
+    private bool HandleOriginPlaintextClose()
+    {
+        if (_originPlainLength > 0)
+        {
+            return true;
+        }
+
+        HandleOriginClose();
+        return false;
     }
 
     private void CompactOriginCipher()
@@ -2083,54 +2215,75 @@ internal sealed class H1InlineConnection
                 break;
             }
 
-            var recordStart = _originCipherOffset;
-            var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
-            _originCipherOffset += total;
-            if (!result.Success)
+            if (!ProcessNextOriginHttpRecord(total))
             {
-                Drop();
                 return false;
-            }
-
-            if (result.ContentType != 23)
-            {
-                // ChangeCipherSpec and post-handshake messages (NewSessionTicket) carry no application data. A
-                // KeyUpdate would need the tunnel state machine, so hand the connection back rather than mis-decrypt.
-                if (result.ContentType == 20)
-                {
-                    continue;
-                }
-
-                if (result.ContentType == 22)
-                {
-                    if (result.ContentLength >= 1
-                        && _originCipher[recordStart + result.ContentOffset] == 24)
-                    {
-                        HandOff(H1InlineHandoffReason.ProtocolError);
-                        return false;
-                    }
-
-                    continue;
-                }
-
-                Drop();
-                return false;
-            }
-
-            if (result.ContentLength > 0)
-            {
-                if (_originPlainLength + result.ContentLength > ReadBufferBytes)
-                {
-                    HandOff(H1InlineHandoffReason.BodyTooLarge);
-                    return false;
-                }
-
-                _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
-                    .CopyTo(_originRead.AsSpan(_originPlainLength));
-                _originPlainLength += result.ContentLength;
             }
         }
 
+        return true;
+    }
+
+    private bool ProcessNextOriginHttpRecord(int total)
+    {
+        var recordStart = _originCipherOffset;
+        var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
+        _originCipherOffset += total;
+        if (!result.Success)
+        {
+            Drop();
+            return false;
+        }
+
+        if (result.ContentType != 23)
+        {
+            return HandleOriginHttpControlRecord(result, recordStart);
+        }
+
+        return AppendOriginPlaintext(result, recordStart);
+    }
+
+    private bool HandleOriginHttpControlRecord(in RecordResult result, int recordStart)
+    {
+        // ChangeCipherSpec and post-handshake messages (NewSessionTicket) carry no application data. A
+        // KeyUpdate would need the tunnel state machine, so hand the connection back rather than mis-decrypt.
+        if (result.ContentType == 20)
+        {
+            return true;
+        }
+
+        if (result.ContentType == 22)
+        {
+            if (result.ContentLength >= 1
+                && _originCipher![recordStart + result.ContentOffset] == 24)
+            {
+                HandOff(H1InlineHandoffReason.ProtocolError);
+                return false;
+            }
+
+            return true;
+        }
+
+        Drop();
+        return false;
+    }
+
+    private bool AppendOriginPlaintext(in RecordResult result, int recordStart)
+    {
+        if (result.ContentLength <= 0)
+        {
+            return true;
+        }
+
+        if (_originPlainLength + result.ContentLength > ReadBufferBytes)
+        {
+            HandOff(H1InlineHandoffReason.BodyTooLarge);
+            return false;
+        }
+
+        _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+            .CopyTo(_originRead.AsSpan(_originPlainLength));
+        _originPlainLength += result.ContentLength;
         return true;
     }
 
@@ -2725,7 +2878,9 @@ internal sealed class H1InlineConnection
         var server = _server;
         var kernel = _kernel;
         var connection = this;
-        _ = Task.Run(() => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, _target.EndPoint, cts));
+        _ = Task.Run(
+            () => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, _target.EndPoint, cts),
+            cts.Token);
         return OriginDialOutcome.Pending;
     }
 
@@ -2744,8 +2899,6 @@ internal sealed class H1InlineConnection
 
         _originTlsRead = handoff.Keys.Read;
         _originTlsWrite = handoff.Keys.Write;
-        _originTlsProtocol = handoff.Protocol;
-        _originTlsCipherSuite = handoff.CipherSuite;
         _originTlsDisposed = 0;
         _originCipher = InboundBufferPool.Rent();
         if (handoff.Ciphertext.Length > _originCipher.Length)

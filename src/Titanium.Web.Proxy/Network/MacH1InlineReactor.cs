@@ -604,8 +604,6 @@ internal sealed class MacH1InlineReactor
                 setLinger: MacKqueueInterop.SetLinger);
         }
 
-        private const int TunnelDrainPollMilliseconds = 1000;
-
         private void Loop()
         {
             try
@@ -656,7 +654,7 @@ internal sealed class MacH1InlineReactor
             // thread — so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
             // A tunnel drain deadline is the other: it must fire even when neither peer sends another byte.
             var poll = _reactor.Server.OverloadProtectionEnabled
-                       || Volatile.Read(ref H1InlineCounters.TunnelDrains) > 0;
+                       || H1InlineCounters.TunnelDrains > 0;
             var ready = poll
                 ? MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
                     _events.Length, OverloadPollMilliseconds)
@@ -674,7 +672,7 @@ internal sealed class MacH1InlineReactor
 
         private void SweepTunnelDrains()
         {
-            if (Volatile.Read(ref H1InlineCounters.TunnelDrains) == 0)
+            if (H1InlineCounters.TunnelDrains == 0)
             {
                 return;
             }

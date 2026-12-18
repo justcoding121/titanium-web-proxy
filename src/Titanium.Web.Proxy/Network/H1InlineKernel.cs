@@ -180,7 +180,16 @@ internal static class H1InlineCounters
     ///     Tunnels that have seen one side half-close and are waiting for the other direction to finish. While this is
     ///     non-zero the shard bounds its wait so the drain deadline is enforced even when no socket event arrives.
     /// </summary>
-    internal static int TunnelDrains;
+    private static int _tunnelDrains;
+
+    /// <summary>Live count of tunnels waiting for the other direction to finish.</summary>
+    internal static int TunnelDrains => Volatile.Read(ref _tunnelDrains);
+
+    internal static void IncrementTunnelDrains() => Interlocked.Increment(ref _tunnelDrains);
+
+    internal static void DecrementTunnelDrains() => Interlocked.Decrement(ref _tunnelDrains);
+
+    internal static void ResetTunnelDrains() => Interlocked.Exchange(ref _tunnelDrains, 0);
 
     internal static void Reset()
     {

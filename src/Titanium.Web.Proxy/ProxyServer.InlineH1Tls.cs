@@ -337,7 +337,7 @@ public partial class ProxyServer
             detach.TakeKeys();
             detach.ReleaseTransportOwnership();
             detach.Dispose();
-            managed.Dispose();
+            await managed.DisposeAsync().ConfigureAwait(false);
 
             if (!kernel.OfferOriginTls(connection, fd, handoff))
             {
