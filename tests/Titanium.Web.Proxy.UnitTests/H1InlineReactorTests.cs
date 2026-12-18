@@ -2906,7 +2906,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task RequestBodyAboveTheFlatLimit_IsHandedOff()
+    public async Task RequestBodyAboveTheFlatLimit_StreamsInline()
     {
         if (!RequireInlineHost())
         {
@@ -2921,12 +2921,17 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // Past MaxFlatBodyBytes (64 KiB) the relay buffers the whole request, which it will not do, so the session
-        // path streams it instead.
+        // Past MaxFlatBodyBytes (64 KiB) the relay streams the body inline in chunks instead of handing off.
+        var body = new byte[100_000];
+        body.AsSpan().Fill((byte)'S');
         await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\n");
+        await stream.WriteAsync(body);
+        await stream.FlushAsync();
 
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "an oversized request body hands off rather than being buffered");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "an oversized request body streams inline rather than handing off");
+        Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole body reached the origin");
     }
 
     [TestMethod]
@@ -2956,7 +2961,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task RequestBodyStillArriving_IsHandedOffRatherThanWaitedOn()
+    public async Task RequestBodyStillArriving_StreamsInlineRatherThanWaiting()
     {
         if (!RequireInlineHost())
         {
@@ -2971,12 +2976,20 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // Announce a body and send only part of it. The relay cannot answer an origin's early response while a body
-        // is still arriving, so it must hand the connection over instead of waiting for the rest.
+        // Announce a body and send only part of it. The relay streams the prefix and waits for the rest rather than
+        // handing the connection over.
         await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nonly-part");
+        await Task.Delay(150);
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "a partially delivered request body stays inline");
 
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "a partially delivered request body hands off");
+        var rest = new byte[100 - "only-part".Length];
+        rest.AsSpan().Fill((byte)'R');
+        await stream.WriteAsync(rest);
+        await stream.FlushAsync();
+
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(100, origin.LastBodyLength, "the whole body reached the origin");
     }
 
     [TestMethod]
@@ -5118,6 +5131,9 @@ public class H1InlineReactorTests
         /// <summary>The last request head the origin received, so a test can assert on the bytes that crossed.</summary>
         public string LastRequestText { get; private set; } = string.Empty;
 
+        /// <summary>Body length drained for the last Content-Length request, so a test can assert the whole body arrived.</summary>
+        public int LastBodyLength { get; private set; }
+
         /// <summary>
         ///     Body length of the <c>/close-after-large</c> shape. Far past the relay's read buffer and past what one
         ///     socket send buffer can absorb, so the relay has to stage remainders and wait for writability.
@@ -5579,7 +5595,7 @@ public class H1InlineReactorTests
             return space < 0 ? "/" : head[(end + 1)..space];
         }
 
-        private static async Task<string?> ReadHeadAsync(Stream stream)
+        private async Task<string?> ReadHeadAsync(Stream stream)
         {
             var data = new MemoryStream();
             var scratch = new byte[4096];
@@ -5600,13 +5616,15 @@ public class H1InlineReactorTests
             }
 
             var bytes = data.ToArray();
-            var head = Encoding.ASCII.GetString(bytes, 0, FindHeadEnd(data));
+            var headEnd = FindHeadEnd(data);
+            var head = Encoding.ASCII.GetString(bytes, 0, headEnd);
+            var prelude = bytes.Length - (headEnd + 4);
 
             // A chunked request carries its body after the head; drain it so the next head starts clean.
             if (head.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
             {
                 var body = new MemoryStream();
-                body.Write(bytes, FindHeadEnd(data) + 4, bytes.Length - FindHeadEnd(data) - 4);
+                body.Write(bytes, headEnd + 4, prelude);
                 while (!EndsWithTerminatingChunk(body))
                 {
                     var read = await stream.ReadAsync(scratch);
@@ -5617,6 +5635,28 @@ public class H1InlineReactorTests
 
                     body.Write(scratch, 0, read);
                 }
+
+                return head;
+            }
+
+            // A Content-Length request carries its body after the head; drain it so the next head starts clean and
+            // record its length so a test can assert the whole body reached the origin.
+            var length = ParseContentLength(head);
+            if (length >= 0)
+            {
+                var got = Math.Min(prelude, length);
+                while (got < length)
+                {
+                    var read = await stream.ReadAsync(scratch.AsMemory(0, Math.Min(scratch.Length, length - got)));
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    got += read;
+                }
+
+                LastBodyLength = got;
             }
 
             return head;
