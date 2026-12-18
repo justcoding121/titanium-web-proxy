@@ -44,7 +44,7 @@ public class MainWindowViewModelBodyInspectSaveAndMethodBehaviorTests
 
             Assert.IsTrue(vm.SaveRequestBodyCommand.CanExecute(null));
             vm.SaveRequestBodyCommand.Execute(null);
-            await WaitUntil(() => File.Exists(requestOut) || vm.StatusText.Contains("Saved", StringComparison.OrdinalIgnoreCase));
+            await WaitUntilFileReleasedAsync(requestOut);
             Assert.IsTrue(File.Exists(requestOut));
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes("{\"a\":1}"), await File.ReadAllBytesAsync(requestOut));
 
@@ -52,7 +52,7 @@ public class MainWindowViewModelBodyInspectSaveAndMethodBehaviorTests
             vm.SelectedInspectTabIndex = (int)InspectTab.Response;
             Assert.IsTrue(vm.SaveResponseBodyCommand.CanExecute(null));
             vm.SaveResponseBodyCommand.Execute(null);
-            await WaitUntil(() => File.Exists(responseOut) || vm.StatusText.Contains("Saved", StringComparison.OrdinalIgnoreCase));
+            await WaitUntilFileReleasedAsync(responseOut);
             Assert.IsTrue(File.Exists(responseOut));
 
             vm.SelectedSession = null;
@@ -165,6 +165,36 @@ public class MainWindowViewModelBodyInspectSaveAndMethodBehaviorTests
             if (Environment.TickCount64 >= deadline)
             {
                 Assert.Fail("Timed out waiting for condition.");
+            }
+
+            await Task.Delay(25);
+        }
+    }
+
+    /// <summary>
+    ///     Waits until the save command has finished writing and released the file. File.Exists alone
+    ///     can be true while File.WriteAllBytesAsync still holds the handle, so a read would race it.
+    /// </summary>
+    private static async Task WaitUntilFileReleasedAsync(string path, int timeoutMs = 12_000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (true)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                    return;
+                }
+            }
+            catch (IOException)
+            {
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                Assert.Fail("Timed out waiting for the saved file to be released.");
             }
 
             await Task.Delay(25);
