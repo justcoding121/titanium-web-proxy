@@ -1602,7 +1602,7 @@ public class H1InlineOriginTlsCoverageTests
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
-                await ssl.ReadAsync(buffer);
+                _ = await ssl.ReadAsync(buffer);
             }
             catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
                                            or SocketException)
@@ -1666,7 +1666,7 @@ public class H1InlineOriginTlsCoverageTests
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
-                await ssl.ReadAsync(buffer);
+                _ = await ssl.ReadAsync(buffer);
             }
             catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
                                            or SocketException)
@@ -2031,13 +2031,12 @@ public class H1InlineOriginTlsCoverageTests
         internal int CloseCount;
         internal bool LastClientWriteWanted;
         internal bool LastOriginWriteWanted;
-        internal bool OneShot;
         internal bool FailRegisterReadForOrigin;
         internal bool OfferOriginTlsResult = true;
         internal readonly TaskCompletionSource<(int Origin, H1InlineOriginTlsHandoff? Handoff)> OriginOffer =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool WriteInterestIsOneShot => OneShot;
+        public bool WriteInterestIsOneShot => false;
 
         public int SendFlags => 0;
 
