@@ -160,7 +160,6 @@ internal sealed class H1InlineConnection
     private bool _tunnelClientSocketEof;
     private bool _tunnelClientWriteClosed;
     private bool _tunnelOriginWriteClosed;
-    private bool _tunnelClientShutdownPending;
     private bool _tunnelOriginShutdownPending;
     private long _tunnelDrainDeadline;
     private int _tunnelDrainCounted;
@@ -646,12 +645,6 @@ internal sealed class H1InlineConnection
             }
 
             FlushToClient();
-            if (_client >= 0 && _tunnelClientShutdownPending && !HasPendingClientWrite)
-            {
-                _tunnelClientShutdownPending = false;
-                _tunnelClientWriteClosed = true;
-                _kernel.ShutdownWrite(_client);
-            }
 
             if (_client >= 0 && _tlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
                 && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
@@ -747,19 +740,9 @@ internal sealed class H1InlineConnection
 
     private void UpdateTunnelInterest()
     {
-        if (_client < 0)
-        {
-            return;
-        }
-
         var clientWrite = HasPendingClientWrite;
         var clientRead = !_tunnelClientEof && !HasPendingOriginWrite && !_tunnelOriginWriteClosed;
         if (!ApplyInterest(_client, ref _clientInterest, clientRead, clientWrite))
-        {
-            return;
-        }
-
-        if (_origin < 0)
         {
             return;
         }
@@ -815,16 +798,7 @@ internal sealed class H1InlineConnection
 
     private void TunnelReadClientTls()
     {
-        if (HasPendingOriginWrite)
-        {
-            return;
-        }
-
         FlushTunnelClientPlaintext();
-        if (HasPendingOriginWrite)
-        {
-            return;
-        }
 
         if (!TunnelDecryptRecords())
         {
@@ -853,17 +827,7 @@ internal sealed class H1InlineConnection
         if (result.Count > 0)
         {
             _cipherLength += (int)result.Count;
-            if (!TunnelDecryptRecords())
-            {
-                return;
-            }
-
-            if (_tunnelClientSocketEof && !HasPendingOriginWrite && _plainLength == 0
-                && _cipherLength == _cipherOffset)
-            {
-                TunnelClientEof();
-            }
-
+            TunnelDecryptRecords();
             return;
         }
 
@@ -1057,40 +1021,15 @@ internal sealed class H1InlineConnection
     /// </summary>
     private void SendTunnel(byte[] buffer, int offset, int count)
     {
-        if (count <= 0)
-        {
-            return;
-        }
-
         _responseBytes += count;
 
         if (_tlsWrite is not null)
         {
-            if (HasPendingClientWrite)
-            {
-                FlushToClientTls();
-                if (HasPendingClientWrite)
-                {
-                    Drop();
-                    return;
-                }
-            }
-
             Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
             _toClientLength = count;
             _toClientOffset = 0;
             FlushToClientTls();
             return;
-        }
-
-        if (_toClientLength > _toClientOffset)
-        {
-            FlushToClient();
-            if (_toClientLength > _toClientOffset)
-            {
-                Drop();
-                return;
-            }
         }
 
         var result = _kernel.Send(_client, buffer.AsSpan(offset, count), _kernel.SendFlags);
@@ -1123,15 +1062,8 @@ internal sealed class H1InlineConnection
         _tunnelClientEof = true;
         if (_origin >= 0 && !_tunnelOriginWriteClosed)
         {
-            if (HasPendingOriginWrite)
-            {
-                _tunnelOriginShutdownPending = true;
-            }
-            else
-            {
-                _tunnelOriginWriteClosed = true;
-                _kernel.ShutdownWrite(_origin);
-            }
+            _tunnelOriginWriteClosed = true;
+            _kernel.ShutdownWrite(_origin);
         }
 
         StartTunnelDrain();
@@ -1140,11 +1072,6 @@ internal sealed class H1InlineConnection
 
     private void TunnelOriginEof()
     {
-        if (_tunnelOriginEof)
-        {
-            return;
-        }
-
         _tunnelOriginEof = true;
 
         // Mirror the asynchronous tunnel: always deliver a FIN to the origin first, so its read side observes EOF
@@ -1165,15 +1092,8 @@ internal sealed class H1InlineConnection
 
         if (_client >= 0 && !_tunnelClientWriteClosed)
         {
-            if (HasPendingClientWrite)
-            {
-                _tunnelClientShutdownPending = true;
-            }
-            else
-            {
-                _tunnelClientWriteClosed = true;
-                _kernel.ShutdownWrite(_client);
-            }
+            _tunnelClientWriteClosed = true;
+            _kernel.ShutdownWrite(_client);
         }
 
         StartTunnelDrain();
@@ -1553,7 +1473,6 @@ internal sealed class H1InlineConnection
         _tunnelClientSocketEof = false;
         _tunnelClientWriteClosed = false;
         _tunnelOriginWriteClosed = false;
-        _tunnelClientShutdownPending = false;
         _tunnelOriginShutdownPending = false;
         _tunnelDrainDeadline = 0;
 
