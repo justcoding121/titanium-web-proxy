@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -87,6 +88,12 @@ internal sealed class H1InlineConnection
 {
     internal const int ReadBufferBytes = 65536;
 
+    /// <summary>
+    ///     Ciphertext buffer size for the inline TLS legs. Three full-size records (3 * 16,645 = 49,935 bytes) fit in
+    ///     one small-object-heap allocation, so a body chunk leaves in one send instead of one send per record.
+    /// </summary>
+    private const int TlsCipherBufferBytes = 65536;
+
     /// <summary>The client may be read.</summary>
     private const byte ReadInterest = 1;
 
@@ -125,6 +132,10 @@ internal sealed class H1InlineConnection
     private int _plainLength;
     private int _tlsPendingCipherLength;
     private int _tlsPendingCipherOffset;
+    private byte[] _tlsPlainBuffer;
+    private int _tlsPlainOffset;
+    private int _tlsPlainEnd;
+    private bool _clientCipherPooled;
     private int _tlsDisposed;
     private bool _tlsKeysTransferred;
 
@@ -313,6 +324,7 @@ internal sealed class H1InlineConnection
         _client = client;
         _origin = -1;
         _toOriginBuffer = _clientRead;
+        _tlsPlainBuffer = _clientWrite;
         if (handoff is null)
         {
             return;
@@ -322,14 +334,16 @@ internal sealed class H1InlineConnection
         _tlsWrite = handoff.Keys.Write;
         _tlsProtocol = handoff.Protocol;
         _tlsCipherSuite = handoff.CipherSuite;
-        _clientCipher = InboundBufferPool.Rent();
+        _clientCipher = ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
+        _clientCipherPooled = true;
         if (handoff.Ciphertext.Length > _clientCipher.Length)
         {
-            InboundBufferPool.Return(_clientCipher);
+            ArrayPool<byte>.Shared.Return(_clientCipher);
             _clientCipher = new byte[handoff.Ciphertext.Length];
+            _clientCipherPooled = false;
         }
 
-        _tlsCipherOut = InboundBufferPool.Rent();
+        _tlsCipherOut = ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
         if (handoff.Ciphertext.Length > 0)
         {
             handoff.Ciphertext.CopyTo(_clientCipher, 0);
@@ -427,14 +441,14 @@ internal sealed class H1InlineConnection
                 _tlsWrite?.Dispose();
             }
 
-            if (_clientCipher is not null)
+            if (_clientCipher is not null && _clientCipherPooled)
             {
-                InboundBufferPool.Return(_clientCipher);
+                ArrayPool<byte>.Shared.Return(_clientCipher);
             }
 
             if (_tlsCipherOut is not null)
             {
-                InboundBufferPool.Return(_tlsCipherOut);
+                ArrayPool<byte>.Shared.Return(_tlsCipherOut);
             }
         }
 
@@ -1393,9 +1407,19 @@ internal sealed class H1InlineConnection
 
         if (_tlsWrite is not null)
         {
-            Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
-            _toClientLength = count;
-            _toClientOffset = 0;
+            if (HasPendingClientWrite)
+            {
+                FlushToClientTls();
+                if (HasPendingClientWrite)
+                {
+                    Drop();
+                    return;
+                }
+            }
+
+            _tlsPlainBuffer = buffer;
+            _tlsPlainOffset = offset;
+            _tlsPlainEnd = offset + count;
             FlushToClientTls();
             return;
         }
@@ -2109,19 +2133,23 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
-    ///     Decrypts buffered TLS records for a streaming request body, forwarding each application-data record's
-    ///     plaintext to the origin. Returns <see langword="false" /> when the pair was closed.
+    ///     Decrypts buffered TLS records for a streaming request body, coalescing the plaintext of consecutive
+    ///     application-data records into <see cref="_clientRead" /> before forwarding it to the origin in one send.
+    ///     Returns <see langword="false" /> when the pair was closed.
     /// </summary>
     private bool DecryptStreamingRecords()
     {
+        var tlsRead = _tlsRead!;
+        var clientCipher = _clientCipher!;
+        var plainLength = 0;
         while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
         {
             if (HasPendingOriginWrite || HasPendingClientWrite)
             {
-                return true;
+                break;
             }
 
-            var recordLength = (_clientCipher![_cipherOffset + 3] << 8) | _clientCipher[_cipherOffset + 4];
+            var recordLength = (clientCipher[_cipherOffset + 3] << 8) | clientCipher[_cipherOffset + 4];
             if (recordLength > TlsRecordProtector.MaxCiphertext)
             {
                 Drop();
@@ -2134,8 +2162,28 @@ internal sealed class H1InlineConnection
                 break;
             }
 
+            // Flush the accumulated plaintext before decrypting a record that would not fit in _clientRead. The
+            // plaintext is at most the ciphertext length minus the record overhead, so this bound is safe.
+            var overhead = tlsRead.IsTls12
+                ? TlsRecordProtector.Tls12ExplicitNonceLength + TlsRecordProtector.TagLength
+                : TlsRecordProtector.TagLength + 1;
+            var maxPlaintext = Math.Max(0, recordLength - overhead);
+            if (plainLength > 0 && plainLength + maxPlaintext > ReadBufferBytes)
+            {
+                if (!FlushStreamingPlaintext(plainLength))
+                {
+                    return false;
+                }
+
+                plainLength = 0;
+                if (HasPendingOriginWrite || HasPendingClientWrite)
+                {
+                    break;
+                }
+            }
+
             var recordStart = _cipherOffset;
-            var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
+            var result = tlsRead.TryUnprotect(clientCipher.AsSpan(recordStart, total));
             _cipherOffset += total;
             if (!result.Success)
             {
@@ -2162,23 +2210,15 @@ internal sealed class H1InlineConnection
                 continue;
             }
 
-            _clientCipher.AsSpan(recordStart + result.ContentOffset, take).CopyTo(_clientRead.AsSpan(0));
-            _toOriginBuffer = _clientRead;
-            _toOriginLength = take;
-            _toOriginOffset = 0;
+            clientCipher.AsSpan(recordStart + result.ContentOffset, take)
+                .CopyTo(_clientRead.AsSpan(plainLength));
+            plainLength += take;
             _requestBodyRemaining -= take;
             if (result.ContentLength > take)
             {
                 // The record carried bytes past Content-Length (a pipelined request or a protocol violation). The
                 // connection cannot be reused safely, so close it after the response.
                 _requestBodyAborted = true;
-            }
-
-            FlushToOrigin();
-            FinishRequestBodyIfDrained();
-            if (HasPendingOriginWrite)
-            {
-                return true;
             }
 
             if (_requestBodyRemaining == 0)
@@ -2189,7 +2229,26 @@ internal sealed class H1InlineConnection
             }
         }
 
+        if (plainLength > 0 && !FlushStreamingPlaintext(plainLength))
+        {
+            return false;
+        }
+
         return true;
+    }
+
+    /// <summary>
+    ///     Forwards coalesced streaming request-body plaintext from <see cref="_clientRead" /> to the origin. Returns
+    ///     <see langword="false" /> when the pair was dropped.
+    /// </summary>
+    private bool FlushStreamingPlaintext(int length)
+    {
+        _toOriginBuffer = _clientRead;
+        _toOriginLength = length;
+        _toOriginOffset = 0;
+        FlushToOrigin();
+        FinishRequestBodyIfDrained();
+        return _client >= 0;
     }
 
     /// <summary>Clears the streaming state once the whole body has been read and the last chunk has left.</summary>
@@ -3619,7 +3678,9 @@ internal sealed class H1InlineConnection
     }
 
     private bool HasPendingClientWrite =>
-        _toClientLength > _toClientOffset || _tlsPendingCipherLength > _tlsPendingCipherOffset;
+        _toClientLength > _toClientOffset
+        || _tlsPendingCipherLength > _tlsPendingCipherOffset
+        || _tlsPlainOffset < _tlsPlainEnd;
 
     // ---- TLS client leg ----------------------------------------------------
 
@@ -3884,9 +3945,9 @@ internal sealed class H1InlineConnection
             }
         }
 
-        Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
-        _toClientLength = count;
-        _toClientOffset = 0;
+        _tlsPlainBuffer = buffer;
+        _tlsPlainOffset = offset;
+        _tlsPlainEnd = offset + count;
         FlushToClientTls();
     }
 
@@ -3906,6 +3967,7 @@ internal sealed class H1InlineConnection
                         _tlsPendingCipherOffset += (int)result.Count;
                         if (_tlsPendingCipherLength > _tlsPendingCipherOffset)
                         {
+                            StageRemainingTlsPlaintext();
                             return;
                         }
 
@@ -3913,6 +3975,7 @@ internal sealed class H1InlineConnection
                         _tlsPendingCipherOffset = 0;
                         break;
                     case H1InlineIoOutcome.Retry:
+                        StageRemainingTlsPlaintext();
                         return;
                     default:
                         Drop();
@@ -3920,17 +3983,50 @@ internal sealed class H1InlineConnection
                 }
             }
 
-            if (_toClientOffset >= _toClientLength)
+            if (_tlsPlainOffset >= _tlsPlainEnd)
             {
                 return;
             }
 
-            var chunk = Math.Min(_toClientLength - _toClientOffset, TlsRecordProtector.MaxPlaintext);
-            var written = _tlsWrite!.Protect(23, _clientWrite.AsSpan(_toClientOffset, chunk), _tlsCipherOut);
-            _toClientOffset += chunk;
-            _tlsPendingCipherLength = written;
+            // Seal as many records as fit in the ciphertext buffer before one send. A full record is at most
+            // HeaderLength + MaxCiphertext bytes, so the check below guarantees Protect cannot overflow.
+            var cipherLength = 0;
+            while (_tlsPlainOffset < _tlsPlainEnd)
+            {
+                if (_tlsCipherOut!.Length - cipherLength
+                    < TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext)
+                {
+                    break;
+                }
+
+                var chunk = Math.Min(_tlsPlainEnd - _tlsPlainOffset, TlsRecordProtector.MaxPlaintext);
+                var written = _tlsWrite!.Protect(23, _tlsPlainBuffer.AsSpan(_tlsPlainOffset, chunk),
+                    _tlsCipherOut.AsSpan(cipherLength));
+                _tlsPlainOffset += chunk;
+                cipherLength += written;
+            }
+
+            _tlsPendingCipherLength = cipherLength;
             _tlsPendingCipherOffset = 0;
         }
+    }
+
+    /// <summary>
+    ///     Copies any plaintext not yet sealed into <see cref="_clientWrite" /> before returning to the caller, whose
+    ///     source buffer may be reused for the next read. Mirrors the cleartext <see cref="Send" /> staging rule.
+    /// </summary>
+    private void StageRemainingTlsPlaintext()
+    {
+        var remaining = _tlsPlainEnd - _tlsPlainOffset;
+        if (remaining <= 0 || ReferenceEquals(_tlsPlainBuffer, _clientWrite))
+        {
+            return;
+        }
+
+        Buffer.BlockCopy(_tlsPlainBuffer, _tlsPlainOffset, _clientWrite, 0, remaining);
+        _tlsPlainBuffer = _clientWrite;
+        _tlsPlainOffset = 0;
+        _tlsPlainEnd = remaining;
     }
 
     private void HandOff(H1InlineHandoffReason reason)
