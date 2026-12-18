@@ -1996,9 +1996,21 @@ internal sealed class H1InlineConnection
 
         if (result.Count == 0)
         {
-            // The client half-closed before sending the whole Content-Length body: the request is truncated, so
-            // answer with the same 502 the session path produces rather than dropping silently.
-            Fail();
+            // The client half-closed before sending the whole Content-Length body: the request is truncated.
+            // If the origin already sent a final response (early response), do not emit a second one; just close
+            // after the already-forwarded response. Otherwise answer with the same 502 the session path produces.
+            if (_originResponseStarted)
+            {
+                _clientCloseAfter = true;
+                if (!HasPendingClientWrite)
+                {
+                    CloseAfterDelivery();
+                }
+            }
+            else
+            {
+                Fail();
+            }
             return;
         }
 
@@ -2073,7 +2085,20 @@ internal sealed class H1InlineConnection
         if (result.Count == 0)
         {
             // The client half-closed before sending the whole Content-Length body: the request is truncated.
-            Fail();
+            // If the origin already sent a final response (early response), do not emit a second one; just close
+            // after the already-forwarded response. Otherwise answer with the same 502 the session path produces.
+            if (_originResponseStarted)
+            {
+                _clientCloseAfter = true;
+                if (!HasPendingClientWrite)
+                {
+                    CloseAfterDelivery();
+                }
+            }
+            else
+            {
+                Fail();
+            }
             return;
         }
 

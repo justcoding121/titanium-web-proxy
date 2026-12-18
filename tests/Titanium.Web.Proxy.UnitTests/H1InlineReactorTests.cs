@@ -2994,6 +2994,51 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task TruncatedStreamingBodyAfterEarlyResponse_DoesNotEmitSecondResponse()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Announce a large body and send only a prefix. The origin answers 413 from the head alone (an early
+        // response), then the client half-closes mid-body. The relay must not emit a second response (a 502) after
+        // the already-forwarded 413; it must close cleanly after the 413.
+        await WriteAsync(stream, "POST /early-reject HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\npartial");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(413, response.Status, "the origin's early response reaches the client");
+
+        client.Client.Shutdown(SocketShutdown.Send);
+
+        // Drain to EOF: the only bytes after the 413 head must be none (no second response).
+        var trailing = new MemoryStream();
+        var scratch = new byte[1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(scratch);
+            if (read == 0)
+            {
+                break;
+            }
+
+            trailing.Write(scratch, 0, read);
+        }
+
+        Assert.AreEqual(0, trailing.Length,
+            "a truncated body after an early response must not emit a second response");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task BodilessResponse_CompletesTheExchangeImmediately()
     {
         if (!RequireInlineHost())
@@ -5558,6 +5603,24 @@ public class H1InlineReactorTests
                         return;
                     }
 
+                    if (path == "/early-reject")
+                    {
+                        // Answer from the head alone, before the announced body is drained, then hold the connection
+                        // open so the relay's truncation path is what closes the pair.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        try
+                        {
+                            await Task.Delay(5000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
+                        return;
+                    }
+
                     if (path == "/echo")
                     {
                         await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"u8.ToArray());
@@ -5619,6 +5682,13 @@ public class H1InlineReactorTests
             var headEnd = FindHeadEnd(data);
             var head = Encoding.ASCII.GetString(bytes, 0, headEnd);
             var prelude = bytes.Length - (headEnd + 4);
+
+            // An early-reject origin answers from the head alone, without draining the announced body, so the relay
+            // sees a final response while the request body is still streaming.
+            if (PathOf(head) == "/early-reject")
+            {
+                return head;
+            }
 
             // A chunked request carries its body after the head; drain it so the next head starts clean.
             if (head.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
