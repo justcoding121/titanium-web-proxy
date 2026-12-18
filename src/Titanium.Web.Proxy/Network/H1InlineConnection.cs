@@ -2164,10 +2164,7 @@ internal sealed class H1InlineConnection
 
             // Flush the accumulated plaintext before decrypting a record that would not fit in _clientRead. The
             // plaintext is at most the ciphertext length minus the record overhead, so this bound is safe.
-            var overhead = tlsRead.IsTls12
-                ? TlsRecordProtector.Tls12ExplicitNonceLength + TlsRecordProtector.TagLength
-                : TlsRecordProtector.TagLength + 1;
-            var maxPlaintext = Math.Max(0, recordLength - overhead);
+            var maxPlaintext = Math.Max(0, recordLength - TlsRecordOverhead(tlsRead));
             if (plainLength > 0 && plainLength + maxPlaintext > ReadBufferBytes)
             {
                 if (!FlushStreamingPlaintext(plainLength))
@@ -2236,6 +2233,17 @@ internal sealed class H1InlineConnection
 
         return true;
     }
+
+    /// <summary>
+    ///     The largest per-record framing overhead for the negotiated suite: the plaintext of a record is at most
+    ///     <c>recordLength - overhead</c> bytes.
+    /// </summary>
+    private static int TlsRecordOverhead(TlsRecordProtector protector) =>
+        protector.IsTls12
+            ? (protector.Suite == TlsAeadSuite.ChaCha20Poly1305
+                ? TlsRecordProtector.TagLength
+                : TlsRecordProtector.Tls12ExplicitNonceLength + TlsRecordProtector.TagLength)
+            : TlsRecordProtector.TagLength + 1;
 
     /// <summary>
     ///     Forwards coalesced streaming request-body plaintext from <see cref="_clientRead" /> to the origin. Returns
@@ -3832,6 +3840,14 @@ internal sealed class H1InlineConnection
 
             var total = TlsRecordProtector.HeaderLength + recordLength;
             if (_cipherLength - _cipherOffset < total)
+            {
+                break;
+            }
+
+            // Leave the remaining ciphertext buffered when the plaintext buffer already holds a complete head (or
+            // enough of one to consume); the caller will consume it and come back for the rest.
+            var maxPlaintext = Math.Max(0, recordLength - TlsRecordOverhead(_tlsRead!));
+            if (_plainLength > 0 && _plainLength + maxPlaintext > ReadBufferBytes)
             {
                 break;
             }
