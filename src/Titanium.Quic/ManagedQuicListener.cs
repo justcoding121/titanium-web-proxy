@@ -718,9 +718,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // Copies the datagram onto the connection's queue and returns at once, so the listener posts its next receive without waiting
     // for this connection. The copy is the price of leaving the listener thread: the receive buffer is reused by the next read.
-    // An established short-header datagram is copied onto the connection's bounded queue and drained on the thread pool, so one
-    // connection that is slow to decrypt or send cannot hold the listener for every other connection. Handshake datagrams, the
-    // certificate callback and the injected listener path stay on the listener, which is where their ordering and replies belong.
+    // An established short-header datagram is copied onto the connection's bounded queue and drained on a thread pool worker
+    // (queued to the posting thread's local queue, not inline), so one connection that is slow to decrypt or send cannot hold
+    // the listener for every other connection while global-queue contention stays low. Handshake datagrams, the certificate
+    // callback and the injected listener path stay on the listener, which is where their ordering and replies belong.
     private ValueTask<Tracked?> AcceptShortHeaderAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
     {
         ShortHeaderQueue queue = tracked.Queue ??= NewQueue(tracked);
