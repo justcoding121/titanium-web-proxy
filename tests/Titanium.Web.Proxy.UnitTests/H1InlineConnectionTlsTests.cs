@@ -229,6 +229,55 @@ public class H1InlineConnectionTlsTests
     }
 
     [TestMethod]
+    public void TlsClient_CompleteLargeHeadSplitAcrossReads_StaysInline()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // A complete head larger than ReadBufferBytes - MaxPlaintext, delivered in two reads. The first read
+                // fills the plaintext buffer to the threshold while the head is still incomplete; the second read
+                // completes it. The relay must wait for the rest instead of handing off a complete large head.
+                var pad = new string('p', 50_000);
+                var head = $"GET /large HTTP/1.1\r\nHost: h\r\nX-Pad: {pad}\r\n\r\n";
+                byte[] headBytes = Encoding.ASCII.GetBytes(head);
+                var chunks = new List<byte[]>();
+                for (int offset = 0; offset < headBytes.Length; offset += TlsRecordProtector.MaxPlaintext)
+                {
+                    int count = Math.Min(TlsRecordProtector.MaxPlaintext, headBytes.Length - offset);
+                    chunks.Add(headBytes.AsSpan(offset, count).ToArray());
+                }
+
+                // Three full records (49152 bytes) leave the head incomplete at the handoff threshold.
+                byte[] firstRead = ProtectRecords(sender, 23, chunks[0], chunks[1], chunks[2]);
+                byte[] secondRead = ProtectRecords(sender, 23, chunks[3]);
+                var kernel = new ScriptedInlineKernel();
+                kernel.EnqueueRecv(ClientDescriptor, secondRead);
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, firstRead));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(0, kernel.DetachCount,
+                    "an incomplete head at the threshold must not hand off while more data is coming");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is staged until the head is complete");
+
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "the complete large head stays inline");
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the complete head is staged for the origin");
+                Assert.AreEqual(head, Encoding.ASCII.GetString(kernel.SentToOrigin[0]));
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            }
+        }
+    }
+
+    [TestMethod]
     public void TlsClient_ResponseSendRetry_ArmsWriteInterestAndResumes()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);

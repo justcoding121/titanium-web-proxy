@@ -130,6 +130,7 @@ internal sealed class H1InlineConnection
     private int _cipherLength;
     private int _cipherOffset;
     private int _plainLength;
+    private bool _decryptGuardStalled;
     private int _tlsPendingCipherLength;
     private int _tlsPendingCipherOffset;
     private byte[] _tlsPlainBuffer;
@@ -3718,10 +3719,10 @@ internal sealed class H1InlineConnection
 
         if (head.Kind == H1FlatHeadKind.NeedMore)
         {
-            // DecryptBufferedRecords refuses to append a record once the plaintext buffer cannot hold a full
-            // MaxPlaintext record, so an incomplete head can stall below ReadBufferBytes. Hand off as soon as the
-            // buffer is within one record of full, which is the earliest point the guard can stop progress.
-            if (_plainLength >= ReadBufferBytes - TlsRecordProtector.MaxPlaintext)
+            // DecryptBufferedRecords refuses to append a record once the plaintext buffer cannot hold its full
+            // plaintext, so an incomplete head can stall below ReadBufferBytes. Hand off only when that guard is
+            // actually blocking a buffered record; a complete large head that is still arriving must stay inline.
+            if (_decryptGuardStalled)
             {
                 HandOff(H1InlineHandoffReason.SplitHead);
             }
@@ -3832,6 +3833,7 @@ internal sealed class H1InlineConnection
 
     private bool DecryptBufferedRecords()
     {
+        _decryptGuardStalled = false;
         while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
         {
             var recordLength = (_clientCipher![_cipherOffset + 3] << 8) | _clientCipher[_cipherOffset + 4];
@@ -3852,6 +3854,7 @@ internal sealed class H1InlineConnection
             var maxPlaintext = Math.Max(0, recordLength - TlsRecordOverhead(_tlsRead!));
             if (_plainLength > 0 && _plainLength + maxPlaintext > ReadBufferBytes)
             {
+                _decryptGuardStalled = true;
                 break;
             }
 
