@@ -212,6 +212,14 @@ internal sealed class H1InlineConnection
 
     private bool _clientReadParked;
 
+    // Request-body streaming state. A Content-Length body larger than the flat slab streams inline in chunks
+    // through the same 64 KiB buffer and EPOLLOUT backpressure the response path uses, instead of handing the
+    // connection to the session path.
+    private bool _requestBodyStreaming;
+    private long _requestBodyRemaining;
+    private bool _requestHeadSent;
+    private bool _requestBodyAborted;
+
     // Response framing progress.
     private H1InlineBodyMode _bodyMode;
     private long _bodyRemaining;
@@ -550,11 +558,15 @@ internal sealed class H1InlineConnection
             }
 
             FlushToOrigin();
+            FinishRequestBodyIfDrained();
         }
 
-        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && !HasPendingOriginWrite)
+        // The origin is read once the request has left, and also while a request body is still streaming: an origin
+        // may answer early (a 413, or a 100 Continue followed by a final head), and gating the read on the request
+        // having fully left would deadlock a client that is waiting for that answer.
+        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && (!HasPendingOriginWrite || _requestBodyStreaming))
         {
-            if (_requestPending)
+            if (_requestPending || _requestBodyStreaming)
             {
                 ReadOrigin();
                 DrainBufferedPlaintext();
@@ -600,7 +612,13 @@ internal sealed class H1InlineConnection
 
         if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && !HasPendingClientWrite)
         {
-            if (_requestPending)
+            if (_requestBodyStreaming)
+            {
+                // A request body is still arriving; pump the next chunk to the origin. The read is not parked while
+                // streaming, because the body is exactly what the client is expected to send.
+                PumpRequestBody();
+            }
+            else if (_requestPending)
             {
                 // The response is still outstanding, so a readable client is either a pipelined request or a
                 // half-close. Parking the read side is what stops a level-triggered backend re-reporting it on every
@@ -629,7 +647,8 @@ internal sealed class H1InlineConnection
     /// </summary>
     private void DrainBufferedPlaintext()
     {
-        if (_tlsRead is not null && _client >= 0 && !_requestPending && !HasPendingClientWrite && _plainLength > 0)
+        if (_tlsRead is not null && _client >= 0 && !_requestPending && !_requestBodyStreaming
+            && !HasPendingClientWrite && (_plainLength > 0 || _cipherLength > _cipherOffset))
         {
             ReadClient();
         }
@@ -654,6 +673,10 @@ internal sealed class H1InlineConnection
         _requestPending = false;
         _bodyMode = H1InlineBodyMode.None;
         _awaitingInterimHead = false;
+        _requestBodyStreaming = false;
+        _requestBodyRemaining = 0;
+        _requestBodyAborted = false;
+        _requestHeadSent = false;
 
         // The 101 head and any tunnelled bytes that arrived with it leave in one write, verbatim.
         Send(_originRead, offset, read - offset);
@@ -1531,9 +1554,11 @@ internal sealed class H1InlineConnection
         // The client is readable whenever nothing of a previous response is still queued. A parked read stays off
         // until the response completes, because re-arming it would only re-report the pipelined bytes. While response
         // bytes are still queued the read must stay off too: the relay cannot consume a request mid-response, so a
-        // readable byte would re-fire on every wait. The flush recomputes this and re-arms the read.
+        // readable byte would re-fire on every wait. The flush recomputes this and re-arms the read. While a request
+        // body is streaming, the client read is also off whenever the previous chunk is still queued to the origin:
+        // the chunk lives in _clientRead, so reading the next one would overwrite bytes the origin has not taken yet.
         var clientWrite = HasPendingClientWrite;
-        var clientRead = !clientWrite && !_clientReadParked;
+        var clientRead = !clientWrite && !_clientReadParked && !(_requestBodyStreaming && HasPendingOriginWrite);
         if (!ApplyInterest(_client, ref _clientInterest, clientRead, clientWrite))
         {
             return;
@@ -1546,12 +1571,13 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        // The origin is only read once the whole request has left and nothing is still queued for the client. Reading
-        // a response while unsent client bytes remain would need a second staging buffer and, without one, the relay
-        // would have to drop the pair on the next send — which loses body bytes under sustained backpressure. Gating
-        // the read here is what makes a slow client throttle the origin instead.
+        // The origin is read whenever nothing is still queued for the client. Reading a response while unsent client
+        // bytes remain would need a second staging buffer and, without one, the relay would have to drop the pair on
+        // the next send — which loses body bytes under sustained backpressure. Gating the read here is what makes a
+        // slow client throttle the origin instead. The request write is deliberately not part of this gate: an origin
+        // may answer before the request body finishes, and the relay must observe that early response.
         var originWrite = HasPendingOriginWrite;
-        var originRead = !originWrite && !clientWrite;
+        var originRead = !clientWrite && (!originWrite || _requestBodyStreaming);
         ApplyInterest(_origin, ref _originInterest, originRead, originWrite);
     }
 
@@ -1760,12 +1786,6 @@ internal sealed class H1InlineConnection
             return true;
         }
 
-        if (head.ContentLength > H1FlatWireRelay.MaxFlatBodyBytes)
-        {
-            HandOff(H1InlineHandoffReason.BodyTooLarge);
-            return true;
-        }
-
         if (_server.InlineHeaderCountExceeded(head.HeaderCount))
         {
             HandOff(H1InlineHandoffReason.ProtocolError);
@@ -1816,20 +1836,40 @@ internal sealed class H1InlineConnection
 
     private bool RejectOversizedRequest(in H1FlatRequestHead head, int peeked, bool stripsConnection)
     {
+        var stagedHost = EffectiveHostOverride(head);
+
+        if (head.ContentLength > 0)
+        {
+            // A Content-Length body streams inline in chunks, so only the head has to fit the slab. The body is
+            // consumed from the client as the origin accepts it, which is what lets an early response be observed
+            // without deadlocking the client.
+            if (head.HeadLength > ReadBufferBytes)
+            {
+                HandOff(H1InlineHandoffReason.SplitHead);
+                return true;
+            }
+
+            // The staged head is the request minus its Connection line, plus the lane's Host value. A Host override
+            // longer than the client's own value can grow the head past the staging buffer even when the raw head
+            // fits, so the edited head length is what is bounded here.
+            if (H1InlineOriginHead.Length(head, head.HeadLength, stagedHost, stripsConnection) > ReadBufferBytes)
+            {
+                HandOff(H1InlineHandoffReason.BodyTooLarge);
+                return true;
+            }
+
+            return false;
+        }
+
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
         if (total > peeked)
         {
-            // The whole request is not in the buffer yet. The session path streams a request body and can answer an
-            // origin's early response before the body finishes; this relay cannot, and waiting here would deadlock a
-            // client that is waiting for that early response. Nothing has been consumed, so hand the connection over.
+            // A bodyless request whose head is complete always fits the peeked buffer; reaching here means the
+            // scanner and the peek disagree, so hand the untouched client over rather than guess.
             HandOff(H1InlineHandoffReason.PartialBody);
             return true;
         }
 
-        // The staged head is the request minus its Connection line, plus the lane's Host value. A Host override longer
-        // than the client's own value can grow the head past the staging buffer even when the request itself fits, so
-        // the edited length is what is bounded here rather than the raw one.
-        var stagedHost = EffectiveHostOverride(head);
         if (H1InlineOriginHead.Length(head, total, stagedHost, stripsConnection) > ReadBufferBytes)
         {
             HandOff(H1InlineHandoffReason.BodyTooLarge);
@@ -1864,8 +1904,14 @@ internal sealed class H1InlineConnection
     /// <summary>Consumes exactly one relayable request and starts the exchange it describes.</summary>
     private void ConsumeClientRequest(in H1FlatRequestHead head, int peeked)
     {
-        _ = peeked;
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
+        if (head.ContentLength > 0 && total > peeked)
+        {
+            // The body is larger than what is already buffered, so stream it inline instead of waiting for the whole
+            // request or handing the connection to the session path.
+            BeginStreamingExchange(head, peeked);
+            return;
+        }
 
         // Consume exactly the request now, so head and body leave in one send.
         var read = (int)_kernel.Recv(_client, _clientRead.AsSpan(0, total), _kernel.RecvFlags).Count;
@@ -1877,6 +1923,299 @@ internal sealed class H1InlineConnection
         }
 
         BeginExchange(head, total);
+    }
+
+    /// <summary>
+    ///     Starts an exchange whose Content-Length body is not fully buffered. The head and whatever body bytes are
+    ///     already in the slab leave in one send; the rest streams in chunks as the origin accepts them.
+    /// </summary>
+    private void BeginStreamingExchange(in H1FlatRequestHead head, int peeked)
+    {
+        // A Host substitution can grow the head, so the initial body prefix is capped to what still fits the staging
+        // buffer alongside the edited head. The rest of the body is pumped in chunks.
+        var stagedHost = EffectiveHostOverride(head);
+        var stripConnection = _stripConnectionForOrigin && head.ConnectionLineOffset >= 0;
+        var editedHeadLength = H1InlineOriginHead.Length(head, head.HeadLength, stagedHost, stripConnection);
+        var maxInitialBody = ReadBufferBytes - editedHeadLength;
+        var initialBody = (int)Math.Min(Math.Min(peeked - head.HeadLength, head.ContentLength), maxInitialBody);
+        var consume = head.HeadLength + initialBody;
+        var read = (int)_kernel.Recv(_client, _clientRead.AsSpan(0, consume), _kernel.RecvFlags).Count;
+        if (read != consume)
+        {
+            HandOff(H1InlineHandoffReason.NotSimple);
+            return;
+        }
+
+        var buffer = BuildRequestForOrigin(head, consume, out var sendLength);
+        _requestBodyRemaining = head.ContentLength - initialBody;
+        _requestBodyStreaming = _requestBodyRemaining > 0;
+        _requestBodyAborted = false;
+        BeginExchange(head, head.HeadLength + (int)head.ContentLength, buffer, sendLength);
+        _requestHeadSent = true;
+    }
+
+    /// <summary>
+    ///     Pumps the next chunk of a streaming request body from the client to the origin. The chunk is read into
+    ///     <see cref="_clientRead" /> and sent from there, so the read is gated on the previous chunk having drained
+    ///     to the origin; a short origin write leaves <see cref="HasPendingOriginWrite" /> true and
+    ///     <see cref="UpdateInterest" /> disables the client read until the origin is writable again.
+    /// </summary>
+    private void PumpRequestBody()
+    {
+        if (!_requestBodyStreaming || _requestBodyAborted || !_requestHeadSent
+            || HasPendingOriginWrite || HasPendingClientWrite)
+        {
+            return;
+        }
+
+        if (_requestBodyRemaining <= 0)
+        {
+            _requestBodyStreaming = false;
+            return;
+        }
+
+        if (_tlsRead is not null)
+        {
+            PumpRequestBodyTls();
+            return;
+        }
+
+        var want = (int)Math.Min(ReadBufferBytes, _requestBodyRemaining);
+        var result = _kernel.Recv(_client, _clientRead.AsSpan(0, want), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            var count = (int)result.Count;
+            _toOriginBuffer = _clientRead;
+            _toOriginLength = count;
+            _toOriginOffset = 0;
+            _requestBodyRemaining -= count;
+            FlushToOrigin();
+            FinishRequestBodyIfDrained();
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            // The client half-closed before sending the whole Content-Length body: the request is truncated.
+            // If the origin already sent a final response (early response), do not emit a second one; just close
+            // after the already-forwarded response. Otherwise answer with the same 502 the session path produces.
+            if (_originResponseStarted)
+            {
+                _clientCloseAfter = true;
+                if (!HasPendingClientWrite)
+                {
+                    CloseAfterDelivery();
+                }
+            }
+            else
+            {
+                Fail();
+            }
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
+    ///     Pumps a streaming request body on the TLS client leg. Ciphertext is read into the record buffer and
+    ///     decrypted one record at a time; each record's plaintext is forwarded to the origin bounded by the bytes
+    ///     still owed, so the plaintext buffer never accumulates a whole body.
+    /// </summary>
+    private void PumpRequestBodyTls()
+    {
+        if (_plainLength > 0)
+        {
+            // A capped initial prefix left some already-decrypted body bytes in the plaintext buffer; forward them
+            // before decrypting more records.
+            var take = (int)Math.Min(_plainLength, _requestBodyRemaining);
+            if (take < _plainLength)
+            {
+                Buffer.BlockCopy(_clientRead, 0, _originWrite, 0, take);
+                Buffer.BlockCopy(_clientRead, take, _clientRead, 0, _plainLength - take);
+                _toOriginBuffer = _originWrite;
+            }
+            else
+            {
+                _toOriginBuffer = _clientRead;
+            }
+
+            _toOriginLength = take;
+            _toOriginOffset = 0;
+            _requestBodyRemaining -= take;
+            _plainLength -= take;
+            FlushToOrigin();
+            FinishRequestBodyIfDrained();
+            if (HasPendingOriginWrite || _plainLength > 0)
+            {
+                return;
+            }
+        }
+
+        if (!DecryptStreamingRecords())
+        {
+            return;
+        }
+
+        if (!_requestBodyStreaming || _requestBodyRemaining <= 0
+            || HasPendingOriginWrite || HasPendingClientWrite)
+        {
+            return;
+        }
+
+        CompactCipher();
+        if (_cipherLength >= _clientCipher!.Length)
+        {
+            // A record that cannot fit in the ciphertext buffer is malformed.
+            Drop();
+            return;
+        }
+
+        var result = _kernel.Recv(_client, _clientCipher.AsSpan(_cipherLength), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            _cipherLength += (int)result.Count;
+            DecryptStreamingRecords();
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            // The client half-closed before sending the whole Content-Length body: the request is truncated.
+            // If the origin already sent a final response (early response), do not emit a second one; just close
+            // after the already-forwarded response. Otherwise answer with the same 502 the session path produces.
+            if (_originResponseStarted)
+            {
+                _clientCloseAfter = true;
+                if (!HasPendingClientWrite)
+                {
+                    CloseAfterDelivery();
+                }
+            }
+            else
+            {
+                Fail();
+            }
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
+    ///     Decrypts buffered TLS records for a streaming request body, forwarding each application-data record's
+    ///     plaintext to the origin. Returns <see langword="false" /> when the pair was closed.
+    /// </summary>
+    private bool DecryptStreamingRecords()
+    {
+        while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
+        {
+            if (HasPendingOriginWrite || HasPendingClientWrite)
+            {
+                return true;
+            }
+
+            var recordLength = (_clientCipher![_cipherOffset + 3] << 8) | _clientCipher[_cipherOffset + 4];
+            if (recordLength > TlsRecordProtector.MaxCiphertext)
+            {
+                Drop();
+                return false;
+            }
+
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            if (_cipherLength - _cipherOffset < total)
+            {
+                break;
+            }
+
+            var recordStart = _cipherOffset;
+            var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
+            _cipherOffset += total;
+            if (!result.Success)
+            {
+                Drop();
+                return false;
+            }
+
+            if (result.ContentType != 23)
+            {
+                // A post-handshake control record mid-body cannot be handed off (request bytes are already at the
+                // origin), so the pair is closed rather than mis-decrypted.
+                Drop();
+                return false;
+            }
+
+            if (result.ContentLength <= 0)
+            {
+                continue;
+            }
+
+            var take = (int)Math.Min(result.ContentLength, _requestBodyRemaining);
+            if (take <= 0)
+            {
+                continue;
+            }
+
+            _clientCipher.AsSpan(recordStart + result.ContentOffset, take).CopyTo(_clientRead.AsSpan(0));
+            _toOriginBuffer = _clientRead;
+            _toOriginLength = take;
+            _toOriginOffset = 0;
+            _requestBodyRemaining -= take;
+            if (result.ContentLength > take)
+            {
+                // The record carried bytes past Content-Length (a pipelined request or a protocol violation). The
+                // connection cannot be reused safely, so close it after the response.
+                _requestBodyAborted = true;
+            }
+
+            FlushToOrigin();
+            FinishRequestBodyIfDrained();
+            if (HasPendingOriginWrite)
+            {
+                return true;
+            }
+
+            if (_requestBodyRemaining == 0)
+            {
+                // The body is complete. Any remaining ciphertext belongs to the next request, so leave it buffered
+                // for the normal head path rather than decrypting and discarding it here.
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Clears the streaming state once the whole body has been read and the last chunk has left.</summary>
+    private void FinishRequestBodyIfDrained()
+    {
+        if (_requestBodyStreaming && _requestBodyRemaining == 0 && !HasPendingOriginWrite)
+        {
+            _requestBodyStreaming = false;
+            if (_requestBodyAborted && !_requestPending)
+            {
+                // The response already completed while the body was still streaming; the connection cannot be
+                // reused, so close it now that the last chunk has left.
+                _clientCloseAfter = true;
+                if (!HasPendingClientWrite)
+                {
+                    CloseAfterDelivery();
+                }
+            }
+        }
+    }
+
+    /// <summary>Drops any request bytes still queued to the origin.</summary>
+    private void DiscardPendingOriginWrite()
+    {
+        _toOriginOffset = _toOriginLength;
+        _originTlsPendingCipherOffset = _originTlsPendingCipherLength;
     }
 
     private void BeginExchange(in H1FlatRequestHead head, int total)
@@ -1907,6 +2246,7 @@ internal sealed class H1InlineConnection
         _tunnelOriginShutdownPending = false;
         _originCloseNotifySent = false;
         _tunnelDrainDeadline = 0;
+        _requestHeadSent = false;
 
         // Always stamped: the exchange counter is observable state an operator and the tests both read, so it must
         // not depend on whether a metrics sink happens to be attached.
@@ -2397,6 +2737,14 @@ internal sealed class H1InlineConnection
         if (head.CloseAfter)
         {
             _clientCloseAfter = true;
+        }
+
+        // A final response does not stop a streaming request body: the origin may answer early and keep reading the
+        // body (the full-duplex shape the session path supports). Only a non-streaming request whose bytes are still
+        // queued is dropped, because the origin has already answered and will not read the rest.
+        if (!_requestBodyStreaming && HasPendingOriginWrite)
+        {
+            DiscardPendingOriginWrite();
         }
 
         if (_bodyMode == H1InlineBodyMode.None)
@@ -3019,8 +3367,10 @@ internal sealed class H1InlineConnection
     /// </summary>
     private bool TryReplayOnFreshOrigin()
     {
-        if (_retriedOrigin || !_requestIdempotent || _originResponseStarted || !_requestPending)
+        if (_retriedOrigin || !_requestIdempotent || _originResponseStarted || !_requestPending
+            || _requestBodyStreaming || _requestHeadSent)
         {
+            // A streamed request is no longer contiguous in one buffer, so it cannot be replayed from the slab.
             return false;
         }
 
@@ -3043,9 +3393,27 @@ internal sealed class H1InlineConnection
         _bodyMode = H1InlineBodyMode.None;
         _requestPending = false;
 
+        // A request body that is no longer streaming but was not fully consumed (the client stopped short, or a TLS
+        // record carried bytes past Content-Length) leaves the connection in an unknown framing state, so it cannot
+        // be reused for a keep-alive request. A body that is still streaming continues to be pumped; the connection
+        // is reusable once it finishes.
+        var requestBodyIncomplete = _requestBodyAborted || (!_requestBodyStreaming && _requestBodyRemaining > 0);
+        if (requestBodyIncomplete)
+        {
+            _clientCloseAfter = true;
+        }
+
+        if (!_requestBodyStreaming)
+        {
+            _requestBodyRemaining = 0;
+            _requestBodyAborted = false;
+            _requestHeadSent = false;
+        }
+
         // A pipelined request parked the client's read bit while this response was outstanding; the exchange is over,
-        // so the next request can be read again.
-        _clientReadParked = false;
+        // so the next request can be read again. When the request body was incomplete, keep the read parked so the
+        // remaining body bytes are not parsed as a new request before the close.
+        _clientReadParked = requestBodyIncomplete;
 
         // Same accounting the asynchronous relay writes, so an inline listener does not silently lose its requests.
         RecordExchange();
@@ -3444,6 +3812,12 @@ internal sealed class H1InlineConnection
     private void ConsumeClientRequestTls(in H1FlatRequestHead head)
     {
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
+        if (head.ContentLength > 0 && total > _plainLength)
+        {
+            BeginStreamingExchangeTls(head);
+            return;
+        }
+
         if (total > _plainLength)
         {
             HandOff(H1InlineHandoffReason.PartialBody);
@@ -3466,6 +3840,36 @@ internal sealed class H1InlineConnection
         Buffer.BlockCopy(_clientRead, total, _clientRead, 0, remaining);
         _plainLength = remaining;
         BeginExchange(head, total, buffer, sendLength);
+    }
+
+    /// <summary>
+    ///     Starts a TLS-client exchange whose Content-Length body is not fully decrypted yet. The head and the
+    ///     plaintext already decrypted leave in one send; the remaining records are decrypted and forwarded one at a
+    ///     time by <see cref="PumpRequestBodyTls" />.
+    /// </summary>
+    private void BeginStreamingExchangeTls(in H1FlatRequestHead head)
+    {
+        // A Host substitution can grow the head, so the initial body prefix is capped to what still fits the staging
+        // buffer alongside the edited head. Any plaintext left over stays in _clientRead for the pump to forward.
+        var stagedHost = EffectiveHostOverride(head);
+        var stripConnection = _stripConnectionForOrigin && head.ConnectionLineOffset >= 0;
+        var editedHeadLength = H1InlineOriginHead.Length(head, head.HeadLength, stagedHost, stripConnection);
+        var maxInitialBody = ReadBufferBytes - editedHeadLength;
+        var initialBody = Math.Min(_plainLength - head.HeadLength, maxInitialBody);
+        var consume = head.HeadLength + initialBody;
+        var remaining = _plainLength - consume;
+        var buffer = BuildRequestForOrigin(head, consume, out var sendLength, stage: remaining > 0);
+        if (remaining > 0)
+        {
+            Buffer.BlockCopy(_clientRead, consume, _clientRead, 0, remaining);
+        }
+
+        _plainLength = remaining;
+        _requestBodyRemaining = head.ContentLength - initialBody;
+        _requestBodyStreaming = _requestBodyRemaining > 0;
+        _requestBodyAborted = false;
+        BeginExchange(head, head.HeadLength + (int)head.ContentLength, buffer, sendLength);
+        _requestHeadSent = true;
     }
 
     private void SendTls(byte[] buffer, int offset, int count)

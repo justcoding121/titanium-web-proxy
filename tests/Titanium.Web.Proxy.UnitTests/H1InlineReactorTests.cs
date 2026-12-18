@@ -347,6 +347,642 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_StreamingContentLengthBody_StreamsInline()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // A Content-Length body larger than one TLS record streams inline: the head and first record leave,
+                // then the remaining records are decrypted and forwarded one at a time.
+                var body = new byte[100_000];
+                body.AsSpan().Fill((byte)'T');
+                await WriteAsync(ssl, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\n");
+                await ssl.WriteAsync(body);
+                await ssl.FlushAsync();
+
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual(0, H1InlineReactor.Handoffs, "a TLS Content-Length body streams inline");
+                Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole TLS body reached the origin");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_TruncatedStreamingBodyAfterEarlyResponse_DoesNotEmitSecondResponse()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // The origin answers 413 from the head alone, then the client half-closes mid-body. The relay must
+                // not emit a second response (a 502) after the already-forwarded 413.
+                await WriteAsync(ssl,
+                    "POST /early-reject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(413, response.Status, "the origin's early response reaches the TLS client");
+
+                tcp.Client.Shutdown(SocketShutdown.Send);
+
+                var trailing = new MemoryStream();
+                var scratch = new byte[1024];
+                while (true)
+                {
+                    var read = await ssl.ReadAsync(scratch);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    trailing.Write(scratch, 0, read);
+                }
+
+                Assert.AreEqual(0, trailing.Length,
+                    "a truncated TLS body after an early response must not emit a second response");
+                Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_TruncatedStreamingBody_IsAnsweredWith502()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // The origin has not answered yet when the client half-closes mid-body, so the truncation is a
+                // request error and the relay answers 502.
+                await WriteAsync(ssl,
+                    "POST /slow-head HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+                tcp.Client.Shutdown(SocketShutdown.Send);
+
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(502, response.Status, "a truncated TLS body with no early response is a 502");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_LargeHeadStreamingBody_ForwardsRemainingPlaintext()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // A head larger than one TLS record spans several records, so the decrypted plaintext can exceed the
+                // staging buffer and leave a remainder for the pump to forward. The Host override grows the head by a
+                // few bytes, which is what leaves that remainder. A pipelined request after the body marks the body
+                // aborted so the connection closes after the response.
+                var pad = new string('p', 50_000);
+                var head = $"POST /slow-body-tight HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\nX-Pad: {pad}\r\n\r\n";
+                var headBytes = Encoding.ASCII.GetBytes(head);
+                var body = new byte[100_000];
+                body.AsSpan().Fill((byte)'L');
+                var pipelined = "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n"u8.ToArray();
+                var all = new byte[headBytes.Length + body.Length + pipelined.Length];
+                headBytes.CopyTo(all, 0);
+                body.CopyTo(all, headBytes.Length);
+                pipelined.CopyTo(all, headBytes.Length + body.Length);
+                await ssl.WriteAsync(all);
+                await ssl.FlushAsync();
+
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole body reached the origin");
+                Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_SlowOriginStreamingBody_ResumesOnWritable()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // The origin stalls before reading the body, so the relay's send toward it hits EAGAIN and parks on
+                // writability. The pump must resume when the origin drains.
+                var body = new byte[8 * 1024 * 1024];
+                body.AsSpan().Fill((byte)'W');
+                await WriteAsync(ssl,
+                    "POST /slow-body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8388608\r\n\r\n");
+                await ssl.WriteAsync(body);
+                await ssl.FlushAsync();
+
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole body reached the slow origin");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_ClientResetMidBody_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            await WriteAsync(ssl,
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+            await ssl.FlushAsync();
+            tcp.Client.LingerState = new LingerOption(true, 0);
+            tcp.Client.Close();
+            await ssl.DisposeAsync();
+            tcp.Dispose();
+
+            // The reset surfaces as a non-retryable read error; the pair is dropped rather than answered.
+            Assert.IsTrue(await WaitFor(() => origin.RequestCount, 1),
+                "the origin sees the dropped connection");
+            Assert.IsTrue(origin.LastBodyLength < 100000, "the body was truncated by the reset");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_EarlyResponseThenPipelinedBodyTail_ClosesAfterDelivery()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // The origin answers 413 from the head alone. The client then sends the rest of the body plus a
+                // pipelined request in the same record, so the record carries bytes past Content-Length. The relay
+                // marks the body aborted and closes after the already-forwarded 413.
+                await WriteAsync(ssl,
+                    "POST /early-reject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000\r\n\r\npartial");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(413, response.Status);
+
+                var rest = new byte[20000 - "partial".Length];
+                rest.AsSpan().Fill((byte)'R');
+                var pipelined = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"u8.ToArray();
+                var tail = new byte[rest.Length + pipelined.Length];
+                rest.CopyTo(tail, 0);
+                pipelined.CopyTo(tail, rest.Length);
+                await ssl.WriteAsync(tail);
+                await ssl.FlushAsync();
+
+                var trailing = new MemoryStream();
+                var scratch = new byte[1024];
+                while (true)
+                {
+                    var read = await ssl.ReadAsync(scratch);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    trailing.Write(scratch, 0, read);
+                }
+
+                Assert.AreEqual(0, trailing.Length, "no second response after the early 413");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task PlainClient_ClientResetMidBody_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        var stream = client.GetStream();
+        await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\npartial");
+        client.Client.LingerState = new LingerOption(true, 0);
+        client.Client.Close();
+
+        // The reset surfaces as a non-retryable read error; the pair is dropped rather than answered.
+        Assert.IsTrue(await WaitFor(() => origin.RequestCount, 1),
+            "the origin sees the dropped connection");
+        Assert.IsTrue(origin.LastBodyLength < 100000, "the body was truncated by the reset");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task PlainClient_SlowOriginStreamingBody_ResumesOnWritable()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // The origin stalls before reading the body, so the relay's send toward it hits EAGAIN and parks on
+        // writability. The pump must resume when the origin drains.
+        var body = new byte[8 * 1024 * 1024];
+        body.AsSpan().Fill((byte)'P');
+        await WriteAsync(stream, "POST /slow-body HTTP/1.1\r\nHost: h\r\nContent-Length: 8388608\r\n\r\n");
+        await stream.WriteAsync(body);
+        await stream.FlushAsync();
+
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole body reached the slow origin");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task PlainClient_HostOverrideGrowsHeadPastBuffer_HandsOff()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A head that fits the buffer on its own, but the lane's Host override grows it past the staging buffer, so
+        // the relay hands the connection to the session path rather than truncating the head.
+        var pad = new string('p', 65_469);
+        var head = $"POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\nX-Pad: {pad}\r\n\r\n";
+        await WriteAsync(stream, head);
+
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "a head grown past the buffer by the Host override hands off");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task PlainClient_NonStreamingBodyToEarlyReject_DiscardsPendingOriginWrite()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // A body that fits the relay buffer is sent in one write, but the origin's tiny receive buffer leaves the
+        // relay's send pending when the early 413 arrives. The relay must discard the pending request bytes.
+        var body = new byte[60_000];
+        body.AsSpan().Fill((byte)'E');
+        var headBytes = Encoding.ASCII.GetBytes(
+            "POST /early-reject HTTP/1.1\r\nHost: h\r\nContent-Length: 60000\r\n\r\n");
+        var all = new byte[headBytes.Length + body.Length];
+        headBytes.CopyTo(all, 0);
+        body.CopyTo(all, headBytes.Length);
+        await stream.WriteAsync(all);
+        await stream.FlushAsync();
+
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(413, response.Status);
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_Tls12CloseNotifyMidStreamingBody_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: true,
+                static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12,
+            });
+            await WriteAsync(ssl,
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+            await ssl.FlushAsync();
+            // A TLS 1.2 close_notify alert is a non-application-data record (outer content type 21).
+            try
+            {
+                await ssl.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(1));
+            }
+            catch (Exception ex) when (ex is TimeoutException or IOException)
+            {
+            }
+
+            await ssl.DisposeAsync();
+            var raw = tcp.GetStream();
+            var buffer = new byte[64];
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                while (true)
+                {
+                    var read = await raw.ReadAsync(buffer, timeout.Token);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+            {
+            }
+
+            Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_EarlyResponseWhileStreamingLargeBody_ResumesOnWritable()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            await using (ssl)
+            {
+                // The origin answers 413 from the head alone and never reads the body, so the relay's send toward
+                // it fills and parks on writability while the request body is still streaming.
+                await WriteAsync(ssl,
+                    "POST /early-reject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8388608\r\n\r\n");
+                var chunk = new byte[256 * 1024];
+                chunk.AsSpan().Fill((byte)'Q');
+                await ssl.WriteAsync(chunk);
+                await ssl.FlushAsync();
+
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(413, response.Status);
+                Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_MalformedRecordMidStreamingBody_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            // A record header claiming a length past the maximum ciphertext is dropped mid-body.
+            await SendRawMidStreamingBodyAsync(endpoint.Port, new byte[] { 0x17, 0x03, 0x03, 0xFF, 0xFF });
+            // A well-sized record whose authentication tag is garbage is dropped mid-body too.
+            await SendRawMidStreamingBodyAsync(endpoint.Port,
+                new byte[] { 0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5 });
+            Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsClient_CloseNotifyMidStreamingBody_DropsConnection()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port);
+            using (tcp)
+            {
+                await WriteAsync(ssl,
+                    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+                await ssl.FlushAsync();
+                // Disposing the TLS stream sends a close_notify alert (a non-application-data record) mid-body.
+                await ssl.DisposeAsync();
+                var raw = tcp.GetStream();
+                var buffer = new byte[64];
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    while (true)
+                    {
+                        var read = await raw.ReadAsync(buffer, timeout.Token);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+                {
+                }
+            }
+
+            Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    private static async Task SendRawMidStreamingBodyAsync(int port, byte[] raw)
+    {
+        var (tcp, ssl) = await ConnectTlsAsync(port);
+        using (tcp)
+        {
+            await WriteAsync(ssl,
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
+            await ssl.FlushAsync();
+            await Task.Delay(100);
+            var stream = tcp.GetStream();
+            await stream.WriteAsync(raw);
+            await stream.FlushAsync();
+            var buffer = new byte[64];
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                while (true)
+                {
+                    var read = await stream.ReadAsync(buffer, timeout.Token);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+            {
+            }
+
+            await ssl.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     [Timeout(120_000)]
     public async Task TlsClient_RepeatedHandoffs_StopIsBoundedAndLeavesNoShardThreads()
     {
@@ -2906,7 +3542,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task RequestBodyAboveTheFlatLimit_IsHandedOff()
+    public async Task RequestBodyAboveTheFlatLimit_StreamsInline()
     {
         if (!RequireInlineHost())
         {
@@ -2921,12 +3557,17 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // Past MaxFlatBodyBytes (64 KiB) the relay buffers the whole request, which it will not do, so the session
-        // path streams it instead.
+        // Past MaxFlatBodyBytes (64 KiB) the relay streams the body inline in chunks instead of handing off.
+        var body = new byte[100_000];
+        body.AsSpan().Fill((byte)'S');
         await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\n");
+        await stream.WriteAsync(body);
+        await stream.FlushAsync();
 
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "an oversized request body hands off rather than being buffered");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "an oversized request body streams inline rather than handing off");
+        Assert.AreEqual(body.Length, origin.LastBodyLength, "the whole body reached the origin");
     }
 
     [TestMethod]
@@ -2956,7 +3597,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task RequestBodyStillArriving_IsHandedOffRatherThanWaitedOn()
+    public async Task RequestBodyStillArriving_StreamsInlineRatherThanWaiting()
     {
         if (!RequireInlineHost())
         {
@@ -2971,12 +3612,65 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // Announce a body and send only part of it. The relay cannot answer an origin's early response while a body
-        // is still arriving, so it must hand the connection over instead of waiting for the rest.
+        // Announce a body and send only part of it. The relay streams the prefix and waits for the rest rather than
+        // handing the connection over.
         await WriteAsync(stream, "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nonly-part");
+        await Task.Delay(150);
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "a partially delivered request body stays inline");
 
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "a partially delivered request body hands off");
+        var rest = new byte[100 - "only-part".Length];
+        rest.AsSpan().Fill((byte)'R');
+        await stream.WriteAsync(rest);
+        await stream.FlushAsync();
+
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual(100, origin.LastBodyLength, "the whole body reached the origin");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TruncatedStreamingBodyAfterEarlyResponse_DoesNotEmitSecondResponse()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // Announce a large body and send only a prefix. The origin answers 413 from the head alone (an early
+        // response), then the client half-closes mid-body. The relay must not emit a second response (a 502) after
+        // the already-forwarded 413; it must close cleanly after the 413.
+        await WriteAsync(stream, "POST /early-reject HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\npartial");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(413, response.Status, "the origin's early response reaches the client");
+
+        client.Client.Shutdown(SocketShutdown.Send);
+
+        // Drain to EOF: the only bytes after the 413 head must be none (no second response).
+        var trailing = new MemoryStream();
+        var scratch = new byte[1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(scratch);
+            if (read == 0)
+            {
+                break;
+            }
+
+            trailing.Write(scratch, 0, read);
+        }
+
+        Assert.AreEqual(0, trailing.Length,
+            "a truncated body after an early response must not emit a second response");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs, "the exchange stays inline");
     }
 
     [TestMethod]
@@ -5118,6 +5812,9 @@ public class H1InlineReactorTests
         /// <summary>The last request head the origin received, so a test can assert on the bytes that crossed.</summary>
         public string LastRequestText { get; private set; } = string.Empty;
 
+        /// <summary>Body length drained for the last Content-Length request, so a test can assert the whole body arrived.</summary>
+        public int LastBodyLength { get; private set; }
+
         /// <summary>
         ///     Body length of the <c>/close-after-large</c> shape. Far past the relay's read buffer and past what one
         ///     socket send buffer can absorb, so the relay has to stage remainders and wait for writability.
@@ -5178,7 +5875,7 @@ public class H1InlineReactorTests
                 await using var stream = client.GetStream();
                 while (!_stop.IsCancellationRequested)
                 {
-                    var request = await ReadHeadAsync(stream);
+                    var request = await ReadHeadAsync(stream, client);
                     if (request == null)
                     {
                         return;
@@ -5542,6 +6239,24 @@ public class H1InlineReactorTests
                         return;
                     }
 
+                    if (path == "/early-reject")
+                    {
+                        // Answer from the head alone, before the announced body is drained, then hold the connection
+                        // open so the relay's truncation path is what closes the pair.
+                        await stream.WriteAsync(
+                            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+                        await stream.FlushAsync();
+                        try
+                        {
+                            await Task.Delay(2000, _stop.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+
+                        return;
+                    }
+
                     if (path == "/echo")
                     {
                         await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"u8.ToArray());
@@ -5579,7 +6294,7 @@ public class H1InlineReactorTests
             return space < 0 ? "/" : head[(end + 1)..space];
         }
 
-        private static async Task<string?> ReadHeadAsync(Stream stream)
+        private async Task<string?> ReadHeadAsync(Stream stream, TcpClient client)
         {
             var data = new MemoryStream();
             var scratch = new byte[4096];
@@ -5600,13 +6315,38 @@ public class H1InlineReactorTests
             }
 
             var bytes = data.ToArray();
-            var head = Encoding.ASCII.GetString(bytes, 0, FindHeadEnd(data));
+            var headEnd = FindHeadEnd(data);
+            var head = Encoding.ASCII.GetString(bytes, 0, headEnd);
+            var prelude = bytes.Length - (headEnd + 4);
+
+            // An early-reject origin answers from the head alone, without draining the announced body, so the relay
+            // sees a final response while the request body is still streaming. A tiny receive buffer leaves the
+            // relay's send pending when the early response arrives.
+            if (PathOf(head) == "/early-reject")
+            {
+                client.ReceiveBufferSize = 1024;
+                return head;
+            }
+
+            if (PathOf(head) == "/slow-body")
+            {
+                // Stall before draining the announced body so the relay's send toward the origin hits EAGAIN.
+                client.ReceiveBufferSize = 65536;
+                await Task.Delay(400, _stop.Token);
+            }
+
+            if (PathOf(head) == "/slow-body-tight")
+            {
+                // A tiny receive buffer leaves the relay's initial send pending while the head is being read.
+                client.ReceiveBufferSize = 1024;
+                await Task.Delay(400, _stop.Token);
+            }
 
             // A chunked request carries its body after the head; drain it so the next head starts clean.
             if (head.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
             {
                 var body = new MemoryStream();
-                body.Write(bytes, FindHeadEnd(data) + 4, bytes.Length - FindHeadEnd(data) - 4);
+                body.Write(bytes, headEnd + 4, prelude);
                 while (!EndsWithTerminatingChunk(body))
                 {
                     var read = await stream.ReadAsync(scratch);
@@ -5617,6 +6357,28 @@ public class H1InlineReactorTests
 
                     body.Write(scratch, 0, read);
                 }
+
+                return head;
+            }
+
+            // A Content-Length request carries its body after the head; drain it so the next head starts clean and
+            // record its length so a test can assert the whole body reached the origin.
+            var length = ParseContentLength(head);
+            if (length >= 0)
+            {
+                var got = Math.Min(prelude, length);
+                while (got < length)
+                {
+                    var read = await stream.ReadAsync(scratch.AsMemory(0, Math.Min(scratch.Length, length - got)));
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    got += read;
+                }
+
+                LastBodyLength = got;
             }
 
             return head;
