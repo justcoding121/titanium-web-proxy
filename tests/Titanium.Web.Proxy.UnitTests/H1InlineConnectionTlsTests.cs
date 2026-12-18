@@ -403,6 +403,61 @@ public class H1InlineConnectionTlsTests
         }
     }
 
+    [TestMethod]
+    public void PlainClient_TruncatedStreamingBody_IsAnsweredWith502()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            const string head = "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\n";
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            Assert.IsTrue(connection.Register());
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(head + "partial"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.SentToOrigin.Count, "the head and body prefix leave for the origin");
+
+            // The client half-closes before sending the rest of the announced body and the origin has not answered,
+            // so the truncation is a request error and the relay answers 502.
+            kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(1, kernel.SentToClient.Count, "the relay answers the truncated body");
+            Assert.IsTrue(Encoding.ASCII.GetString(kernel.SentToClient[0]).StartsWith("HTTP/1.1 502 Bad Gateway"),
+                "a truncated streaming body with no early response is a 502");
+            Assert.AreEqual(1, kernel.DetachCount, "the pair is dropped after the 502");
+        }
+    }
+
+    [TestMethod]
+    public void PlainClient_StreamingBodyCompletesWithPendingOriginWrite_ClearsStreamingOnNextRead()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            const string head = "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 20\r\n\r\n";
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            Assert.IsTrue(connection.Register());
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(head + "0123456"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.SentToOrigin.Count, "the head and body prefix leave for the origin");
+
+            // The last body chunk is read, but the origin send hits EAGAIN, so the body is complete while the
+            // streaming flag is still set. A further client read must clear the flag and return without sending.
+            kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("7890123456789"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.SentToOrigin.Count, "the last chunk is pending toward the origin");
+
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.SentToOrigin.Count, "a read with no body remaining sends nothing");
+            Assert.AreEqual(0, kernel.DetachCount, "the pair is not dropped");
+        }
+    }
+
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateOriginTlsTarget()
     {
         var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
@@ -580,6 +635,13 @@ public class H1InlineConnectionTlsTests
                 }
 
                 int count = Math.Min(remaining, buffer.Length);
+                if ((flags & PeekFlags) != 0)
+                {
+                    // A peek must not consume the buffered bytes; the following read sees them again.
+                    step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
+                    return new H1InlineIoResult(count, 0);
+                }
+
                 step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
                 step.Offset += count;
                 if (step.Offset >= step.Data.Length)
