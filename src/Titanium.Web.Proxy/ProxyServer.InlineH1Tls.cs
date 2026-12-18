@@ -259,6 +259,7 @@ public partial class ProxyServer
         IH1InlineKernel kernel,
         string host,
         int port,
+        ProxyEndPoint endPoint,
         CancellationTokenSource cancellationTokenSource)
     {
         var cancellationToken = cancellationTokenSource.Token;
@@ -269,7 +270,7 @@ public partial class ProxyServer
         try
         {
             serverConnection = await TcpConnectionFactory.GetServerConnectionForInlineOriginTls(
-                this, host, port, cancellationToken).ConfigureAwait(false);
+                this, host, port, endPoint, cancellationToken).ConfigureAwait(false);
             if (serverConnection is null)
             {
                 kernel.OfferOriginTls(connection, -1, null);

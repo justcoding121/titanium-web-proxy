@@ -934,6 +934,7 @@ internal partial class TcpConnectionFactory : IDisposable
         ProxyServer proxyServer,
         string remoteHostName,
         int remotePort,
+        ProxyEndPoint endPoint,
         CancellationToken cancellationToken)
     {
         var applicationProtocols = SslExtensions.Http11ProtocolAsList;
@@ -941,10 +942,50 @@ internal partial class TcpConnectionFactory : IDisposable
         var cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, true, applicationProtocols,
             proxyServer.UpStreamEndPoint, effective, null, null,
             proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+
+        // A null session skips ServerCertificateValidationCallback, so an untrusted origin would fail the
+        // handshake. Build a lightweight session stub when a callback is registered so the same validation
+        // policy the session path applies runs for the inline origin-TLS dial.
+        if (proxyServer.HasServerCertificateValidationCallback || proxyServer.HasClientCertificateSelectionCallback)
+        {
+            var stub = new CancellationTokenSource();
+            var clientConnection = new InlineOriginSessionClientConnection(proxyServer);
+            var placeholder = new HttpClientStream(proxyServer, clientConnection, Stream.Null, proxyServer.BufferPool,
+                CancellationToken.None, rentReadBuffer: false);
+            var session = new SessionEventArgs(proxyServer, endPoint, placeholder, null, stub) { IsFastPath = true };
+            try
+            {
+                return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true,
+                    SslProtocols.None, applicationProtocols, false, proxyServer, session,
+                    proxyServer.UpStreamEndPoint, effective, cacheKey, false, cancellationToken, null, null,
+                    proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.Dispose();
+                stub.Dispose();
+                await placeholder.DisposeAsync().ConfigureAwait(false);
+                clientConnection.Dispose();
+            }
+        }
+
         return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true, SslProtocols.None,
             applicationProtocols, false, proxyServer, null, proxyServer.UpStreamEndPoint, effective, cacheKey,
             false, cancellationToken, null, null,
             proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Socket-less client connection used only to carry a session stub through origin certificate validation for
+    ///     the inline origin-TLS dial. It is not counted in the TCP client connection total.
+    /// </summary>
+    private sealed class InlineOriginSessionClientConnection : TcpClientConnection
+    {
+        internal InlineOriginSessionClientConnection(ProxyServer proxyServer)
+            : base(proxyServer, new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.Loopback, 0),
+                trackClientConnectionCount: false)
+        {
+        }
     }
 
     /// <summary>

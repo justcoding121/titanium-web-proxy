@@ -2723,7 +2723,7 @@ internal sealed class H1InlineConnection
         var server = _server;
         var kernel = _kernel;
         var connection = this;
-        _ = Task.Run(() => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, cts));
+        _ = Task.Run(() => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, _target.EndPoint, cts));
         return OriginDialOutcome.Pending;
     }
 
