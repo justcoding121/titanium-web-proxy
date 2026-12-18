@@ -367,7 +367,15 @@ internal static class QpackDecoder
             return string.Empty;
 
         // QPACK uses the same Huffman table as HPACK (RFC 7541 Appendix B, referenced by RFC 9204).
-        byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Max(1, data.Length * 2));
+        int capacity = Math.Max(1, data.Length * 2);
+        if (capacity <= 256)
+        {
+            Span<byte> buffer = stackalloc byte[256];
+            int size = HuffmanDecoder.Instance.DecodeInto(data, buffer);
+            return Encoding.Latin1.GetString(buffer[..size]);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(capacity);
         try
         {
             int size = HuffmanDecoder.Instance.DecodeInto(data, rented);

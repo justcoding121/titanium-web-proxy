@@ -1787,7 +1787,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     QuicPathCounters.ActorSchedule();
                 }
 
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
                 return true;
             }
         }

@@ -64,7 +64,7 @@ public sealed class HuffmanDecoder
         return resultBuf.AsMemory(0, resultSize);
     }
 
-    internal int DecodeInto(ReadOnlySpan<byte> buf, byte[] resultBuf)
+    internal int DecodeInto(ReadOnlySpan<byte> buf, Span<byte> resultBuf)
     {
         var resultSize = 0;
         var node = root;
@@ -86,7 +86,7 @@ public sealed class HuffmanDecoder
         return resultSize;
     }
 
-    private void DecodeCompleteBytes(int current, ref int bits, ref Node node, byte[] result,
+    private void DecodeCompleteBytes(int current, ref int bits, ref Node node, Span<byte> result,
         ref int resultSize)
     {
         while (bits >= 8)
@@ -103,7 +103,7 @@ public sealed class HuffmanDecoder
         }
     }
 
-    private void DecodeTrailingBits(int current, ref int bits, ref Node node, byte[] result,
+    private void DecodeTrailingBits(int current, ref int bits, ref Node node, Span<byte> result,
         ref int resultSize)
     {
         while (bits > 0)

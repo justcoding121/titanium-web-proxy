@@ -170,6 +170,53 @@ public class QpackEncoderDecoderTests
     }
 
     [TestMethod]
+    public void Decode_HuffmanEncodedLongLiteralValue_UsesPooledBuffer()
+    {
+        // A Huffman-coded literal longer than 128 bytes forces HuffmanDecode's
+        // ArrayPool fallback (capacity = data.Length * 2 > 256).
+        var value = new string('a', 300);
+        using var valueMs = new System.IO.MemoryStream();
+        using (var w = new System.IO.BinaryWriter(valueMs, System.Text.Encoding.ASCII, leaveOpen: true))
+            Titanium.Web.Proxy.Http2.Hpack.HuffmanEncoder.Encode(w,
+                new Titanium.Web.Proxy.Models.ByteString(System.Text.Encoding.ASCII.GetBytes(value)));
+        var valueHuff = valueMs.ToArray();
+        Assert.IsTrue(valueHuff.Length > 128, $"expected >128 Huffman bytes, got {valueHuff.Length}");
+
+        var encoded = new List<byte> { 0x00, 0x00 };
+        // Literal with literal name (001 N=0 H=0) + 3-bit name length.
+        encoded.Add((byte)(0x20 | 0x03));
+        encoded.AddRange(System.Text.Encoding.ASCII.GetBytes("x-h"));
+        // Value: H=1 + 7-bit prefixed length (overflows into continuation bytes).
+        WritePrefixedInt(encoded, 0x80, 7, valueHuff.Length);
+        encoded.AddRange(valueHuff);
+
+        var decoded = QpackDecoder.Decode(encoded.ToArray());
+        Assert.AreEqual(1, decoded.Count);
+        Assert.AreEqual("x-h", decoded[0].Name);
+        Assert.AreEqual(value, decoded[0].Value);
+    }
+
+    private static void WritePrefixedInt(List<byte> dest, byte pattern, int prefixBits, int value)
+    {
+        var max = (1 << prefixBits) - 1;
+        if (value < max)
+        {
+            dest.Add((byte)(pattern | value));
+            return;
+        }
+
+        dest.Add((byte)(pattern | max));
+        value -= max;
+        while (value >= 128)
+        {
+            dest.Add((byte)((value & 0x7F) | 0x80));
+            value >>= 7;
+        }
+
+        dest.Add((byte)value);
+    }
+
+    [TestMethod]
     public void Decode_PostBaseIndexedWithoutContext_Throws()
     {
         // RIC=0 DeltaBase=0, then post-base indexed (0001xxxx) index 0
