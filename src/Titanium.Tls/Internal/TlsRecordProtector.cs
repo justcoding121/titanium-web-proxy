@@ -662,6 +662,11 @@ internal sealed class TlsRecordProtector : IDisposable
         _disposed = true;
         Release();
         CryptographicOperations.ZeroMemory(_iv);
+        if (_trafficSecret is not null)
+        {
+            CryptographicOperations.ZeroMemory(_trafficSecret);
+            _trafficSecret = null;
+        }
     }
 
     private void EnsureSequence()
