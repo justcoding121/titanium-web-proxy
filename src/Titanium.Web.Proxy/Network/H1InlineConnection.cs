@@ -3,9 +3,12 @@ using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -124,6 +127,28 @@ internal sealed class H1InlineConnection
     private int _tlsPendingCipherOffset;
     private int _tlsDisposed;
     private bool _tlsKeysTransferred;
+
+    // Origin TLS mode: the detached origin protectors and ciphertext buffers, installed by AttachOriginTls after the
+    // async dial+handshake completes. Null on the cleartext-origin path.
+    private TlsRecordProtector? _originTlsRead;
+    private TlsRecordProtector? _originTlsWrite;
+    private byte[]? _originCipher;
+    private byte[]? _originCipherOut;
+    private SslProtocols _originTlsProtocol;
+    private TlsCipherSuite _originTlsCipherSuite;
+    private int _originCipherLength;
+    private int _originCipherOffset;
+    private int _originPlainLength;
+    private int _originTlsPendingCipherLength;
+    private int _originTlsPendingCipherOffset;
+    private int _originTlsDisposed;
+    private bool _originTlsKeysTransferred;
+
+    /// <summary>True while an origin-TLS dial+handshake is in flight off the shard thread.</summary>
+    private bool _originHandshakePending;
+
+    /// <summary>Cancels the in-flight origin-TLS dial when the connection closes.</summary>
+    private CancellationTokenSource? _originDialCts;
 
     private int _client;
     private int _origin;
@@ -357,6 +382,9 @@ internal sealed class H1InlineConnection
             Interlocked.Decrement(ref H1InlineCounters.TunnelDrains);
         }
 
+        CancelOriginDial();
+        DisposeOriginTls();
+
         if (_client >= 0)
         {
             if (_tlsRead is not null)
@@ -505,7 +533,7 @@ internal sealed class H1InlineConnection
 
     private void OnOriginEvent(H1InlineReady ready)
     {
-        if ((ready & H1InlineReady.Write) != 0 && _toOriginLength > _toOriginOffset)
+        if ((ready & H1InlineReady.Write) != 0 && HasPendingOriginWrite)
         {
             // A one-shot writable signal is spent the moment it fires, whatever the flush manages to move, so the
             // stored interest drops that bit and the recompute below re-arms only if the write is still blocked.
@@ -517,7 +545,7 @@ internal sealed class H1InlineConnection
             FlushToOrigin();
         }
 
-        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && _toOriginLength <= _toOriginOffset)
+        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && !HasPendingOriginWrite)
         {
             if (_requestPending)
             {
@@ -602,7 +630,8 @@ internal sealed class H1InlineConnection
 
     // ---- WebSocket tunnel --------------------------------------------------
 
-    private bool HasPendingOriginWrite => _toOriginLength > _toOriginOffset;
+    private bool HasPendingOriginWrite =>
+        _toOriginLength > _toOriginOffset || _originTlsPendingCipherLength > _originTlsPendingCipherOffset;
 
     /// <summary>
     ///     Switches the pair to a raw byte tunnel after the origin answered 101 to a WebSocket upgrade. The 101 head
@@ -1166,7 +1195,7 @@ internal sealed class H1InlineConnection
         // a response while unsent client bytes remain would need a second staging buffer and, without one, the relay
         // would have to drop the pair on the next send — which loses body bytes under sustained backpressure. Gating
         // the read here is what makes a slow client throttle the origin instead.
-        var originWrite = _toOriginLength > _toOriginOffset;
+        var originWrite = HasPendingOriginWrite;
         var originRead = !originWrite && !clientWrite;
         ApplyInterest(_origin, ref _originInterest, originRead, originWrite);
     }
@@ -1234,7 +1263,7 @@ internal sealed class H1InlineConnection
     private void ReadClient()
     {
         // One request in flight per connection: a pipelined second request waits for this response.
-        if (_requestPending)
+        if (_requestPending || _originHandshakePending)
         {
             return;
         }
@@ -1277,10 +1306,21 @@ internal sealed class H1InlineConnection
 
         // The origin may have idle-closed its end after the previous exchange; dial a replacement before consuming the
         // request, so a dial failure can still hand the untouched client to the session path for its 502.
-        if (_origin < 0 && !TryDialOriginNow())
+        if (_origin < 0)
         {
-            HandOff(H1InlineHandoffReason.OriginUnavailable);
-            return;
+            var outcome = TryDialOriginNow(ResolveOriginTlsHost(head, peeked));
+            if (outcome == OriginDialOutcome.Failed)
+            {
+                HandOff(H1InlineHandoffReason.OriginUnavailable);
+                return;
+            }
+
+            if (outcome == OriginDialOutcome.Pending)
+            {
+                // The origin TLS handshake is in flight off the shard thread. The request stays in _clientRead and
+                // AttachOriginTls resumes this path once the origin descriptor is installed.
+                return;
+            }
         }
 
         ConsumeClientRequest(head, peeked);
@@ -1334,6 +1374,15 @@ internal sealed class H1InlineConnection
         if (head.HasUpgrade && !head.IsWebSocketUpgrade)
         {
             HandOff(H1InlineHandoffReason.Upgrade);
+            return false;
+        }
+
+        // The origin-TLS leg is admitted only for the WebSocket upgrade shape: the HTTP phase dials and handshakes
+        // the origin, and the tunnel pump owns the raw frames. Any other request on a re-encrypting listener keeps
+        // the session path, which owns the full origin TLS exchange.
+        if (_target.Lane.OriginHttps && !head.IsWebSocketUpgrade)
+        {
+            HandOff(H1InlineHandoffReason.RequiresRewrite);
             return false;
         }
 
@@ -1513,6 +1562,7 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        DisposeOriginTls();
         var stale = _origin;
         _origin = -1;
         _originInterest = 0;
@@ -1570,6 +1620,12 @@ internal sealed class H1InlineConnection
 
     private void ReadOrigin()
     {
+        if (_originTlsRead is not null)
+        {
+            ReadOriginTls();
+            return;
+        }
+
         // Start the read after any head fragment carried over from the previous read, so that fragment is not
         // overwritten and can be completed rather than lost.
         var carry = _pendingOriginStart;
@@ -1614,6 +1670,181 @@ internal sealed class H1InlineConnection
 
         // A close-delimited body ends here; everything buffered has already been forwarded.
         Drop();
+    }
+
+    // ---- TLS origin leg (HTTP phase) ---------------------------------------
+
+    /// <summary>
+    ///     Reads and decrypts the origin's TLS records for the HTTP phase, then frames the plaintext response. Mirrors
+    ///     <see cref="ReadClientTls" /> for the origin direction.
+    /// </summary>
+    private void ReadOriginTls()
+    {
+        if (!EnsureOriginPlaintext())
+        {
+            return;
+        }
+
+        if (_originPlainLength == 0)
+        {
+            return;
+        }
+
+        var read = _originPlainLength;
+        _originPlainLength = 0;
+        _pendingOriginStart = 0;
+        FrameFromOriginRead(read);
+    }
+
+    private bool EnsureOriginPlaintext()
+    {
+        // Preserve an incomplete response head carried over from the previous read at the front of _originRead.
+        if (_originPlainLength == 0 && _pendingOriginStart > 0)
+        {
+            _originPlainLength = _pendingOriginStart;
+            _pendingOriginStart = 0;
+        }
+
+        if (!DecryptOriginBufferedRecords())
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            CompactOriginCipher();
+            if (_originCipherLength >= _originCipher!.Length)
+            {
+                if (_originPlainLength > 0)
+                {
+                    return true;
+                }
+
+                Drop();
+                return false;
+            }
+
+            var result = _kernel.Recv(_origin, _originCipher.AsSpan(_originCipherLength), _kernel.RecvFlags);
+            if (result.Count > 0)
+            {
+                _originCipherLength += (int)result.Count;
+                if (!DecryptOriginBufferedRecords())
+                {
+                    return false;
+                }
+
+                if (_originPlainLength > 0)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (result.Count == 0)
+            {
+                if (_originPlainLength > 0)
+                {
+                    return true;
+                }
+
+                HandleOriginClose();
+                return false;
+            }
+
+            if (H1InlineErrors.IsRetry(result.Error))
+            {
+                return _originPlainLength > 0;
+            }
+
+            Drop();
+            return false;
+        }
+    }
+
+    private void CompactOriginCipher()
+    {
+        if (_originCipherOffset == 0)
+        {
+            return;
+        }
+
+        var remaining = _originCipherLength - _originCipherOffset;
+        if (remaining > 0)
+        {
+            Buffer.BlockCopy(_originCipher!, _originCipherOffset, _originCipher!, 0, remaining);
+        }
+
+        _originCipherLength = remaining;
+        _originCipherOffset = 0;
+    }
+
+    private bool DecryptOriginBufferedRecords()
+    {
+        while (_originCipherLength - _originCipherOffset >= TlsRecordProtector.HeaderLength)
+        {
+            var recordLength = (_originCipher![_originCipherOffset + 3] << 8) | _originCipher[_originCipherOffset + 4];
+            if (recordLength > TlsRecordProtector.MaxCiphertext)
+            {
+                Drop();
+                return false;
+            }
+
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            if (_originCipherLength - _originCipherOffset < total)
+            {
+                break;
+            }
+
+            var recordStart = _originCipherOffset;
+            var result = _originTlsRead!.TryUnprotect(_originCipher.AsSpan(recordStart, total));
+            _originCipherOffset += total;
+            if (!result.Success)
+            {
+                Drop();
+                return false;
+            }
+
+            if (result.ContentType != 23)
+            {
+                // ChangeCipherSpec and post-handshake messages (NewSessionTicket) carry no application data. A
+                // KeyUpdate would need the tunnel state machine, so hand the connection back rather than mis-decrypt.
+                if (result.ContentType == 20)
+                {
+                    continue;
+                }
+
+                if (result.ContentType == 22)
+                {
+                    if (result.ContentLength >= 1
+                        && _originCipher[recordStart + result.ContentOffset] == 24)
+                    {
+                        HandOff(H1InlineHandoffReason.ProtocolError);
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                Drop();
+                return false;
+            }
+
+            if (result.ContentLength > 0)
+            {
+                if (_originPlainLength + result.ContentLength > ReadBufferBytes)
+                {
+                    HandOff(H1InlineHandoffReason.BodyTooLarge);
+                    return false;
+                }
+
+                _originCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+                    .CopyTo(_originRead.AsSpan(_originPlainLength));
+                _originPlainLength += result.ContentLength;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Frames every response record in the current read, starting at offset zero.</summary>
@@ -2097,16 +2328,33 @@ internal sealed class H1InlineConnection
             _requestBytes, _responseBytes, _target.Lane.RouteId, _target.Lane.ClusterId);
     }
 
-    /// <summary>
-    ///     Dials a fresh origin descriptor, replacing the one this pair owns. Returns <see langword="false" /> when the
-    ///     dial fails, in which case the caller keeps whatever descriptor state it had.
-    /// </summary>
-    private bool TryDialOriginNow()
+    private enum OriginDialOutcome : byte
     {
+        /// <summary>The origin descriptor is installed and the request can be consumed.</summary>
+        Dialed = 0,
+
+        /// <summary>An origin-TLS dial+handshake is in flight; the request stays parked until it completes.</summary>
+        Pending = 1,
+
+        /// <summary>The dial failed; the caller hands the untouched client to the session path.</summary>
+        Failed = 2,
+    }
+
+    /// <summary>
+    ///     Dials a fresh origin descriptor, replacing the one this pair owns. A cleartext origin dials synchronously;
+    ///     an origin-TLS lane starts the dial+handshake off the shard thread and reports <see cref="OriginDialOutcome.Pending" />.
+    /// </summary>
+    private OriginDialOutcome TryDialOriginNow(string? originTlsHost = null)
+    {
+        if (_target.Lane.OriginHttps)
+        {
+            return StartOriginTlsDial(originTlsHost);
+        }
+
         var fresh = _target.DialOrigin();
         if (fresh < 0)
         {
-            return false;
+            return OriginDialOutcome.Failed;
         }
 
         _kernel.PrepareDescriptor(fresh);
@@ -2126,11 +2374,206 @@ internal sealed class H1InlineConnection
             _kernel.Close(fresh);
             _origin = -1;
             _originInterest = 0;
-            return false;
+            return OriginDialOutcome.Failed;
         }
 
         _kernel.Attach(this, _client, fresh);
-        return true;
+        return OriginDialOutcome.Dialed;
+    }
+
+    /// <summary>
+    ///     Resolves the origin TLS SNI/Host from the peeked request head's authority, falling back to the lane's Host
+    ///     override and then the listener's forward host. The fixed forward host is deliberately last: the origin
+    ///     certificate is validated against the authority the client asked for.
+    /// </summary>
+    private string ResolveOriginTlsHost(in H1FlatRequestHead head, int length)
+    {
+        if (head.HostValueOffset >= 0 && head.HostValueLength > 0
+            && head.HostValueOffset + head.HostValueLength <= length)
+        {
+            var text = Encoding.ASCII.GetString(_clientRead, head.HostValueOffset, head.HostValueLength);
+            if (AuthorityParser.TryParse(text, 443, out var host, out _) && host.Length > 0)
+            {
+                return host;
+            }
+
+            return text;
+        }
+
+        if (_target.Lane.HostOverrideBytes is { Length: > 0 } overrideBytes)
+        {
+            var overrideText = Encoding.ASCII.GetString(overrideBytes);
+            if (AuthorityParser.TryParse(overrideText, 443, out var overrideHost, out _)
+                && overrideHost.Length > 0)
+            {
+                return overrideHost;
+            }
+
+            return overrideText;
+        }
+
+        return _target.EndPoint.ForwardHost ?? string.Empty;
+    }
+
+    /// <summary>
+    ///     Starts the origin-TLS dial+handshake on a pool thread and parks the client read until the handoff arrives.
+    /// </summary>
+    private OriginDialOutcome StartOriginTlsDial(string? host)
+    {
+        if (_originHandshakePending)
+        {
+            return OriginDialOutcome.Pending;
+        }
+
+        if (string.IsNullOrEmpty(host))
+        {
+            return OriginDialOutcome.Failed;
+        }
+
+        _originHandshakePending = true;
+        _clientReadParked = true;
+        var cts = new CancellationTokenSource();
+        _originDialCts = cts;
+        var port = _target.EndPoint.ForwardPort ?? 443;
+        var server = _server;
+        var kernel = _kernel;
+        var connection = this;
+        _ = Task.Run(() => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, cts));
+        return OriginDialOutcome.Pending;
+    }
+
+    /// <summary>
+    ///     Installs the detached origin TLS state and origin descriptor produced by the async dial, then resumes the
+    ///     parked request-consume path. Runs on the shard thread.
+    /// </summary>
+    internal void AttachOriginTls(int originFd, H1InlineOriginTlsHandoff handoff)
+    {
+        if (_client < 0)
+        {
+            handoff.DisposeKeys();
+            _kernel.Close(originFd);
+            return;
+        }
+
+        _originTlsRead = handoff.Keys.Read;
+        _originTlsWrite = handoff.Keys.Write;
+        _originTlsProtocol = handoff.Protocol;
+        _originTlsCipherSuite = handoff.CipherSuite;
+        _originTlsDisposed = 0;
+        _originTlsKeysTransferred = false;
+        _originCipher = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > _originCipher.Length)
+        {
+            InboundBufferPool.Return(_originCipher);
+            _originCipher = new byte[handoff.Ciphertext.Length];
+        }
+
+        _originCipherOut = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > 0)
+        {
+            handoff.Ciphertext.CopyTo(_originCipher, 0);
+            _originCipherLength = handoff.Ciphertext.Length;
+        }
+
+        if (handoff.Plaintext.Length > 0)
+        {
+            handoff.Plaintext.CopyTo(_originRead, 0);
+            _originPlainLength = handoff.Plaintext.Length;
+        }
+
+        _kernel.PrepareDescriptor(originFd);
+        _origin = originFd;
+        _originInterest = ReadInterest;
+        if (!_kernel.RegisterRead(originFd))
+        {
+            _kernel.Close(originFd);
+            _origin = -1;
+            _originInterest = 0;
+            _originHandshakePending = false;
+            _clientReadParked = false;
+            Drop();
+            return;
+        }
+
+        _kernel.Attach(this, _client, originFd);
+        _originHandshakePending = false;
+        _clientReadParked = false;
+
+        if (_tlsRead is not null)
+        {
+            ReadClientTls();
+        }
+        else
+        {
+            ReadClient();
+        }
+
+        UpdateInterest();
+    }
+
+    /// <summary>Handles a failed origin-TLS dial on the shard thread by returning the untouched client to the session path.</summary>
+    internal void OnOriginTlsDialFailed()
+    {
+        _originHandshakePending = false;
+        _clientReadParked = false;
+        if (_client < 0)
+        {
+            return;
+        }
+
+        HandOff(H1InlineHandoffReason.OriginUnavailable);
+    }
+
+    private void CancelOriginDial()
+    {
+        var cts = Interlocked.Exchange(ref _originDialCts, null);
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The dial task already completed and disposed its own source.
+        }
+    }
+
+    private void DisposeOriginTls()
+    {
+        if (Interlocked.Exchange(ref _originTlsDisposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (!_originTlsKeysTransferred)
+        {
+            _originTlsRead?.Dispose();
+            _originTlsWrite?.Dispose();
+        }
+
+        if (_originCipher is not null)
+        {
+            InboundBufferPool.Return(_originCipher);
+            _originCipher = null;
+        }
+
+        if (_originCipherOut is not null)
+        {
+            InboundBufferPool.Return(_originCipherOut);
+            _originCipherOut = null;
+        }
+
+        _originTlsRead = null;
+        _originTlsWrite = null;
+        _originCipherLength = 0;
+        _originCipherOffset = 0;
+        _originPlainLength = 0;
+        _originTlsPendingCipherLength = 0;
+        _originTlsPendingCipherOffset = 0;
     }
 
     /// <summary>
@@ -2145,7 +2588,7 @@ internal sealed class H1InlineConnection
             return false;
         }
 
-        if (!TryDialOriginNow())
+        if (TryDialOriginNow() != OriginDialOutcome.Dialed)
         {
             return false;
         }
@@ -2248,6 +2691,12 @@ internal sealed class H1InlineConnection
 
     private void FlushToOrigin()
     {
+        if (_originTlsWrite is not null)
+        {
+            FlushToOriginTls();
+            return;
+        }
+
         var source = _toOriginBuffer;
         while (_toOriginOffset < _toOriginLength)
         {
@@ -2265,6 +2714,54 @@ internal sealed class H1InlineConnection
                     Drop();
                     return;
             }
+        }
+    }
+
+    /// <summary>
+    ///     Encrypts the staged request into TLS records and sends them to the origin, mirroring
+    ///     <see cref="FlushToClientTls" /> for the origin direction.
+    /// </summary>
+    private void FlushToOriginTls()
+    {
+        while (true)
+        {
+            if (_originTlsPendingCipherLength > _originTlsPendingCipherOffset)
+            {
+                var remaining = _originTlsPendingCipherLength - _originTlsPendingCipherOffset;
+                var result = _kernel.Send(_origin,
+                    _originCipherOut.AsSpan(_originTlsPendingCipherOffset, remaining), _kernel.SendFlags);
+                switch (ClassifySend(result.Count, remaining, result.Error))
+                {
+                    case H1InlineIoOutcome.Complete:
+                    case H1InlineIoOutcome.Partial:
+                        _originTlsPendingCipherOffset += (int)result.Count;
+                        if (_originTlsPendingCipherLength > _originTlsPendingCipherOffset)
+                        {
+                            return;
+                        }
+
+                        _originTlsPendingCipherLength = 0;
+                        _originTlsPendingCipherOffset = 0;
+                        break;
+                    case H1InlineIoOutcome.Retry:
+                        return;
+                    default:
+                        Drop();
+                        return;
+                }
+            }
+
+            if (_toOriginOffset >= _toOriginLength)
+            {
+                return;
+            }
+
+            var chunk = Math.Min(_toOriginLength - _toOriginOffset, TlsRecordProtector.MaxPlaintext);
+            var written = _originTlsWrite!.Protect(23, _toOriginBuffer.AsSpan(_toOriginOffset, chunk),
+                _originCipherOut);
+            _toOriginOffset += chunk;
+            _originTlsPendingCipherLength = written;
+            _originTlsPendingCipherOffset = 0;
         }
     }
 
@@ -2324,6 +2821,11 @@ internal sealed class H1InlineConnection
 
     private void ReadClientTls()
     {
+        if (_originHandshakePending)
+        {
+            return;
+        }
+
         if (!EnsurePlaintext())
         {
             return;
@@ -2356,10 +2858,19 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        if (_origin < 0 && !TryDialOriginNow())
+        if (_origin < 0)
         {
-            HandOff(H1InlineHandoffReason.OriginUnavailable);
-            return;
+            var outcome = TryDialOriginNow(ResolveOriginTlsHost(head, _plainLength));
+            if (outcome == OriginDialOutcome.Failed)
+            {
+                HandOff(H1InlineHandoffReason.OriginUnavailable);
+                return;
+            }
+
+            if (outcome == OriginDialOutcome.Pending)
+            {
+                return;
+            }
         }
 
         ConsumeClientRequestTls(head);
@@ -2596,6 +3107,8 @@ internal sealed class H1InlineConnection
     private void HandOffTls(H1InlineHandoffReason reason)
     {
         Interlocked.Increment(ref H1InlineCounters.Handoffs);
+        CancelOriginDial();
+        DisposeOriginTls();
         var client = _client;
         var origin = _origin;
         _client = -1;

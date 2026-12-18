@@ -110,6 +110,12 @@ internal interface IH1InlineKernel
     /// <summary>Re-keys a connection after it dialed a replacement origin descriptor.</summary>
     void Attach(H1InlineConnection connection, int client, int origin);
 
+    /// <summary>
+    ///     Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it. A null
+    ///     <paramref name="handoff" /> signals that the dial failed, so the shard can hand the untouched client back.
+    /// </summary>
+    bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff);
+
     H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags);
 
     H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags);

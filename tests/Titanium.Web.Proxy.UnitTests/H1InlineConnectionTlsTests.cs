@@ -314,6 +314,80 @@ public class H1InlineConnectionTlsTests
         }
     }
 
+    private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateOriginTlsTarget()
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 443, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+        return (proxy, target);
+    }
+
+    [TestMethod]
+    public void OriginTls_HttpPhase_EncryptsRequestAndDecrypts101Response()
+    {
+        var (proxy, target) = CreateOriginTlsTarget();
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            {
+                const string request =
+                    "GET /ws HTTP/1.1\r\nHost: origin.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+
+                var originHandoff = new H1InlineOriginTlsHandoff(
+                    new TlsTrafficKeys(originRead, originWrite, false, TlsAeadSuite.Aes128Gcm),
+                    Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13,
+                    TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+                connection.AttachOriginTls(OriginDescriptor, originHandoff);
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the request is encrypted to the origin");
+                var sent = kernel.SentToOrigin[0];
+                var recordLength = (sent[3] << 8) | sent[4];
+                var unprotected = originVerifier.TryUnprotect(
+                    sent.AsSpan(0, TlsRecordProtector.HeaderLength + recordLength));
+                Assert.IsTrue(unprotected.Success);
+                Assert.AreEqual(request,
+                    Encoding.ASCII.GetString(sent, unprotected.ContentOffset, unprotected.ContentLength));
+
+                const string response =
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(response)));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.SentToClient.Count, "the 101 head is encrypted to the client");
+                var toClient = kernel.SentToClient[0];
+                var clientRecordLength = (toClient[3] << 8) | toClient[4];
+                var clientPlain = clientVerifier.TryUnprotect(
+                    toClient.AsSpan(0, TlsRecordProtector.HeaderLength + clientRecordLength));
+                Assert.IsTrue(clientPlain.Success);
+                Assert.AreEqual(response,
+                    Encoding.ASCII.GetString(toClient, clientPlain.ContentOffset, clientPlain.ContentLength));
+            }
+        }
+    }
+
     /// <summary>
     ///     Completes the two pipelined exchanges this directly-constructed pair staged, so the process-wide in-flight
     ///     counter returns to zero for later tests. The pair is not closed here because <see cref="H1InlineConnection.Close" />
@@ -400,6 +474,9 @@ public class H1InlineConnectionTlsTests
         public void Attach(H1InlineConnection connection, int client, int origin)
         {
         }
+
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+            true;
 
         public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
         {

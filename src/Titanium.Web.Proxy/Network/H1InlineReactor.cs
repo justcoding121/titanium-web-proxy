@@ -281,6 +281,7 @@ internal sealed class H1InlineReactor
     {
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
         private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
+        private readonly ConcurrentQueue<H1InlineOriginTlsIntake> _originIntake = new();
         private readonly H1InlineReactor _reactor;
         private readonly int _index;
         private readonly byte[] _events;
@@ -370,6 +371,19 @@ internal sealed class H1InlineReactor
             }
 
             _intake.Enqueue(intake);
+            Wake();
+            return true;
+        }
+
+        /// <summary>Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it.</summary>
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
+        {
+            if (_wake < 0)
+            {
+                return false;
+            }
+
+            _originIntake.Enqueue(new H1InlineOriginTlsIntake(connection, originFd, handoff));
             Wake();
             return true;
         }
@@ -667,6 +681,15 @@ internal sealed class H1InlineReactor
                 stranded.Handoff?.DisposeKeys();
                 LinuxEpollNative.Close(stranded.Client);
             }
+
+            while (_originIntake.TryDequeue(out var strandedOrigin))
+            {
+                strandedOrigin.Handoff?.DisposeKeys();
+                if (strandedOrigin.Origin >= 0)
+                {
+                    LinuxEpollNative.Close(strandedOrigin.Origin);
+                }
+            }
         }
 
         private void Dispatch(int descriptor, uint mask)
@@ -697,9 +720,28 @@ internal sealed class H1InlineReactor
         {
             DrainEventFd();
             DrainIntake();
+            DrainOriginIntake();
             if (_reactor.Server.IsDrainingNewConnections)
             {
                 CloseListenerForDrain();
+            }
+        }
+
+        /// <summary>
+        ///     Attaches origin-TLS handoffs produced off the shard thread. A null handoff is a failed dial, so the
+        ///     connection hands its untouched client back to the session path.
+        /// </summary>
+        private void DrainOriginIntake()
+        {
+            while (_originIntake.TryDequeue(out var intake))
+            {
+                if (intake.Handoff is null)
+                {
+                    intake.Connection.OnOriginTlsDialFailed();
+                    continue;
+                }
+
+                intake.Connection.AttachOriginTls(intake.Origin, intake.Handoff);
             }
         }
 

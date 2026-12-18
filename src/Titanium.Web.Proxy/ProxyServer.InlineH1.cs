@@ -68,11 +68,24 @@ public partial class ProxyServer
     /// </summary>
     /// <param name="endPoint">The listener the inline reactor would serve.</param>
     internal bool InlineListenerBlocked(TransparentBaseProxyEndPoint endPoint) =>
-        // A re-encrypting listener needs a TLS leg to the origin, which this cleartext dial does not build.
-        !endPoint.ForwardCleartext
+        // A re-encrypting listener is admitted only for the origin-TLS WebSocket path: managed TLS on both legs, no
+        // HTTP/2, and no per-request authenticate callback.
+        (!endPoint.ForwardCleartext && !IsOriginTlsWsEligible(endPoint))
         // A per-request authenticate callback has no seam here, so a listener carrying one keeps the session path.
         || endPoint.HasBeforeSslAuthenticateHandlers
         || endPoint.HasBeforeHttpAuthenticateHandlers;
+
+    /// <summary>
+    ///     True when a re-encrypting listener can run the origin-TLS WebSocket path inline: it terminates TLS on the
+    ///     managed stack, does not negotiate HTTP/2 to the origin, and carries no per-request authenticate callback.
+    /// </summary>
+    internal bool IsOriginTlsWsEligible(TransparentBaseProxyEndPoint endPoint) =>
+        !endPoint.ForwardCleartext
+        && endPoint.DecryptSsl
+        && UseManagedTlsStack
+        && !EnableHttp2
+        && !endPoint.HasBeforeSslAuthenticateHandlers
+        && !endPoint.HasBeforeHttpAuthenticateHandlers;
 
     /// <summary>Header-count gate shared with the async relay, so the inline path enforces the same limit.</summary>
     internal bool InlineHeaderCountExceeded(int headerCount)
@@ -149,7 +162,8 @@ public partial class ProxyServer
             return TryStartMacInlineReactor(endPoint);
         }
 
-        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane))
+        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane,
+                out _))
         {
             return false;
         }
@@ -176,7 +190,8 @@ public partial class ProxyServer
     /// </summary>
     private bool TryStartMacInlineReactor(ProxyEndPoint endPoint)
     {
-        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane))
+        if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane,
+                out _))
         {
             return false;
         }

@@ -23,7 +23,13 @@ public partial class ProxyServer
         TcpClientConnection clientConnection, TlsStream managed, out Stream? fallbackStream)
     {
         fallbackStream = null;
-        if (!UseManagedTlsStack || !endPoint.DecryptSsl || !endPoint.ForwardCleartext)
+        if (!UseManagedTlsStack || !endPoint.DecryptSsl)
+        {
+            return false;
+        }
+
+        // A re-encrypting listener is admitted only for the origin-TLS WebSocket path.
+        if (!endPoint.ForwardCleartext && !IsOriginTlsWsEligible(endPoint))
         {
             return false;
         }
@@ -33,7 +39,7 @@ public partial class ProxyServer
             return false;
         }
 
-        if (!H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _))
+        if (!H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _))
         {
             return false;
         }
@@ -240,6 +246,117 @@ public partial class ProxyServer
             }
 
             ReleaseClientConnection(endPoint);
+        }
+    }
+
+    /// <summary>
+    ///     Dials and handshakes an origin over TLS off the shard thread, detaches the managed traffic keys, and hands
+    ///     the origin descriptor back to the shard. A failure is signalled with a null handoff so the shard can return
+    ///     the untouched client to the session path.
+    /// </summary>
+    internal async Task DialOriginTlsForInlineAsync(
+        H1InlineConnection connection,
+        IH1InlineKernel kernel,
+        string host,
+        int port,
+        CancellationTokenSource cancellationTokenSource)
+    {
+        var cancellationToken = cancellationTokenSource.Token;
+        TcpServerConnection? serverConnection = null;
+        TlsStream? managed = null;
+        TlsStreamDetach? detach = null;
+        var keysTransferred = false;
+        try
+        {
+            serverConnection = await TcpConnectionFactory.GetServerConnectionForInlineOriginTls(
+                this, host, port, cancellationToken).ConfigureAwait(false);
+            if (serverConnection is null)
+            {
+                kernel.OfferOriginTls(connection, -1, null);
+                return;
+            }
+
+            managed = serverConnection.Stream.Transport as TlsStream;
+            if (managed is null)
+            {
+                kernel.OfferOriginTls(connection, -1, null);
+                return;
+            }
+
+            detach = managed.TryDetach();
+            if (detach is null)
+            {
+                kernel.OfferOriginTls(connection, -1, null);
+                return;
+            }
+
+            var socket = serverConnection.TcpSocket;
+            var fd = (int)socket.Handle;
+            var cipher = new byte[detach.CiphertextTail.Length];
+            detach.CiphertextTail.Span.CopyTo(cipher);
+            var plain = new byte[detach.PlaintextTail.Length];
+            detach.PlaintextTail.Span.CopyTo(plain);
+
+            // The io_uring registration may have read ahead into its held queue after the TLS stream's last read.
+            // Drain those bytes and cancel the multishot receive before the reactor starts reading the descriptor.
+            byte[] drained = Array.Empty<byte>();
+            if (detach.Transport is LinuxIoUringStream uring)
+            {
+                uring.ReleaseRegistrationForHandoff(out drained);
+            }
+
+            bool canOffer = cipher.Length + drained.Length <= InboundBufferPool.BufferLength;
+            if (canOffer && drained.Length > 0)
+            {
+                var combined = new byte[cipher.Length + drained.Length];
+                cipher.CopyTo(combined, 0);
+                drained.CopyTo(combined, cipher.Length);
+                cipher = combined;
+            }
+
+            if (!canOffer)
+            {
+                kernel.OfferOriginTls(connection, -1, null);
+                return;
+            }
+
+            var handoff = new H1InlineOriginTlsHandoff(detach.Keys, cipher, plain, detach.Protocol,
+                detach.CipherSuite);
+            keysTransferred = true;
+
+            // The reactor now owns the descriptor. Prevent TcpServerConnection.Dispose and the Socket finalizer from
+            // closing it, then release any session epoll registration without disposing the socket.
+            serverConnection.SocketOwnershipTransferred = true;
+            socket.SafeHandle.SetHandleAsInvalid();
+            if (detach.Transport is LinuxEpollStream epoll)
+            {
+                epoll.ReleaseRegistrationForHandoff();
+            }
+
+            detach.TakeKeys();
+            detach.ReleaseTransportOwnership();
+            detach.Dispose();
+            managed.Dispose();
+
+            if (!kernel.OfferOriginTls(connection, fd, handoff))
+            {
+                handoff.DisposeKeys();
+                LinuxEpollNative.Close(fd);
+            }
+        }
+        catch (Exception)
+        {
+            kernel.OfferOriginTls(connection, -1, null);
+        }
+        finally
+        {
+            if (!keysTransferred)
+            {
+                detach?.Dispose();
+            }
+
+            serverConnection?.Dispose();
+            cancellationTokenSource.Dispose();
         }
     }
 }

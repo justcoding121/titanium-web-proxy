@@ -1241,6 +1241,9 @@ public class H1InlineConnectionTunnelTests
 
         public bool RegisterRead(int descriptor) => true;
 
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+            true;
+
         public void PrepareDescriptor(int descriptor)
         {
         }

@@ -926,6 +926,28 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     Opens a fresh origin TLS connection for the inline origin-TLS WebSocket leg. The managed stack is mandatory
+    ///     because the inline reactor detaches the traffic keys, and the connection is never rented from the pool
+    ///     because it becomes a dedicated tunnel. The handshake runs off the shard thread.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnectionForInlineOriginTls(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        CancellationToken cancellationToken)
+    {
+        var applicationProtocols = SslExtensions.Http11ProtocolAsList;
+        var effective = GetEffectiveUpstreamProxy(null, remoteHostName, remotePort);
+        var cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, true, applicationProtocols,
+            proxyServer.UpStreamEndPoint, effective, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, proxyServer.UpStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Hot keep-alive sockets returned within 2s skip the non-blocking poll.
     /// A failed lease means another renter already owns the socket; do not dispose it.
     /// </summary>

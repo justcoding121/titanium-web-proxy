@@ -68,14 +68,17 @@ internal sealed class MacH1InlineEndpoint
             return false;
         }
 
-        return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane) && lane.SameBytesAs(Lane);
+        return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane, allowOriginTls: Lane.OriginHttps)
+               && lane.SameBytesAs(Lane);
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
-        // Defence in depth: a lane that re-encrypts to the origin cannot be produced by this cleartext dial.
-        if (Lane.OriginHttps)
+        // Defence in depth: a re-encrypting lane is only admitted for the origin-TLS WebSocket path, which dials and
+        // handshakes asynchronously in H1InlineConnection. Any other re-encrypting lane is refused before a socket is
+        // created so a future eligibility change cannot send plaintext to a TLS origin.
+        if (Lane.OriginHttps && !Owner.IsOriginTlsWsEligible(_endPoint))
         {
             return -1;
         }

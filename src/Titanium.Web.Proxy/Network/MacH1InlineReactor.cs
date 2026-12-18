@@ -405,6 +405,9 @@ internal sealed class MacH1InlineReactor
         /// </summary>
         private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
 
+        /// <summary>Origin-TLS handoffs produced off the shard thread, drained on this shard's own thread.</summary>
+        private readonly ConcurrentQueue<H1InlineOriginTlsIntake> _originIntake = new();
+
         private int _pendingChanges;
         private int _listener = -1;
         private int _queue = -1;
@@ -537,6 +540,20 @@ internal sealed class MacH1InlineReactor
             }
 
             _intake.Enqueue(intake);
+            MacKqueueInterop.TriggerIntake(queue);
+            return true;
+        }
+
+        /// <summary>Queues an origin-TLS handoff produced off the shard thread and triggers the shard to attach it.</summary>
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
+        {
+            var queue = _queue;
+            if (queue < 0)
+            {
+                return false;
+            }
+
+            _originIntake.Enqueue(new H1InlineOriginTlsIntake(connection, originFd, handoff));
             MacKqueueInterop.TriggerIntake(queue);
             return true;
         }
@@ -745,6 +762,15 @@ internal sealed class MacH1InlineReactor
                     _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
                 }
             }
+
+            while (_originIntake.TryDequeue(out var strandedOrigin))
+            {
+                strandedOrigin.Handoff?.DisposeKeys();
+                if (strandedOrigin.Origin >= 0)
+                {
+                    MacKqueueInterop.Close(strandedOrigin.Origin);
+                }
+            }
         }
 
         /// <summary>
@@ -799,6 +825,7 @@ internal sealed class MacH1InlineReactor
             if (ident == MacKqueueInterop.IntakeIdent)
             {
                 DrainIntake();
+                DrainOriginIntake();
                 return;
             }
 
@@ -810,6 +837,24 @@ internal sealed class MacH1InlineReactor
             if (_reactor.Server.IsDrainingNewConnections)
             {
                 CloseListenerForDrain();
+            }
+        }
+
+        /// <summary>
+        ///     Attaches origin-TLS handoffs produced off the shard thread. A null handoff is a failed dial, so the
+        ///     connection hands its untouched client back to the session path.
+        /// </summary>
+        private void DrainOriginIntake()
+        {
+            while (_originIntake.TryDequeue(out var intake))
+            {
+                if (intake.Handoff is null)
+                {
+                    intake.Connection.OnOriginTlsDialFailed();
+                    continue;
+                }
+
+                intake.Connection.AttachOriginTls(intake.Origin, intake.Handoff);
             }
         }
 
