@@ -926,6 +926,69 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     Opens a fresh origin TLS connection for the inline origin-TLS WebSocket leg. The managed stack is mandatory
+    ///     because the inline reactor detaches the traffic keys, and the connection is never rented from the pool
+    ///     because it becomes a dedicated tunnel. The handshake runs off the shard thread.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnectionForInlineOriginTls(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        ProxyEndPoint endPoint,
+        CancellationToken cancellationToken)
+    {
+        var applicationProtocols = SslExtensions.Http11ProtocolAsList;
+        var effective = GetEffectiveUpstreamProxy(null, remoteHostName, remotePort);
+        var cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, true, applicationProtocols,
+            proxyServer.UpStreamEndPoint, effective, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+
+        // A null session skips ServerCertificateValidationCallback, so an untrusted origin would fail the
+        // handshake. Build a lightweight session stub when a callback is registered so the same validation
+        // policy the session path applies runs for the inline origin-TLS dial.
+        if (proxyServer.HasServerCertificateValidationCallback || proxyServer.HasClientCertificateSelectionCallback)
+        {
+            var stub = new CancellationTokenSource();
+            var clientConnection = new InlineOriginSessionClientConnection(proxyServer);
+            var placeholder = new HttpClientStream(proxyServer, clientConnection, Stream.Null, proxyServer.BufferPool,
+                CancellationToken.None, rentReadBuffer: false);
+            var session = new SessionEventArgs(proxyServer, endPoint, placeholder, null, stub) { IsFastPath = true };
+            try
+            {
+                return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true,
+                    SslProtocols.None, applicationProtocols, false, proxyServer, session,
+                    proxyServer.UpStreamEndPoint, effective, cacheKey, false, cancellationToken, null, null,
+                    proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.Dispose();
+                stub.Dispose();
+                await placeholder.DisposeAsync().ConfigureAwait(false);
+                clientConnection.Dispose();
+            }
+        }
+
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, proxyServer.UpStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Socket-less client connection used only to carry a session stub through origin certificate validation for
+    ///     the inline origin-TLS dial. It is not counted in the TCP client connection total.
+    /// </summary>
+    private sealed class InlineOriginSessionClientConnection : TcpClientConnection
+    {
+        internal InlineOriginSessionClientConnection(ProxyServer proxyServer)
+            : base(proxyServer, new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.Loopback, 0),
+                trackClientConnectionCount: false)
+        {
+        }
+    }
+
+    /// <summary>
     /// Hot keep-alive sockets returned within 2s skip the non-blocking poll.
     /// A failed lease means another renter already owns the socket; do not dispose it.
     /// </summary>

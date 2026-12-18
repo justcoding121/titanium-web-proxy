@@ -123,6 +123,12 @@ internal class TcpServerConnection : IDisposable
     internal Socket TcpSocket { get; }
 
     /// <summary>
+    ///     True once ownership of the underlying socket descriptor has been transferred to another owner (the inline
+    ///     origin-TLS reactor), so disposal must not close it.
+    /// </summary>
+    internal bool SocketOwnershipTransferred { get; set; }
+
+    /// <summary>
     ///     Physical peer of the established upstream TCP socket.
     ///     When an upstream proxy is used this is the proxy hop, not the origin.
     /// </summary>
@@ -385,6 +391,14 @@ internal class TcpServerConnection : IDisposable
 
     internal void CloseTransport()
     {
+        if (SocketOwnershipTransferred)
+        {
+            // The descriptor now belongs to the inline reactor. Dispose the managed stream wrapper to release its
+            // buffers, but do not touch the socket or its io_uring registration.
+            Stream.Dispose();
+            return;
+        }
+
         // Claim the io_uring socket before the HTTP stream dispose, so Close does not run
         // while the registration still holds DangerousAddRef.
         bool uringOwnsSocket = Stream.TryTakeIoUringSocketClose();

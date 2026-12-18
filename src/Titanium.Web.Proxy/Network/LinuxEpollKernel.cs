@@ -69,6 +69,9 @@ internal sealed class LinuxEpollKernel : IH1InlineKernel
     public void Attach(H1InlineConnection connection, int client, int origin) =>
         _shard.Attach(connection, client, origin);
 
+    public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+        _shard.OfferOriginTls(connection, originFd, handoff);
+
     public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags) =>
         H1InlineLibcIo.Recv(descriptor, buffer, flags);
 

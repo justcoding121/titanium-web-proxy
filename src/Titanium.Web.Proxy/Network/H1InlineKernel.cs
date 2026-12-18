@@ -110,6 +110,12 @@ internal interface IH1InlineKernel
     /// <summary>Re-keys a connection after it dialed a replacement origin descriptor.</summary>
     void Attach(H1InlineConnection connection, int client, int origin);
 
+    /// <summary>
+    ///     Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it. A null
+    ///     <paramref name="handoff" /> signals that the dial failed, so the shard can hand the untouched client back.
+    /// </summary>
+    bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff);
+
     H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags);
 
     H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags);
@@ -174,7 +180,16 @@ internal static class H1InlineCounters
     ///     Tunnels that have seen one side half-close and are waiting for the other direction to finish. While this is
     ///     non-zero the shard bounds its wait so the drain deadline is enforced even when no socket event arrives.
     /// </summary>
-    internal static int TunnelDrains;
+    private static int _tunnelDrains;
+
+    /// <summary>Live count of tunnels waiting for the other direction to finish.</summary>
+    internal static int TunnelDrains => Volatile.Read(ref _tunnelDrains);
+
+    internal static void IncrementTunnelDrains() => Interlocked.Increment(ref _tunnelDrains);
+
+    internal static void DecrementTunnelDrains() => Interlocked.Decrement(ref _tunnelDrains);
+
+    internal static void ResetTunnelDrains() => Interlocked.Exchange(ref _tunnelDrains, 0);
 
     internal static void Reset()
     {

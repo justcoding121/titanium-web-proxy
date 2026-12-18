@@ -1446,6 +1446,18 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    public void H1InlineOriginTlsHandoff_DisposeKeys_ToleratesAbsentProtectors()
+    {
+        var handoff = new H1InlineOriginTlsHandoff(
+            new TlsTrafficKeys(null!, null!, false, default),
+            Array.Empty<byte>(), Array.Empty<byte>(), default, default);
+        handoff.DisposeKeys();
+        Assert.IsNull(handoff.Keys.Read);
+        Assert.IsNull(handoff.Keys.Write);
+        handoff.DisposeKeys();
+    }
+
+    [TestMethod]
     public void H1InlineConnection_HandoffConstructorAndRegisterCoverBufferedTails()
     {
         if (!RequireInlineHost())
@@ -1600,6 +1612,9 @@ public class H1InlineReactorTests
         public void Attach(H1InlineConnection connection, int client, int origin)
         {
         }
+
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+            true;
 
         public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
         {
@@ -3279,9 +3294,26 @@ public class H1InlineReactorTests
                 out _, out _, out _));
         }
 
-        // A TLS listener that re-encrypts to the origin is not: the reactor only dials cleartext.
+        // A TLS listener that re-encrypts to the origin is admitted for the origin-TLS WebSocket path when it
+        // terminates TLS on the managed stack, has no HTTP/2 origin preference, and carries no auth callback.
+        if (IsInlineHost)
+        {
+            Assert.IsTrue(H1InlineEndpoint.IsEligible(server,
+                new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+                {
+                    ForwardHost = "127.0.0.1",
+                    ForwardPort = 443,
+                    ForwardCleartext = false,
+                },
+                out _, out var reencryptPort, out var reencryptLane, out var originTls));
+            Assert.IsTrue(originTls, "a re-encrypting listener is the origin-TLS WebSocket shape");
+            Assert.AreEqual(443, reencryptPort);
+            Assert.IsTrue(reencryptLane.OriginHttps, "the lane re-encrypts to the origin");
+        }
+
+        // A re-encrypting listener that does not terminate TLS has no client leg to detach.
         Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
-            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
             {
                 ForwardHost = "127.0.0.1",
                 ForwardPort = 443,
@@ -3303,6 +3335,36 @@ public class H1InlineReactorTests
                 ForwardCleartext = true,
             },
             out _, out _, out _));
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(platformServer,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+            },
+            out _, out _, out _));
+
+        // A re-encrypting listener on a server that negotiates HTTP/2 to the origin keeps the session path.
+        using var h2Reencrypt = new ProxyServer(false, false, false) { EnableHttp2 = true };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(h2Reencrypt,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+            },
+            out _, out _, out _));
+
+        // A re-encrypting listener carrying an authenticate callback keeps the session path.
+        using var authReencrypt = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var withAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        withAuth.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(authReencrypt, withAuth, out _, out _, out _));
 
         // Transparent and cleartext, but no forward target to dial.
         Assert.IsFalse(H1InlineEndpoint.IsEligible(server,

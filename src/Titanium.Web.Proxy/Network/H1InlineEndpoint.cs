@@ -77,15 +77,18 @@ internal sealed class H1InlineEndpoint
     ///     substitution instead of skipping it.
     /// </param>
     internal static bool IsEligible(ProxyServer server, ProxyEndPoint endPoint, out string originHost,
-        out int originPort, out H1FlatWireRelay.InlineRelayLane lane)
+        out int originPort, out H1FlatWireRelay.InlineRelayLane lane) =>
+        IsEligible(server, endPoint, out originHost, out originPort, out lane, out _);
+
+    internal static bool IsEligible(ProxyServer server, ProxyEndPoint endPoint, out string originHost,
+        out int originPort, out H1FlatWireRelay.InlineRelayLane lane, out bool originTls)
     {
         originHost = string.Empty;
         originPort = 0;
         lane = default;
+        originTls = false;
 
-        // Both hosts run an inline relay, each on its own readiness primitive: epoll shards on Linux, kqueue shards on
-        // Darwin. Every other platform keeps the session path, so this is the one place the two are allowed through.
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsSupportedHost())
         {
             return false;
         }
@@ -96,35 +99,13 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
-        // A TLS listener is admitted only when it terminates the managed stack and forwards cleartext:
-        // the reactor decrypts the client leg with the detached traffic keys and dials a cleartext origin.
-        if (transparent.DecryptSsl && (!transparent.ForwardCleartext || !server.UseManagedTlsStack))
+        var reEncrypt = !transparent.ForwardCleartext;
+        if (!IsTlsConfigurationEligible(server, transparent, reEncrypt))
         {
             return false;
         }
 
-        // The reactor relays a cleartext leg to a cleartext origin and nothing else. A listener that re-encrypts, or a
-        // server that negotiates HTTP/2 to the origin, would need a TLS or h2 handshake this state machine does not
-        // build; taking one of those listeners is what left the client waiting on a response that never came. A
-        // per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
-        if (transparent.ForwardCleartext is false
-            || server.EnableHttp2
-            || transparent.HasBeforeSslAuthenticateHandlers
-            || transparent.HasBeforeHttpAuthenticateHandlers)
-        {
-            return false;
-        }
-
-        // One eligibility implementation: the same predicate the asynchronous relay uses to decide whether this
-        // connection can be relayed without the session path. Reusing it keeps the two paths from drifting apart.
-        if (!H1FlatWireRelay.IsConnectionEligible(server, endPoint, null, null))
-        {
-            return false;
-        }
-
-        // Any configured feature that runs user code or emits a log line has to see the session path, because the
-        // inline relay has no seam to call it. Without this check a server with handlers silently skipped them.
-        if (server.HasInlineBlockingFeature)
+        if (!IsServerFeatureEligible(server, transparent))
         {
             return false;
         }
@@ -133,7 +114,13 @@ internal sealed class H1InlineEndpoint
         // beyond a Host substitution. An absolute-form rewrite with injected upstream credentials, proxy header
         // stripping, or any per-request cluster dispatch hands the connection to the session path instead. Without
         // this, inline silently skipped the rewrite the session path performs.
-        if (!H1FlatWireRelay.TryGetInlineRelayLane(server, transparent, out lane))
+        if (!H1FlatWireRelay.TryGetInlineRelayLane(server, transparent, out lane, allowOriginTls: reEncrypt))
+        {
+            return false;
+        }
+
+        // A re-encrypting listener is only admitted when the lane actually re-encrypts to the origin.
+        if (reEncrypt && !lane.OriginHttps)
         {
             return false;
         }
@@ -145,8 +132,55 @@ internal sealed class H1InlineEndpoint
         }
 
         originHost = host;
-        originPort = transparent.ForwardPort ?? 80;
+        originPort = transparent.ForwardPort ?? (reEncrypt ? 443 : 80);
+        originTls = reEncrypt;
         return true;
+    }
+
+    private static bool IsSupportedHost()
+    {
+        // Both hosts run an inline relay, each on its own readiness primitive: epoll shards on Linux, kqueue shards on
+        // Darwin. Every other platform keeps the session path, so this is the one place the two are allowed through.
+        return OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+    }
+
+    private static bool IsTlsConfigurationEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent,
+        bool reEncrypt)
+    {
+        // A TLS listener is admitted only when it terminates the managed stack: the reactor decrypts the client leg
+        // with the detached traffic keys.
+        if (transparent.DecryptSsl && !server.UseManagedTlsStack)
+        {
+            return false;
+        }
+
+        // A re-encrypting listener (ForwardCleartext=false) is admitted only for the origin-TLS WebSocket path: it
+        // must terminate TLS on the managed stack, and the reactor dials and handshakes the origin off the shard
+        // thread. A cleartext-forward listener keeps the existing shape.
+        return !reEncrypt || transparent.DecryptSsl;
+    }
+
+    private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent)
+    {
+        // A server that negotiates HTTP/2 to the origin would need an h2 handshake this state machine does not build.
+        // A per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
+        if (server.EnableHttp2
+            || transparent.HasBeforeSslAuthenticateHandlers
+            || transparent.HasBeforeHttpAuthenticateHandlers)
+        {
+            return false;
+        }
+
+        // One eligibility implementation: the same predicate the asynchronous relay uses to decide whether this
+        // connection can be relayed without the session path. Reusing it keeps the two paths from drifting apart.
+        if (!H1FlatWireRelay.IsConnectionEligible(server, transparent, null, null))
+        {
+            return false;
+        }
+
+        // Any configured feature that runs user code or emits a log line has to see the session path, because the
+        // inline relay has no seam to call it. Without this check a server with handlers silently skipped them.
+        return !server.HasInlineBlockingFeature;
     }
 
     /// <summary>
@@ -166,16 +200,17 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
-        return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane)
+        return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane, allowOriginTls: Lane.OriginHttps)
                && lane.SameBytesAs(Lane);
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
-        // Defence in depth: a lane that re-encrypts to the origin cannot be produced by this cleartext dial. Refusing
-        // here keeps a future eligibility change from silently dialling a TLS origin in plaintext.
-        if (Lane.OriginHttps)
+        // Defence in depth: a re-encrypting lane is only admitted for the origin-TLS WebSocket path, which dials and
+        // handshakes asynchronously in H1InlineConnection. Any other re-encrypting lane is refused before a socket is
+        // created so a future eligibility change cannot send plaintext to a TLS origin.
+        if (Lane.OriginHttps && !Owner.IsOriginTlsWsEligible(_endPoint))
         {
             return -1;
         }

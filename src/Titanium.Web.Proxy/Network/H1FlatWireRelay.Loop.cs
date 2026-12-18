@@ -408,7 +408,8 @@ internal static partial class H1FlatWireRelay
     internal static bool TryGetInlineRelayLane(
         ProxyServer server,
         TransparentBaseProxyEndPoint endPoint,
-        out InlineRelayLane laneInfo)
+        out InlineRelayLane laneInfo,
+        bool allowOriginTls = false)
     {
         laneInfo = default;
 
@@ -441,9 +442,9 @@ internal static partial class H1FlatWireRelay
             OriginHttps: lane.Destination.OriginHttps,
             StripsCloseConnection: endPoint.ForwardCleartext);
 
-        // Belt and braces with the scheme above: whatever produced this lane, a re-encrypting origin cannot be relayed by
-        // a reactor that only ever dials and writes cleartext. The lane is still reported so a caller can see why.
-        return !lane.Destination.OriginHttps;
+        // Belt and braces with the scheme above: a re-encrypting origin is refused unless the caller explicitly
+        // admits the origin-TLS WebSocket path. The lane is still reported so a caller can see why.
+        return allowOriginTls || !lane.Destination.OriginHttps;
     }
 
     /// <summary>

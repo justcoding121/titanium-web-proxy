@@ -1,0 +1,2226 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Tcp;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+/// <summary>
+///     Drives the origin-TLS inline paths that a healthy socket exchange never reaches: the HTTP-phase origin
+///     decryptor, the dual-TLS tunnel control records, the async origin dial handoff, and the shard origin intake.
+///     The inline reactor only runs on Linux and macOS, so every test is gated to those hosts.
+/// </summary>
+[TestClass]
+[DoNotParallelize]
+public class H1InlineOriginTlsCoverageTests
+{
+    private const int ClientDescriptor = 10;
+    private const int OriginDescriptor = 11;
+
+    private const string WebSocketRequest =
+        "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+    private const string SwitchingProtocols =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+    private const string OkResponse = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+
+    private static void RequireInlineHost()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+        }
+    }
+
+    private static void RequireLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The epoll shard and its descriptor helpers are Linux-only.");
+        }
+    }
+
+    [TestCleanup]
+    public void CleanupCounters()
+    {
+        Interlocked.Exchange(ref H1InlineCounters.InFlightExchanges, 0);
+        H1InlineCounters.ResetTunnelDrains();
+    }
+
+    private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget(bool originTls,
+        byte[]? hostOverride = null, int forwardPort = 8080)
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = forwardPort,
+            ForwardCleartext = !originTls,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(hostOverride, null, null, OriginHttps: originTls);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, forwardPort, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => OriginDescriptor);
+        return (proxy, target);
+    }
+
+    private static (TlsRecordProtector Read, TlsRecordProtector Write, TlsRecordProtector Sender, byte[] Key,
+        byte[] Iv) CreateKeys()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 31;
+        iv[0] = 32;
+        var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        var sender = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        return (read, write, sender, key, iv);
+    }
+
+    private static byte[] ProtectRecords(TlsRecordProtector sender, byte contentType, params byte[][] plaintexts)
+    {
+        var output = new List<byte>();
+        byte[] buffer = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        foreach (byte[] plaintext in plaintexts)
+        {
+            int written = sender.Protect(contentType, plaintext, buffer);
+            output.AddRange(buffer.AsSpan(0, written).ToArray());
+        }
+
+        return output.ToArray();
+    }
+
+    private static H1InlineTlsHandoff Handoff(TlsRecordProtector read, TlsRecordProtector write, byte[] ciphertext,
+        byte[]? plaintext = null) =>
+        new(new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm), ciphertext,
+            plaintext ?? Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+    private static H1InlineOriginTlsHandoff OriginHandoff(TlsRecordProtector read, TlsRecordProtector write,
+        byte[]? ciphertext = null, byte[]? plaintext = null) =>
+        new(new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm), ciphertext ?? Array.Empty<byte>(),
+            plaintext ?? Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+    private static H1InlineConnection EnterOriginTlsHttp(OriginTlsKernel kernel, ProxyServer proxy,
+        H1InlineRelayTarget target, TlsRecordProtector clientRead, TlsRecordProtector clientWrite,
+        TlsRecordProtector clientSender, TlsRecordProtector originRead, TlsRecordProtector originWrite,
+        byte[]? originCiphertext = null, byte[]? originPlaintext = null)
+    {
+        byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+            Handoff(clientRead, clientWrite, clientCiphertext));
+        connection.AttachOriginTls(OriginDescriptor,
+            OriginHandoff(originRead, originWrite, originCiphertext, originPlaintext));
+        return connection;
+    }
+
+    private static H1InlineConnection EnterDualTlsTunnel(OriginTlsKernel kernel, ProxyServer proxy,
+        H1InlineRelayTarget target, TlsRecordProtector clientRead, TlsRecordProtector clientWrite,
+        TlsRecordProtector clientSender, TlsRecordProtector originRead, TlsRecordProtector originWrite,
+        TlsRecordProtector originSender, byte[]? originCiphertext = null, byte[]? originPlaintext = null)
+    {
+        byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+            Handoff(clientRead, clientWrite, clientCiphertext));
+        connection.AttachOriginTls(OriginDescriptor,
+            OriginHandoff(originRead, originWrite, originCiphertext, originPlaintext));
+        kernel.EnqueueRecv(OriginDescriptor,
+            ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(SwitchingProtocols)));
+        connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+        return connection;
+    }
+
+    private static T GetField<T>(object target, string name) =>
+        (T)target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
+
+    private static void SetField(object target, string name, object? value) =>
+        target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
+
+    private static object? InvokePrivate(object target, string name, params object?[] args) =>
+        target.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(target, args);
+
+    private static void CopyToField(object target, string name, byte[] source)
+    {
+        var buffer = GetField<byte[]>(target, name);
+        source.CopyTo(buffer, 0);
+    }
+
+    // ---- FinishOriginWriteShutdown -----------------------------------------
+
+    [TestMethod]
+    public void FinishOriginWriteShutdown_DeferredUntilPendingCloseNotifyFlushes()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                CollectionAssert.DoesNotContain(kernel.ShutdownWrites, OriginDescriptor,
+                    "the origin write side waits for the close_notify to leave");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                CollectionAssert.Contains(kernel.ShutdownWrites, OriginDescriptor,
+                    "the origin write side is shut down once the close_notify flushes");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void FinishOriginWriteShutdown_FatalCloseNotifySend_DoesNotShutdownInvalidFd()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueSendError(OriginDescriptor, LinuxEpollNative.EPipe);
+                kernel.EnqueueRecv(ClientDescriptor, Array.Empty<byte>());
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal close_notify send drops the pair");
+                CollectionAssert.DoesNotContain(kernel.ShutdownWrites, -1,
+                    "the shutdown guard must not call shutdown on the invalidated origin descriptor");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void FinishOriginWriteShutdown_WhenOriginAlreadyClosed_ReturnsWithoutShutdown()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            InvokePrivate(connection, "FinishOriginWriteShutdown");
+            Assert.AreEqual(0, kernel.ShutdownWrites.Count,
+                "a connection with no origin descriptor must not issue a shutdown");
+        }
+    }
+
+    // ---- Dual-TLS tunnel origin read/control paths -------------------------
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginSocketEof_FinishesAndRepeatedReadReturns()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                CollectionAssert.Contains(kernel.ShutdownWrites, ClientDescriptor,
+                    "an origin socket EOF half-closes the client write side");
+
+                // A second read after the socket EOF returns without re-running the EOF path.
+                InvokePrivate(connection, "TunnelReadOriginTls");
+                Assert.AreEqual(1, kernel.ShutdownWrites.FindAll(d => d == ClientDescriptor).Count,
+                    "a repeated origin read after EOF does not shut the client down twice");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginRecvFatal_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecvError(OriginDescriptor, LinuxEpollNative.EConnReset);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal origin read ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginRecvRetry_DoesNotDrop()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecvError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "a retryable origin read keeps the tunnel alive");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginOversizedRecord_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor, new byte[] { 23, 3, 3, 0xFF, 0xFF });
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an oversized origin record ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginBadMac_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                byte[] record = ProtectRecords(originSender, 23, "hello"u8.ToArray());
+                record[^1] ^= 0xFF;
+                kernel.EnqueueRecv(OriginDescriptor, record);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an origin record that fails authentication ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateTruncated_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 22, new byte[] { 24, 0, 0 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a truncated origin KeyUpdate ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateWithoutRetainedSecret_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 0 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "an origin KeyUpdate with no retained secret ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateAnswerPartialSend_StagesAndResumes()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 41;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originWrite.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originVerifier.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(originVerifier.TryUnprotect(kernel.SentToOrigin[0]).Success,
+                    "the verifier advances past the request");
+
+                kernel.EnqueueSendPartial(OriginDescriptor, 3);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastOriginWriteWanted,
+                    "a partial origin KeyUpdate answer arms a writable interest");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                byte[] first = kernel.SentToOrigin[^2];
+                byte[] second = kernel.SentToOrigin[^1];
+                byte[] combined = new byte[first.Length + second.Length];
+                first.CopyTo(combined, 0);
+                second.CopyTo(combined, first.Length);
+                RecordResult answer = originVerifier.TryUnprotect(combined);
+                Assert.IsTrue(answer.Success, "the resumed origin KeyUpdate answer decrypts");
+                Assert.AreEqual(22, answer.ContentType);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateAnswerRetry_StagesAndResumes()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 42;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originWrite.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originVerifier.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(originVerifier.TryUnprotect(kernel.SentToOrigin[0]).Success);
+
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastOriginWriteWanted,
+                    "a retried origin KeyUpdate answer arms a writable interest");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                RecordResult answer = originVerifier.TryUnprotect(kernel.SentToOrigin[^1]);
+                Assert.IsTrue(answer.Success, "the resumed origin KeyUpdate answer decrypts");
+                Assert.AreEqual(22, answer.ContentType);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateAnswerFatal_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 43;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originWrite.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueSendError(OriginDescriptor, LinuxEpollNative.EPipe);
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal origin KeyUpdate answer send ends the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginKeyUpdateWriteRotateFailure_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] secret = new byte[32];
+                secret[0] = 44;
+                originRead.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+                originSender.AttachKeyUpdateState(secret, HashAlgorithmName.SHA256);
+
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 1 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "an origin write protector with no retained secret cannot answer a KeyUpdate");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginUnknownContentType_IsIgnored()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                int clientCount = kernel.SentToClient.Count;
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 99, "x"u8.ToArray()));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "an unknown origin record type is ignored");
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginWriteBackpressure_ResumesAndReadsBufferedOriginRecord()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                int clientCount = kernel.SentToClient.Count;
+
+                // A pending origin write makes the origin decryptor stop before consuming the buffered record.
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(clientSender, 23, "hello"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(kernel.LastOriginWriteWanted);
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23, "world"u8.ToArray()));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count,
+                    "the buffered origin record waits for the pending origin write to drain");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                Assert.AreEqual(clientCount + 1, kernel.SentToClient.Count,
+                    "the buffered origin record is decrypted once the origin write drains");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OriginPlaintextTail_FlushedToClient()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+                Assert.IsTrue(clientVerifier.TryUnprotect(kernel.SentToClient[0]).Success,
+                    "the verifier advances past the 101 head");
+                int clientCount = kernel.SentToClient.Count;
+
+                InvokePrivate(connection, "FlushTunnelOriginPlaintext");
+                Assert.AreEqual(clientCount, kernel.SentToClient.Count, "an empty plaintext tail sends nothing");
+
+                CopyToField(connection, "_originRead", "tail"u8.ToArray());
+                SetField(connection, "_originPlainLength", 4);
+                InvokePrivate(connection, "FlushTunnelOriginPlaintext");
+                Assert.AreEqual(clientCount + 1, kernel.SentToClient.Count,
+                    "the plaintext tail is flushed to the client");
+                RecordResult tail = clientVerifier.TryUnprotect(kernel.SentToClient[^1]);
+                Assert.IsTrue(tail.Success, "the flushed tail is a valid client TLS record");
+                Assert.AreEqual("tail",
+                    Encoding.ASCII.GetString(kernel.SentToClient[^1], tail.ContentOffset, tail.ContentLength));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_DuplicateOriginEof_IsIgnored()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                InvokePrivate(connection, "TunnelOriginEof");
+                InvokePrivate(connection, "TunnelOriginEof");
+                Assert.AreEqual(1, kernel.ShutdownWrites.FindAll(d => d == ClientDescriptor).Count,
+                    "a duplicate origin EOF must not shut the client down twice");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_BufferedBadOriginRecord_ReturnsBeforeReading()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] bad = ProtectRecords(originSender, 23, "bad"u8.ToArray());
+                bad[^1] ^= 0xFF;
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender,
+                    originCiphertext: bad);
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a buffered bad origin record drops the tunnel");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void DualTlsTunnel_OversizedOriginCipherBuffer_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterDualTlsTunnel(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite, originSender);
+
+                SetField(connection, "_originCipher", new byte[4]);
+                SetField(connection, "_originCipherLength", 4);
+                SetField(connection, "_originCipherOffset", 0);
+                InvokePrivate(connection, "TunnelReadOriginTls");
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "a full origin ciphertext buffer with no complete record drops the tunnel");
+            }
+        }
+    }
+
+    // ---- Origin-TLS HTTP phase ---------------------------------------------
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginWriteBackpressure_ResumesOnWritable()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+                Assert.IsTrue(kernel.LastOriginWriteWanted,
+                    "a retried request send arms an origin writable interest");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count,
+                    "the writable event resumes the pending request");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginRecvFatal_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecvError(OriginDescriptor, LinuxEpollNative.EConnReset);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal origin read drops the HTTP-phase pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginRecvRetry_DoesNotDrop()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecvError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "a retryable origin read keeps the pair alive");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginRecvEmpty_HandlesOriginClose()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an origin close with no response drops the pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_SplitResponseHead_CarriesPendingStartAndCompactsCipher()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                byte[] firstRecord = ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Len"));
+                byte[] secondRecord = ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes("gth: 0\r\n\r\n"));
+                byte[] combined = new byte[firstRecord.Length + 3];
+                firstRecord.CopyTo(combined, 0);
+                Array.Copy(secondRecord, 0, combined, firstRecord.Length, 3);
+                kernel.EnqueueRecv(OriginDescriptor, combined);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                byte[] rest = new byte[secondRecord.Length - 3];
+                Array.Copy(secondRecord, 3, rest, 0, rest.Length);
+                kernel.EnqueueRecv(OriginDescriptor, rest);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.SentToClient.Count, "the split response head is forwarded once complete");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginCipherFullWithPlaintext_ReturnsPlaintext()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                byte[] response = Encoding.ASCII.GetBytes(OkResponse);
+                CopyToField(connection, "_originRead", response);
+                SetField(connection, "_originPlainLength", response.Length);
+                SetField(connection, "_originCipher", new byte[4]);
+                SetField(connection, "_originCipherLength", 4);
+                SetField(connection, "_originCipherOffset", 0);
+                InvokePrivate(connection, "ReadOriginTls");
+                Assert.AreEqual(1, kernel.SentToClient.Count,
+                    "a full ciphertext buffer with plaintext already decrypted returns the plaintext");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginCipherFullWithoutPlaintext_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                SetField(connection, "_originPlainLength", 0);
+                SetField(connection, "_originCipher", new byte[4]);
+                SetField(connection, "_originCipherLength", 4);
+                SetField(connection, "_originCipherOffset", 0);
+                InvokePrivate(connection, "ReadOriginTls");
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "a full ciphertext buffer with no plaintext drops the pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_BufferedRecordThenRecvEmpty_ReturnsPlaintext()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] response = ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(OkResponse));
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite,
+                    originCiphertext: response);
+
+                kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.SentToClient.Count,
+                    "a buffered response record is returned even when the socket reports EOF");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_BufferedBadRecord_DropsBeforeReading()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] bad = ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(OkResponse));
+                bad[^1] ^= 0xFF;
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite,
+                    originCiphertext: bad);
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "a buffered bad origin record drops the pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginControlRecords_AreHandled()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                // ChangeCipherSpec is ignored, then the application-data response is framed.
+                byte[] ccs = ProtectRecords(originSender, 20, new byte[] { 1 });
+                byte[] response = ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(OkResponse));
+                byte[] combined = new byte[ccs.Length + response.Length];
+                ccs.CopyTo(combined, 0);
+                response.CopyTo(combined, ccs.Length);
+                kernel.EnqueueRecv(OriginDescriptor, combined);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.SentToClient.Count, "a ChangeCipherSpec record is ignored");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginKeyUpdate_HandsOffToSessionPath()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 22, new byte[] { 24, 0, 0, 1, 0 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "an origin KeyUpdate in the HTTP phase hands the pair to the session path");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginAlert_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 21, new byte[] { 2, 40 }));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an origin alert drops the HTTP-phase pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginOversizedRecord_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecv(OriginDescriptor, new byte[] { 23, 3, 3, 0xFF, 0xFF });
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an oversized origin record drops the HTTP-phase pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginPlaintextOverflow_HandsOff()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                byte[] chunk = new byte[TlsRecordProtector.MaxPlaintext];
+                for (int i = 0; i < chunk.Length; i++)
+                {
+                    chunk[i] = (byte)(i * 7 + 3);
+                }
+
+                byte[] head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+                byte[] ciphertext = ProtectRecords(originSender, 23, head, chunk, chunk, chunk, chunk);
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite,
+                    originCiphertext: ciphertext);
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "origin plaintext beyond the relay buffer hands the pair to the session path");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_OriginIdleClose_ClosesOriginForRedial()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, originSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            {
+                var kernel = new OriginTlsKernel();
+                H1InlineConnection connection = EnterOriginTlsHttp(kernel, proxy, target,
+                    clientRead, clientWrite, clientSender, originRead, originWrite);
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    ProtectRecords(originSender, 23, Encoding.ASCII.GetBytes(OkResponse)));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                kernel.EnqueueRecv(OriginDescriptor, Array.Empty<byte>());
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.DetachCount, "an idle origin close detaches the stale origin");
+                Assert.AreEqual(1, kernel.ReleaseCount, "the stale origin registration is released");
+            }
+        }
+    }
+
+    // ---- Origin TLS host resolution and dial -------------------------------
+
+    [TestMethod]
+    public void ResolveOriginTlsHost_CoversAllFallbacks()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            byte[] request = Encoding.ASCII.GetBytes("GET /ws HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+            CopyToField(connection, "_clientRead", request);
+            var head = H1FlatWireRelay.TryScanRequestHead(request);
+            Assert.AreEqual("example.com",
+                InvokePrivate(connection, "ResolveOriginTlsHost", head, request.Length));
+
+            byte[] badHost = Encoding.ASCII.GetBytes("GET /ws HTTP/1.1\r\nHost: bad host\r\n\r\n");
+            CopyToField(connection, "_clientRead", badHost);
+            var badHead = H1FlatWireRelay.TryScanRequestHead(badHost);
+            Assert.AreEqual("bad host",
+                InvokePrivate(connection, "ResolveOriginTlsHost", badHead, badHost.Length));
+
+            byte[] noHost = Encoding.ASCII.GetBytes("GET /ws HTTP/1.1\r\n\r\n");
+            CopyToField(connection, "_clientRead", noHost);
+            var noHostHead = H1FlatWireRelay.TryScanRequestHead(noHost);
+            Assert.AreEqual("127.0.0.1",
+                InvokePrivate(connection, "ResolveOriginTlsHost", noHostHead, noHost.Length));
+        }
+
+        var (overrideProxy, overrideTarget) = CreateTarget(originTls: true,
+            hostOverride: "override.example:443"u8.ToArray());
+        using (overrideProxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, overrideProxy, overrideTarget, ClientDescriptor);
+            byte[] noHost = Encoding.ASCII.GetBytes("GET /ws HTTP/1.1\r\n\r\n");
+            CopyToField(connection, "_clientRead", noHost);
+            var head = H1FlatWireRelay.TryScanRequestHead(noHost);
+            Assert.AreEqual("override.example",
+                InvokePrivate(connection, "ResolveOriginTlsHost", head, noHost.Length));
+        }
+
+        var (badOverrideProxy, badOverrideTarget) = CreateTarget(originTls: true,
+            hostOverride: "bad host"u8.ToArray());
+        using (badOverrideProxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, badOverrideProxy, badOverrideTarget, ClientDescriptor);
+            byte[] noHost = Encoding.ASCII.GetBytes("GET /ws HTTP/1.1\r\n\r\n");
+            CopyToField(connection, "_clientRead", noHost);
+            var head = H1FlatWireRelay.TryScanRequestHead(noHost);
+            Assert.AreEqual("bad host",
+                InvokePrivate(connection, "ResolveOriginTlsHost", head, noHost.Length));
+        }
+    }
+
+    [TestMethod]
+    public void StartOriginTlsDial_WhenPendingOrHostMissing_ReturnsExpectedOutcome()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            SetField(connection, "_originHandshakePending", true);
+            Assert.AreEqual("Pending", InvokePrivate(connection, "StartOriginTlsDial", "example.com")!.ToString());
+            Assert.AreEqual("Pending",
+                InvokePrivate(connection, "TryDialOriginNow", new object?[] { null })!.ToString());
+
+            SetField(connection, "_originHandshakePending", false);
+            Assert.AreEqual("Failed",
+                InvokePrivate(connection, "StartOriginTlsDial", new object?[] { null })!.ToString());
+            Assert.AreEqual("Failed", InvokePrivate(connection, "StartOriginTlsDial", string.Empty)!.ToString());
+        }
+    }
+
+    [TestMethod]
+    public void TryDialOriginNow_CleartextRegisterReadFailure_ReturnsFailed()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: false);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel { FailRegisterReadForOrigin = true };
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            Assert.AreEqual("Failed",
+                InvokePrivate(connection, "TryDialOriginNow", new object?[] { null })!.ToString(),
+                "a failed origin registration reports the dial as failed");
+            Assert.AreEqual(1, kernel.CloseCount, "the failed origin descriptor is closed");
+        }
+    }
+
+    [TestMethod]
+    public void AttachOriginTls_ClientClosed_DisposesKeysAndClosesOrigin()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (originRead, originWrite, _, _, _) = CreateKeys();
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            SetField(connection, "_client", -1);
+
+            connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+            Assert.AreEqual(1, kernel.CloseCount, "the origin descriptor is closed when the client is gone");
+            Assert.ThrowsException<ObjectDisposedException>(() =>
+                originRead.Protect(23, "x"u8.ToArray(), new byte[64]),
+                "the origin keys are disposed when the client is gone");
+        }
+    }
+
+    [TestMethod]
+    public void AttachOriginTls_LargeCiphertextAndPlaintext_CopiesBuffers()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, _, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            {
+                byte[] largeCipher = new byte[InboundBufferPool.BufferLength + 1024];
+                byte[] plain = Encoding.ASCII.GetBytes(OkResponse);
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                connection.AttachOriginTls(OriginDescriptor,
+                    OriginHandoff(originRead, originWrite, largeCipher, plain));
+                Assert.AreEqual(OriginDescriptor, connection.Origin,
+                    "a large origin ciphertext tail is copied into a dedicated buffer");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AttachOriginTls_CleartextClient_ReadsClientRequest()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (originRead, originWrite, _, _, _) = CreateKeys();
+            using (originRead)
+            using (originWrite)
+            {
+                var kernel = new OriginTlsKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+                kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(WebSocketRequest));
+                connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+                Assert.AreEqual(1, kernel.SentToOrigin.Count,
+                    "a cleartext client request is consumed after the origin TLS handoff");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AttachOriginTls_RegisterReadFailure_Drops()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, _, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            {
+                var kernel = new OriginTlsKernel { FailRegisterReadForOrigin = true };
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+                Assert.AreEqual(1, kernel.DetachCount, "a failed origin registration drops the pair");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OnOriginTlsDialFailed_HandsOffOrReturnsWhenClientClosed()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                connection.OnOriginTlsDialFailed();
+                Assert.AreEqual(1, kernel.DetachCount, "a failed origin dial hands the client off");
+            }
+
+            var (clientRead2, clientWrite2, clientSender2, _, _) = CreateKeys();
+            using (clientRead2)
+            using (clientWrite2)
+            using (clientSender2)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender2, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead2, clientWrite2, clientCiphertext));
+                SetField(connection, "_client", -1);
+                connection.OnOriginTlsDialFailed();
+                Assert.AreEqual(0, kernel.DetachCount, "a failed dial with no client does nothing");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void CancelOriginDial_CancelsAndToleratesDisposedSource()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            using (var cts = new CancellationTokenSource())
+            {
+                SetField(connection, "_originDialCts", cts);
+                InvokePrivate(connection, "CancelOriginDial");
+                Assert.IsTrue(cts.IsCancellationRequested, "the in-flight origin dial is cancelled");
+            }
+
+            var disposed = new CancellationTokenSource();
+            disposed.Dispose();
+            SetField(connection, "_originDialCts", disposed);
+            InvokePrivate(connection, "CancelOriginDial");
+        }
+    }
+
+    [TestMethod]
+    public void ReadClientTls_WhenOriginHandshakePending_ReturnsWithoutDial()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                SetField(connection, "_originHandshakePending", true);
+                InvokePrivate(connection, "ReadClientTls");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count,
+                    "a pending origin handshake parks the client read");
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadClientTls_OriginDialPending_ReturnsAndParks()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 1);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                InvokePrivate(connection, "ReadClientTls");
+
+                var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
+                Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadClient_OriginDialPending_ReturnsAndParks()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 1);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(WebSocketRequest));
+            Assert.IsTrue(connection.Register());
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
+            Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+        }
+    }
+
+    [TestMethod]
+    public async Task DialOriginTlsForInlineAsync_Success_OffersDetachedOriginTls()
+    {
+        RequireInlineHost();
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, port, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", port, endpoint, cts);
+
+            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(offer.Origin >= 0, "the successful dial offers the origin descriptor");
+            Assert.IsNotNull(offer.Handoff, "the successful dial offers detached origin TLS keys");
+            offer.Handoff!.DisposeKeys();
+            LinuxEpollNative.Close(offer.Origin);
+        }
+        finally
+        {
+            listener.Stop();
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [TestMethod]
+    public async Task DialOriginTlsForInlineAsync_OfferDeclined_DisposesKeysAndClosesOrigin()
+    {
+        RequireInlineHost();
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, port, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+            var kernel = new OriginTlsKernel { OfferOriginTlsResult = false };
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", port, endpoint, cts);
+
+            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(offer.Origin >= 0, "the dial still offers the origin descriptor");
+            Assert.IsNotNull(offer.Handoff, "the dial still offers the handoff");
+        }
+        finally
+        {
+            listener.Stop();
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    // ---- Handoff and reactor origin intake ---------------------------------
+
+    [TestMethod]
+    public void H1InlineOriginTlsHandoff_DisposeKeys_DisposesProtectors()
+    {
+        var (read, write, _, _, _) = CreateKeys();
+        var handoff = new H1InlineOriginTlsHandoff(
+            new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+            Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        handoff.DisposeKeys();
+        Assert.ThrowsException<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]));
+        Assert.ThrowsException<ObjectDisposedException>(() => write.Protect(23, "x"u8.ToArray(), new byte[64]));
+    }
+
+    [TestMethod]
+    public void H1InlineOriginTlsIntake_ExposesItsFields()
+    {
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            var (read, write, _, _, _) = CreateKeys();
+            var handoff = OriginHandoff(read, write);
+            var intake = new H1InlineOriginTlsIntake(connection, OriginDescriptor, handoff);
+            Assert.AreSame(connection, intake.Connection);
+            Assert.AreEqual(OriginDescriptor, intake.Origin);
+            Assert.AreSame(handoff, intake.Handoff);
+            handoff.DisposeKeys();
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineReactor_OfferOriginTls_WithoutWake_ReturnsFalse()
+    {
+        RequireLinux();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var reactor = CreateUnstartedReactor(proxy, target, createWake: false);
+            object shard = GetShard(reactor);
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            var offer = shard.GetType().GetMethod("OfferOriginTls",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+            Assert.IsFalse((bool)offer.Invoke(shard, [connection, -1, null])!,
+                "a shard without a wake event refuses the origin intake");
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineReactor_OfferOriginTls_WithWake_EnqueuesAndCloseResourcesDrains()
+    {
+        RequireLinux();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var reactor = CreateUnstartedReactor(proxy, target, createWake: true);
+            object shard = GetShard(reactor);
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            var (read, write, _, _, _) = CreateKeys();
+            var handoff = OriginHandoff(read, write);
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var client = new TcpClient();
+            client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+            using var accepted = listener.AcceptTcpClient();
+            int originFd = H1InlineNative.Dup((int)accepted.Client.Handle);
+            Assert.IsTrue(originFd > 0, $"Dup returned {originFd}");
+            var offer = shard.GetType().GetMethod("OfferOriginTls",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+            Assert.IsTrue((bool)offer.Invoke(shard, [connection, originFd, handoff])!,
+                "a shard with a wake event accepts the origin intake");
+
+            CloseReactor(reactor);
+            Assert.ThrowsException<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]),
+                "a stranded origin intake disposes its keys on shutdown");
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineReactor_DrainOriginIntake_DispatchesFailureAndSuccess()
+    {
+        RequireLinux();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var reactor = CreateUnstartedReactor(proxy, target, createWake: true);
+            object shard = GetShard(reactor);
+            var drain = shard.GetType().GetMethod("DrainOriginIntake",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var failed = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, clientCiphertext));
+                SetField(failed, "_client", -1);
+                EnqueueOriginIntake(shard, new H1InlineOriginTlsIntake(failed, -1, null));
+                drain.Invoke(shard, null);
+                Assert.AreEqual(0, kernel.DetachCount, "a null origin handoff with no client does nothing");
+            }
+
+            var (clientRead2, clientWrite2, clientSender2, _, _) = CreateKeys();
+            var (originRead, originWrite, _, _, _) = CreateKeys();
+            using (clientRead2)
+            using (clientWrite2)
+            using (clientSender2)
+            using (originRead)
+            using (originWrite)
+            {
+                var kernel = new OriginTlsKernel();
+                byte[] clientCiphertext = ProtectRecords(clientSender2, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
+                var attached = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead2, clientWrite2, clientCiphertext));
+                EnqueueOriginIntake(shard, new H1InlineOriginTlsIntake(attached, OriginDescriptor,
+                    OriginHandoff(originRead, originWrite)));
+                drain.Invoke(shard, null);
+                Assert.AreEqual(OriginDescriptor, attached.Origin,
+                    "a non-null origin handoff attaches the origin descriptor");
+            }
+
+            CloseReactor(reactor);
+        }
+    }
+
+    [TestMethod]
+    public void LinuxEpollKernel_OfferOriginTls_DelegatesToShard()
+    {
+        RequireLinux();
+        var (proxy, target) = CreateTarget(originTls: true);
+        using (proxy)
+        {
+            var reactor = CreateUnstartedReactor(proxy, target, createWake: false);
+            object shard = GetShard(reactor);
+            var kernel = new LinuxEpollKernel((H1InlineReactor.Shard)shard);
+            var connection = new H1InlineConnection(new OriginTlsKernel(), proxy, target, ClientDescriptor);
+            Assert.IsFalse(kernel.OfferOriginTls(connection, -1, null),
+                "the epoll kernel delegates the origin offer to its shard");
+        }
+    }
+
+    [TestMethod]
+    public void IsOriginTlsWsEligible_CoversAllConditions()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var eligible = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(proxy.IsOriginTlsWsEligible(eligible));
+
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(proxy.IsOriginTlsWsEligible(cleartext));
+
+        var noDecrypt = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsFalse(proxy.IsOriginTlsWsEligible(noDecrypt));
+
+        using var platform = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = false };
+        Assert.IsFalse(platform.IsOriginTlsWsEligible(eligible));
+
+        using var h2 = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = true };
+        Assert.IsFalse(h2.IsOriginTlsWsEligible(eligible));
+
+        var sslAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        sslAuth.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsFalse(proxy.IsOriginTlsWsEligible(sslAuth));
+
+        var httpAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        httpAuth.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsFalse(proxy.IsOriginTlsWsEligible(httpAuth));
+    }
+
+    [TestMethod]
+    public void TryHandOffManagedTlsToInline_ReencryptingIneligibleListener_ReturnsFalse()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsFalse(proxy.TryHandOffManagedTlsToInline(endpoint, null!, null!, out var fallback));
+        Assert.IsNull(fallback);
+    }
+
+    [TestMethod]
+    public void IsEligible_UpstreamAuthProxyAndDefaultPort_CoverFallbacks()
+    {
+        RequireInlineHost();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", 8080, "user", "pass");
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(proxy, cleartext, out _, out _, out _),
+            "a cleartext leg behind an authenticating upstream proxy keeps the session path");
+
+        using var plain = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var noPort = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(plain, noPort, out _, out var port, out _));
+        Assert.AreEqual(80, port, "a cleartext listener with no forward port defaults to 80");
+
+        var reencryptNoPort = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(plain, reencryptNoPort, out _, out var tlsPort, out _));
+        Assert.AreEqual(443, tlsPort, "a re-encrypting listener with no forward port defaults to 443");
+    }
+
+    // ---- Helpers -----------------------------------------------------------
+
+    private static H1InlineReactor CreateUnstartedReactor(ProxyServer proxy, H1InlineRelayTarget target,
+        bool createWake)
+    {
+        var endpoint = new H1InlineEndpoint(proxy,
+            new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+            }, IPAddress.Loopback, 443, target.Lane);
+        var ctor = typeof(H1InlineReactor).GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            null,
+            [typeof(ProxyServer), typeof(H1InlineEndpoint), typeof(int)],
+            null)!;
+        var reactor = (H1InlineReactor)ctor.Invoke([proxy, endpoint, 1]);
+        if (createWake)
+        {
+            object shard = GetShard(reactor);
+            var create = shard.GetType().GetMethod("TryCreateHandoffOnly",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            Assert.IsTrue((bool)create.Invoke(shard, null)!);
+        }
+
+        return reactor;
+    }
+
+    private static object GetShard(H1InlineReactor reactor)
+    {
+        var shards = (Array)typeof(H1InlineReactor)
+            .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(reactor)!;
+        return shards.GetValue(0)!;
+    }
+
+    private static void CloseReactor(H1InlineReactor reactor)
+    {
+        object shard = GetShard(reactor);
+        shard.GetType().GetMethod("CloseResources", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+            .Invoke(shard, null);
+    }
+
+    private static void EnqueueOriginIntake(object shard, H1InlineOriginTlsIntake intake)
+    {
+        object queue = shard.GetType().GetField("_originIntake", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(shard)!;
+        queue.GetType().GetMethod("Enqueue")!.Invoke(queue, [intake]);
+    }
+
+    private static X509Certificate2 CreateOriginCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
+        var pfx = created.Export(X509ContentType.Pfx);
+        return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    private sealed class OriginTlsKernel : IH1InlineKernel
+    {
+        private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
+        private readonly Dictionary<int, Queue<SendStep>> _send = new();
+
+        internal readonly List<byte[]> SentToOrigin = new();
+        internal readonly List<byte[]> SentToClient = new();
+        internal readonly List<int> ShutdownWrites = new();
+        internal int DetachCount;
+        internal int ReleaseCount;
+        internal int CloseCount;
+        internal bool LastClientWriteWanted;
+        internal bool LastOriginWriteWanted;
+        internal bool FailRegisterReadForOrigin;
+        internal bool OfferOriginTlsResult = true;
+        internal readonly TaskCompletionSource<(int Origin, H1InlineOriginTlsHandoff? Handoff)> OriginOffer =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool WriteInterestIsOneShot => false;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0x02;
+
+        public int RecvFlags => 0;
+
+        internal void EnqueueRecv(int descriptor, byte[] data)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Data = data });
+        }
+
+        internal void EnqueueRecvError(int descriptor, int error)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Error = error });
+        }
+
+        internal void EnqueueSendError(int descriptor, int error)
+        {
+            if (!_send.TryGetValue(descriptor, out Queue<SendStep>? queue))
+            {
+                queue = new Queue<SendStep>();
+                _send[descriptor] = queue;
+            }
+
+            queue.Enqueue(new SendStep { Error = error });
+        }
+
+        internal void EnqueueSendPartial(int descriptor, int count)
+        {
+            if (!_send.TryGetValue(descriptor, out Queue<SendStep>? queue))
+            {
+                queue = new Queue<SendStep>();
+                _send[descriptor] = queue;
+            }
+
+            queue.Enqueue(new SendStep { PartialCount = count });
+        }
+
+        public bool RegisterRead(int descriptor)
+        {
+            if (descriptor == OriginDescriptor && FailRegisterReadForOrigin)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
+        {
+            OriginOffer.TrySetResult((originFd, handoff));
+            return OfferOriginTlsResult;
+        }
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted)
+        {
+            if (descriptor == ClientDescriptor)
+            {
+                LastClientWriteWanted = writeWanted;
+            }
+            else if (descriptor == OriginDescriptor)
+            {
+                LastOriginWriteWanted = writeWanted;
+            }
+
+            return true;
+        }
+
+        public void Detach(H1InlineConnection connection, int client, int origin) => DetachCount++;
+
+        public void Release(int descriptor) => ReleaseCount++;
+
+        public void ShutdownWrite(int descriptor) => ShutdownWrites.Add(descriptor);
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            if (_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue) && queue.Count > 0)
+            {
+                RecvStep step = queue.Peek();
+                if (step.Error != 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(-1, step.Error);
+                }
+
+                int remaining = step.Data.Length - step.Offset;
+                if (remaining <= 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(0, 0);
+                }
+
+                int count = Math.Min(remaining, buffer.Length);
+                step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
+                if ((flags & PeekFlags) == 0)
+                {
+                    step.Offset += count;
+                    if (step.Offset >= step.Data.Length)
+                    {
+                        queue.Dequeue();
+                    }
+                }
+
+                return new H1InlineIoResult(count, 0);
+            }
+
+            return new H1InlineIoResult(0, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            if (_send.TryGetValue(descriptor, out Queue<SendStep>? queue) && queue.Count > 0)
+            {
+                SendStep step = queue.Dequeue();
+                if (step.Error != 0)
+                {
+                    return new H1InlineIoResult(-1, step.Error);
+                }
+
+                if (step.PartialCount >= 0)
+                {
+                    int sent = Math.Min(step.PartialCount, buffer.Length);
+                    Capture(descriptor, buffer[..sent]);
+                    return new H1InlineIoResult(sent, 0);
+                }
+            }
+
+            Capture(descriptor, buffer);
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int Close(int descriptor)
+        {
+            CloseCount++;
+            return 0;
+        }
+
+        private void Capture(int descriptor, ReadOnlySpan<byte> buffer)
+        {
+            if (descriptor == OriginDescriptor)
+            {
+                SentToOrigin.Add(buffer.ToArray());
+            }
+            else if (descriptor == ClientDescriptor)
+            {
+                SentToClient.Add(buffer.ToArray());
+            }
+        }
+
+        private sealed class RecvStep
+        {
+            internal byte[] Data = Array.Empty<byte>();
+            internal int Offset;
+            internal int Error;
+        }
+
+        private sealed class SendStep
+        {
+            internal int Error;
+            internal int PartialCount = -1;
+        }
+    }
+}

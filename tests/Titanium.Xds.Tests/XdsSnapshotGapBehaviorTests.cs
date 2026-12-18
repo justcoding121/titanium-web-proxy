@@ -197,7 +197,14 @@ public class XdsSnapshotGapBehaviorTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         client.Start(cts.Token);
-        await Task.Delay(1500);
+
+        // Wait on the observable end state (a reconnect) instead of a fixed delay, so a loaded
+        // runner cannot sample the window between the first stream and the reconnect.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (state.StreamCount < 2 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(100);
+        }
 
         Assert.IsTrue(state.StreamCount >= 2, $"the client should reconnect; streams={state.StreamCount}");
         Assert.IsTrue(state.StreamCount <= 6, $"reconnects must be paced; streams={state.StreamCount}");
