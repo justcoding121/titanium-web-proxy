@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace Titanium.Tls;
 
 internal sealed partial class TlsEngine
@@ -26,6 +28,22 @@ internal sealed partial class TlsEngine
         TlsRecordProtector write = _write;
         _read = null;
         _write = null;
+        if (!read.IsTls12)
+        {
+            HashAlgorithmName hash = _selectedCipher == 0 ? HashAlgorithmName.SHA256 : HashOf(_selectedCipher);
+            SecretBuffer? readSecret = _role == TlsRole.Client ? _serverApplication : _clientApplication;
+            SecretBuffer? writeSecret = _role == TlsRole.Client ? _clientApplication : _serverApplication;
+            if (readSecret is not null)
+            {
+                read.AttachKeyUpdateState(readSecret.Span, hash);
+            }
+
+            if (writeSecret is not null)
+            {
+                write.AttachKeyUpdateState(writeSecret.Span, hash);
+            }
+        }
+
         return new TlsTrafficKeys(read, write, read.IsTls12, read.Suite);
     }
 

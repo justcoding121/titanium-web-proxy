@@ -148,6 +148,26 @@ internal sealed class H1InlineConnection
     ///     Content-Length it advertises. Without this the relay would wait for a body the origin will not send.
     /// </summary>
     private bool _requestIsHead;
+
+    /// <summary>True when the current request asked for a WebSocket upgrade, so a 101 switches to a raw tunnel.</summary>
+    private bool _requestIsWebSocketUpgrade;
+
+    /// <summary>True once the origin answered 101 to a WebSocket upgrade and the pair is relaying raw bytes.</summary>
+    private bool _tunnel;
+
+    private bool _tunnelClientEof;
+    private bool _tunnelOriginEof;
+    private bool _tunnelClientSocketEof;
+    private bool _tunnelClientWriteClosed;
+    private bool _tunnelOriginWriteClosed;
+    private bool _tunnelClientShutdownPending;
+    private bool _tunnelOriginShutdownPending;
+    private long _tunnelDrainDeadline;
+    private int _tunnelDrainCounted;
+
+    /// <summary>How long the surviving direction may run after its peer half-closed.</summary>
+    private const int TunnelDrainTimeoutMilliseconds = 5000;
+
     private int _released;
 
     /// <summary>
@@ -333,6 +353,11 @@ internal sealed class H1InlineConnection
     {
         RecordExchange();
         SettleInFlight();
+        if (Interlocked.Exchange(ref _tunnelDrainCounted, 0) != 0)
+        {
+            Interlocked.Decrement(ref H1InlineCounters.TunnelDrains);
+        }
+
         if (_client >= 0)
         {
             if (_tlsRead is not null)
@@ -456,6 +481,20 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        if (_tunnel)
+        {
+            if (descriptor == _origin)
+            {
+                OnTunnelOriginEvent(ready);
+            }
+            else
+            {
+                OnTunnelClientEvent(ready);
+            }
+
+            return;
+        }
+
         if (descriptor == _origin)
         {
             OnOriginEvent(ready);
@@ -559,6 +598,607 @@ internal sealed class H1InlineConnection
         if (_tlsRead is not null && _client >= 0 && !_requestPending && !HasPendingClientWrite && _plainLength > 0)
         {
             ReadClient();
+        }
+    }
+
+    // ---- WebSocket tunnel --------------------------------------------------
+
+    private bool HasPendingOriginWrite => _toOriginLength > _toOriginOffset;
+
+    /// <summary>
+    ///     Switches the pair to a raw byte tunnel after the origin answered 101 to a WebSocket upgrade. The 101 head
+    ///     and any bytes the origin already sent past it go to the client verbatim; any client plaintext already
+    ///     decrypted past the upgrade request goes to the origin. From here on the HTTP framing state machine is
+    ///     bypassed and both directions are relayed as opaque bytes.
+    /// </summary>
+    private void BeginTunnel(int offset, int read, in H1FlatResponseHead head)
+    {
+        _tunnel = true;
+        _responseStatus = head.StatusCode;
+        _originResponseStarted = true;
+        _requestPending = false;
+        _bodyMode = H1InlineBodyMode.None;
+        _awaitingInterimHead = false;
+
+        // The 101 head and any tunnelled bytes that arrived with it leave in one write, verbatim.
+        Send(_originRead, offset, read - offset);
+        if (_client < 0)
+        {
+            return;
+        }
+
+        FlushTunnelClientPlaintext();
+        UpdateTunnelInterest();
+    }
+
+    private void OnTunnelClientEvent(H1InlineReady ready)
+    {
+        if (TunnelDrainExpired())
+        {
+            return;
+        }
+
+        if ((ready & H1InlineReady.Write) != 0 && HasPendingClientWrite)
+        {
+            if (_kernel.WriteInterestIsOneShot)
+            {
+                _clientInterest &= unchecked((byte)~WriteInterest);
+            }
+
+            FlushToClient();
+            if (_client >= 0 && _tunnelClientShutdownPending && !HasPendingClientWrite)
+            {
+                _tunnelClientShutdownPending = false;
+                _tunnelClientWriteClosed = true;
+                _kernel.ShutdownWrite(_client);
+            }
+
+            if (_client >= 0 && _tlsRead is not null && !HasPendingClientWrite && !HasPendingOriginWrite
+                && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
+            {
+                TunnelReadClient();
+            }
+        }
+
+        if (_client >= 0 && (ready & H1InlineReady.Read) != 0 && !_tunnelClientEof && !HasPendingOriginWrite)
+        {
+            TunnelReadClient();
+        }
+
+        if (_client >= 0)
+        {
+            TryFinishTunnel();
+        }
+
+        if (_client >= 0)
+        {
+            UpdateTunnelInterest();
+        }
+    }
+
+    private void OnTunnelOriginEvent(H1InlineReady ready)
+    {
+        if (TunnelDrainExpired())
+        {
+            return;
+        }
+
+        if ((ready & H1InlineReady.Write) != 0 && HasPendingOriginWrite)
+        {
+            if (_kernel.WriteInterestIsOneShot)
+            {
+                _originInterest &= unchecked((byte)~WriteInterest);
+            }
+
+            FlushToOrigin();
+            if (_origin >= 0 && _tunnelOriginShutdownPending && !HasPendingOriginWrite)
+            {
+                _tunnelOriginShutdownPending = false;
+                _tunnelOriginWriteClosed = true;
+                _kernel.ShutdownWrite(_origin);
+            }
+
+            if (_origin >= 0 && !HasPendingOriginWrite)
+            {
+                FlushTunnelClientPlaintext();
+                if (_tlsRead is not null && !HasPendingOriginWrite
+                    && (_cipherLength > _cipherOffset || _plainLength > 0 || _tunnelClientSocketEof))
+                {
+                    TunnelReadClient();
+                }
+            }
+        }
+
+        if (_origin >= 0 && (ready & H1InlineReady.Read) != 0 && !_tunnelOriginEof && !HasPendingClientWrite)
+        {
+            TunnelReadOrigin();
+        }
+
+        if (_origin >= 0)
+        {
+            TryFinishTunnel();
+        }
+
+        if (_origin >= 0)
+        {
+            UpdateTunnelInterest();
+        }
+    }
+
+    private bool TunnelDrainExpired()
+    {
+        if (_tunnelDrainDeadline != 0 && Environment.TickCount64 >= _tunnelDrainDeadline)
+        {
+            Drop();
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Called by the shard's periodic sweep while a tunnel is draining.</summary>
+    internal void CheckTunnelDrainDeadline()
+    {
+        if (_tunnelDrainDeadline != 0 && Environment.TickCount64 >= _tunnelDrainDeadline)
+        {
+            Drop();
+        }
+    }
+
+    private void UpdateTunnelInterest()
+    {
+        if (_client < 0)
+        {
+            return;
+        }
+
+        var clientWrite = HasPendingClientWrite;
+        var clientRead = !_tunnelClientEof && !HasPendingOriginWrite && !_tunnelOriginWriteClosed;
+        if (!ApplyInterest(_client, ref _clientInterest, clientRead, clientWrite))
+        {
+            return;
+        }
+
+        if (_origin < 0)
+        {
+            return;
+        }
+
+        var originWrite = HasPendingOriginWrite;
+        var originRead = !_tunnelOriginEof && !clientWrite;
+        ApplyInterest(_origin, ref _originInterest, originRead, originWrite);
+    }
+
+    private void FlushTunnelClientPlaintext()
+    {
+        if (_plainLength <= 0 || HasPendingOriginWrite)
+        {
+            return;
+        }
+
+        _toOriginBuffer = _clientRead;
+        _toOriginLength = _plainLength;
+        _toOriginOffset = 0;
+        _plainLength = 0;
+        FlushToOrigin();
+    }
+
+    private void TunnelReadClient()
+    {
+        if (_tlsRead is not null)
+        {
+            TunnelReadClientTls();
+            return;
+        }
+
+        var result = _kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            _toOriginBuffer = _clientRead;
+            _toOriginLength = (int)result.Count;
+            _toOriginOffset = 0;
+            FlushToOrigin();
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            TunnelClientEof();
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    private void TunnelReadClientTls()
+    {
+        if (HasPendingOriginWrite)
+        {
+            return;
+        }
+
+        FlushTunnelClientPlaintext();
+        if (HasPendingOriginWrite)
+        {
+            return;
+        }
+
+        if (!TunnelDecryptRecords())
+        {
+            return;
+        }
+
+        if (_tunnelClientSocketEof)
+        {
+            if (!HasPendingOriginWrite && _plainLength == 0 && _cipherLength == _cipherOffset)
+            {
+                TunnelClientEof();
+            }
+
+            return;
+        }
+
+        CompactCipher();
+        if (_cipherLength >= _clientCipher!.Length)
+        {
+            // A record that cannot fit in the ciphertext buffer is malformed.
+            Drop();
+            return;
+        }
+
+        var result = _kernel.Recv(_client, _clientCipher.AsSpan(_cipherLength), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            _cipherLength += (int)result.Count;
+            if (!TunnelDecryptRecords())
+            {
+                return;
+            }
+
+            if (_tunnelClientSocketEof && !HasPendingOriginWrite && _plainLength == 0
+                && _cipherLength == _cipherOffset)
+            {
+                TunnelClientEof();
+            }
+
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            _tunnelClientSocketEof = true;
+            if (!TunnelDecryptRecords())
+            {
+                return;
+            }
+
+            if (!HasPendingOriginWrite && _plainLength == 0 && _cipherLength == _cipherOffset)
+            {
+                TunnelClientEof();
+            }
+
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
+    ///     Decrypts buffered TLS records for the tunnel, streaming each application-data record straight to the
+    ///     origin. Unlike the HTTP-phase decryptor this never hands off on a control record or a full plaintext
+    ///     buffer: a long-lived tunnel can see KeyUpdate/NewSessionTicket, and a record is forwarded before the next
+    ///     is decrypted so the plaintext buffer never accumulates.
+    /// </summary>
+    private bool TunnelDecryptRecords()
+    {
+        while (_cipherLength - _cipherOffset >= TlsRecordProtector.HeaderLength)
+        {
+            if (HasPendingOriginWrite || HasPendingClientWrite)
+            {
+                return true;
+            }
+
+            var recordLength = (_clientCipher![_cipherOffset + 3] << 8) | _clientCipher[_cipherOffset + 4];
+            if (recordLength > TlsRecordProtector.MaxCiphertext)
+            {
+                Drop();
+                return false;
+            }
+
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            if (_cipherLength - _cipherOffset < total)
+            {
+                break;
+            }
+
+            var recordStart = _cipherOffset;
+            var result = _tlsRead!.TryUnprotect(_clientCipher.AsSpan(recordStart, total));
+            _cipherOffset += total;
+            if (!result.Success)
+            {
+                Drop();
+                return false;
+            }
+
+            if (result.ContentType == 23)
+            {
+                if (result.ContentLength > 0)
+                {
+                    _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength)
+                        .CopyTo(_clientRead.AsSpan(0));
+                    _toOriginBuffer = _clientRead;
+                    _toOriginLength = result.ContentLength;
+                    _toOriginOffset = 0;
+                    FlushToOrigin();
+                    if (HasPendingOriginWrite)
+                    {
+                        return true;
+                    }
+                }
+
+                continue;
+            }
+
+            if (!HandleTunnelControlRecord(result, recordStart))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool HandleTunnelControlRecord(in RecordResult result, int recordStart)
+    {
+        if (result.ContentType == 20)
+        {
+            // TLS 1.3 middlebox-compatibility ChangeCipherSpec: no application meaning.
+            return true;
+        }
+
+        if (result.ContentType == 21)
+        {
+            // The peer sent a TLS alert; the connection is ending.
+            Drop();
+            return false;
+        }
+
+        if (result.ContentType == 22 && result.ContentLength >= 1)
+        {
+            var content = _clientCipher.AsSpan(recordStart + result.ContentOffset, result.ContentLength);
+            if (content[0] == 24)
+            {
+                if (content.Length < 5)
+                {
+                    Drop();
+                    return false;
+                }
+
+                // KeyUpdate: rotate the read key, and answer a request=1 with request=0 under the old write key
+                // before rotating the write key (RFC 8446 section 4.6.3).
+                if (!_tlsRead!.TryRotateKey())
+                {
+                    Drop();
+                    return false;
+                }
+
+                if (content[4] == 1)
+                {
+                    Span<byte> message = stackalloc byte[5];
+                    message[0] = 24;
+                    message[1] = 0;
+                    message[2] = 0;
+                    message[3] = 1;
+                    message[4] = 0;
+                    var written = _tlsWrite!.Protect(22, message, _tlsCipherOut);
+                    var send = _kernel.Send(_client, _tlsCipherOut.AsSpan(0, written), _kernel.SendFlags);
+                    switch (ClassifySend(send.Count, written, send.Error))
+                    {
+                        case H1InlineIoOutcome.Complete:
+                            break;
+                        case H1InlineIoOutcome.Partial:
+                            _tlsPendingCipherLength = written;
+                            _tlsPendingCipherOffset = (int)send.Count;
+                            break;
+                        case H1InlineIoOutcome.Retry:
+                            _tlsPendingCipherLength = written;
+                            _tlsPendingCipherOffset = 0;
+                            break;
+                        default:
+                            Drop();
+                            return false;
+                    }
+
+                    if (!_tlsWrite.TryRotateKey())
+                    {
+                        Drop();
+                        return false;
+                    }
+                }
+            }
+
+            // NewSessionTicket and other post-handshake messages carry no application data; ignore them.
+            return true;
+        }
+
+        return true;
+    }
+
+    private void TunnelReadOrigin()
+    {
+        var result = _kernel.Recv(_origin, _originRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags);
+        if (result.Count > 0)
+        {
+            SendTunnel(_originRead, 0, (int)result.Count);
+            return;
+        }
+
+        if (result.Count == 0)
+        {
+            TunnelOriginEof();
+            return;
+        }
+
+        if (!H1InlineErrors.IsRetry(result.Error))
+        {
+            Drop();
+        }
+    }
+
+    /// <summary>
+    ///     Sends tunnelled bytes to the client. Mirrors <see cref="Send" /> but drops on a conflict or fatal error
+    ///     instead of answering with a 502 the origin never produced.
+    /// </summary>
+    private void SendTunnel(byte[] buffer, int offset, int count)
+    {
+        if (count <= 0)
+        {
+            return;
+        }
+
+        _responseBytes += count;
+
+        if (_tlsWrite is not null)
+        {
+            if (HasPendingClientWrite)
+            {
+                FlushToClientTls();
+                if (HasPendingClientWrite)
+                {
+                    Drop();
+                    return;
+                }
+            }
+
+            Buffer.BlockCopy(buffer, offset, _clientWrite, 0, count);
+            _toClientLength = count;
+            _toClientOffset = 0;
+            FlushToClientTls();
+            return;
+        }
+
+        if (_toClientLength > _toClientOffset)
+        {
+            FlushToClient();
+            if (_toClientLength > _toClientOffset)
+            {
+                Drop();
+                return;
+            }
+        }
+
+        var result = _kernel.Send(_client, buffer.AsSpan(offset, count), _kernel.SendFlags);
+        var outcome = ClassifySend(result.Count, count, result.Error);
+        if (outcome == H1InlineIoOutcome.Complete)
+        {
+            return;
+        }
+
+        if (outcome == H1InlineIoOutcome.Fatal)
+        {
+            Drop();
+            return;
+        }
+
+        var sent = outcome == H1InlineIoOutcome.Retry ? 0 : (int)result.Count;
+        var pending = count - sent;
+        Buffer.BlockCopy(buffer, offset + sent, _clientWrite, 0, pending);
+        _toClientLength = pending;
+        _toClientOffset = 0;
+    }
+
+    private void TunnelClientEof()
+    {
+        if (_tunnelClientEof)
+        {
+            return;
+        }
+
+        _tunnelClientEof = true;
+        if (_origin >= 0 && !_tunnelOriginWriteClosed)
+        {
+            if (HasPendingOriginWrite)
+            {
+                _tunnelOriginShutdownPending = true;
+            }
+            else
+            {
+                _tunnelOriginWriteClosed = true;
+                _kernel.ShutdownWrite(_origin);
+            }
+        }
+
+        StartTunnelDrain();
+        TryFinishTunnel();
+    }
+
+    private void TunnelOriginEof()
+    {
+        if (_tunnelOriginEof)
+        {
+            return;
+        }
+
+        _tunnelOriginEof = true;
+
+        // Mirror the asynchronous tunnel: always deliver a FIN to the origin first, so its read side observes EOF
+        // even when the client never closes. Then half-close the client's write side so it reads the end of the
+        // origin's stream.
+        if (_origin >= 0 && !_tunnelOriginWriteClosed)
+        {
+            if (HasPendingOriginWrite)
+            {
+                _tunnelOriginShutdownPending = true;
+            }
+            else
+            {
+                _tunnelOriginWriteClosed = true;
+                _kernel.ShutdownWrite(_origin);
+            }
+        }
+
+        if (_client >= 0 && !_tunnelClientWriteClosed)
+        {
+            if (HasPendingClientWrite)
+            {
+                _tunnelClientShutdownPending = true;
+            }
+            else
+            {
+                _tunnelClientWriteClosed = true;
+                _kernel.ShutdownWrite(_client);
+            }
+        }
+
+        StartTunnelDrain();
+        TryFinishTunnel();
+    }
+
+    private void StartTunnelDrain()
+    {
+        if (_tunnelDrainDeadline != 0)
+        {
+            return;
+        }
+
+        _tunnelDrainDeadline = Environment.TickCount64 + TunnelDrainTimeoutMilliseconds;
+        if (Interlocked.Exchange(ref _tunnelDrainCounted, 1) == 0)
+        {
+            Interlocked.Increment(ref H1InlineCounters.TunnelDrains);
+        }
+    }
+
+    private void TryFinishTunnel()
+    {
+        if (_tunnelClientEof && _tunnelOriginEof && !HasPendingClientWrite && !HasPendingOriginWrite)
+        {
+            Drop();
         }
     }
 
@@ -768,11 +1408,10 @@ internal sealed class H1InlineConnection
             return false;
         }
 
-        // An upgrade asks for the connection itself, which this relay cannot give: it frames one response at a time and
-        // has no tunnel to switch to, so a 101 would leave it forwarding a head and then closing a connection the client
-        // believes is tunnelled. The session path owns that shape — it relays the 101 and copies frames both ways — so an
-        // upgrade goes there with nothing consumed, which is what keeps a WebSocket handshake working at all.
-        if (head.HasUpgrade)
+        // A WebSocket upgrade is the one protocol switch this relay carries itself: the 101 and the raw frames are
+        // relayed verbatim on the shard thread. Any other upgrade (h2c, an arbitrary protocol) still asks for a
+        // connection shape the session path owns, so it goes there with nothing consumed.
+        if (head.HasUpgrade && !head.IsWebSocketUpgrade)
         {
             HandOff(H1InlineHandoffReason.Upgrade);
             return false;
@@ -903,10 +1542,20 @@ internal sealed class H1InlineConnection
         _clientCloseAfter = head.CloseAfter;
         _requestPending = true;
         _requestIsHead = head.IsHead;
+        _requestIsWebSocketUpgrade = head.IsWebSocketUpgrade;
         _requestIdempotent = head.IsIdempotent;
         _retriedOrigin = false;
         _originResponseStarted = false;
         _pendingOriginStart = 0;
+        _tunnel = false;
+        _tunnelClientEof = false;
+        _tunnelOriginEof = false;
+        _tunnelClientSocketEof = false;
+        _tunnelClientWriteClosed = false;
+        _tunnelOriginWriteClosed = false;
+        _tunnelClientShutdownPending = false;
+        _tunnelOriginShutdownPending = false;
+        _tunnelDrainDeadline = 0;
 
         // Always stamped: the exchange counter is observable state an operator and the tests both read, so it must
         // not depend on whether a metrics sink happens to be attached.
@@ -1100,9 +1749,16 @@ internal sealed class H1InlineConnection
 
         if (head.IsInterim)
         {
-            // 101 Switching Protocols is an upgrade: the client must see the origin's head exactly as sent, but
-            // this relay cannot frame a tunnelled byte stream and the request is already spent, so the pair is
-            // closed after the head rather than answered with an error the origin never produced.
+            if (head.StatusCode == 101 && _requestIsWebSocketUpgrade)
+            {
+                BeginTunnel(offset, read, head);
+                return false;
+            }
+
+            // 101 Switching Protocols for a request that did not ask for a WebSocket upgrade: the client must see
+            // the origin's head exactly as sent, but this relay cannot frame a tunnelled byte stream and the request
+            // is already spent, so the pair is closed after the head rather than answered with an error the origin
+            // never produced.
             Send(_originRead, offset, head.HeadLength);
             _responseStatus = head.StatusCode;
             Drop();

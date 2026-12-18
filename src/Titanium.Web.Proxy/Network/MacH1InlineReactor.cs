@@ -587,6 +587,8 @@ internal sealed class MacH1InlineReactor
                 setLinger: MacKqueueInterop.SetLinger);
         }
 
+        private const int TunnelDrainPollMilliseconds = 1000;
+
         private void Loop()
         {
             try
@@ -603,6 +605,7 @@ internal sealed class MacH1InlineReactor
                     // needs and the shard decides when to ask the kernel, so a burst of exchanges costs one change
                     // call rather than one per transition.
                     FlushChanges();
+                    SweepTunnelDrains();
                 }
             }
             catch (Exception)
@@ -634,7 +637,10 @@ internal sealed class MacH1InlineReactor
             // shard sleeps in the kernel instead of waking on a timer to re-read server state that has not changed.
             // Overload protection is the one state change that flips without a wake — a sampler decides it on another
             // thread — so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
-            var ready = _reactor.Server.OverloadProtectionEnabled
+            // A tunnel drain deadline is the other: it must fire even when neither peer sends another byte.
+            var poll = _reactor.Server.OverloadProtectionEnabled
+                       || Volatile.Read(ref H1InlineCounters.TunnelDrains) > 0;
+            var ready = poll
                 ? MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
                     _events.Length, OverloadPollMilliseconds)
                 : MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
@@ -647,6 +653,19 @@ internal sealed class MacH1InlineReactor
             // An interrupted wait is ordinary. A fatal queue error cannot be recovered from in place, because rebuilding
             // the queue would drop every connection on it, so the shard returns to the wait and lets a stop end it.
             return 0;
+        }
+
+        private void SweepTunnelDrains()
+        {
+            if (Volatile.Read(ref H1InlineCounters.TunnelDrains) == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckTunnelDrainDeadline();
+            }
         }
 
         /// <summary>
