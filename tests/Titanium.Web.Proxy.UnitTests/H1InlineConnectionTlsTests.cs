@@ -314,6 +314,95 @@ public class H1InlineConnectionTlsTests
         }
     }
 
+    [TestMethod]
+    public void TlsClient_StreamingBodyReadWhileOriginWritePending_ReturnsUntilWritable()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const string head = "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\npartial";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(head));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                // The initial head+prefix send hits EAGAIN, so the request body is still streaming while the
+                // origin write is pending.
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "the initial send is pending");
+
+                // A client read while the origin write is pending must not consume the body record.
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(sender, 23, "0123456789"u8.ToArray()));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "the pump returns while the origin write is pending");
+
+                // Once the origin drains, the pump resumes and forwards the buffered body record.
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the pending head+prefix drains on writable");
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(2, kernel.SentToOrigin.Count, "the buffered body record is forwarded after the drain");
+                Assert.AreEqual("0123456789", Encoding.ASCII.GetString(kernel.SentToOrigin[1]));
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_StreamingBodyPrefixForwardPending_ReturnsUntilWritable()
+    {
+        byte[] hostOverride = Encoding.ASCII.GetBytes("127.0.0.1:8080");
+        var (proxy, target) = CreateTarget(hostOverride);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // A head large enough that the Host override growth caps the initial body prefix, leaving a small
+                // plaintext remainder for the pump to forward.
+                var pad = new string('p', 50_000);
+                var head = $"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 16000\r\nX-Pad: {pad}\r\n\r\n";
+                byte[] headBytes = Encoding.ASCII.GetBytes(head);
+                int bodySent = 65536 - headBytes.Length - 5;
+                var plaintext = new byte[headBytes.Length + bodySent];
+                headBytes.CopyTo(plaintext, 0);
+                plaintext.AsSpan(headBytes.Length).Fill((byte)'B');
+
+                var chunks = new List<byte[]>();
+                for (int offset = 0; offset < plaintext.Length; offset += 16000)
+                {
+                    int count = Math.Min(16000, plaintext.Length - offset);
+                    chunks.Add(plaintext.AsSpan(offset, count).ToArray());
+                }
+
+                byte[] ciphertext = ProtectRecords(sender, 23, chunks.ToArray());
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the head and capped prefix leave in one send");
+
+                // The pump's forward of the leftover plaintext hits EAGAIN and must park until the origin is writable.
+                kernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the leftover prefix is pending, not lost");
+
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Write);
+                Assert.AreEqual(2, kernel.SentToOrigin.Count, "the pending prefix drains on writable");
+                Assert.AreEqual(8, kernel.SentToOrigin[1].Length, "the leftover plaintext is forwarded");
+            }
+        }
+    }
+
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateOriginTlsTarget()
     {
         var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
