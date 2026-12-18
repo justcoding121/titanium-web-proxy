@@ -142,7 +142,6 @@ internal sealed class H1InlineConnection
     private int _originTlsPendingCipherLength;
     private int _originTlsPendingCipherOffset;
     private int _originTlsDisposed;
-    private bool _originTlsKeysTransferred;
 
     /// <summary>True while an origin-TLS dial+handshake is in flight off the shard thread.</summary>
     private bool _originHandshakePending;
@@ -1403,7 +1402,10 @@ internal sealed class H1InlineConnection
 
         _tunnelOriginShutdownPending = false;
         _tunnelOriginWriteClosed = true;
-        _kernel.ShutdownWrite(_origin);
+        if (_origin >= 0)
+        {
+            _kernel.ShutdownWrite(_origin);
+        }
     }
 
     private void StartTunnelDrain()
@@ -2745,7 +2747,6 @@ internal sealed class H1InlineConnection
         _originTlsProtocol = handoff.Protocol;
         _originTlsCipherSuite = handoff.CipherSuite;
         _originTlsDisposed = 0;
-        _originTlsKeysTransferred = false;
         _originCipher = InboundBufferPool.Rent();
         if (handoff.Ciphertext.Length > _originCipher.Length)
         {
@@ -2834,11 +2835,8 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        if (!_originTlsKeysTransferred)
-        {
-            _originTlsRead?.Dispose();
-            _originTlsWrite?.Dispose();
-        }
+        _originTlsRead?.Dispose();
+        _originTlsWrite?.Dispose();
 
         if (_originCipher is not null)
         {
