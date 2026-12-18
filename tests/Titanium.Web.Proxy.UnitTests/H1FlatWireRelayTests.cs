@@ -2260,6 +2260,7 @@ public class H1FlatWireRelayTests
                 var rest = pending.GetBuffer().AsSpan(headLength, (int)pending.Length - headLength).ToArray();
                 pending.SetLength(0);
                 pending.Write(rest);
+                pending.Position = 0;
                 return head;
             }
 

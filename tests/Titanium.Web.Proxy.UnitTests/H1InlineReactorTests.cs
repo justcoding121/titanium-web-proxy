@@ -2716,7 +2716,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task UpgradeRequest_HandsOffInsteadOfAnsweringTheSwitchItself()
+    public async Task WebSocketUpgrade_StaysInlineAndTunnelsBytesBothWays()
     {
         if (!RequireInlineHost())
         {
@@ -2731,17 +2731,94 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // An upgrade asks for the connection itself, which this relay cannot give: it frames one response at a time and
-        // has no tunnel to switch to. Answering the 101 here would forward a head and then close a connection the client
-        // believes is tunnelled, dropping every frame behind it. The request must reach the session path untouched.
+        // A WebSocket upgrade is the one protocol switch the inline relay carries itself: the 101 and the raw frames
+        // are relayed verbatim on the shard thread, with no session handoff.
         await WriteAsync(stream,
             "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
 
+        const string responseHead = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+                                    "Connection: Upgrade\r\n" +
+                                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        var head = await ReadExactAsync(stream, responseHead.Length);
+        Assert.AreEqual(responseHead, Encoding.ASCII.GetString(head),
+            "the origin's 101 head reaches the client verbatim");
+
+        // A masked client frame must cross the tunnel byte for byte: the mask bit and payload are untouched.
+        var frame = new byte[] { 0x81, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05, 0x41, 0x42, 0x43, 0x44, 0x45 };
+        await stream.WriteAsync(frame);
+        await stream.FlushAsync();
+        var echoed = await ReadExactAsync(stream, frame.Length);
+        CollectionAssert.AreEqual(frame, echoed, "the tunnel relays frame bytes verbatim");
+
+        client.Close();
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the WebSocket tunnel is served inline");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs,
+            "a WebSocket upgrade must not hand off to the session path");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task WebSocketTunnel_HalfClose_BoundsTheReactorWaitAndSweepsDrains()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream,
+            "GET /ws-hold HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+
+        const string responseHead = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+                                    "Connection: Upgrade\r\n" +
+                                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        var head = await ReadExactAsync(stream, responseHead.Length);
+        Assert.AreEqual(responseHead, Encoding.ASCII.GetString(head));
+
+        // Half-close the client: the tunnel starts draining while the origin stays open, so the shard's
+        // bounded wait must wake on its own and sweep the drain.
+        stream.Socket.Shutdown(SocketShutdown.Send);
+        await Task.Delay(1500);
+
+        client.Close();
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the half-closed tunnel finishes once the origin closes");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task NonWebSocketUpgrade_HandsOffToSessionPath()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        // h2c and any other non-WebSocket upgrade still ask for a connection shape the session path owns.
+        await WriteAsync(stream, "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n");
+
         Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "an upgrade request must hand off to the session path");
-        Assert.AreEqual(0, H1InlineReactor.Exchanges,
-            "the inline relay must not spend the request and then abandon the tunnel");
+            "a non-WebSocket upgrade must hand off to the session path");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
     }
 
     [TestMethod]
@@ -5371,6 +5448,36 @@ public class H1InlineReactorTests
                         await stream.WriteAsync("HTTP/1.1 204 No Content\r\n\r\n"u8.ToArray());
                         await stream.FlushAsync();
                         continue;
+                    }
+
+                    if (path is "/ws" or "/ws-hold")
+                    {
+                        // A WebSocket upgrade: answer 101 and echo raw bytes until the client closes. The hold
+                        // variant keeps the origin open after the client half-closes so the tunnel stays draining
+                        // long enough for the shard's bounded wait to sweep it.
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"));
+                        await stream.FlushAsync();
+                        var echo = new byte[4096];
+                        while (true)
+                        {
+                            var read = await stream.ReadAsync(echo, _stop.Token);
+                            if (read <= 0)
+                            {
+                                break;
+                            }
+
+                            await stream.WriteAsync(echo.AsMemory(0, read), _stop.Token);
+                            await stream.FlushAsync(_stop.Token);
+                        }
+
+                        if (path == "/ws-hold")
+                        {
+                            await Task.Delay(1500, _stop.Token);
+                        }
+
+                        return;
                     }
 
                     if (path == "/echo")

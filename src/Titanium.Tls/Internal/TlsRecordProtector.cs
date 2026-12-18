@@ -62,6 +62,11 @@ internal sealed class TlsRecordProtector : IDisposable
     private readonly bool _isTls12;
     private bool _disposed;
 
+    // TLS 1.3 traffic secret retained only when the protector is detached from its engine, so a post-handshake
+    // KeyUpdate can still rotate the key without the engine.
+    private byte[]? _trafficSecret;
+    private HashAlgorithmName _trafficHash;
+
     // True when a full-size record here is worth a platform call: the managed cipher is in use, and the CPU has the 512-bit
     // AES and carry-less-multiply instructions the platform library selects for a wide record. Read once at construction so a
     // record pays no CPUID.
@@ -156,6 +161,48 @@ internal sealed class TlsRecordProtector : IDisposable
         _bulkEligible = bulkEligible;
         iv.CopyTo(_iv);
         _sequence = 0;
+    }
+
+    /// <summary>
+    ///     Retains the TLS 1.3 application traffic secret so a detached protector can rotate its key on a
+    ///     post-handshake KeyUpdate. A TLS 1.2 protector keeps its key for the life of the connection and ignores this.
+    /// </summary>
+    internal void AttachKeyUpdateState(ReadOnlySpan<byte> secret, HashAlgorithmName hash)
+    {
+        if (_isTls12 || secret.IsEmpty)
+        {
+            return;
+        }
+
+        _trafficSecret = secret.ToArray();
+        _trafficHash = hash;
+    }
+
+    /// <summary>
+    ///     Derives the next TLS 1.3 traffic secret and rekeys this protector in place. Returns false when the
+    ///     protector has no retained secret (TLS 1.2, or a protector that was never detached from an engine).
+    /// </summary>
+    internal bool TryRotateKey()
+    {
+        if (_isTls12 || _trafficSecret is null)
+        {
+            return false;
+        }
+
+        int hashLength = TlsHkdf.HashLength(_trafficHash);
+        Span<byte> next = stackalloc byte[48];
+        TlsKeySchedule.NextTrafficSecret(_trafficHash, _trafficSecret, next[..hashLength]);
+        next[..hashLength].CopyTo(_trafficSecret);
+        CryptographicOperations.ZeroMemory(next);
+
+        int keyLength = _suite == TlsAeadSuite.Aes128Gcm ? 16 : 32;
+        Span<byte> key = stackalloc byte[32];
+        Span<byte> iv = stackalloc byte[12];
+        TlsKeySchedule.DeriveTrafficKeys(_trafficHash, _trafficSecret, key[..keyLength], iv);
+        Rekey(key[..keyLength], iv);
+        CryptographicOperations.ZeroMemory(key);
+        CryptographicOperations.ZeroMemory(iv);
+        return true;
     }
 
     /// <summary>Builds the ciphers over <paramref name="key"/> and stores them on this protector.</summary>
@@ -615,6 +662,11 @@ internal sealed class TlsRecordProtector : IDisposable
         _disposed = true;
         Release();
         CryptographicOperations.ZeroMemory(_iv);
+        if (_trafficSecret is not null)
+        {
+            CryptographicOperations.ZeroMemory(_trafficSecret);
+            _trafficSecret = null;
+        }
     }
 
     private void EnsureSequence()

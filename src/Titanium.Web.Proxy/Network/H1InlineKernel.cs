@@ -170,6 +170,12 @@ internal static class H1InlineCounters
     /// </summary>
     internal static int InFlightExchanges;
 
+    /// <summary>
+    ///     Tunnels that have seen one side half-close and are waiting for the other direction to finish. While this is
+    ///     non-zero the shard bounds its wait so the drain deadline is enforced even when no socket event arrives.
+    /// </summary>
+    internal static int TunnelDrains;
+
     internal static void Reset()
     {
         Interlocked.Exchange(ref Exchanges, 0);

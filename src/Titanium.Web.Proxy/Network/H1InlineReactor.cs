@@ -550,21 +550,32 @@ internal sealed class H1InlineReactor
                 ref option[0], sizeof(int) * 2) == 0;
         }
 
+        private const int TunnelDrainPollMilliseconds = 1000;
+
         private void Loop()
         {
             try
             {
                 while (Volatile.Read(ref _reactor._stop) == 0)
                 {
-                    var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, -1);
+                    var timeout = Volatile.Read(ref H1InlineCounters.TunnelDrains) > 0
+                        ? TunnelDrainPollMilliseconds
+                        : -1;
+                    var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, timeout);
                     if (count <= 0)
                     {
                         // EINTR is ordinary; any other error is retried rather than spinning harder, because the
                         // shard has no way to re-create its epoll set without losing every connection on it.
+                        if (count == 0)
+                        {
+                            SweepTunnelDrains();
+                        }
+
                         continue;
                     }
 
                     DispatchAll(count);
+                    SweepTunnelDrains();
                 }
             }
             catch (Exception)
@@ -586,6 +597,19 @@ internal sealed class H1InlineReactor
             _connections.Clear();
             CloseResources();
             Interlocked.Decrement(ref H1InlineCounters.RunningThreads);
+        }
+
+        private void SweepTunnelDrains()
+        {
+            if (Volatile.Read(ref H1InlineCounters.TunnelDrains) == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckTunnelDrainDeadline();
+            }
         }
 
         private void DispatchAll(int count)
