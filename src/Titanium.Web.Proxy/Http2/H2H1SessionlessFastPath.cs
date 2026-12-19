@@ -1100,7 +1100,7 @@ internal static partial class H2H1SessionlessFastPath
                 // Reset after the wait, never before: Reset clears the slot's completion, and a slot whose
                 // previous write is still in flight must keep it until that write signals.
                 var frames = (reserved + framePayload - 1) / framePayload;
-                slot.Reset(prefix + reserved + (9 * frames));
+                slot.Reset(slotPayload + (9 * BulkSlotFrames));
 
                 var buffer = slot.Buffer!;
                 var cursor = prefix;

@@ -1015,6 +1015,88 @@ public class H2H1FastPathTests
     }
 
     /// <summary>
+    ///     A body larger than the default 65,535-byte HTTP/2 send window parks the bulk pump after the first
+    ///     batch. When the peer replenishes the window, the second slot's first batch is flow-control-limited
+    ///     to the 4,096-byte floor and rents a small buffer; the next time that slot is reused it must hold a
+    ///     full four-frame batch (65,448 wire bytes). The slot must be sized for the full batch on first rent,
+    ///     so the reuse must not throw ArgumentOutOfRangeException and reset the stream.
+    /// </summary>
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_WindowReplenishedAfterSmallFirstSlot_CompletesWithoutReset()
+    {
+        const int bodyBytes = 256 * 1024;
+        var body = new string('W', bodyBytes);
+        await using var origin = new ScriptedOrigin
+        {
+            KeepOpen = true,
+            // Deliver the head before the body so the head flushes alone and the first bulk batch is a full
+            // four-frame slot that drains the default 65,535-byte window.
+            SplitHeadFromBody = TimeSpan.FromMilliseconds(60),
+        };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+
+        // Leave the default 65,535-byte connection and stream windows in place: the first batch drains the
+        // window and the pump parks on the second slot before the test replenishes it.
+        var rentsBefore = H2H1SessionlessFastPath.BulkSlotRents;
+        var returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+        var waitersBefore = harness.State.ClientSendFlow.WaiterAllocations;
+
+        var started = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(started);
+
+        // Wait until the pump has actually suspended in ReserveAsync for the next slot. The first batch
+        // drained the default 65,535-byte window, so the parked reservation asks for the 4,096-byte floor.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (harness.State.ClientSendFlow.WaiterAllocations == waitersBefore && DateTime.UtcNow < deadline)
+            await Task.Delay(5);
+
+        Assert.IsTrue(harness.State.ClientSendFlow.WaiterAllocations > waitersBefore,
+            "the pump must park on the default 65,535-byte window before the test replenishes it");
+
+        // Replenish both windows. The parked slot wakes with the 4,096-byte floor and rents a small buffer;
+        // the following full batch must still fit when that slot is reused.
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(1, 8 * 1024 * 1024);
+
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await harness.FlushFrames();
+
+        var wire = capture.ToArray();
+        var offset = 0;
+        var payloadTotal = 0;
+        var sawReset = false;
+        var payloadText = new StringBuilder();
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            var type = (Http2FrameType)wire[offset + 3];
+            if (type == Http2FrameType.RstStream)
+                sawReset = true;
+            else if (type == Http2FrameType.Data)
+            {
+                payloadTotal += len;
+                payloadText.Append(Encoding.ASCII.GetString(wire, offset + 9, len));
+            }
+
+            offset += 9 + len;
+        }
+
+        Assert.IsFalse(sawReset, "the under-sized slot must not reset the stream with INTERNAL_ERROR");
+        Assert.AreEqual(bodyBytes, payloadTotal, "every body byte must reach the client exactly once");
+        Assert.AreEqual(body, payloadText.ToString(), "the bulk body must arrive byte-for-byte in order");
+
+        var rents = H2H1SessionlessFastPath.BulkSlotRents - rentsBefore;
+        var returns = H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore;
+        Assert.AreEqual(2, rents, "the bulk response rents exactly the two ping-pong slots");
+        Assert.AreEqual(rents, returns, "every rented slot must return to the pool");
+    }
+
+    /// <summary>
     ///     The ping-pong pair reuses its two slots for the whole response and returns both, so a bulk body
     ///     must not leak a pooled slab per batch.
     /// </summary>
