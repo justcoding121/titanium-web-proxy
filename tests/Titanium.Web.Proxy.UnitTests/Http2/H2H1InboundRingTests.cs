@@ -523,6 +523,8 @@ public class H2H1InboundRingTests
             }
 
             Assert.IsTrue(accepted > 0, "the raw ring should accept at least one chunk");
+            Assert.IsTrue(ring.QueuedBytes <= H2H1InboundRing.MaxUnreadBytes,
+                "the raw ring must never hold more than its byte ceiling");
             Assert.IsTrue(ring.QueuedBytes > H2H1InboundRing.MaxUnreadBytes - chunk.Length,
                 "the raw ring should fill up to its ceiling before refusing");
         }
