@@ -632,6 +632,19 @@ public class H2H1FastPathTests
         body.Return();
     }
 
+
+    [TestMethod]
+    public async Task DeclaredStream_ZeroLengthEndStreamFrame_DoesNotHang()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(8);
+        var sink = new RecordingStream();
+        var pumping = body.WriteRawAsync(sink, CancellationToken.None);
+        Assert.IsTrue(body.TryAppend("abcdefgh"u8, endStream: false));
+        Assert.IsTrue(body.TryAppend(ReadOnlySpan<byte>.Empty, endStream: true));
+        Assert.AreEqual(8, await pumping.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual("abcdefgh", Encoding.ASCII.GetString(sink.ToArray()));
+        body.Return();
+    }
     private sealed class ThrowingWriteStream : Stream
     {
         public override bool CanRead => false;
