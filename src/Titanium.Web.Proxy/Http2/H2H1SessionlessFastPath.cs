@@ -1010,6 +1010,7 @@ internal static partial class H2H1SessionlessFastPath
     ///     so it never reaches the large-object heap. While one slot is being written, the other is filled from the origin.
     /// </summary>
     private const int BulkSlotFrames = 4;
+    private const int DataFrameHeaderBytes = 9;
 
     /// <summary>Bulk ping-pong slot buffers rented from the pool (tests assert rents balance returns).</summary>
     internal static long BulkSlotRents;
@@ -1099,8 +1100,7 @@ internal static partial class H2H1SessionlessFastPath
 
                 // Reset after the wait, never before: Reset clears the slot's completion, and a slot whose
                 // previous write is still in flight must keep it until that write signals.
-                var frames = (reserved + framePayload - 1) / framePayload;
-                slot.Reset(slotPayload + (9 * BulkSlotFrames));
+                slot.Reset(slotPayload + (DataFrameHeaderBytes * BulkSlotFrames));
 
                 var buffer = slot.Buffer!;
                 var cursor = prefix;
