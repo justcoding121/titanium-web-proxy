@@ -791,7 +791,20 @@ internal static class Http1OverlapLoadGenerator
                 throw new InvalidOperationException("non-2xx status=" + status);
         }
 
-        private async Task<int> ReadStatusAndDrainAsync(CancellationToken cancellationToken)
+        private static async ValueTask<int> ReadAsyncOrEofAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+        {
+            try
+            {
+                return await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException)
+            {
+                await Task.Yield();
+                return 0; // treat as EOF
+            }
+        }
+
+        internal async Task<int> ReadStatusAndDrainAsync(CancellationToken cancellationToken)
         {
             var header = await ReadUntilHeadersAsync(cancellationToken);
             if (header is null)
@@ -818,7 +831,7 @@ internal static class Http1OverlapLoadGenerator
             {
                 if (readPos >= readLen)
                 {
-                    readLen = await stream.ReadAsync(readBuffer, cancellationToken);
+                    readLen = await ReadAsyncOrEofAsync(stream, readBuffer, cancellationToken);
                     readPos = 0;
                     if (readLen == 0)
                         break;
@@ -839,18 +852,7 @@ internal static class Http1OverlapLoadGenerator
             {
                 if (readPos >= readLen)
                 {
-                    try
-                    {
-                        readLen = await stream.ReadAsync(readBuffer, cancellationToken);
-                    }
-                    catch (EndOfStreamException)
-                    {
-                        // macOS Network.framework SslStream throws EndOfStreamException from ReadAsync
-                        // instead of returning 0 when the peer closes before a response head. Treat it
-                        // as EOF: yield off the native completion callback thread and report "no headers".
-                        await Task.Yield();
-                        return null;
-                    }
+                    readLen = await ReadAsyncOrEofAsync(stream, readBuffer, cancellationToken);
                     readPos = 0;
                     if (readLen == 0)
                     {
