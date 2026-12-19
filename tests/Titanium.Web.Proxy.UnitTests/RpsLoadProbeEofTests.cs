@@ -43,6 +43,29 @@ public class RpsLoadProbeEofTests
     }
 
     [TestMethod]
+    public async Task ReadUntilHeadersAsync_ReturnsNull_WhenReadAsyncThrowsEndOfStream()
+    {
+        using var connection = new Http1OverlapLoadGenerator.Connection(new ThrowingEofStream());
+
+        var header = await connection.ReadUntilHeadersAsync(CancellationToken.None);
+
+        Assert.IsNull(header);
+    }
+
+    [TestMethod]
+    public async Task RunOverlappedPostAsync_ThrowsEndOfStream_NotNullReference_WhenReadAsyncThrowsEndOfStream()
+    {
+        using var connection = new Http1OverlapLoadGenerator.Connection(new ThrowingEofStream());
+        var target = new Uri("http://127.0.0.1:1/");
+        var body = new byte[1024];
+
+        var ex = await Assert.ThrowsExceptionAsync<EndOfStreamException>(
+            () => connection.RunOverlappedPostAsync(target, body, earlyAfter: 16, CancellationToken.None));
+
+        Assert.AreEqual("EOF before HTTP headers.", ex.Message);
+    }
+
+    [TestMethod]
     public async Task RunAsync_RecordsEofBeforeHeadersAsErrors_AndDoesNotCrash()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -166,6 +189,33 @@ public class RpsLoadProbeEofTests
         var lineEnd = head.IndexOf("\r\n", valueStart, StringComparison.Ordinal);
         var value = (lineEnd < 0 ? head[valueStart..] : head[valueStart..lineEnd]).Trim();
         return int.TryParse(value, out var length) ? length : 0;
+    }
+
+    private sealed class ThrowingEofStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new EndOfStreamException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(new EndOfStreamException());
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            Task.FromException<int>(new EndOfStreamException());
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private sealed class EofStream : Stream
