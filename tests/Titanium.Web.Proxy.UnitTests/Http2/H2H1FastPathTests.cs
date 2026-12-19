@@ -947,9 +947,9 @@ public class H2H1FastPathTests
         await harness.FlushFrames();
 
         var lengths = capture.Lengths.ToArray();
-        // The bulk pump hands the writer one TLS record group per slot — two aligned frames — so the body
-        // leaves in ~32 KiB writes instead of ~64 KiB flattens. Every write is a whole slot or the tail.
-        var slotWire = 2 * (9 + Http2Helper.TlsAlignedDataFrame(16384));
+        // The bulk pump hands the writer one TLS record group per slot — four aligned frames — so the body
+        // leaves in ~64 KiB writes, one TLS 1.3 transport write per slot. Every write is a whole slot or the tail.
+        var slotWire = 4 * (9 + Http2Helper.TlsAlignedDataFrame(16384));
         var fullSlots = 0;
         foreach (var n in lengths)
         {
@@ -957,8 +957,8 @@ public class H2H1FastPathTests
                 fullSlots++;
         }
 
-        Assert.IsTrue(fullSlots >= 7,
-            "a 256 KiB body leaves full two-frame slots, got [" + string.Join(',', lengths) + "]");
+        Assert.IsTrue(fullSlots >= 3,
+            "a 256 KiB body leaves full four-frame slots, got [" + string.Join(',', lengths) + "]");
         Assert.IsTrue(lengths[0] < slotWire || lengths[0] < 2 * slotWire,
             "the first write carries the head: " + lengths[0]);
 
