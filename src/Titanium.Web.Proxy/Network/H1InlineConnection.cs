@@ -1408,16 +1408,6 @@ internal sealed class H1InlineConnection
 
         if (_tlsWrite is not null)
         {
-            if (HasPendingClientWrite)
-            {
-                FlushToClientTls();
-                if (HasPendingClientWrite)
-                {
-                    Drop();
-                    return;
-                }
-            }
-
             _tlsPlainBuffer = buffer;
             _tlsPlainOffset = offset;
             _tlsPlainEnd = offset + count;
