@@ -79,6 +79,7 @@ internal sealed class H2H1InboundRing
     private readonly Record[] records = new Record[RecordCapacity];
     private int recordHead;
     private int recordTail;
+    private int takenRecords;
 
     private int writeOffset;
     private int unreadBytes;
@@ -285,6 +286,7 @@ internal sealed class H2H1InboundRing
             var head = records[recordHead];
             var taken = 0;
             var payload = 0;
+            var takenCount = 0;
             var index = recordHead;
             var count = RecordCountLocked();
             for (var i = 0; i < count; i++)
@@ -297,6 +299,7 @@ internal sealed class H2H1InboundRing
 
                 taken += record.Framed;
                 payload += record.Payload;
+                takenCount++;
                 index = NextRecord(index);
                 if ((record.End & EndFlag) != 0)
                 {
@@ -305,6 +308,7 @@ internal sealed class H2H1InboundRing
                 }
             }
 
+            takenRecords = takenCount;
             memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
             payloadBytes = payload;
         }
@@ -329,6 +333,8 @@ internal sealed class H2H1InboundRing
                 unreadPayload -= record.Payload;
                 records[recordHead] = default;
                 recordHead = NextRecord(recordHead);
+                if (takenRecords > 0)
+                    takenRecords--;
                 if (--record.Segment.Outstanding == 0)
                     RetireSegmentLocked(record.Segment);
             }
@@ -460,7 +466,9 @@ internal sealed class H2H1InboundRing
         {
             var lastIndex = recordTail == 0 ? records.Length - 1 : recordTail - 1;
             var last = records[lastIndex];
-            if (last.End == 0 && ReferenceEquals(last.Segment, segment) && last.Offset + last.Framed == offset)
+            var lastInFlight = takenRecords > 0 && RecordCountLocked() <= takenRecords;
+            if (!lastInFlight && last.End == 0 && ReferenceEquals(last.Segment, segment)
+                && last.Offset + last.Framed == offset)
             {
                 records[lastIndex] = new Record(segment, last.Offset, last.Framed + framed, last.Payload + payload,
                     end: false);
