@@ -194,6 +194,90 @@ public class H1InlineConnectionTlsTests
     }
 
     [TestMethod]
+    public void TlsClient_OversizedIncompleteHead_HandsOffToSessionPath()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // An incomplete request head (no CRLFCRLF) that fills the plaintext buffer past
+                // ReadBufferBytes - MaxPlaintext. The decrypt guard refuses the trailing full record, so the relay
+                // must hand off instead of stalling while holding its fixed buffers.
+                byte[] full = new byte[TlsRecordProtector.MaxPlaintext];
+                Array.Fill(full, (byte)'a');
+                byte[] tail = new byte[100];
+                Array.Fill(tail, (byte)'b');
+
+                // 3 * 16384 + 100 = 49252 bytes: above 49152 (ReadBufferBytes - MaxPlaintext) but below 65536.
+                // The trailing full record is the one the decrypt guard refuses to append.
+                byte[] ciphertext = ProtectRecords(sender, 23, full, full, full, tail, full);
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "an oversized incomplete head must hand off instead of stalling");
+                Assert.AreEqual(1, kernel.ReleaseCount, "the client descriptor is released to the session path");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is relayed inline");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_CompleteLargeHeadSplitAcrossReads_StaysInline()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                // A complete head larger than ReadBufferBytes - MaxPlaintext, delivered in two reads. The first read
+                // fills the plaintext buffer to the threshold while the head is still incomplete; the second read
+                // completes it. The relay must wait for the rest instead of handing off a complete large head.
+                var pad = new string('p', 50_000);
+                var head = $"GET /large HTTP/1.1\r\nHost: h\r\nX-Pad: {pad}\r\n\r\n";
+                byte[] headBytes = Encoding.ASCII.GetBytes(head);
+                var chunks = new List<byte[]>();
+                for (int offset = 0; offset < headBytes.Length; offset += TlsRecordProtector.MaxPlaintext)
+                {
+                    int count = Math.Min(TlsRecordProtector.MaxPlaintext, headBytes.Length - offset);
+                    chunks.Add(headBytes.AsSpan(offset, count).ToArray());
+                }
+
+                // Three full records (49152 bytes) leave the head incomplete at the handoff threshold.
+                byte[] firstRead = ProtectRecords(sender, 23, chunks[0], chunks[1], chunks[2]);
+                byte[] secondRead = ProtectRecords(sender, 23, chunks[3]);
+                var kernel = new ScriptedInlineKernel();
+                kernel.EnqueueRecv(ClientDescriptor, secondRead);
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, firstRead));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(0, kernel.DetachCount,
+                    "an incomplete head at the threshold must not hand off while more data is coming");
+                Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is staged until the head is complete");
+
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(0, kernel.DetachCount, "the complete large head stays inline");
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the complete head is staged for the origin");
+                Assert.AreEqual(head, Encoding.ASCII.GetString(kernel.SentToOrigin[0]));
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            }
+        }
+    }
+
+    [TestMethod]
     public void TlsClient_ResponseSendRetry_ArmsWriteInterestAndResumes()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);
@@ -458,6 +542,174 @@ public class H1InlineConnectionTlsTests
         }
     }
 
+    [TestMethod]
+    public void TlsClient_StreamingBodyCoalescedRecords_FlushesBeforeOverflow()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const int recordPlaintext = TlsRecordProtector.MaxPlaintext;
+                const int bodyRecords = 8;
+                const int contentLength = recordPlaintext * bodyRecords;
+                var head = $"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: {contentLength}\r\n\r\n";
+                byte[] headRecord = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(head));
+                var bodyChunks = new byte[bodyRecords][];
+                for (int i = 0; i < bodyRecords; i++)
+                {
+                    bodyChunks[i] = new byte[recordPlaintext];
+                    Array.Fill(bodyChunks[i], (byte)('a' + (i % 26)));
+                }
+
+                byte[] bodyRecordsCipher = ProtectRecords(sender, 23, bodyChunks);
+                byte[] handoffCipher = new byte[headRecord.Length + bodyRecordsCipher.Length];
+                headRecord.CopyTo(handoffCipher, 0);
+                bodyRecordsCipher.CopyTo(handoffCipher, headRecord.Length);
+
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, handoffCipher));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the head and the first three records leave in one send");
+                Assert.AreEqual(head.Length + 3 * recordPlaintext, kernel.SentToOrigin[0].Length);
+
+                // The remaining five records are buffered in the ciphertext slab. Decrypting them coalesces four
+                // records (65536 bytes) before the fifth would overflow the plaintext buffer, so the pump flushes
+                // the accumulated plaintext and then forwards the last record.
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(3, kernel.SentToOrigin.Count, "the coalesced body leaves in two sends");
+                Assert.AreEqual(H1InlineConnection.ReadBufferBytes, kernel.SentToOrigin[1].Length,
+                    "the full plaintext buffer is flushed");
+                Assert.AreEqual(recordPlaintext, kernel.SentToOrigin[2].Length,
+                    "the last record is flushed after the overflow guard");
+                Assert.AreEqual(0, kernel.DetachCount, "the pair is not dropped");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_StreamingBodyCoalescedFlushFails_DropsPair()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const int recordPlaintext = TlsRecordProtector.MaxPlaintext;
+                const int bodyRecords = 8;
+                const int contentLength = recordPlaintext * bodyRecords;
+                var head = $"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: {contentLength}\r\n\r\n";
+                byte[] headRecord = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(head));
+                var bodyChunks = new byte[bodyRecords][];
+                for (int i = 0; i < bodyRecords; i++)
+                {
+                    bodyChunks[i] = new byte[recordPlaintext];
+                }
+
+                byte[] bodyRecordsCipher = ProtectRecords(sender, 23, bodyChunks);
+                byte[] handoffCipher = new byte[headRecord.Length + bodyRecordsCipher.Length];
+                headRecord.CopyTo(handoffCipher, 0);
+                bodyRecordsCipher.CopyTo(handoffCipher, headRecord.Length);
+
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, handoffCipher));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the head and the first three records leave in one send");
+
+                // The coalesced flush hits a fatal origin send error, so the pump drops the pair instead of
+                // continuing to decrypt the remaining records.
+                kernel.EnqueueSendError(OriginDescriptor, 32);
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.DetachCount, "a fatal flush drops the pair");
+                Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed");
+            }
+        }
+    }
+    [TestMethod]
+    public void TlsClient_LargeResponseSendRetry_StagesRemainingPlaintextAndResumes()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, key, iv) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            using (var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv))
+            {
+                const string request = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+
+                // A response larger than the ciphertext staging buffer: the first client send hits EAGAIN after
+                // sealing three records, so the unsealed plaintext must be staged into the client write buffer.
+                const int bodyLength = 100_000;
+                byte[] head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {bodyLength}\r\n\r\n");
+                var response = new byte[head.Length + bodyLength];
+                head.CopyTo(response, 0);
+                for (int i = head.Length; i < response.Length; i++)
+                {
+                    response[i] = (byte)('a' + (i % 26));
+                }
+
+                kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+                kernel.EnqueueRecv(OriginDescriptor, response);
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.IsTrue(kernel.LastClientWriteWanted, "a retried send must arm a writable interest");
+                Assert.AreEqual(0, kernel.SentToClient.Count, "nothing reached the client while the send was retried");
+
+                // The writable event resumes the pending ciphertext and then seals the staged plaintext.
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+                Assert.AreEqual(2, kernel.SentToClient.Count,
+                    "the pending ciphertext and the staged plaintext leave in two sends");
+
+                var received = new List<byte>();
+                foreach (byte[] chunk in kernel.SentToClient)
+                {
+                    int offset = 0;
+                    while (offset + TlsRecordProtector.HeaderLength <= chunk.Length)
+                    {
+                        int recordLength = (chunk[offset + 3] << 8) | chunk[offset + 4];
+                        int total = TlsRecordProtector.HeaderLength + recordLength;
+                        RecordResult result = receiver.TryUnprotect(chunk.AsSpan(offset, total));
+                        Assert.IsTrue(result.Success, "each client record must decrypt");
+                        received.AddRange(chunk.AsSpan(offset + result.ContentOffset, result.ContentLength).ToArray());
+                        offset += total;
+                    }
+                }
+
+                Assert.AreEqual(H1InlineConnection.ReadBufferBytes, received.Count,
+                    "the first origin read is delivered in full after the retry");
+                Assert.IsTrue(received.GetRange(0, head.Length).ToArray().AsSpan().SequenceEqual(head),
+                    "the response head is intact");
+            }
+        }
+    }
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateOriginTlsTarget()
     {
         var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
