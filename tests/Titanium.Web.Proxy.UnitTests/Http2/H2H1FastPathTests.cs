@@ -1097,6 +1097,60 @@ public class H2H1FastPathTests
     }
 
     /// <summary>
+    ///     A known-length response whose head and first body bytes arrive together coalesces the HEADERS
+    ///     frames into the first bulk slot (prefix > 0). The slot must be sized for the head prefix plus
+    ///     a full four-frame batch, so the coalesced response completes without resetting the stream.
+    /// </summary>
+    [TestMethod]
+    public async Task BufferedKnownLengthResponse_CoalescedHeadWithLargeBody_CompletesWithoutReset()
+    {
+        const int bodyBytes = 256 * 1024;
+        var body = new string('E', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var wire = capture.ToArray();
+        var lengths = capture.Lengths.ToArray();
+        Assert.IsTrue(lengths.Length >= 1, "at least the head reached the transport");
+        var headLength = (wire[0] << 16) | (wire[1] << 8) | wire[2];
+        var headEnd = 9 + headLength;
+        Assert.IsTrue(lengths[0] > headEnd,
+            "the head must be coalesced with the first DATA frame (prefix > 0): a " + lengths[0] + "-byte write");
+
+        var offset = 0;
+        var payloadTotal = 0;
+        var sawReset = false;
+        var payloadText = new StringBuilder();
+        while (offset + 9 <= wire.Length)
+        {
+            var len = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + len > wire.Length)
+                break;
+            var type = (Http2FrameType)wire[offset + 3];
+            if (type == Http2FrameType.RstStream)
+                sawReset = true;
+            else if (type == Http2FrameType.Data)
+            {
+                payloadTotal += len;
+                payloadText.Append(Encoding.ASCII.GetString(wire, offset + 9, len));
+            }
+
+            offset += 9 + len;
+        }
+
+        Assert.IsFalse(sawReset, "the coalesced head slot must not reset the stream");
+        Assert.AreEqual(bodyBytes, payloadTotal, "every body byte must reach the client exactly once");
+        Assert.AreEqual(body, payloadText.ToString(), "the bulk body must arrive byte-for-byte in order");
+    }
+    /// <summary>
     ///     The ping-pong pair reuses its two slots for the whole response and returns both, so a bulk body
     ///     must not leak a pooled slab per batch.
     /// </summary>
