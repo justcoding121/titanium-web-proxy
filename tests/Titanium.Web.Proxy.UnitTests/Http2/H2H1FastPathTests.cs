@@ -1756,7 +1756,7 @@ public class H2H1FastPathTests
             ("content-length", "4")), 1, false);
         Assert.IsNotNull(started);
         var body = await WaitForInboundBody(harness, 1);
-        Assert.IsTrue(body.IsStreaming, "a Content-Length POST must stream instead of buffering the whole body");
+        Assert.IsFalse(body.IsStreaming, "a small Content-Length POST must buffer instead of streaming");
         Assert.IsTrue(body.TryAppend("ping"u8, true));
         await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
@@ -1772,7 +1772,7 @@ public class H2H1FastPathTests
         origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         origin.Start();
         await using var harness = FastHarness.Start(origin.Port);
-        const int total = 256 * 1024;
+        const int total = 2 * 1024 * 1024;
         var started = harness.Try(Encode(
             (":method", "POST"), (":scheme", "https"), (":path", "/stream"), (":authority", "localhost"),
             ("content-length", total.ToString())), 1, false);

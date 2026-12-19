@@ -41,6 +41,14 @@ internal static partial class H2H1SessionlessFastPath
     internal static long FastRequests;
     internal static long FallbackRequests;
 
+    /// <summary>
+    ///     Request bodies at or below this size are buffered and sent with the headers (the original fast
+    ///     path); larger declared bodies and chunked/unknown-length bodies stream incrementally. Small
+    ///     bodies pay a per-batch pump cost that outweighs the latency win of streaming, so they keep the
+    ///     buffered path.
+    /// </summary>
+    internal const int StreamingBodyThresholdBytes = 1024 * 1024;
+
     internal static bool AllowsStaleRetry(string method) =>
         method is "GET" or "HEAD" or "DELETE" or "OPTIONS";
 
@@ -219,6 +227,9 @@ internal static partial class H2H1SessionlessFastPath
             return true;
         }
 
+        var chunked = !endStream && decoded.ContentLength < 0;
+        var streaming = !endStream && (chunked || decoded.ContentLength > StreamingBodyThresholdBytes);
+
         Http2StreamState state;
         if (endStream)
         {
@@ -235,23 +246,24 @@ internal static partial class H2H1SessionlessFastPath
         else
         {
             state = connectionState.RegisterSessionless(streamId);
-            state.SessionlessBody = decoded.ContentLength < 0
+            state.SessionlessBody = chunked
                 ? H2H1InboundBody.OpenStream()
-                : H2H1InboundBody.OpenDeclaredStream((int)decoded.ContentLength);
+                : streaming
+                    ? H2H1InboundBody.OpenDeclaredStream((int)decoded.ContentLength)
+                    : new H2H1InboundBody((int)decoded.ContentLength);
         }
         // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
         // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
         var work = default(FastWork);
         if (TrySelectDestination(context, out var target))
         {
-            var chunked = !endStream && decoded.ContentLength < 0;
-            var streaming = !endStream;
-            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, 0, chunked);
+            var reserve = !endStream && !streaming && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
+            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, chunked);
             string? pathLog = context.Server.LiteAccessLogSink == null
                 ? null
                 : decoded.PathLength == 0 ? "/" : decoded.Path;
             work = new FastWork(wired.Buffer, wired.Length, wired.ResponsePatch, decoded.Method,
-                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming);
+                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming, !endStream && !streaming);
         }
 
         // The reader loop only needs the connection drain. Enter before the state machine starts and
@@ -309,6 +321,29 @@ internal static partial class H2H1SessionlessFastPath
                 return;
             }
 
+            if (work.BodyPending)
+            {
+                await state.SessionlessBody!.WaitAsync(connectionToken).ConfigureAwait(false);
+                if (Stopped(state, connectionToken))
+                {
+                    error = "canceled";
+                    return;
+                }
+
+                var body = state.SessionlessBody.Payload.Span;
+                if (wire == null)
+                    throw new IOException("HTTP/1 origin request was not encoded.");
+                if (wire.Length < wireLen + body.Length)
+                {
+                    var bigger = ArrayPool<byte>.Shared.Rent(wireLen + body.Length);
+                    wire.AsSpan(0, wireLen).CopyTo(bigger);
+                    ArrayPool<byte>.Shared.Return(wire);
+                    wire = bigger;
+                }
+
+                body.CopyTo(wire.AsSpan(wireLen));
+                wireLen += body.Length;
+            }
 
             if (!work.HasTarget || wire == null)
             {
@@ -638,7 +673,8 @@ internal static partial class H2H1SessionlessFastPath
     private readonly struct FastWork
     {
         public FastWork(byte[] wire, int length, HeaderWirePatch responsePatch, string method,
-            bool idempotent, Target target, string? path, bool hasTarget, bool streamingBody = false)
+            bool idempotent, Target target, string? path, bool hasTarget, bool streamingBody = false,
+            bool bodyPending = false)
         {
             Wire = wire;
             Length = length;
@@ -649,6 +685,7 @@ internal static partial class H2H1SessionlessFastPath
             Path = path;
             HasTarget = hasTarget;
             StreamingBody = streamingBody;
+            BodyPending = bodyPending;
         }
 
         public byte[]? Wire { get; }
@@ -660,6 +697,7 @@ internal static partial class H2H1SessionlessFastPath
         public string? Path { get; }
         public bool HasTarget { get; }
         public bool StreamingBody { get; }
+        public bool BodyPending { get; }
     }
 
     private readonly struct ColdResult
