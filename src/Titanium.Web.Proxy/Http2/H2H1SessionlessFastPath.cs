@@ -2369,19 +2369,23 @@ internal sealed class H2H1InboundBody
         Interlocked.Increment(ref _readers);
         try
         {
-            while (true)
+            // Prime the pump: take the first batch, waiting if the body has not started arriving.
+            ReadOnlyMemory<byte> batch;
+            int payloadBytes;
+            bool ended;
+            while (!ring.TryTakeBatch(OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
             {
-                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out var batch, out var payloadBytes, out var ended))
-                {
-                    if (ring.IsCompleted)
-                        break;
+                if (ring.IsCompleted)
+                    break;
 
-                    await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
+                await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
 
+            // A body that completed before any batch arrived has nothing to relay; fall through to the
+            // terminal-chunk write below.
+            while (batch.Length > 0)
+            {
                 await destination.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
-                ring.Consume(batch.Length, payloadBytes);
                 total += payloadBytes;
                 sinceFlush += batch.Length;
 
@@ -2395,7 +2399,23 @@ internal sealed class H2H1InboundBody
                 }
 
                 if (ended)
+                {
+                    // The terminal chunk was part of this batch; release it before returning.
+                    ring.Consume(batch.Length, payloadBytes);
                     return total;
+                }
+
+                // Consume the just-written batch and take the next one under a single lock acquisition.
+                if (ring.ConsumeAndTakeBatch(batch.Length, OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
+                    continue;
+
+                // Nothing queued yet; the previous batch is already consumed. Wait for the next batch.
+                if (ring.IsCompleted)
+                    break;
+
+                await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
+                    break;
             }
         }
         catch

@@ -341,6 +341,73 @@ internal sealed class H2H1InboundRing
         }
     }
 
+    /// <summary>
+    ///     Releases the batch previously returned by <see cref="TryTakeBatch" /> and, under the same lock,
+    ///     takes the next run of complete records. Merging the two avoids a second lock acquisition on the
+    ///     steady-state pump path, where the H2 read loop is appending DATA frames under the same lock.
+    /// </summary>
+    internal bool ConsumeAndTakeBatch(int consumedFramedBytes, int maxBytes, out ReadOnlyMemory<byte> memory,
+        out int payloadBytes, out bool ended)
+    {
+        memory = default;
+        payloadBytes = 0;
+        ended = false;
+
+        lock (gate)
+        {
+            // Release the just-written batch.
+            var remaining = consumedFramedBytes;
+            while (remaining > 0 && recordHead != recordTail)
+            {
+                var record = records[recordHead];
+                remaining -= record.Framed;
+                unreadBytes -= record.Framed;
+                unreadPayload -= record.Payload;
+                records[recordHead] = default;
+                recordHead = NextRecord(recordHead);
+                if (takenRecords > 0)
+                    takenRecords--;
+                if (--record.Segment.Outstanding == 0)
+                    RetireSegmentLocked(record.Segment);
+            }
+
+            // Take the next batch.
+            if (recordHead == recordTail)
+                return false;
+
+            var head = records[recordHead];
+            var taken = 0;
+            var payload = 0;
+            var takenCount = 0;
+            var index = recordHead;
+            var count = RecordCountLocked();
+            for (var i = 0; i < count; i++)
+            {
+                var record = records[index];
+                if (!ReferenceEquals(record.Segment, head.Segment))
+                    break;
+                if (taken > 0 && taken + record.Framed > maxBytes)
+                    break;
+
+                taken += record.Framed;
+                payload += record.Payload;
+                takenCount++;
+                index = NextRecord(index);
+                if ((record.End & EndFlag) != 0)
+                {
+                    ended = true;
+                    break;
+                }
+            }
+
+            takenRecords = takenCount;
+            memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
+            payloadBytes = payload;
+        }
+
+        return true;
+    }
+
     /// <summary>Marks the body complete without an explicit terminal chunk (teardown, or the origin stopped reading).</summary>
     internal void Complete()
     {
