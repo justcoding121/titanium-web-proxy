@@ -711,20 +711,25 @@ internal static class Http1OverlapLoadGenerator
             NegotiatedVersionHint: "1.1");
     }
 
-    private sealed class Connection : IDisposable
+    internal sealed class Connection : IDisposable
     {
-        private readonly TcpClient tcp;
+        private readonly TcpClient? tcp;
         private readonly Stream stream;
         private readonly string hostKey;
         private readonly byte[] readBuffer = new byte[64 * 1024];
         private int readLen;
         private int readPos;
 
-        private Connection(TcpClient tcp, Stream stream, string hostKey)
+        private Connection(TcpClient? tcp, Stream stream, string hostKey)
         {
             this.tcp = tcp;
             this.stream = stream;
             this.hostKey = hostKey;
+        }
+
+        internal Connection(Stream stream)
+            : this(tcp: null, stream, hostKey: string.Empty)
+        {
         }
 
         public static async Task<Connection> OpenAsync(Uri target, CancellationToken cancellationToken)
@@ -780,6 +785,8 @@ internal static class Http1OverlapLoadGenerator
 
             var status = await ReadStatusAndDrainAsync(cancellationToken);
             await writeRest;
+            if (status < 0)
+                throw new EndOfStreamException("EOF before HTTP headers.");
             if (status is < 200 or >= 300)
                 throw new InvalidOperationException("non-2xx status=" + status);
         }
@@ -787,6 +794,8 @@ internal static class Http1OverlapLoadGenerator
         private async Task<int> ReadStatusAndDrainAsync(CancellationToken cancellationToken)
         {
             var header = await ReadUntilHeadersAsync(cancellationToken);
+            if (header is null)
+                return -1;
             var status = 0;
             var firstLineEnd = header.IndexOf("\r\n", StringComparison.Ordinal);
             var firstLine = firstLineEnd < 0 ? header : header[..firstLineEnd];
@@ -823,7 +832,7 @@ internal static class Http1OverlapLoadGenerator
             return status;
         }
 
-        private async Task<string> ReadUntilHeadersAsync(CancellationToken cancellationToken)
+        internal async Task<string?> ReadUntilHeadersAsync(CancellationToken cancellationToken)
         {
             var acc = new MemoryStream();
             while (true)
@@ -833,7 +842,15 @@ internal static class Http1OverlapLoadGenerator
                     readLen = await stream.ReadAsync(readBuffer, cancellationToken);
                     readPos = 0;
                     if (readLen == 0)
-                        throw new EndOfStreamException("EOF before HTTP headers.");
+                    {
+                        // The peer closed the connection before sending a response head. Do not throw
+                        // from the SslStream read continuation: on macOS Network.framework that
+                        // continuation runs inside the native completion callback, and an exception
+                        // there aborts the process (dotnet/runtime#138774). Yield off the callback
+                        // thread and report EOF as a normal "no headers" result.
+                        await Task.Yield();
+                        return null;
+                    }
                 }
 
                 acc.Write(readBuffer, readPos, readLen - readPos);
@@ -877,7 +894,7 @@ internal static class Http1OverlapLoadGenerator
         public void Dispose()
         {
             try { stream.Dispose(); } catch { /* ignore */ }
-            try { tcp.Dispose(); } catch { /* ignore */ }
+            try { tcp?.Dispose(); } catch { /* ignore */ }
         }
     }
 }
