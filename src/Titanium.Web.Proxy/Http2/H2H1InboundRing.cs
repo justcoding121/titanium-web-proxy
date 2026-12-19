@@ -146,7 +146,7 @@ internal sealed class H2H1InboundRing
     internal bool TryAppend(ReadOnlySpan<byte> payload, bool endStream)
     {
         if (!_chunked)
-            return TryAppendRaw(payload);
+            return TryAppendRaw(payload, endStream);
 
         var slices = payload.Length == 0 ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
         var chunkOverhead = 0;
@@ -220,7 +220,7 @@ internal sealed class H2H1InboundRing
     ///     request that already declared its length. The pump stops at the declared length, so no
     ///     terminal record is needed.
     /// </summary>
-    private bool TryAppendRaw(ReadOnlySpan<byte> payload)
+    private bool TryAppendRaw(ReadOnlySpan<byte> payload, bool endStream)
     {
         var slices = payload.IsEmpty ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
         lock (gate)
@@ -228,7 +228,14 @@ internal sealed class H2H1InboundRing
             if (completed || cancelled || released)
                 return false;
             if (payload.IsEmpty)
+            {
+                if (endStream)
+                {
+                    completed = true;
+                    SignalLocked();
+                }
                 return true;
+            }
             if (unreadBytes + payload.Length > MaxUnreadBytes)
                 return false;
             if (RecordCountLocked() + slices > RecordCapacity)
@@ -251,6 +258,8 @@ internal sealed class H2H1InboundRing
                 remaining = remaining.Slice(take);
             }
 
+            if (endStream)
+                completed = true;
             SignalLocked();
         }
 

@@ -2240,7 +2240,7 @@ internal sealed class H2H1InboundBody
                 return false;
             if (endStream && _length + data.Length != _declared)
                 return false;
-            if (!_ring!.TryAppend(data, endStream: false))
+            if (!_ring!.TryAppend(data, endStream))
                 return false;
             _length += data.Length;
             return true;
