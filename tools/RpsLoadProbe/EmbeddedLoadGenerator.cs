@@ -839,7 +839,18 @@ internal static class Http1OverlapLoadGenerator
             {
                 if (readPos >= readLen)
                 {
-                    readLen = await stream.ReadAsync(readBuffer, cancellationToken);
+                    try
+                    {
+                        readLen = await stream.ReadAsync(readBuffer, cancellationToken);
+                    }
+                    catch (EndOfStreamException)
+                    {
+                        // macOS Network.framework SslStream throws EndOfStreamException from ReadAsync
+                        // instead of returning 0 when the peer closes before a response head. Treat it
+                        // as EOF: yield off the native completion callback thread and report "no headers".
+                        await Task.Yield();
+                        return null;
+                    }
                     readPos = 0;
                     if (readLen == 0)
                     {
