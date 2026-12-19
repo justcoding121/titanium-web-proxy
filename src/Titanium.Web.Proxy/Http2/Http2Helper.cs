@@ -49,19 +49,19 @@ namespace Titanium.Web.Proxy.Http2
         internal const int InitialConnectionWindowIncrement = 15663105;
 
         /// <summary>
-        ///     768 KiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE
-        ///     (768 KiB). RFC default 65535 is one byte short of a 64 KiB POST and serializes concurrent uploads.
+        ///     2 MiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE
+        ///     RFC default 65535 is one byte short of a 64 KiB POST and serializes concurrent uploads; the larger window keeps more bytes in flight so receive-credit WINDOW_UPDATE is granted less frequently.
         /// </summary>
-        internal const int ClientInitialStreamWindowSize = 768 * 1024;
+        internal const int ClientInitialStreamWindowSize = 2 * 1024 * 1024;
 
         /// <summary>
-        ///     1 MiB connection receive window for the HTTP/2 client. Sent as a connection-level
+        ///     2 MiB connection receive window for the HTTP/2 client. Sent as a connection-level
         ///     WINDOW_UPDATE increment of <see cref="ClientConnectionWindowIncrement"/>.
         /// </summary>
-        internal const int ClientInitialConnectionWindowSize = 1024 * 1024;
+        internal const int ClientInitialConnectionWindowSize = 2 * 1024 * 1024;
 
         /// <summary>
-        ///     Connection WINDOW_UPDATE increment toward the client: 1 MiB − RFC default 65535.
+        ///     Connection WINDOW_UPDATE increment toward the client: 2 MiB − RFC default 65535.
         /// </summary>
         internal const int ClientConnectionWindowIncrement =
             ClientInitialConnectionWindowSize - Http2FlowController.InitialConnectionWindow;

@@ -27,7 +27,7 @@ namespace Titanium.Web.Proxy.Http2;
 ///     <para>
 ///         The corresponding *receive*-side credit the proxy grants back to that same peer is not fully
 ///         modeled by this type. <c>Http2Helper.CopyHttp2FrameAsync</c> batches WINDOW_UPDATE grants at
-///         half the 768 KiB receive buffer threshold (<c>ReceiveCreditBatchThreshold</c>) and defers the
+///         half the 2 MiB receive buffer threshold (<c>ReceiveCreditBatchThreshold</c>) and defers the
 ///         client WINDOW_UPDATE until after SETTINGS is exchanged, so upstream senders are not starved.
 ///     </para>
 /// </summary>

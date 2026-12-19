@@ -439,9 +439,9 @@ public class Http2RelayFlowControlAndPaddingTests
     }
 
     // Larger than the deferred cap, but the client respects stream flow control. The cap is above the
-    // advertised 768 KiB stream window, so a compliant sender never fills it.
-    private const int BackpressureCap = 900_000;
-    private const int BackpressureBodyBytes = 1_600_000;
+    // advertised 2 MiB stream window, so a compliant sender never fills it.
+    private const int BackpressureCap = 2_500_000;
+    private const int BackpressureBodyBytes = 3_000_000;
 
     [TestMethod]
     [Timeout(60_000)]

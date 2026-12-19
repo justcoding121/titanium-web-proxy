@@ -188,7 +188,7 @@ namespace Titanium.Web.Proxy.Http2
             }
 
             // Grants back flow-control credit consumed by reading DATA frames. Batched at
-            // ReceiveCreditBatchThreshold (half of the 768 KiB stream window) so every DATA frame
+            // ReceiveCreditBatchThreshold (half of the 2 MiB stream window) so every DATA frame
             // does not take the write lock for two WINDOW_UPDATE frames. Flushed on END_STREAM / stream
             // removal and when the threshold is crossed.
             int pendingConnectionReceiveCredit = 0;
@@ -2378,7 +2378,7 @@ namespace Titanium.Web.Proxy.Http2
                                     // Raise only the stream window *advertised to the other leg* (wire rewrite),
                                     // in both directions. Toward the client this lifts upload throughput; toward
                                     // the origin it is required for liveness: receive credit is batched at
-                                    // ReceiveCreditBatchThreshold (384 KiB), so an origin left at the RFC-default
+                                    // ReceiveCreditBatchThreshold (1 MiB), so an origin left at the RFC-default
                                     // 65,535 window (e.g. relayed from an HttpClient) stalls a >64 KiB response
                                     // body waiting for a WINDOW_UPDATE the batching will never flush.
                                     // Do not change the send flow controller above — that must reflect the
