@@ -34,6 +34,7 @@
     <ProjectReference Include="..\..\src\Titanium.Http3\Titanium.Http3.csproj" />
     <ProjectReference Include="..\..\src\Titanium.Web.Proxy.Configuration\Titanium.Web.Proxy.Configuration.csproj" />
     <ProjectReference Include="..\Titanium.TestKit\Titanium.TestKit.csproj" />
+    <ProjectReference Include="..\..\tools\RpsLoadProbe\RpsLoadProbe.csproj" />
   </ItemGroup>
 
   <!-- Plugin assemblies the tests load into their own contexts. They are unsigned, so they are built and copied beside the
