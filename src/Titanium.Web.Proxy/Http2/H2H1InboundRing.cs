@@ -65,7 +65,13 @@ internal sealed class H2H1InboundRing
     private static readonly byte[] Terminator = "0\r\n\r\n"u8.ToArray();
     private static readonly byte[] CrLf = "\r\n"u8.ToArray();
 
+    private readonly bool _chunked;
     private readonly Lock gate = new();
+
+    internal H2H1InboundRing(bool chunked = true)
+    {
+        _chunked = chunked;
+    }
 
     /// <summary>Retained segments oldest first. The last one is the write target.</summary>
     private readonly List<Segment> segments = new();
@@ -73,6 +79,7 @@ internal sealed class H2H1InboundRing
     private readonly Record[] records = new Record[RecordCapacity];
     private int recordHead;
     private int recordTail;
+    private int takenRecords;
 
     private int writeOffset;
     private int unreadBytes;
@@ -139,6 +146,9 @@ internal sealed class H2H1InboundRing
     /// </returns>
     internal bool TryAppend(ReadOnlySpan<byte> payload, bool endStream)
     {
+        if (!_chunked)
+            return TryAppendRaw(payload, endStream);
+
         var slices = payload.Length == 0 ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
         var chunkOverhead = 0;
         if (payload.Length > 0)
@@ -207,6 +217,57 @@ internal sealed class H2H1InboundRing
     }
 
     /// <summary>
+    ///     Stores <paramref name="payload" /> as raw body bytes with no HTTP/1.1 chunk framing, for a
+    ///     request that already declared its length. The pump stops at the declared length, so no
+    ///     terminal record is needed.
+    /// </summary>
+    private bool TryAppendRaw(ReadOnlySpan<byte> payload, bool endStream)
+    {
+        var slices = payload.IsEmpty ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
+        lock (gate)
+        {
+            if (completed || cancelled || released)
+                return false;
+            if (payload.IsEmpty)
+            {
+                if (endStream)
+                {
+                    completed = true;
+                    SignalLocked();
+                }
+                return true;
+            }
+            if (unreadBytes + payload.Length > MaxUnreadBytes)
+                return false;
+            if (RecordCountLocked() + slices > RecordCapacity)
+                return false;
+
+            var remaining = payload;
+            while (!remaining.IsEmpty)
+            {
+                var take = Math.Min(remaining.Length, MaxRecordPayload);
+                var slice = remaining.Slice(0, take);
+                if (TailRoomLocked() < slice.Length)
+                    StartSegmentLocked();
+
+                var segment = WriteSegmentLocked();
+                var start = writeOffset;
+                WriteLocked(slice);
+                PushRecordLocked(segment, start, slice.Length, slice.Length, endStream: false);
+                unreadPayload += slice.Length;
+                appendedPayload += slice.Length;
+                remaining = remaining.Slice(take);
+            }
+
+            if (endStream)
+                completed = true;
+            SignalLocked();
+        }
+
+        return true;
+    }
+
+    /// <summary>
     ///     Returns the next run of complete records for the pump to write in one call. The run starts at the
     ///     reader's position and stays inside one segment, so it can be handed to <c>Stream.WriteAsync</c>
     ///     without copying. The caller must <see cref="Consume" /> the batch only after the write completed.
@@ -225,6 +286,7 @@ internal sealed class H2H1InboundRing
             var head = records[recordHead];
             var taken = 0;
             var payload = 0;
+            var takenCount = 0;
             var index = recordHead;
             var count = RecordCountLocked();
             for (var i = 0; i < count; i++)
@@ -237,6 +299,7 @@ internal sealed class H2H1InboundRing
 
                 taken += record.Framed;
                 payload += record.Payload;
+                takenCount++;
                 index = NextRecord(index);
                 if ((record.End & EndFlag) != 0)
                 {
@@ -245,6 +308,7 @@ internal sealed class H2H1InboundRing
                 }
             }
 
+            takenRecords = takenCount;
             memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
             payloadBytes = payload;
         }
@@ -269,6 +333,8 @@ internal sealed class H2H1InboundRing
                 unreadPayload -= record.Payload;
                 records[recordHead] = default;
                 recordHead = NextRecord(recordHead);
+                if (takenRecords > 0)
+                    takenRecords--;
                 if (--record.Segment.Outstanding == 0)
                     RetireSegmentLocked(record.Segment);
             }
@@ -400,7 +466,9 @@ internal sealed class H2H1InboundRing
         {
             var lastIndex = recordTail == 0 ? records.Length - 1 : recordTail - 1;
             var last = records[lastIndex];
-            if (last.End == 0 && ReferenceEquals(last.Segment, segment) && last.Offset + last.Framed == offset)
+            var lastInFlight = takenRecords > 0 && RecordCountLocked() <= takenRecords;
+            if (!lastInFlight && last.End == 0 && ReferenceEquals(last.Segment, segment)
+                && last.Offset + last.Framed == offset)
             {
                 records[lastIndex] = new Record(segment, last.Offset, last.Framed + framed, last.Payload + payload,
                     end: false);

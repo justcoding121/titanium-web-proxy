@@ -485,6 +485,63 @@ public class H2H1InboundRingTests
         }
     }
 
+    [TestMethod]
+    public void AppendRaw_StoresPayloadWithoutChunkFraming()
+    {
+        var ring = new H2H1InboundRing(chunked: false);
+        try
+        {
+            Assert.IsTrue(ring.TryAppend("abcd"u8, endStream: false));
+            Assert.IsTrue(ring.TryAppend("ef"u8, endStream: false));
+            Assert.AreEqual(6L, ring.AppendedPayload);
+            Assert.IsTrue(ring.TryTakeBatch(64 * 1024, out var batch, out var payload, out var ended));
+            Assert.AreEqual("abcdef", Encoding.ASCII.GetString(batch.Span));
+            Assert.AreEqual(6, payload);
+            Assert.IsFalse(ended);
+            ring.Consume(batch.Length, payload);
+            Assert.IsTrue(ring.TryAppend(ReadOnlySpan<byte>.Empty, endStream: false));
+            Assert.AreEqual(0, ring.QueuedBytes);
+        }
+        finally
+        {
+            ring.Release();
+        }
+    }
+
+    [TestMethod]
+    public void AppendRaw_RefusesPastTheCeiling()
+    {
+        var ring = new H2H1InboundRing(chunked: false);
+        try
+        {
+            var chunk = new byte[60 * 1024];
+            var accepted = 0;
+            while (ring.TryAppend(chunk, endStream: false))
+            {
+                accepted++;
+                Assert.IsTrue(accepted < 200, "the raw ring should refuse well before 200 chunks");
+            }
+
+            Assert.IsTrue(accepted > 0, "the raw ring should accept at least one chunk");
+            Assert.IsTrue(ring.QueuedBytes <= H2H1InboundRing.MaxUnreadBytes,
+                "the raw ring must never hold more than its byte ceiling");
+            Assert.IsTrue(ring.QueuedBytes > H2H1InboundRing.MaxUnreadBytes - chunk.Length,
+                "the raw ring should fill up to its ceiling before refusing");
+        }
+        finally
+        {
+            ring.Release();
+        }
+    }
+
+    [TestMethod]
+    public void AppendRaw_AfterRelease_IsRefused()
+    {
+        var ring = new H2H1InboundRing(chunked: false);
+        ring.Release();
+        Assert.IsFalse(ring.TryAppend("a"u8, endStream: false));
+    }
+
     private static byte[] DrainRing(H2H1InboundRing ring)
     {
         using var sink = new MemoryStream();

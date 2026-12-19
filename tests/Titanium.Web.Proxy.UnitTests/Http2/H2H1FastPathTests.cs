@@ -545,6 +545,106 @@ public class H2H1FastPathTests
         streamed.Return();
     }
 
+    [TestMethod]
+    public async Task DeclaredStream_ForwardsEachBatchBeforeTheBodyEnds()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(8);
+        Assert.IsTrue(body.IsStreaming);
+        Assert.IsFalse(body.IsChunked);
+        var credits = new List<(int Id, int Bytes, bool Ended)>();
+        body.CreditStreamId = 7;
+        body.DeferredStreamCredit = (id, bytes, ended) =>
+        {
+            credits.Add((id, bytes, ended));
+            return default;
+        };
+        var sink = new RecordingStream();
+        var pumping = body.WriteRawAsync(sink, CancellationToken.None);
+        Assert.IsTrue(body.TryAppend("abcd"u8, false));
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (sink.Lengths.Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+        Assert.AreEqual(1, sink.Lengths.Count);
+        Assert.AreEqual(4, sink.Lengths[0]);
+        Assert.AreEqual("abcd", Encoding.ASCII.GetString(sink.ToArray()));
+        Assert.IsFalse(pumping.IsCompleted, "the pump must forward the first batch before the body ends");
+        Assert.AreEqual(1, credits.Count);
+        Assert.AreEqual((7, 4, false), credits[0]);
+        Assert.IsTrue(body.TryAppend("efgh"u8, true));
+        Assert.AreEqual(8, await pumping.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual("abcdefgh", Encoding.ASCII.GetString(sink.ToArray()));
+        Assert.AreEqual(2, credits.Count);
+        Assert.AreEqual((7, 4, true), credits[1]);
+        body.Return();
+    }
+
+    [TestMethod]
+    public async Task DeclaredStream_WriteFailureCancelsTheRing()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(4);
+        Assert.IsTrue(body.TryAppend("abcd"u8, true));
+        await Assert.ThrowsExceptionAsync<IOException>(
+            async () => await body.WriteRawAsync(new ThrowingWriteStream(), CancellationToken.None).ConfigureAwait(false));
+        Assert.IsFalse(body.TryAppend(ReadOnlySpan<byte>.Empty, false));
+        body.Return();
+    }
+
+    [TestMethod]
+    public async Task DeclaredStream_ReturnWhilePumpingReleasesTheRing()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(8);
+        var sink = new RecordingStream();
+        var pumping = body.WriteRawAsync(sink, CancellationToken.None);
+        Assert.IsTrue(body.TryAppend("abcd"u8, false));
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (sink.Lengths.Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+        body.Return();
+        await Assert.ThrowsExceptionAsync<IOException>(
+            async () => await pumping.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public void DeclaredStream_RefusesWhenTheRingIsFull()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(H2H1InboundRing.MaxUnreadBytes + 1);
+        var chunk = new byte[60 * 1024];
+        var accepted = 0;
+        while (body.TryAppend(chunk, false))
+        {
+            accepted++;
+            Assert.IsTrue(accepted < 200, "the declared stream should refuse well before 200 chunks");
+        }
+
+        Assert.IsTrue(accepted > 0, "the declared stream should accept at least one chunk");
+        body.Cancel();
+        body.Return();
+    }
+
+    [TestMethod]
+    public void DeclaredStream_RejectsOverflowAndShortEndStream()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(4);
+        Assert.IsTrue(body.TryAppend("ab"u8, false));
+        Assert.IsFalse(body.TryAppend("cdef"u8, false));
+        Assert.IsFalse(body.TryAppend("c"u8, true));
+        Assert.IsTrue(body.TryAppend("cd"u8, true));
+        body.Return();
+    }
+
+
+    [TestMethod]
+    public async Task DeclaredStream_ZeroLengthEndStreamFrame_DoesNotHang()
+    {
+        var body = H2H1InboundBody.OpenDeclaredStream(8);
+        var sink = new RecordingStream();
+        var pumping = body.WriteRawAsync(sink, CancellationToken.None);
+        Assert.IsTrue(body.TryAppend("abcdefgh"u8, endStream: false));
+        Assert.IsTrue(body.TryAppend(ReadOnlySpan<byte>.Empty, endStream: true));
+        Assert.AreEqual(8, await pumping.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual("abcdefgh", Encoding.ASCII.GetString(sink.ToArray()));
+        body.Return();
+    }
     private sealed class ThrowingWriteStream : Stream
     {
         public override bool CanRead => false;
@@ -605,9 +705,13 @@ public class H2H1FastPathTests
         sized.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
         sized.AddHeader("content-length".GetByteString(), "100".GetByteString(), false);
         Assert.IsTrue(sized.IsFast(false));
+        var large = new H2H1DecodedRequest();
+        large.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
+        large.AddHeader("content-length".GetByteString(), "4194304".GetByteString(), false);
+        Assert.IsTrue(large.IsFast(false));
         var oversized = new H2H1DecodedRequest();
         oversized.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
-        oversized.AddHeader("content-length".GetByteString(), "70000".GetByteString(), false);
+        oversized.AddHeader("content-length".GetByteString(), "3000000000".GetByteString(), false);
         Assert.IsFalse(oversized.IsFast(false));
 
         var patch = new H2H1DecodedRequest();
@@ -1642,7 +1746,7 @@ public class H2H1FastPathTests
     [TestMethod]
     public async Task KnownLengthPost_SendsTheBodyWithTheHeaders()
     {
-        await using var origin = new ScriptedOrigin();
+        await using var origin = new ScriptedOrigin { ReadContentLengthBody = true };
         origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         origin.Start();
         await using var harness = FastHarness.Start(origin.Port);
@@ -1652,12 +1756,43 @@ public class H2H1FastPathTests
             ("content-length", "4")), 1, false);
         Assert.IsNotNull(started);
         var body = await WaitForInboundBody(harness, 1);
-        Assert.IsFalse(body.IsStreaming);
+        Assert.IsFalse(body.IsStreaming, "a small Content-Length POST must buffer instead of streaming");
         Assert.IsTrue(body.TryAppend("ping"u8, true));
         await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
         Assert.IsTrue(origin.Transcript.Contains("POST /up HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
         Assert.IsTrue(origin.Transcript.Contains("ping", StringComparison.Ordinal), origin.Transcript);
+        Assert.AreEqual(1, origin.Accepted);
+    }
+
+    [TestMethod]
+    public async Task KnownLengthPost_StreamsBodyIncrementallyBeforeEndStream()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true, ReadContentLengthBody = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        const int total = 2 * 1024 * 1024;
+        var started = harness.Try(Encode(
+            (":method", "POST"), (":scheme", "https"), (":path", "/stream"), (":authority", "localhost"),
+            ("content-length", total.ToString())), 1, false);
+        Assert.IsNotNull(started);
+        var body = await WaitForInboundBody(harness, 1);
+        Assert.IsTrue(body.IsStreaming, "a large Content-Length POST must stream instead of buffering the whole body");
+
+        var first = new byte[64 * 1024];
+        Array.Fill(first, (byte)'a');
+        Assert.IsTrue(body.TryAppend(first, false));
+        await origin.FirstBodyBytes.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(origin.FullBodyReceived.Task.IsCompleted,
+            "the origin must observe the first batch before the rest of the body is sent");
+
+        var rest = new byte[total - first.Length];
+        Array.Fill(rest, (byte)'b');
+        Assert.IsTrue(body.TryAppend(rest, true));
+        await origin.FullBodyReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(total, origin.BodyBytes);
         Assert.AreEqual(1, origin.Accepted);
     }
 
@@ -1985,6 +2120,17 @@ public class H2H1FastPathTests
 
         public bool KeepOpen { get; set; }
 
+        /// <summary>Reads the declared Content-Length body before answering, so a streamed upload is observed.</summary>
+        public bool ReadContentLengthBody { get; set; }
+
+        public TaskCompletionSource<bool> FirstBodyBytes { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource<bool> FullBodyReceived { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int BodyBytes { get; private set; }
+
         /// <summary>Held after the request arrives so the runner's read parks instead of completing inline.</summary>
         public Task? PauseAfterRequest { get; set; }
 
@@ -2043,6 +2189,7 @@ public class H2H1FastPathTests
                     while (!token.IsCancellationRequested)
                     {
                         var got = 0;
+                        var headerEnd = -1;
                         while (true)
                         {
                             var n = await stream.ReadAsync(buffer.AsMemory(got), token);
@@ -2052,7 +2199,9 @@ public class H2H1FastPathTests
                                 break;
                             }
                             got += n;
-                            if (Encoding.ASCII.GetString(buffer, 0, got).Contains("\r\n\r\n", StringComparison.Ordinal))
+                            headerEnd = Encoding.ASCII.GetString(buffer, 0, got)
+                                .IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                            if (headerEnd >= 0)
                                 break;
                         }
 
@@ -2060,6 +2209,30 @@ public class H2H1FastPathTests
                             break;
                         lock (_transcript)
                             _transcript.Append(Encoding.ASCII.GetString(buffer, 0, got));
+                        if (ReadContentLengthBody)
+                        {
+                            var headerLength = headerEnd + 4;
+                            var contentLength = ParseContentLength(Encoding.ASCII.GetString(buffer, 0, headerLength));
+                            var bodyRead = got - headerLength;
+                            if (bodyRead > 0)
+                                FirstBodyBytes.TrySetResult(true);
+                            while (bodyRead < contentLength)
+                            {
+                                var want = Math.Min(buffer.Length, contentLength - bodyRead);
+                                var n = await stream.ReadAsync(buffer.AsMemory(0, want), token);
+                                if (n == 0)
+                                    break;
+                                bodyRead += n;
+                                lock (_transcript)
+                                    _transcript.Append(Encoding.ASCII.GetString(buffer, 0, n));
+                                FirstBodyBytes.TrySetResult(true);
+                            }
+
+                            BodyBytes = bodyRead;
+                            if (bodyRead >= contentLength)
+                                FullBodyReceived.TrySetResult(true);
+                        }
+
                         if (PauseAfterRequest != null)
                             await PauseAfterRequest.WaitAsync(token);
                         if (DropNextResponse)
@@ -2117,6 +2290,18 @@ public class H2H1FastPathTests
                     }
                 }
             }
+        }
+
+        private static int ParseContentLength(string headers)
+        {
+            foreach (var line in headers.Split("\r\n"))
+            {
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(line.AsSpan("Content-Length:".Length).Trim(), out var length))
+                    return length;
+            }
+
+            return 0;
         }
 
         public async ValueTask DisposeAsync()
