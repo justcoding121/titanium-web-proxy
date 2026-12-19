@@ -1004,12 +1004,13 @@ internal static partial class H2H1SessionlessFastPath
     }
 
     /// <summary>
-    ///     DATA frames per bulk ping-pong slot. One slot is two TLS-aligned DATA frames
-    ///     (<c>2 × (9 + 16,353) = 32,724</c> wire bytes), so two slots stay inside the shared pool's 64 KiB
-    ///     small-object bucket and never reach the large-object heap. While one slot is being written, the
-    ///     other is filled from the origin.
+    ///     DATA frames per bulk ping-pong slot. One slot is four TLS-aligned DATA frames
+    ///     (<c>4 × (9 + 16,353) = 65,448</c> wire bytes), which is exactly one TLS 1.3 transport write
+    ///     (four 16,384-byte ciphertext records) and still fits the shared pool's 64 KiB small-object bucket,
+    ///     so it never reaches the large-object heap. While one slot is being written, the other is filled from the origin.
     /// </summary>
-    private const int BulkSlotFrames = 2;
+    private const int BulkSlotFrames = 4;
+    private const int DataFrameHeaderBytes = 9;
 
     /// <summary>Bulk ping-pong slot buffers rented from the pool (tests assert rents balance returns).</summary>
     internal static long BulkSlotRents;
@@ -1047,7 +1048,7 @@ internal static partial class H2H1SessionlessFastPath
         var remaining = contentLength;
         var flow = connectionState.ClientSendFlow;
         var writer = Writer(connectionState);
-        // A slot is a whole TLS record group, so the batch payload per slot stops at two frames.
+        // A slot is a whole TLS record group, so the batch payload per slot stops at four frames.
         var slotPayload = Math.Min(batchPayload, BulkSlotFrames * framePayload);
 
         var first = new BulkBatchSlot();
@@ -1099,8 +1100,7 @@ internal static partial class H2H1SessionlessFastPath
 
                 // Reset after the wait, never before: Reset clears the slot's completion, and a slot whose
                 // previous write is still in flight must keep it until that write signals.
-                var frames = (reserved + framePayload - 1) / framePayload;
-                slot.Reset(prefix + reserved + (9 * frames));
+                slot.Reset(slotPayload + (DataFrameHeaderBytes * BulkSlotFrames));
 
                 var buffer = slot.Buffer!;
                 var cursor = prefix;
