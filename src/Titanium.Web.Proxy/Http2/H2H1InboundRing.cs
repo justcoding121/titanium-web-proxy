@@ -65,7 +65,13 @@ internal sealed class H2H1InboundRing
     private static readonly byte[] Terminator = "0\r\n\r\n"u8.ToArray();
     private static readonly byte[] CrLf = "\r\n"u8.ToArray();
 
+    private readonly bool _chunked;
     private readonly Lock gate = new();
+
+    internal H2H1InboundRing(bool chunked = true)
+    {
+        _chunked = chunked;
+    }
 
     /// <summary>Retained segments oldest first. The last one is the write target.</summary>
     private readonly List<Segment> segments = new();
@@ -139,6 +145,9 @@ internal sealed class H2H1InboundRing
     /// </returns>
     internal bool TryAppend(ReadOnlySpan<byte> payload, bool endStream)
     {
+        if (!_chunked)
+            return TryAppendRaw(payload);
+
         var slices = payload.Length == 0 ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
         var chunkOverhead = 0;
         if (payload.Length > 0)
@@ -198,6 +207,48 @@ internal sealed class H2H1InboundRing
                 WriteLocked(Terminator);
                 PushRecordLocked(segment, start, Terminator.Length, 0, endStream: true);
                 completed = true;
+            }
+
+            SignalLocked();
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Stores <paramref name="payload" /> as raw body bytes with no HTTP/1.1 chunk framing, for a
+    ///     request that already declared its length. The pump stops at the declared length, so no
+    ///     terminal record is needed.
+    /// </summary>
+    private bool TryAppendRaw(ReadOnlySpan<byte> payload)
+    {
+        var slices = payload.IsEmpty ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
+        lock (gate)
+        {
+            if (completed || cancelled || released)
+                return false;
+            if (payload.IsEmpty)
+                return true;
+            if (unreadBytes + payload.Length > MaxUnreadBytes)
+                return false;
+            if (RecordCountLocked() + slices > RecordCapacity)
+                return false;
+
+            var remaining = payload;
+            while (!remaining.IsEmpty)
+            {
+                var take = Math.Min(remaining.Length, MaxRecordPayload);
+                var slice = remaining.Slice(0, take);
+                if (TailRoomLocked() < slice.Length)
+                    StartSegmentLocked();
+
+                var segment = WriteSegmentLocked();
+                var start = writeOffset;
+                WriteLocked(slice);
+                PushRecordLocked(segment, start, slice.Length, slice.Length, endStream: false);
+                unreadPayload += slice.Length;
+                appendedPayload += slice.Length;
+                remaining = remaining.Slice(take);
             }
 
             SignalLocked();
