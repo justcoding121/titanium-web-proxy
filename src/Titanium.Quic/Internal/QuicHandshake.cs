@@ -3674,7 +3674,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte[] frame = cursor.Frame;
         int packetAt = cursor.PacketAt;
         int sealedLength = SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, frame.AsSpan(0, packetAt), 0, new SealExtras(countCongestion: true), frame);
-        cursor.Frame = sealedLength > 0 ? _buffers.Rent(cursor.FrameRoom) : null!;
+        cursor.Frame = null!;
+        if (sealedLength > 0)
+        {
+            cursor.Frame = _buffers.Rent(cursor.FrameRoom);
+        }
         cursor.PacketAt = 0;
         cursor.Dirty = 0;
         return sealedLength;
