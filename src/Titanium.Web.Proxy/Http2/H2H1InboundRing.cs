@@ -172,31 +172,8 @@ internal sealed class H2H1InboundRing
             if (RecordCountLocked() + slices + (endStream ? 1 : 0) > RecordCapacity)
                 return false;
 
-            Span<byte> prefix = stackalloc byte[10];
-            var remaining = payload;
-            while (!remaining.IsEmpty)
-            {
-                var take = Math.Min(remaining.Length, MaxRecordPayload);
-                var slice = remaining.Slice(0, take);
-                if (!Utf8Formatter.TryFormat(slice.Length, prefix, out var prefixLength, new StandardFormat('x')))
-                    return false;
-                prefix[prefixLength++] = (byte)'\r';
-                prefix[prefixLength++] = (byte)'\n';
-
-                var recordLength = prefixLength + slice.Length + CrLf.Length;
-                if (TailRoomLocked() < recordLength)
-                    StartSegmentLocked();
-
-                var segment = WriteSegmentLocked();
-                var start = writeOffset;
-                WriteLocked(prefix.Slice(0, prefixLength));
-                WriteLocked(slice);
-                WriteLocked(CrLf);
-                PushRecordLocked(segment, start, writeOffset - start, slice.Length, endStream: false);
-                unreadPayload += slice.Length;
-                appendedPayload += slice.Length;
-                remaining = remaining.Slice(take);
-            }
+            if (!AppendSlicesLocked(payload, chunked: true))
+                return false;
 
             if (endStream)
             {
@@ -242,11 +219,50 @@ internal sealed class H2H1InboundRing
             if (RecordCountLocked() + slices > RecordCapacity)
                 return false;
 
-            var remaining = payload;
-            while (!remaining.IsEmpty)
+            if (!AppendSlicesLocked(payload, chunked: false))
+                return false;
+
+            if (endStream)
+                completed = true;
+            SignalLocked();
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Slices <paramref name="payload" /> into one or more records, framing each as an HTTP/1.1 chunk when
+    ///     <paramref name="chunked" /> is set and as raw body bytes otherwise. Caller holds the gate.
+    /// </summary>
+    private bool AppendSlicesLocked(ReadOnlySpan<byte> payload, bool chunked)
+    {
+        Span<byte> prefix = stackalloc byte[10];
+        var remaining = payload;
+        while (!remaining.IsEmpty)
+        {
+            var take = Math.Min(remaining.Length, MaxRecordPayload);
+            var slice = remaining.Slice(0, take);
+
+            if (chunked)
             {
-                var take = Math.Min(remaining.Length, MaxRecordPayload);
-                var slice = remaining.Slice(0, take);
+                if (!Utf8Formatter.TryFormat(slice.Length, prefix, out var prefixLength, new StandardFormat('x')))
+                    return false;
+                prefix[prefixLength++] = (byte)'\r';
+                prefix[prefixLength++] = (byte)'\n';
+
+                var recordLength = prefixLength + slice.Length + CrLf.Length;
+                if (TailRoomLocked() < recordLength)
+                    StartSegmentLocked();
+
+                var segment = WriteSegmentLocked();
+                var start = writeOffset;
+                WriteLocked(prefix.Slice(0, prefixLength));
+                WriteLocked(slice);
+                WriteLocked(CrLf);
+                PushRecordLocked(segment, start, writeOffset - start, slice.Length, endStream: false);
+            }
+            else
+            {
                 if (TailRoomLocked() < slice.Length)
                     StartSegmentLocked();
 
@@ -254,14 +270,11 @@ internal sealed class H2H1InboundRing
                 var start = writeOffset;
                 WriteLocked(slice);
                 PushRecordLocked(segment, start, slice.Length, slice.Length, endStream: false);
-                unreadPayload += slice.Length;
-                appendedPayload += slice.Length;
-                remaining = remaining.Slice(take);
             }
 
-            if (endStream)
-                completed = true;
-            SignalLocked();
+            unreadPayload += slice.Length;
+            appendedPayload += slice.Length;
+            remaining = remaining.Slice(take);
         }
 
         return true;
@@ -274,46 +287,8 @@ internal sealed class H2H1InboundRing
     /// </summary>
     internal bool TryTakeBatch(int maxBytes, out ReadOnlyMemory<byte> memory, out int payloadBytes, out bool ended)
     {
-        memory = default;
-        payloadBytes = 0;
-        ended = false;
-
         lock (gate)
-        {
-            if (recordHead == recordTail)
-                return false;
-
-            var head = records[recordHead];
-            var taken = 0;
-            var payload = 0;
-            var takenCount = 0;
-            var index = recordHead;
-            var count = RecordCountLocked();
-            for (var i = 0; i < count; i++)
-            {
-                var record = records[index];
-                if (!ReferenceEquals(record.Segment, head.Segment))
-                    break;
-                if (taken > 0 && taken + record.Framed > maxBytes)
-                    break;
-
-                taken += record.Framed;
-                payload += record.Payload;
-                takenCount++;
-                index = NextRecord(index);
-                if ((record.End & EndFlag) != 0)
-                {
-                    ended = true;
-                    break;
-                }
-            }
-
-            takenRecords = takenCount;
-            memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
-            payloadBytes = payload;
-        }
-
-        return true;
+            return TakeBatchLocked(maxBytes, out memory, out payloadBytes, out ended);
     }
 
     /// <summary>Releases a batch previously returned by <see cref="TryTakeBatch" />.</summary>
@@ -323,22 +298,7 @@ internal sealed class H2H1InboundRing
             return;
 
         lock (gate)
-        {
-            var remaining = framedBytes;
-            while (remaining > 0 && recordHead != recordTail)
-            {
-                var record = records[recordHead];
-                remaining -= record.Framed;
-                unreadBytes -= record.Framed;
-                unreadPayload -= record.Payload;
-                records[recordHead] = default;
-                recordHead = NextRecord(recordHead);
-                if (takenRecords > 0)
-                    takenRecords--;
-                if (--record.Segment.Outstanding == 0)
-                    RetireSegmentLocked(record.Segment);
-            }
-        }
+            ConsumeLocked(framedBytes);
     }
 
     /// <summary>
@@ -349,62 +309,73 @@ internal sealed class H2H1InboundRing
     internal bool ConsumeAndTakeBatch(int consumedFramedBytes, int maxBytes, out ReadOnlyMemory<byte> memory,
         out int payloadBytes, out bool ended)
     {
+        lock (gate)
+        {
+            ConsumeLocked(consumedFramedBytes);
+            return TakeBatchLocked(maxBytes, out memory, out payloadBytes, out ended);
+        }
+    }
+
+    /// <summary>Releases queued records up to <paramref name="framedBytes" /> framed bytes. Caller holds the gate.</summary>
+    private void ConsumeLocked(int framedBytes)
+    {
+        var remaining = framedBytes;
+        while (remaining > 0 && recordHead != recordTail)
+        {
+            var record = records[recordHead];
+            remaining -= record.Framed;
+            unreadBytes -= record.Framed;
+            unreadPayload -= record.Payload;
+            records[recordHead] = default;
+            recordHead = NextRecord(recordHead);
+            if (takenRecords > 0)
+                takenRecords--;
+            if (--record.Segment.Outstanding == 0)
+                RetireSegmentLocked(record.Segment);
+        }
+    }
+
+    /// <summary>
+    ///     Takes the next run of complete records, or returns <see langword="false" /> when none are queued.
+    ///     Caller holds the gate.
+    /// </summary>
+    private bool TakeBatchLocked(int maxBytes, out ReadOnlyMemory<byte> memory, out int payloadBytes, out bool ended)
+    {
         memory = default;
         payloadBytes = 0;
         ended = false;
 
-        lock (gate)
+        if (recordHead == recordTail)
+            return false;
+
+        var head = records[recordHead];
+        var taken = 0;
+        var payload = 0;
+        var takenCount = 0;
+        var index = recordHead;
+        var count = RecordCountLocked();
+        for (var i = 0; i < count; i++)
         {
-            // Release the just-written batch.
-            var remaining = consumedFramedBytes;
-            while (remaining > 0 && recordHead != recordTail)
+            var record = records[index];
+            if (!ReferenceEquals(record.Segment, head.Segment))
+                break;
+            if (taken > 0 && taken + record.Framed > maxBytes)
+                break;
+
+            taken += record.Framed;
+            payload += record.Payload;
+            takenCount++;
+            index = NextRecord(index);
+            if ((record.End & EndFlag) != 0)
             {
-                var record = records[recordHead];
-                remaining -= record.Framed;
-                unreadBytes -= record.Framed;
-                unreadPayload -= record.Payload;
-                records[recordHead] = default;
-                recordHead = NextRecord(recordHead);
-                if (takenRecords > 0)
-                    takenRecords--;
-                if (--record.Segment.Outstanding == 0)
-                    RetireSegmentLocked(record.Segment);
+                ended = true;
+                break;
             }
-
-            // Take the next batch.
-            if (recordHead == recordTail)
-                return false;
-
-            var head = records[recordHead];
-            var taken = 0;
-            var payload = 0;
-            var takenCount = 0;
-            var index = recordHead;
-            var count = RecordCountLocked();
-            for (var i = 0; i < count; i++)
-            {
-                var record = records[index];
-                if (!ReferenceEquals(record.Segment, head.Segment))
-                    break;
-                if (taken > 0 && taken + record.Framed > maxBytes)
-                    break;
-
-                taken += record.Framed;
-                payload += record.Payload;
-                takenCount++;
-                index = NextRecord(index);
-                if ((record.End & EndFlag) != 0)
-                {
-                    ended = true;
-                    break;
-                }
-            }
-
-            takenRecords = takenCount;
-            memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
-            payloadBytes = payload;
         }
 
+        takenRecords = takenCount;
+        memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
+        payloadBytes = payload;
         return true;
     }
 
