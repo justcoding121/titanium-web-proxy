@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
@@ -2305,9 +2306,43 @@ internal sealed class QuicSendBuffer
     {
         while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + _blocks[0].Capacity <= _framed))
         {
+            if (_blocks[0].Refs > 0)
+            {
+                break;
+            }
+
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
             _blocks.RemoveAt(0);
         }
+    }
+
+    /// <summary>
+    /// Marks the block that holds <paramref name="offset"/> as referenced by a span list, so <see cref="Collect"/> keeps it
+    /// pooled until <see cref="Release"/> is called. A span never crosses a block boundary, so one block is enough;
+    /// <paramref name="length"/> is the span's length within that block.
+    /// </summary>
+    internal void Retain(long offset, int length)
+    {
+        int index = BlockOf(offset);
+        Block block = _blocks[index];
+        block.Refs++;
+        _blocks[index] = block;
+    }
+
+    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
+    internal void Release(long offset, int length)
+    {
+        int index = BlockOf(offset);
+        Block block = _blocks[index];
+        block.Refs--;
+        _blocks[index] = block;
+    }
+
+    /// <summary>The pooled array and its offset that hold the byte at <paramref name="at"/>, for a span list that references the block without copying.</summary>
+    internal (byte[] Array, int Offset) PayloadSpan(long at)
+    {
+        Block block = _blocks[BlockOf(at)];
+        return (block.Data, (int)(at - block.Start));
     }
 
     internal int PooledBlockCount => _blocks.Count;
@@ -2348,6 +2383,7 @@ internal sealed class QuicSendBuffer
     {
         for (int i = 0; i < _blocks.Count; i++)
         {
+            Debug.Assert(_blocks[i].Refs == 0, "A source block is still referenced by a span list.");
             ArrayPool<byte>.Shared.Return(_blocks[i].Data);
         }
 
@@ -2396,6 +2432,7 @@ internal sealed class QuicSendBuffer
             Start = start;
             Capacity = capacity;
             Length = 0;
+            Refs = 0;
         }
 
         internal byte[] Data;
@@ -2405,6 +2442,9 @@ internal sealed class QuicSendBuffer
         internal int Capacity;
 
         internal int Length;
+
+        /// <summary>Span lists that still reference this block. <see cref="QuicSendBuffer.Collect"/> keeps it until zero.</summary>
+        internal int Refs;
     }
 }
 
