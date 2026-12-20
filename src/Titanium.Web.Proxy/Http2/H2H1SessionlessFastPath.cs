@@ -41,6 +41,14 @@ internal static partial class H2H1SessionlessFastPath
     internal static long FastRequests;
     internal static long FallbackRequests;
 
+    /// <summary>
+    ///     Request bodies at or below this size are buffered and sent with the headers (the original fast
+    ///     path); larger declared bodies and chunked/unknown-length bodies stream incrementally. Small
+    ///     bodies pay a per-batch pump cost that outweighs the latency win of streaming, so they keep the
+    ///     buffered path.
+    /// </summary>
+    internal const int StreamingBodyThresholdBytes = 1024 * 1024;
+
     internal static bool AllowsStaleRetry(string method) =>
         method is "GET" or "HEAD" or "DELETE" or "OPTIONS";
 
@@ -219,6 +227,9 @@ internal static partial class H2H1SessionlessFastPath
             return true;
         }
 
+        var chunked = !endStream && decoded.ContentLength < 0;
+        var streaming = !endStream && (chunked || decoded.ContentLength > StreamingBodyThresholdBytes);
+
         Http2StreamState state;
         if (endStream)
         {
@@ -235,23 +246,24 @@ internal static partial class H2H1SessionlessFastPath
         else
         {
             state = connectionState.RegisterSessionless(streamId);
-            state.SessionlessBody = decoded.ContentLength < 0
+            state.SessionlessBody = chunked
                 ? H2H1InboundBody.OpenStream()
-                : new H2H1InboundBody((int)decoded.ContentLength);
+                : streaming
+                    ? H2H1InboundBody.OpenDeclaredStream((int)decoded.ContentLength)
+                    : new H2H1InboundBody((int)decoded.ContentLength);
         }
         // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
         // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
         var work = default(FastWork);
         if (TrySelectDestination(context, out var target))
         {
-            var streaming = !endStream && decoded.ContentLength < 0;
-            var reserve = !endStream && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
-            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, streaming);
+            var reserve = !endStream && !streaming && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
+            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, chunked);
             string? pathLog = context.Server.LiteAccessLogSink == null
                 ? null
                 : decoded.PathLength == 0 ? "/" : decoded.Path;
-            work = new FastWork(wired.Buffer, wired.Length, !endStream && !streaming, wired.ResponsePatch, decoded.Method,
-                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming);
+            work = new FastWork(wired.Buffer, wired.Length, wired.ResponsePatch, decoded.Method,
+                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming, !endStream && !streaming);
         }
 
         // The reader loop only needs the connection drain. Enter before the state machine starts and
@@ -377,7 +389,7 @@ internal static partial class H2H1SessionlessFastPath
                 }
 
                 var stale = false;
-                if (!skipWrite && work.Chunked)
+                if (!skipWrite && work.StreamingBody)
                 {
                     try
                     {
@@ -395,7 +407,9 @@ internal static partial class H2H1SessionlessFastPath
                         // Both directions of the origin stream stay in flight together.
                         using var linked = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
                         var body = state.SessionlessBody!;
-                        var pumpTask = body.WriteChunksAsync(origin.Stream.Transport, linked.Token);
+                        var pumpTask = body.IsChunked
+                            ? body.WriteChunksAsync(origin.Stream.Transport, linked.Token)
+                            : body.WriteRawAsync(origin.Stream.Transport, linked.Token);
                         var responseTask = ReadAndEmitAsync(
                             origin, connectionState, streamId, work.Method, work.ResponsePatch, state, linked.Token);
                         _ = pumpTask.ContinueWith(
@@ -658,31 +672,32 @@ internal static partial class H2H1SessionlessFastPath
 
     private readonly struct FastWork
     {
-        public FastWork(byte[] wire, int length, bool bodyPending, HeaderWirePatch responsePatch, string method,
-            bool idempotent, Target target, string? path, bool hasTarget, bool chunked = false)
+        public FastWork(byte[] wire, int length, HeaderWirePatch responsePatch, string method,
+            bool idempotent, Target target, string? path, bool hasTarget, bool streamingBody = false,
+            bool bodyPending = false)
         {
             Wire = wire;
             Length = length;
-            BodyPending = bodyPending;
             ResponsePatch = responsePatch;
             Method = method.Length == 0 ? "GET" : method;
             Idempotent = idempotent;
             Target = target;
             Path = path;
             HasTarget = hasTarget;
-            Chunked = chunked;
+            StreamingBody = streamingBody;
+            BodyPending = bodyPending;
         }
 
         public byte[]? Wire { get; }
         public int Length { get; }
-        public bool BodyPending { get; }
         public HeaderWirePatch ResponsePatch { get; }
         public string Method { get; }
         public bool Idempotent { get; }
         public Target Target { get; }
         public string? Path { get; }
         public bool HasTarget { get; }
-        public bool Chunked { get; }
+        public bool StreamingBody { get; }
+        public bool BodyPending { get; }
     }
 
     private readonly struct ColdResult
@@ -2200,6 +2215,7 @@ internal sealed class H2H1InboundBody
     private readonly byte[] _buffer;
     private readonly int _declared;
     private readonly bool _streaming;
+    private readonly bool _chunked;
     private readonly H2H1InboundRing? _ring;
     private int _length;
     private int _readers;
@@ -2208,20 +2224,21 @@ internal sealed class H2H1InboundBody
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public H2H1InboundBody(int declared)
-        : this(declared, streaming: false)
+        : this(declared, streaming: false, chunked: false)
     {
     }
 
-    private H2H1InboundBody(int declared, bool streaming)
+    private H2H1InboundBody(int declared, bool streaming, bool chunked)
     {
         _streaming = streaming;
+        _chunked = chunked;
         if (streaming)
         {
-            _declared = 0;
+            _declared = chunked ? 0 : Math.Max(declared, 0);
             _buffer = Array.Empty<byte>();
             // Backpressure-free: the connection reader must never await the origin, so the ring refuses
             // an append past its ceiling instead. The pump drains it as fast as the origin accepts.
-            _ring = new H2H1InboundRing();
+            _ring = new H2H1InboundRing(chunked);
             _ready.TrySetResult(true);
             return;
         }
@@ -2230,9 +2247,13 @@ internal sealed class H2H1InboundBody
         _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(_declared, 1));
     }
 
-    internal static H2H1InboundBody OpenStream() => new(0, streaming: true);
+    internal static H2H1InboundBody OpenStream() => new(0, streaming: true, chunked: true);
+
+    internal static H2H1InboundBody OpenDeclaredStream(int declared) => new(declared, streaming: true, chunked: false);
 
     internal bool IsStreaming => _streaming;
+
+    internal bool IsChunked => _chunked;
 
     /// <summary>Stream id for <see cref="DeferredStreamCredit"/>.</summary>
     internal int CreditStreamId;
@@ -2250,7 +2271,18 @@ internal sealed class H2H1InboundBody
     public bool TryAppend(ReadOnlySpan<byte> data, bool endStream)
     {
         if (_streaming)
-            return _ring!.TryAppend(data, endStream);
+        {
+            if (_chunked)
+                return _ring!.TryAppend(data, endStream);
+            if (data.Length > _declared - _length)
+                return false;
+            if (endStream && _length + data.Length != _declared)
+                return false;
+            if (!_ring!.TryAppend(data, endStream))
+                return false;
+            _length += data.Length;
+            return true;
+        }
 
         if ((uint)(_length + data.Length) > (uint)_declared)
             return false;
@@ -2337,19 +2369,23 @@ internal sealed class H2H1InboundBody
         Interlocked.Increment(ref _readers);
         try
         {
-            while (true)
+            // Prime the pump: take the first batch, waiting if the body has not started arriving.
+            ReadOnlyMemory<byte> batch;
+            int payloadBytes;
+            bool ended;
+            while (!ring.TryTakeBatch(OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
             {
-                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out var batch, out var payloadBytes, out var ended))
-                {
-                    if (ring.IsCompleted)
-                        break;
+                if (ring.IsCompleted)
+                    break;
 
-                    await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
+                await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
 
+            // A body that completed before any batch arrived has nothing to relay; fall through to the
+            // terminal-chunk write below.
+            while (batch.Length > 0)
+            {
                 await destination.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
-                ring.Consume(batch.Length, payloadBytes);
                 total += payloadBytes;
                 sinceFlush += batch.Length;
 
@@ -2363,7 +2399,23 @@ internal sealed class H2H1InboundBody
                 }
 
                 if (ended)
+                {
+                    // The terminal chunk was part of this batch; release it before returning.
+                    ring.Consume(batch.Length, payloadBytes);
                     return total;
+                }
+
+                // Consume the just-written batch and take the next one under a single lock acquisition.
+                if (ring.ConsumeAndTakeBatch(batch.Length, OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
+                    continue;
+
+                // Nothing queued yet; the previous batch is already consumed. Wait for the next batch.
+                if (ring.IsCompleted)
+                    break;
+
+                await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out batch, out payloadBytes, out ended))
+                    break;
             }
         }
         catch
@@ -2382,6 +2434,63 @@ internal sealed class H2H1InboundBody
         await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
         if (DeferredStreamCredit != null)
             await DeferredStreamCredit(CreditStreamId, 0, true).ConfigureAwait(false);
+        return total;
+    }
+
+    /// <summary>
+    ///     Writes a declared-length request body to the origin as raw bytes, forwarding each batch as it
+    ///     arrives instead of waiting for the whole body. The pump stops once the declared length is on the
+    ///     wire; a body that ends early is a protocol error.
+    /// </summary>
+    internal async Task<long> WriteRawAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        long total = 0;
+        var sinceFlush = 0;
+        var ring = _ring!;
+        Interlocked.Increment(ref _readers);
+        try
+        {
+            while (total < _declared)
+            {
+                if (!ring.TryTakeBatch(OriginPumpBatchBytes, out var batch, out var payloadBytes, out _))
+                {
+                    if (ring.IsCompleted)
+                        break;
+
+                    await ring.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                await destination.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
+                ring.Consume(batch.Length, payloadBytes);
+                total += payloadBytes;
+                sinceFlush += batch.Length;
+                var ended = total >= _declared;
+
+                if (DeferredStreamCredit != null)
+                    await DeferredStreamCredit(CreditStreamId, payloadBytes, ended).ConfigureAwait(false);
+
+                if (ended || sinceFlush >= OriginFlushBytes)
+                {
+                    await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    sinceFlush = 0;
+                }
+            }
+        }
+        catch
+        {
+            ring.Cancel();
+            throw;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _readers);
+            if (Interlocked.Exchange(ref _releasePending, 0) != 0)
+                ring.Release();
+        }
+
+        if (total != _declared)
+            throw new IOException("HTTP/2 request body ended before content-length.");
         return total;
     }
 }
@@ -2441,7 +2550,7 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
             return ContentLength <= 0;
         if (ContentLength < 0)
             return true;
-        return ContentLength <= H2H1HpackResponseReader.MaxCoalescedBody;
+        return ContentLength <= int.MaxValue;
     }
 
     public void AddHeader(ByteString name, ByteString value, bool sensitive) => Add(name.Span, value.Span);

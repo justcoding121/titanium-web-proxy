@@ -83,7 +83,7 @@ public class H2H1SessionlessFastPathTests
             Assert.AreEqual(65537, (await response.Content.ReadAsByteArrayAsync()).Length);
         }
 
-        Assert.AreEqual(fallbackBefore, started.Server.SessionlessH2H1Requests);
+        Assert.IsTrue(started.Server.SessionlessH2H1Requests > fallbackBefore);
     }
 
     [TestMethod]

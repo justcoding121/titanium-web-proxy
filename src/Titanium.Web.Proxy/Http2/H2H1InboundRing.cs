@@ -65,7 +65,13 @@ internal sealed class H2H1InboundRing
     private static readonly byte[] Terminator = "0\r\n\r\n"u8.ToArray();
     private static readonly byte[] CrLf = "\r\n"u8.ToArray();
 
+    private readonly bool _chunked;
     private readonly Lock gate = new();
+
+    internal H2H1InboundRing(bool chunked = true)
+    {
+        _chunked = chunked;
+    }
 
     /// <summary>Retained segments oldest first. The last one is the write target.</summary>
     private readonly List<Segment> segments = new();
@@ -73,6 +79,7 @@ internal sealed class H2H1InboundRing
     private readonly Record[] records = new Record[RecordCapacity];
     private int recordHead;
     private int recordTail;
+    private int takenRecords;
 
     private int writeOffset;
     private int unreadBytes;
@@ -139,6 +146,9 @@ internal sealed class H2H1InboundRing
     /// </returns>
     internal bool TryAppend(ReadOnlySpan<byte> payload, bool endStream)
     {
+        if (!_chunked)
+            return TryAppendRaw(payload, endStream);
+
         var slices = payload.Length == 0 ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
         var chunkOverhead = 0;
         if (payload.Length > 0)
@@ -162,31 +172,8 @@ internal sealed class H2H1InboundRing
             if (RecordCountLocked() + slices + (endStream ? 1 : 0) > RecordCapacity)
                 return false;
 
-            Span<byte> prefix = stackalloc byte[10];
-            var remaining = payload;
-            while (!remaining.IsEmpty)
-            {
-                var take = Math.Min(remaining.Length, MaxRecordPayload);
-                var slice = remaining.Slice(0, take);
-                if (!Utf8Formatter.TryFormat(slice.Length, prefix, out var prefixLength, new StandardFormat('x')))
-                    return false;
-                prefix[prefixLength++] = (byte)'\r';
-                prefix[prefixLength++] = (byte)'\n';
-
-                var recordLength = prefixLength + slice.Length + CrLf.Length;
-                if (TailRoomLocked() < recordLength)
-                    StartSegmentLocked();
-
-                var segment = WriteSegmentLocked();
-                var start = writeOffset;
-                WriteLocked(prefix.Slice(0, prefixLength));
-                WriteLocked(slice);
-                WriteLocked(CrLf);
-                PushRecordLocked(segment, start, writeOffset - start, slice.Length, endStream: false);
-                unreadPayload += slice.Length;
-                appendedPayload += slice.Length;
-                remaining = remaining.Slice(take);
-            }
+            if (!AppendSlicesLocked(payload, chunked: true))
+                return false;
 
             if (endStream)
             {
@@ -207,49 +194,101 @@ internal sealed class H2H1InboundRing
     }
 
     /// <summary>
+    ///     Stores <paramref name="payload" /> as raw body bytes with no HTTP/1.1 chunk framing, for a
+    ///     request that already declared its length. The pump stops at the declared length, so no
+    ///     terminal record is needed.
+    /// </summary>
+    private bool TryAppendRaw(ReadOnlySpan<byte> payload, bool endStream)
+    {
+        var slices = payload.IsEmpty ? 0 : (payload.Length + MaxRecordPayload - 1) / MaxRecordPayload;
+        lock (gate)
+        {
+            if (completed || cancelled || released)
+                return false;
+            if (payload.IsEmpty)
+            {
+                if (endStream)
+                {
+                    completed = true;
+                    SignalLocked();
+                }
+                return true;
+            }
+            if (unreadBytes + payload.Length > MaxUnreadBytes)
+                return false;
+            if (RecordCountLocked() + slices > RecordCapacity)
+                return false;
+
+            if (!AppendSlicesLocked(payload, chunked: false))
+                return false;
+
+            if (endStream)
+                completed = true;
+            SignalLocked();
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Slices <paramref name="payload" /> into one or more records, framing each as an HTTP/1.1 chunk when
+    ///     <paramref name="chunked" /> is set and as raw body bytes otherwise. Caller holds the gate.
+    /// </summary>
+    private bool AppendSlicesLocked(ReadOnlySpan<byte> payload, bool chunked)
+    {
+        Span<byte> prefix = stackalloc byte[10];
+        var remaining = payload;
+        while (!remaining.IsEmpty)
+        {
+            var take = Math.Min(remaining.Length, MaxRecordPayload);
+            var slice = remaining.Slice(0, take);
+
+            if (chunked)
+            {
+                if (!Utf8Formatter.TryFormat(slice.Length, prefix, out var prefixLength, new StandardFormat('x')))
+                    return false;
+                prefix[prefixLength++] = (byte)'\r';
+                prefix[prefixLength++] = (byte)'\n';
+
+                var recordLength = prefixLength + slice.Length + CrLf.Length;
+                if (TailRoomLocked() < recordLength)
+                    StartSegmentLocked();
+
+                var segment = WriteSegmentLocked();
+                var start = writeOffset;
+                WriteLocked(prefix.Slice(0, prefixLength));
+                WriteLocked(slice);
+                WriteLocked(CrLf);
+                PushRecordLocked(segment, start, writeOffset - start, slice.Length, endStream: false);
+            }
+            else
+            {
+                if (TailRoomLocked() < slice.Length)
+                    StartSegmentLocked();
+
+                var segment = WriteSegmentLocked();
+                var start = writeOffset;
+                WriteLocked(slice);
+                PushRecordLocked(segment, start, slice.Length, slice.Length, endStream: false);
+            }
+
+            unreadPayload += slice.Length;
+            appendedPayload += slice.Length;
+            remaining = remaining.Slice(take);
+        }
+
+        return true;
+    }
+
+    /// <summary>
     ///     Returns the next run of complete records for the pump to write in one call. The run starts at the
     ///     reader's position and stays inside one segment, so it can be handed to <c>Stream.WriteAsync</c>
     ///     without copying. The caller must <see cref="Consume" /> the batch only after the write completed.
     /// </summary>
     internal bool TryTakeBatch(int maxBytes, out ReadOnlyMemory<byte> memory, out int payloadBytes, out bool ended)
     {
-        memory = default;
-        payloadBytes = 0;
-        ended = false;
-
         lock (gate)
-        {
-            if (recordHead == recordTail)
-                return false;
-
-            var head = records[recordHead];
-            var taken = 0;
-            var payload = 0;
-            var index = recordHead;
-            var count = RecordCountLocked();
-            for (var i = 0; i < count; i++)
-            {
-                var record = records[index];
-                if (!ReferenceEquals(record.Segment, head.Segment))
-                    break;
-                if (taken > 0 && taken + record.Framed > maxBytes)
-                    break;
-
-                taken += record.Framed;
-                payload += record.Payload;
-                index = NextRecord(index);
-                if ((record.End & EndFlag) != 0)
-                {
-                    ended = true;
-                    break;
-                }
-            }
-
-            memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
-            payloadBytes = payload;
-        }
-
-        return true;
+            return TakeBatchLocked(maxBytes, out memory, out payloadBytes, out ended);
     }
 
     /// <summary>Releases a batch previously returned by <see cref="TryTakeBatch" />.</summary>
@@ -259,20 +298,85 @@ internal sealed class H2H1InboundRing
             return;
 
         lock (gate)
+            ConsumeLocked(framedBytes);
+    }
+
+    /// <summary>
+    ///     Releases the batch previously returned by <see cref="TryTakeBatch" /> and, under the same lock,
+    ///     takes the next run of complete records. Merging the two avoids a second lock acquisition on the
+    ///     steady-state pump path, where the H2 read loop is appending DATA frames under the same lock.
+    /// </summary>
+    internal bool ConsumeAndTakeBatch(int consumedFramedBytes, int maxBytes, out ReadOnlyMemory<byte> memory,
+        out int payloadBytes, out bool ended)
+    {
+        lock (gate)
         {
-            var remaining = framedBytes;
-            while (remaining > 0 && recordHead != recordTail)
+            ConsumeLocked(consumedFramedBytes);
+            return TakeBatchLocked(maxBytes, out memory, out payloadBytes, out ended);
+        }
+    }
+
+    /// <summary>Releases queued records up to <paramref name="framedBytes" /> framed bytes. Caller holds the gate.</summary>
+    private void ConsumeLocked(int framedBytes)
+    {
+        var remaining = framedBytes;
+        while (remaining > 0 && recordHead != recordTail)
+        {
+            var record = records[recordHead];
+            remaining -= record.Framed;
+            unreadBytes -= record.Framed;
+            unreadPayload -= record.Payload;
+            records[recordHead] = default;
+            recordHead = NextRecord(recordHead);
+            if (takenRecords > 0)
+                takenRecords--;
+            if (--record.Segment.Outstanding == 0)
+                RetireSegmentLocked(record.Segment);
+        }
+    }
+
+    /// <summary>
+    ///     Takes the next run of complete records, or returns <see langword="false" /> when none are queued.
+    ///     Caller holds the gate.
+    /// </summary>
+    private bool TakeBatchLocked(int maxBytes, out ReadOnlyMemory<byte> memory, out int payloadBytes, out bool ended)
+    {
+        memory = default;
+        payloadBytes = 0;
+        ended = false;
+
+        if (recordHead == recordTail)
+            return false;
+
+        var head = records[recordHead];
+        var taken = 0;
+        var payload = 0;
+        var takenCount = 0;
+        var index = recordHead;
+        var count = RecordCountLocked();
+        for (var i = 0; i < count; i++)
+        {
+            var record = records[index];
+            if (!ReferenceEquals(record.Segment, head.Segment))
+                break;
+            if (taken > 0 && taken + record.Framed > maxBytes)
+                break;
+
+            taken += record.Framed;
+            payload += record.Payload;
+            takenCount++;
+            index = NextRecord(index);
+            if ((record.End & EndFlag) != 0)
             {
-                var record = records[recordHead];
-                remaining -= record.Framed;
-                unreadBytes -= record.Framed;
-                unreadPayload -= record.Payload;
-                records[recordHead] = default;
-                recordHead = NextRecord(recordHead);
-                if (--record.Segment.Outstanding == 0)
-                    RetireSegmentLocked(record.Segment);
+                ended = true;
+                break;
             }
         }
+
+        takenRecords = takenCount;
+        memory = head.Segment.Buffer.AsMemory(head.Offset, taken);
+        payloadBytes = payload;
+        return true;
     }
 
     /// <summary>Marks the body complete without an explicit terminal chunk (teardown, or the origin stopped reading).</summary>
@@ -400,7 +504,9 @@ internal sealed class H2H1InboundRing
         {
             var lastIndex = recordTail == 0 ? records.Length - 1 : recordTail - 1;
             var last = records[lastIndex];
-            if (last.End == 0 && ReferenceEquals(last.Segment, segment) && last.Offset + last.Framed == offset)
+            var lastInFlight = takenRecords > 0 && RecordCountLocked() <= takenRecords;
+            if (!lastInFlight && last.End == 0 && ReferenceEquals(last.Segment, segment)
+                && last.Offset + last.Framed == offset)
             {
                 records[lastIndex] = new Record(segment, last.Offset, last.Framed + framed, last.Payload + payload,
                     end: false);
