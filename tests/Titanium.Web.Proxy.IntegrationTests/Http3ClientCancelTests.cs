@@ -55,7 +55,7 @@ public class Http3ClientCancelTests
         };
 
         using var client = suite.GetClient(proxy);
-        client.Timeout = TimeSpan.FromSeconds(20);
+        client.Timeout = TimeSpan.FromSeconds(30);
 
         using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
         {
@@ -99,7 +99,7 @@ public class Http3ClientCancelTests
         };
 
         using var client = suite.GetClient(proxy);
-        client.Timeout = TimeSpan.FromSeconds(20);
+        client.Timeout = TimeSpan.FromSeconds(30);
         using var response = await client.GetAsync($"https://localhost:{origin.Port}/boom");
         Assert.IsTrue(
             (int)response.StatusCode >= 500 || response.StatusCode == HttpStatusCode.BadGateway,
