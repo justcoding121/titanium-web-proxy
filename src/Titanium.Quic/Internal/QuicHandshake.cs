@@ -2158,9 +2158,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         => SealAndStage(kind, protector, payload, minimumDatagram, new SealExtras(countCongestion: true));
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, SealExtras extras)
+    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, SealExtras extras, byte[]? ownedPayload = null)
     {
-        if (TryRideApplicationAck(kind, protector, payload, minimumDatagram, extras, out int ridden))
+        // An adopted payload is already the retransmission copy, so an acknowledgement cannot be prepended to it
+        // without a second copy. Leave the ride for a packet that is not adopted.
+        if (ownedPayload is null && TryRideApplicationAck(kind, protector, payload, minimumDatagram, extras, out int ridden))
         {
             return ridden;
         }
@@ -2168,7 +2170,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         SealBuffer buffer = ReserveSealBuffer(kind, payload.Length, minimumDatagram, extras);
         try
         {
-            return SealReserved(kind, protector, payload, minimumDatagram, extras, ref buffer);
+            int result = SealReserved(kind, protector, payload, minimumDatagram, extras, ref buffer, ownedPayload);
+            if (result == 0 && ownedPayload is not null)
+            {
+                // The buffer was not adopted: a pre-seal failure left it holding plaintext. Zero and return it exactly once.
+                QuicPayloadCopies.Release(_buffers, ownedPayload, payload.Length, pooled: true);
+            }
+
+            return result;
         }
         finally
         {
@@ -2273,7 +2282,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ReadOnlySpan<byte> payload,
         int minimumDatagram,
         SealExtras extras,
-        ref SealBuffer buffer)
+        ref SealBuffer buffer,
+        byte[]? ownedPayload)
     {
         ulong number = NextPacketNumber(kind);
         if (!extras.CountCongestion && ExemptOutrunsStagedData(number))
@@ -2311,7 +2321,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CommitFlight(buffer.FlightAt, written);
         }
 
-        if (!StageSealedCopy(kind, number, payload, extras, ref buffer, written, destinationId, keyPhase))
+        if (!StageSealedCopy(kind, number, payload, extras, ref buffer, written, destinationId, keyPhase, ownedPayload))
         {
             return 0;
         }
@@ -2390,10 +2400,23 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ref SealBuffer buffer,
         int written,
         byte[] destinationId,
-        bool keyPhase)
+        bool keyPhase,
+        byte[]? ownedPayload)
     {
         // Application packets keep their retransmission copy in the connection's slab. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
-        byte[] copy = QuicPayloadCopies.Copy(_buffers, payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
+        // An adopted payload was rented up front and written directly, so it is the retransmission copy already and is not copied again.
+        byte[] copy;
+        bool copyPooled;
+        if (ownedPayload is not null)
+        {
+            copy = ownedPayload;
+            copyPooled = true;
+        }
+        else
+        {
+            copy = QuicPayloadCopies.Copy(_buffers, payload, kind == QuicPacketKind.OneRtt, out copyPooled);
+        }
+
         var staged = new QuicConnectionCore.SealedPacket
         {
             Kind = kind,
@@ -2413,7 +2436,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte[] packet = buffer.Packet!;
         if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
         {
-            QuicPayloadCopies.Release(_buffers, copy, payload.Length, copyPooled);
+            // An adopted buffer is released by SealAndStage (which zeroes it exactly once); a copied buffer is released here.
+            if (ownedPayload is null)
+            {
+                QuicPayloadCopies.Release(_buffers, copy, payload.Length, copyPooled);
+            }
+
             RewindShared(buffer);
             return false;
         }
@@ -3442,7 +3470,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ackLength = 0;
         }
 
-        byte[] frame = RentStageScratch(frameRoom, out bool sharedScratch);
+        // The stage buffer is the retransmission copy: frames are written straight into it and it is adopted by the sealed
+        // packet, so the payload is never copied a second time. It must be a dedicated pooled buffer, never the shared
+        // _stageScratch, because it leaves this method as the packet's retransmission copy.
+        byte[] frame = _buffers.Rent(frameRoom);
         StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held);
         try
         {
@@ -3456,7 +3487,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            ReturnStageScratch(frame, sharedScratch, cursor.Dirty);
+            // Every sealed packet's buffer was adopted (or released) by SealAndStage. Only the current, unsealed buffer is
+            // still held here, and it is empty because a packet is sealed before the cursor moves on.
+            if (cursor.Frame is not null)
+            {
+                if (cursor.Dirty > 0)
+                {
+                    CryptographicOperations.ZeroMemory(cursor.Frame.AsSpan(0, Math.Min(cursor.Dirty, cursor.Frame.Length)));
+                }
+
+                _buffers.Return(cursor.Frame);
+            }
         }
     }
 
@@ -3499,7 +3540,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ref struct StageCursor
     {
-        internal readonly byte[] Frame;
+        internal byte[] Frame;
         internal readonly int FrameRoom;
         internal readonly Span<byte> PendingAck;
         internal int AckLength;
@@ -3625,24 +3666,42 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
+    // Seals the packet the cursor is building, adopting its buffer as the retransmission copy so the payload is never
+    // copied a second time. On success a fresh buffer is rented for the next packet; on failure SealAndStage has already
+    // zeroed and returned the buffer, so the cursor holds none.
+    private int SealCursorPacket(ref StageCursor cursor)
+    {
+        byte[] frame = cursor.Frame;
+        int packetAt = cursor.PacketAt;
+        int sealedLength = SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, frame.AsSpan(0, packetAt), 0, new SealExtras(countCongestion: true), frame);
+        cursor.Frame = null!;
+        if (sealedLength > 0)
+        {
+            cursor.Frame = _buffers.Rent(cursor.FrameRoom);
+        }
+        cursor.PacketAt = 0;
+        cursor.Dirty = 0;
+        return sealedLength;
+    }
+
     private bool SealAndRestart(ref StageCursor cursor)
     {
         // The packet cannot take a whole frame header any more. Seal it (the frames it holds belong to streams whose
         // hand-out cursors have already moved) and start the next one with this frame.
-        if (cursor.PacketAt > cursor.Dirty)
+        int packetAt = cursor.PacketAt;
+        if (packetAt > cursor.Dirty)
         {
-            cursor.Dirty = cursor.PacketAt;
+            cursor.Dirty = packetAt;
         }
 
-        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) == 0)
+        if (SealCursorPacket(ref cursor) == 0)
         {
             // The connection is closing (a key limit or a closed core). The frames the packet already holds
             // have left the flow's hand-out cursor, and nothing more can be sent on this connection.
             return false;
         }
 
-        cursor.Held += cursor.PacketAt;
-        cursor.PacketAt = 0;
+        cursor.Held += packetAt;
         if (cursor.AckLength > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
@@ -3674,7 +3733,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
             // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
             // for the next pass.
-            if (cursor.PacketAt > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) > 0)
+            if (cursor.PacketAt > 0 && SealCursorPacket(ref cursor) > 0)
             {
                 if (cursor.AckLength > 0)
                 {
@@ -3703,7 +3762,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             cursor.Dirty = cursor.PacketAt;
         }
 
-        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) > 0)
+        if (SealCursorPacket(ref cursor) > 0)
         {
             if (cursor.AckLength > 0)
             {
