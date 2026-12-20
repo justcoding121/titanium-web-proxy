@@ -216,7 +216,7 @@ public class ServiceDiscoveryHardeningTests
                 }
             }
 
-            if (Volatile.Read(ref phase) <= 2)
+            if (ctx.Request.Query["resourceVersion"] != "3")
             {
                 // Expire the resourceVersion so every step has to relist.
                 ctx.Response.StatusCode = StatusCodes.Status410Gone;
