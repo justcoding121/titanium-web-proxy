@@ -937,14 +937,16 @@ internal static class Http1OverlapLoadGenerator
                 return;
 
             // Close the underlying TCP socket first so the native receive completes with an error
-            // and its completion callback unwinds before the SslStream (and its Network.framework
-            // context) is disposed. On macOS disposing the SslStream while the native callback is
-            // still pending dereferences freed memory (aborts the process).
+            // and its completion callback unwinds. On macOS Network.framework, cancelling the read
+            // via CancellationToken completes the managed task without waiting for the native
+            // nw_connection_receive callback to unwind, so we deliberately do NOT dispose the
+            // SslStream here: disposing it would free SafeDeleteNwContext while the native callback
+            // is still pending and dereference freed memory (aborts the process). Leave the
+            // SslStream for GC finalization instead.
             try { tcp?.Dispose(); } catch { /* ignore */ }
             readCts.Cancel();
             try { pendingRead?.GetAwaiter().GetResult(); } catch { /* ignore */ }
             readCts.Dispose();
-            try { stream.Dispose(); } catch { /* ignore */ }
         }
 
         public async ValueTask DisposeAsync()
@@ -953,13 +955,15 @@ internal static class Http1OverlapLoadGenerator
                 return;
 
             // Close the underlying TCP socket first so the native receive completes with an error
-            // and its completion callback unwinds before the SslStream (and its Network.framework
-            // context) is disposed. On macOS disposing the SslStream while the native callback is
-            // still pending dereferences freed memory (aborts the process).
+            // and its completion callback unwinds. On macOS Network.framework, cancelling the read
+            // via CancellationToken completes the managed task without waiting for the native
+            // nw_connection_receive callback to unwind, so we deliberately do NOT dispose the
+            // SslStream here: disposing it would free SafeDeleteNwContext while the native callback
+            // is still pending and dereference freed memory (aborts the process). Leave the
+            // SslStream for GC finalization instead.
             try { tcp?.Dispose(); } catch { /* ignore */ }
 
-            // Cancel any in-flight read and await it before disposing the SslStream. Awaiting the
-            // cancelled read lets the native operation unwind first.
+            // Cancel any in-flight read and await it before returning.
             readCts.Cancel();
             var pending = pendingRead;
             if (pending != null)
@@ -968,7 +972,6 @@ internal static class Http1OverlapLoadGenerator
             }
 
             readCts.Dispose();
-            try { stream.Dispose(); } catch { /* ignore */ }
         }
     }
 }
