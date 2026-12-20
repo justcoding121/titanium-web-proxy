@@ -56,6 +56,7 @@ jobs:
           TWP_MANAGED_TLS: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
             --filter "TestCategory!=Slow"
 
       - name: Record the soft result
