@@ -14,6 +14,7 @@ internal class HttpContinueServer
     private static readonly Encoding _msgEncoding = HttpHelper.GetEncodingFromContentType(null);
     public HttpStatusCode ExpectationResponse;
     public string ResponseBody = string.Empty;
+    private string _pendingBody = string.Empty;
 
     public async Task HandleRequest(ConnectionContext context)
     {
@@ -57,9 +58,10 @@ internal class HttpContinueServer
         context.Transport.Output.Complete();
     }
 
-    private static async Task<Request?> ReadHeaders(PipeReader input)
+    private async Task<Request?> ReadHeaders(PipeReader input)
     {
         Request? request = null;
+        _pendingBody = string.Empty;
         try
         {
             var requestMsg = string.Empty;
@@ -73,6 +75,16 @@ internal class HttpContinueServer
 
                 input.AdvanceTo(result.Buffer.End);
             }
+
+            // Headers are complete. Any body bytes that coalesced with the
+            // headers in the same pipe read are already in requestMsg past the
+            // \r\n\r\n terminator. Carry them into ReadBody so it does not wait
+            // forever for body bytes that were already consumed from the pipe.
+            var headerEnd = requestMsg.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (headerEnd >= 0)
+            {
+                _pendingBody = requestMsg.Substring(headerEnd + 4);
+            }
         }
         catch (Exception ex)
         {
@@ -82,9 +94,10 @@ internal class HttpContinueServer
         return request;
     }
 
-    private static async Task<Request?> ReadBody(Request? request, PipeReader input)
+    private async Task<Request?> ReadBody(Request? request, PipeReader input)
     {
-        var msg = request!.HeaderText;
+        var msg = request!.HeaderText + _pendingBody;
+        _pendingBody = string.Empty;
         try
         {
             while ((request = HttpMessageParsing.ParseRequest(msg, true)) == null)
