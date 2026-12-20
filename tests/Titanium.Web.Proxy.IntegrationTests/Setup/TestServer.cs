@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,17 @@ public class TestServer : IDisposable
     public TestServer(X509Certificate2 serverCertificate, bool requireMutualTls)
     {
         host = Host.CreateDefaultBuilder()
+            .ConfigureAppConfiguration((_, config) =>
+            {
+                // This test host reads no appsettings. Drop the file configuration sources so each
+                // TestServer does not allocate a FileSystemWatcher (one inotify instance on Linux).
+                // With ~100+ [TestClass]es each creating a TestServer, the default reloadOnChange
+                // providers exhaust the 128-instance inotify limit and the suite hangs.
+                foreach (var source in config.Sources.OfType<FileConfigurationSource>().ToList())
+                {
+                    config.Sources.Remove(source);
+                }
+            })
             .ConfigureLogging(logging =>
             {
                 logging.ClearProviders();
