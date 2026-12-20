@@ -68,7 +68,7 @@ public class Http2CompressedRelayShortWindowTests
             NullLogger.Instance,
             httpInterceptionEnabled: false).WaitAsync(TimeSpan.FromSeconds(10));
 
-        await state.ClientWriteChain.WaitAsync(TimeSpan.FromSeconds(10));
+        await state.ServerWriteChain.WaitAsync(TimeSpan.FromSeconds(10));
         return (output.ToArray(), state);
     }
 
