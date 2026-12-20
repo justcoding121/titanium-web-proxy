@@ -122,7 +122,8 @@ internal sealed class SohSpscRingBuffer : IDisposable
     /// </summary>
     public void Complete(Exception? error)
     {
-        _error = error;
+        if (error != null)
+            Interlocked.CompareExchange(ref _error, error, null);
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;
 
