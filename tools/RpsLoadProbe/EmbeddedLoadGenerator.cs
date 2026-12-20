@@ -789,8 +789,19 @@ internal static class Http1OverlapLoadGenerator
                 writeRest = stream.WriteAsync(requestBody.AsMemory(first), cancellationToken).AsTask();
             }
 
-            var status = await ReadStatusAndDrainAsync(cancellationToken);
-            await writeRest;
+            int status;
+            try
+            {
+                status = await ReadStatusAndDrainAsync(cancellationToken);
+            }
+            finally
+            {
+                // Await the in-flight body write even when the read throws, so the SslStream is
+                // never disposed while a write is still pending (macOS Network.framework native
+                // completion callback dereferences freed memory if the stream is torn down early).
+                await writeRest;
+            }
+
             if (status < 0)
                 throw new EndOfStreamException("EOF before HTTP headers.");
             if (status is < 200 or >= 300)
@@ -925,11 +936,15 @@ internal static class Http1OverlapLoadGenerator
             if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
 
+            // Close the underlying TCP socket first so the native receive completes with an error
+            // and its completion callback unwinds before the SslStream (and its Network.framework
+            // context) is disposed. On macOS disposing the SslStream while the native callback is
+            // still pending dereferences freed memory (aborts the process).
+            try { tcp?.Dispose(); } catch { /* ignore */ }
             readCts.Cancel();
             try { pendingRead?.GetAwaiter().GetResult(); } catch { /* ignore */ }
             readCts.Dispose();
             try { stream.Dispose(); } catch { /* ignore */ }
-            try { tcp?.Dispose(); } catch { /* ignore */ }
         }
 
         public async ValueTask DisposeAsync()
@@ -937,10 +952,14 @@ internal static class Http1OverlapLoadGenerator
             if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
 
-            // Cancel any in-flight read and await it before disposing the SslStream. On macOS the
-            // Network.framework backend completes reads via a native callback that dereferences the
-            // freed context if the stream is disposed while a read is still pending (aborts the
-            // process). Awaiting the cancelled read lets the native operation unwind first.
+            // Close the underlying TCP socket first so the native receive completes with an error
+            // and its completion callback unwinds before the SslStream (and its Network.framework
+            // context) is disposed. On macOS disposing the SslStream while the native callback is
+            // still pending dereferences freed memory (aborts the process).
+            try { tcp?.Dispose(); } catch { /* ignore */ }
+
+            // Cancel any in-flight read and await it before disposing the SslStream. Awaiting the
+            // cancelled read lets the native operation unwind first.
             readCts.Cancel();
             var pending = pendingRead;
             if (pending != null)
@@ -950,7 +969,6 @@ internal static class Http1OverlapLoadGenerator
 
             readCts.Dispose();
             try { stream.Dispose(); } catch { /* ignore */ }
-            try { tcp?.Dispose(); } catch { /* ignore */ }
         }
     }
 }
