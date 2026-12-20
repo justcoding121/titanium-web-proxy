@@ -115,6 +115,7 @@ public class CliHostedPlusDashboardPlaywrightTests : PageTest
 
         await OpenAsync(_prefix + "routes");
         await Expect(Page.GetByTestId("dest-row-d1")).ToBeVisibleAsync();
+        await Expect(Page.GetByTestId("live-status")).ToContainTextAsync("Live");
 
         await Page.GetByTestId("btn-drain-d1").ClickAsync();
         await Expect(Page.GetByTestId("dest-state-d1")).ToContainTextAsync("Draining");
