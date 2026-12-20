@@ -65,7 +65,7 @@ internal sealed class QuicHttp3OriginServer : IAsyncDisposable
                 boundV6 = v6;
                 break;
             }
-            catch (Exception ex) when (attempt < maxAttempts && IsUdpAddressInUse(ex))
+            catch (Exception ex) when (attempt < maxAttempts && IsRetryableBindFailure(ex))
             {
                 v6?.DisposeAsync().AsTask().GetAwaiter().GetResult();
                 boundV4?.DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -117,7 +117,7 @@ internal sealed class QuicHttp3OriginServer : IAsyncDisposable
         return QuicListener.ListenAsync(options).AsTask().GetAwaiter().GetResult();
     }
 
-    private static bool IsUdpAddressInUse(Exception ex)
+    internal static bool IsRetryableBindFailure(Exception ex)
     {
         for (Exception? cur = ex; cur != null; cur = cur.InnerException)
         {
