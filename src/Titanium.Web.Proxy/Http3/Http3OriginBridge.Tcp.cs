@@ -1663,16 +1663,24 @@ internal static partial class Http3OriginBridge
             // GET paid a new origin TLS handshake (Windows ~300 ms / tens of RPS).
             // When StreamBodyWriter owns the body copy, delay release until after the client emit
             // path finishes — mark closeConnection so keep-alive is not reused with unread bytes.
+            var deferRingCleanup = false;
             if (connection != null)
             {
                 if (sessionArgs.HttpClient.Response.StreamBodyWriter != null &&
                     !sessionArgs.HttpClient.Response.IsBodyRead)
                 {
                     // Hand off: StreamBodyWriter will finish the socket read; release after copy
-                    // by wrapping the writer.
+                    // by wrapping the writer. The ring cleanup is deferred to the same wrapper:
+                    // awaiting the pump here would deadlock the duplex path (the client waits for
+                    // response HEADERS before sending the remaining body, but HEADERS are only
+                    // emitted after this method returns).
+                    deferRingCleanup = true;
                     var owned = connection;
                     var shouldClose = closeConnection;
                     var inner = sessionArgs.HttpClient.Response.StreamBodyWriter;
+                    var ring = earlyBodyChannel;
+                    var pump = earlyBodyPump;
+                    var upload = uploadTask;
                     sessionArgs.HttpClient.Response.StreamBodyWriter = async (dest, ct) =>
                     {
                         var copyCompleted = false;
@@ -1689,6 +1697,21 @@ internal static partial class Http3OriginBridge
                                 || (owned.Stream is Helpers.HttpStream residual && residual.DataAvailable))
                                 shouldClose = true;
                             await server.TcpConnectionFactory.Release(owned, shouldClose);
+
+                            // The pump's ContinueWith already completed the ring once the upload
+                            // finished, so Complete/await/Dispose is safe now.
+                            ring?.Complete(null);
+                            if (pump != null)
+                            {
+                                try { await pump; }
+                                catch { /* best effort */ }
+                            }
+                            if (upload != null)
+                            {
+                                try { await upload; }
+                                catch { /* best effort */ }
+                            }
+                            ring?.Dispose();
                         }
                     };
                 }
@@ -1702,20 +1725,23 @@ internal static partial class Http3OriginBridge
             // downstream response handling, callbacks, and the traffic tape.
             request.HttpVersion = clientHttpVersion;
 
-            // Unblock the producer first, then wait for it, then wait for the consumer, then
-            // dispose the ring (returning any slots the consumer never read).
-            earlyBodyChannel?.Complete(null);
-            if (earlyBodyPump != null)
+            if (!deferRingCleanup)
             {
-                try { await earlyBodyPump; }
-                catch { /* best effort */ }
+                // Unblock the producer first, then wait for it, then wait for the consumer, then
+                // dispose the ring (returning any slots the consumer never read).
+                earlyBodyChannel?.Complete(null);
+                if (earlyBodyPump != null)
+                {
+                    try { await earlyBodyPump; }
+                    catch { /* best effort */ }
+                }
+                if (uploadTask != null)
+                {
+                    try { await uploadTask; }
+                    catch { /* best effort */ }
+                }
+                earlyBodyChannel?.Dispose();
             }
-            if (uploadTask != null)
-            {
-                try { await uploadTask; }
-                catch { /* best effort */ }
-            }
-            earlyBodyChannel?.Dispose();
 
             if (smallBodyBuffer != null)
             {
