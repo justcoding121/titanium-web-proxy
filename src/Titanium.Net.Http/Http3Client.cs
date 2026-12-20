@@ -107,7 +107,6 @@ internal static class Http3Client
         DecompressionMethods decompression = exchange.Decompression;
         ManagedQuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
         await WriteRequestAsync(stream, request, uri, qpack, encoder, decompression, cancellationToken).ConfigureAwait(false);
-        await stream.CompleteWritesAsync(cancellationToken).ConfigureAwait(false);
         HttpResponseMessage response = await ReadResponseAsync(stream, release, qpack, decompression, cancellationToken).ConfigureAwait(false);
         response.RequestMessage = request;
         response.Version = HttpVersion.Version30;
@@ -386,27 +385,31 @@ internal static class Http3Client
         }
 
         byte[] block = await EncodeRequestAsync(fields, qpack, encoder, cancellationToken).ConfigureAwait(false);
-        await WriteFrameAsync(stream, Http3FrameType.Headers, block, cancellationToken).ConfigureAwait(false);
-        if (request.Content is null)
+
+        byte[]? body = null;
+        if (request.Content is not null)
         {
+            using var buffered = new MemoryStream();
+            await request.Content.CopyToAsync(buffered, cancellationToken).ConfigureAwait(false);
+            body = buffered.ToArray();
+        }
+
+        if (body is not { Length: > 0 })
+        {
+            await WriteFrameAsync(stream, Http3FrameType.Headers, block, completeWrites: true, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        using var buffered = new MemoryStream();
-        await request.Content.CopyToAsync(buffered, cancellationToken).ConfigureAwait(false);
-        if (buffered.Length == 0)
-        {
-            return;
-        }
+        await WriteFrameAsync(stream, Http3FrameType.Headers, block, completeWrites: false, cancellationToken).ConfigureAwait(false);
 
         byte[] chunk = new byte[Http3FrameCodec.RelayUnitBytes];
         int offset = 0;
-        int remaining = (int)buffered.Length;
+        int remaining = body.Length;
         while (remaining > 0)
         {
             int count = Math.Min(chunk.Length, remaining);
-            buffered.GetBuffer().AsSpan(offset, count).CopyTo(chunk);
-            await WriteFrameAsync(stream, Http3FrameType.Data, chunk.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+            body.AsSpan(offset, count).CopyTo(chunk);
+            await WriteFrameAsync(stream, Http3FrameType.Data, chunk.AsMemory(0, count), completeWrites: remaining == count, cancellationToken).ConfigureAwait(false);
             offset += count;
             remaining -= count;
         }
@@ -486,11 +489,11 @@ internal static class Http3Client
         return new Frame(type.Value, payload);
     }
 
-    private static Task WriteFrameAsync(Stream stream, ulong type, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    private static Task WriteFrameAsync(ManagedQuicStream stream, ulong type, ReadOnlyMemory<byte> payload, bool completeWrites, CancellationToken cancellationToken)
     {
         byte[] frame = new byte[payload.Length + 16];
         int written = Http3FrameCodec.Write(frame, type, payload.Span);
-        return stream.WriteAsync(frame.AsMemory(0, written), cancellationToken).AsTask();
+        return stream.WriteAsync(frame.AsMemory(0, written), completeWrites, cancellationToken).AsTask();
     }
 
     private static async Task<byte[]> EncodeRequestAsync(

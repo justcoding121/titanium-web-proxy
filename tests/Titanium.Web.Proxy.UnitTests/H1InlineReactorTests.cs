@@ -3868,7 +3868,7 @@ public class H1InlineReactorTests
         Assert.AreEqual(200, first.Status);
         Assert.AreEqual("hello-chunked", Encoding.ASCII.GetString(first.Body));
 
-        var second = await ReadResponseAsync(stream);
+        var second = await ReadResponseAsync(stream, first.Remainder);
         Assert.AreEqual("ping", Encoding.ASCII.GetString(second.Body),
             "the response after a chunked body is not swallowed by it");
     }
@@ -5509,7 +5509,7 @@ public class H1InlineReactorTests
             // so waiting for a close would hang exactly where a real client would not.
             var consumedTo = await ReadChunkedAsync(stream, buffered, bodyStart);
             var bytes = buffered.ToArray();
-            return new InlineResponse(status, DecodeChunked(bytes.AsSpan(bodyStart, consumedTo - bodyStart)));
+            return new InlineResponse(status, DecodeChunked(bytes.AsSpan(bodyStart, consumedTo - bodyStart)), RemainderAfter(bytes, consumedTo));
         }
 
         var length = ParseContentLength(head);
@@ -5528,7 +5528,7 @@ public class H1InlineReactorTests
             }
 
             var available = Math.Min(length, Math.Max(0, all.Length - bodyStart));
-            return new InlineResponse(status, all.AsSpan(bodyStart, available).ToArray());
+            return new InlineResponse(status, all.AsSpan(bodyStart, available).ToArray(), RemainderAfter(all, bodyStart + available));
         }
 
         // No framing at all: the body is delimited by the origin closing the connection.
@@ -5545,6 +5545,18 @@ public class H1InlineReactorTests
 
         all = buffered.ToArray();
         return new InlineResponse(status, all.AsSpan(bodyStart, Math.Max(0, all.Length - bodyStart)).ToArray());
+    }
+
+    private static MemoryStream? RemainderAfter(byte[] data, int offset)
+    {
+        if (offset >= data.Length)
+        {
+            return null;
+        }
+
+        var remainder = new MemoryStream();
+        remainder.Write(data, offset, data.Length - offset);
+        return remainder;
     }
 
     /// <summary>
@@ -5727,7 +5739,7 @@ public class H1InlineReactorTests
         return -1;
     }
 
-    private readonly record struct InlineResponse(int Status, byte[] Body);
+    private readonly record struct InlineResponse(int Status, byte[] Body, MemoryStream? Remainder = null);
 
     private sealed class StartedInlineProxy : IDisposable
     {
