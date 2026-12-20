@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -221,6 +222,96 @@ public sealed class ManagedAesGcmTests
     }
 
     [TestMethod]
+    public void StreamingEncryptMatchesContiguousAcrossSplitPoints()
+    {
+        SkipWithoutInstructions();
+        int[] lengths = [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 200, 1000, 4096, 65536];
+        foreach (int keyLength in new[] { 16, 32 })
+        {
+            byte[] key = Random(keyLength);
+            using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+            foreach (int length in lengths)
+            {
+                byte[] plain = Random(length);
+                byte[] nonce = Random(12);
+                byte[] aad = length % 2 == 0 ? Random(length % 40) : [];
+
+                byte[] expected = new byte[length];
+                byte[] expectedTag = new byte[16];
+                gcm.Encrypt(nonce, plain, expected, expectedTag, aad);
+
+                foreach (int[] splits in SplitPoints(length))
+                {
+                    byte[] actual = new byte[length];
+                    byte[] actualTag = new byte[16];
+                    ManagedAesGcm.Stream stream = gcm.CreateStream();
+                    stream.Init(nonce, aad);
+                    int at = 0;
+                    foreach (int split in splits)
+                    {
+                        int take = split - at;
+                        stream.Process(plain.AsSpan(at, take), actual.AsSpan(at, take));
+                        at = split;
+                    }
+
+                    stream.Finish(actualTag);
+                    CollectionAssert.AreEqual(expected, actual, $"length {length} key {keyLength} splits {string.Join(',', splits)}");
+                    CollectionAssert.AreEqual(expectedTag, actualTag, $"tag length {length} key {keyLength} splits {string.Join(',', splits)}");
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    public void StreamingEncryptInPlaceMatchesContiguous()
+    {
+        SkipWithoutInstructions();
+        byte[] key = Random(16);
+        using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+        byte[] plain = Random(1000);
+        byte[] nonce = Random(12);
+        byte[] aad = Random(13);
+
+        byte[] expected = new byte[plain.Length];
+        byte[] expectedTag = new byte[16];
+        gcm.Encrypt(nonce, plain, expected, expectedTag, aad);
+
+        byte[] inplace = (byte[])plain.Clone();
+        byte[] tag = new byte[16];
+        ManagedAesGcm.Stream stream = gcm.CreateStream();
+        stream.Init(nonce, aad);
+        stream.Process(inplace.AsSpan(0, 17), inplace.AsSpan(0, 17));
+        stream.Process(inplace.AsSpan(17), inplace.AsSpan(17));
+        stream.Finish(tag);
+        CollectionAssert.AreEqual(expected, inplace);
+        CollectionAssert.AreEqual(expectedTag, tag);
+    }
+
+    [TestMethod]
+    public void StreamingEncryptMatchesNistVector()
+    {
+        SkipWithoutInstructions();
+        byte[] key = Convert.FromHexString("feffe9928665731c6d6a8f9467308308");
+        byte[] nonce = Convert.FromHexString("cafebabefacedbaddecaf888");
+        byte[] plain = Convert.FromHexString("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255");
+        byte[] aad = [];
+        byte[] expectedCipher = Convert.FromHexString("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985");
+        byte[] expectedTag = Convert.FromHexString("4d5c2af327cd64a62cf35abd2ba6fab4");
+
+        using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+        byte[] cipher = new byte[plain.Length];
+        byte[] tag = new byte[16];
+        ManagedAesGcm.Stream stream = gcm.CreateStream();
+        stream.Init(nonce, aad);
+        stream.Process(plain.AsSpan(0, 17), cipher.AsSpan(0, 17));
+        stream.Process(plain.AsSpan(17, 3), cipher.AsSpan(17, 3));
+        stream.Process(plain.AsSpan(20), cipher.AsSpan(20));
+        stream.Finish(tag);
+        CollectionAssert.AreEqual(expectedCipher, cipher);
+        CollectionAssert.AreEqual(expectedTag, tag);
+    }
+
+    [TestMethod]
     public void TamperedTagClearsThePlaintextAndWrongSizesThrow()
     {
         SkipWithoutInstructions();
@@ -429,6 +520,41 @@ public sealed class ManagedAesGcmTests
         if (!ManagedAesGcm.IsSupported)
         {
             Assert.Inconclusive("This CPU does not have the instructions.");
+        }
+    }
+
+    private static IEnumerable<int[]> SplitPoints(int length)
+    {
+        yield return [length];
+        if (length > 0)
+        {
+            yield return [0, length];
+            yield return [length, length];
+            yield return [1, length];
+            if (length >= 15)
+            {
+                yield return [15, length];
+            }
+
+            if (length >= 16)
+            {
+                yield return [16, length];
+            }
+
+            if (length >= 17)
+            {
+                yield return [17, length];
+            }
+
+            if (length >= 33)
+            {
+                yield return [1, 15, 16, 17, 31, 32, 33, length];
+            }
+
+            if (length >= 64)
+            {
+                yield return [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 64, length];
+            }
         }
     }
 

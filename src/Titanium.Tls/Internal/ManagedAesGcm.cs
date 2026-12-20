@@ -301,6 +301,9 @@ internal sealed class ManagedAesGcm : IDisposable
         return ok;
     }
 
+    /// <summary>Creates a streaming encryptor that seals a message split across spans, reusing this cipher's key schedule.</summary>
+    internal Stream CreateStream() => new Stream(this);
+
     public void Dispose()
     {
         if (_disposed)
@@ -1032,4 +1035,176 @@ internal sealed class ManagedAesGcm : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<byte> ExpandStep(Vector128<byte> key, Vector128<byte> assist) =>
         XorExpand(key, X86Sse2.Shuffle(assist.AsInt32(), 0xFF).AsByte());
+
+    /// <summary>
+    /// A streaming AES-GCM encryptor that seals a message split across non-contiguous spans. The caller initialises it with the nonce and the
+    /// associated data, feeds the plaintext one span at a time (each into a ciphertext span of the same length, in place allowed), and finishes
+    /// with the 16-byte tag. The GHASH accumulator and the 32-bit counter are kept across the <see cref="Process"/> calls, so the result is
+    /// byte-identical to <see cref="Encrypt"/> on the same key, nonce, associated data and plaintext, whatever the split points. A partial
+    /// 16-byte block at the end of a span is buffered: its ciphertext is written immediately from the keystream, and its GHASH is deferred until
+    /// the next span completes the block or <see cref="Finish"/> runs.
+    /// </summary>
+    internal sealed class Stream
+    {
+        private readonly ManagedAesGcm _gcm;
+        private Vector128<uint> _iv;
+        private Vector128<byte> _mask;
+        private Vector128<ulong> _y;
+        private uint _counter;
+        private ulong _aadBits;
+        private ulong _plaintextBits;
+        private readonly byte[] _partial = new byte[16];
+        private readonly byte[] _partialKey = new byte[16];
+        private int _partialLength;
+        private bool _finished;
+
+        internal Stream(ManagedAesGcm gcm) => _gcm = gcm;
+
+        /// <summary>Starts a message with the 12-byte nonce and the associated data. The associated data is hashed here, before any plaintext.</summary>
+        internal void Init(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> associatedData)
+        {
+            ObjectDisposedException.ThrowIf(_gcm._disposed, _gcm);
+            if (nonce.Length != NonceLength)
+            {
+                throw new ArgumentException("The nonce must be 12 bytes.", nameof(nonce));
+            }
+
+            Span<byte> ivBytes = stackalloc byte[16];
+            nonce.CopyTo(ivBytes);
+            _iv = Vector128.Create<byte>(ivBytes).AsUInt32();
+            _mask = _gcm.EncryptBlock(WithCounter(_iv, 1));
+            _y = Vector128<ulong>.Zero;
+            _counter = 2;
+            _aadBits = (ulong)associatedData.Length * 8;
+            _plaintextBits = 0;
+            _partialLength = 0;
+            _finished = false;
+
+            int aadAt = 0;
+            while (associatedData.Length - aadAt >= 16)
+            {
+                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(associatedData.Slice(aadAt, 16))).AsUInt64(), _gcm._h1);
+                aadAt += 16;
+            }
+
+            if (associatedData.Length > aadAt)
+            {
+                Span<byte> pad = stackalloc byte[16];
+                associatedData[aadAt..].CopyTo(pad);
+                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(pad)).AsUInt64(), _gcm._h1);
+            }
+        }
+
+        /// <summary>
+        /// Encrypts one plaintext span into a ciphertext span of the same length. The two spans may be the same buffer. A trailing partial block
+        /// is buffered and its ciphertext is written immediately, so every call writes exactly <paramref name="plaintext"/>.Length bytes.
+        /// </summary>
+        internal void Process(ReadOnlySpan<byte> plaintext, Span<byte> ciphertext)
+        {
+            ObjectDisposedException.ThrowIf(_gcm._disposed, _gcm);
+            if (_finished)
+            {
+                throw new InvalidOperationException("The stream is already finished.");
+            }
+
+            if (plaintext.Length != ciphertext.Length)
+            {
+                throw new ArgumentException("The input and output must be the same length.");
+            }
+
+            _plaintextBits += (ulong)plaintext.Length * 8;
+
+            int at = 0;
+
+            // Complete the partial block left by the previous call, if any.
+            if (_partialLength > 0)
+            {
+                int need = 16 - _partialLength;
+                int take = Math.Min(need, plaintext.Length);
+                for (int j = 0; j < take; j++)
+                {
+                    byte c = (byte)(plaintext[at + j] ^ _partialKey[_partialLength + j]);
+                    ciphertext[at + j] = c;
+                    _partial[_partialLength + j] = c;
+                }
+
+                _partialLength += take;
+                at += take;
+                if (_partialLength < 16)
+                {
+                    return;
+                }
+
+                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(_partial)).AsUInt64(), _gcm._h1);
+                _partialLength = 0;
+            }
+
+            int length = plaintext.Length;
+            if (at < length)
+            {
+                ref readonly byte src = ref MemoryMarshal.GetReference(plaintext);
+                ref byte dst = ref MemoryMarshal.GetReference(ciphertext);
+                if (EightBlockEligible)
+                {
+                    at += _gcm.BulkEight(encrypt: true, in src, ref dst, at, length, _iv, ref _counter, ref _y);
+                }
+
+                at += _gcm.Bulk(encrypt: true, in src, ref dst, at, length, _iv, ref _counter, ref _y);
+                while (length - at >= 16)
+                {
+                    Vector128<byte> k = WithCounter(_iv, _counter++);
+                    k = _gcm.EncryptBlock(k);
+                    Vector128<byte> i = Vector128.LoadUnsafe(in src, (nuint)at);
+                    Vector128<byte> o = i ^ k;
+                    o.StoreUnsafe(ref dst, (nuint)at);
+                    _y = Multiply(_y ^ Reflect(o).AsUInt64(), _gcm._h1);
+                    at += 16;
+                }
+
+                int rest = length - at;
+                if (rest > 0)
+                {
+                    _gcm.EncryptBlock(WithCounter(_iv, _counter++)).CopyTo(_partialKey);
+                    Array.Clear(_partial);
+                    for (int j = 0; j < rest; j++)
+                    {
+                        byte c = (byte)(plaintext[at + j] ^ _partialKey[j]);
+                        ciphertext[at + j] = c;
+                        _partial[j] = c;
+                    }
+
+                    _partialLength = rest;
+                }
+            }
+        }
+
+        /// <summary>Writes the 16-byte tag and ends the message. The stream cannot be used again until <see cref="Init"/> is called.</summary>
+        internal void Finish(Span<byte> tag)
+        {
+            ObjectDisposedException.ThrowIf(_gcm._disposed, _gcm);
+            if (_finished)
+            {
+                throw new InvalidOperationException("The stream is already finished.");
+            }
+
+            if (tag.Length != TagLength)
+            {
+                throw new ArgumentException("The tag must be 16 bytes.", nameof(tag));
+            }
+
+            if (_partialLength > 0)
+            {
+                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(_partial)).AsUInt64(), _gcm._h1);
+                _partialLength = 0;
+            }
+
+            Span<byte> lengths = stackalloc byte[16];
+            BinaryPrimitives.WriteUInt64BigEndian(lengths, _aadBits);
+            BinaryPrimitives.WriteUInt64BigEndian(lengths[8..], _plaintextBits);
+            _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(lengths)).AsUInt64(), _gcm._h1);
+            Vector128<byte> result = Reflect(_y.AsByte()) ^ _mask;
+            result.CopyTo(tag);
+            _finished = true;
+        }
+    }
 }
