@@ -925,6 +925,8 @@ internal static class Http1OverlapLoadGenerator
             if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
 
+            readCts.Cancel();
+            try { pendingRead?.GetAwaiter().GetResult(); } catch { /* ignore */ }
             readCts.Dispose();
             try { stream.Dispose(); } catch { /* ignore */ }
             try { tcp?.Dispose(); } catch { /* ignore */ }
