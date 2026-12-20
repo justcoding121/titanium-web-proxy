@@ -1224,18 +1224,6 @@ internal static partial class Http3OriginBridge
         // Prefer live pump (H3 client DATA → H1 body). Fall back to full buffer only when a
         // BeforeRequest handler already called GetRequestBody, or no pump is available.
         var streamRequestBody = !request.IsBodyRead && sessionArgs.Http3RequestBodyPump != null;
-        // Small known-Content-Length bodies (<= 16 KiB) are buffered directly and written to the
-        // origin in one go, bypassing the channel/pump (same eligibility as the sessionless path).
-        if (streamRequestBody
-            && request.HasBody
-            && request.ContentLength >= 0
-            && request.ContentLength <= H3SessionlessDispatch.MaxSmallBodyBytes
-            && sessionArgs.Http3BufferedBodyReader != null)
-        {
-            await sessionArgs.GetRequestBody(cancellationToken);
-            streamRequestBody = false;
-        }
-
         if (!streamRequestBody && !request.IsBodyReceived && sessionArgs.Http3BufferedBodyReader != null)
         {
             if (request.HasBody)
@@ -1296,8 +1284,6 @@ internal static partial class Http3OriginBridge
 
         TcpServerConnection? connection = null;
         var closeConnection = true;
-        SohSpscRingBuffer? earlyBodyChannel = null;
-        Task? earlyBodyPump = null;
         try
         {
             var isHttps = sessionArgs.IsHttps;
@@ -1317,18 +1303,46 @@ internal static partial class Http3OriginBridge
                 poolKey = poolEp.CachedHttp11PoolKey;
             }
 
-            // Phase 3: when streaming an upload, start reading client DATA into a ring buffer in
+            // Phase 3: when streaming an upload, start reading client DATA into a channel in
             // parallel with the origin TCP/TLS connect so MsQuic is not stalled on a full window.
+            Channel<(byte[] Buffer, int Length)>? earlyBodyChannel = null;
+            Task? earlyBodyPump = null;
             if (streamRequestBody && request.HasBody && sessionArgs.Http3RequestBodyPump != null)
             {
-                earlyBodyChannel = new SohSpscRingBuffer(256);
+                earlyBodyChannel = Channel.CreateBounded<(byte[] Buffer, int Length)>(
+                    new BoundedChannelOptions(256)
+                    {
+                        SingleReader = true,
+                        SingleWriter = true,
+                        FullMode = BoundedChannelFullMode.Wait
+                    });
                 var pump = sessionArgs.Http3RequestBodyPump;
-                var ring = earlyBodyChannel;
+                var writer = earlyBodyChannel.Writer;
                 earlyBodyPump = pump(
-                    (data, ct) => ring.WriteAsync(data, ct),
+                    async (data, ct) =>
+                    {
+                        if (data.IsEmpty)
+                            return;
+                        // Rent before enqueue: StreamRequestBodyToWriteAsync returns the frame's
+                        // ArrayPool buffer after writeData completes — Channel.WriteAsync only
+                        // queues the Memory, so returning early would corrupt the upload.
+                        // The reader returns this rent after the origin write consumes it.
+                        byte[]? rented = ArrayPool<byte>.Shared.Rent(data.Length);
+                        try
+                        {
+                            data.Span.CopyTo(rented);
+                            await writer.WriteAsync((rented, data.Length), ct);
+                            rented = null;
+                        }
+                        finally
+                        {
+                            if (rented != null)
+                                ArrayPool<byte>.Shared.Return(rented);
+                        }
+                    },
                     cancellationToken).ContinueWith(t =>
                 {
-                    ring.Complete(t.Exception?.GetBaseException());
+                    writer.TryComplete(t.Exception?.GetBaseException());
                 }, TaskScheduler.Default);
             }
 
@@ -1344,7 +1358,7 @@ internal static partial class Http3OriginBridge
             catch
             {
                 // Connect failed: stop the early pump so MsQuic is not left with unread DATA.
-                earlyBodyChannel?.Complete(null);
+                earlyBodyChannel?.Writer.TryComplete();
                 if (earlyBodyPump != null)
                 {
                     try { await earlyBodyPump; }
@@ -1394,19 +1408,16 @@ internal static partial class Http3OriginBridge
                         {
                             if (earlyChannel != null)
                             {
-                                while (true)
+                                await foreach (var chunk in earlyChannel.Reader.ReadAllAsync(cancellationToken))
                                 {
-                                    var chunk = await earlyChannel.ReadAsync(cancellationToken);
-                                    if (chunk == null)
-                                        break;
                                     try
                                     {
-                                        if (chunk.Value.Length > 0)
-                                            await bodyWriter.WriteAsync(chunk.Value.Buffer.AsMemory(0, chunk.Value.Length), cancellationToken);
+                                        if (chunk.Length > 0)
+                                            await bodyWriter.WriteAsync(chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken);
                                     }
                                     finally
                                     {
-                                        earlyChannel.Release();
+                                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
                                     }
                                 }
 
@@ -1428,7 +1439,13 @@ internal static partial class Http3OriginBridge
                         }
                         catch (Exception ex)
                         {
-                            earlyChannel?.Complete(ex);
+                            earlyChannel?.Writer.TryComplete(ex);
+                            if (earlyChannel != null)
+                            {
+                                while (earlyChannel.Reader.TryRead(out var leftover))
+                                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
+                            }
+
                             throw;
                         }
                     }
@@ -1666,15 +1683,6 @@ internal static partial class Http3OriginBridge
             // Translation is wire-local. Preserve the protocol observed from the client for
             // downstream response handling, callbacks, and the traffic tape.
             request.HttpVersion = clientHttpVersion;
-
-            // Ensure the producer has stopped before returning the ring's pooled slots.
-            if (earlyBodyPump != null)
-            {
-                try { await earlyBodyPump; }
-                catch { /* best effort */ }
-            }
-
-            earlyBodyChannel?.Dispose();
         }
 
         return false;
