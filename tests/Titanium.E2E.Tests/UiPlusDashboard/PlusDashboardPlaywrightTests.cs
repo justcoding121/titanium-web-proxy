@@ -122,6 +122,7 @@ public class PlusDashboardPlaywrightTests : PageTest
     {
         await LoginAsync(Secret);
         await Page.GotoAsync(_prefix + "routes");
+        await Expect(Page.GetByTestId("live-status")).ToContainTextAsync("Live");
 
         await Page.GetByTestId("btn-drain-d1").ClickAsync();
         await Expect(Page.GetByTestId("dest-state-d1")).ToContainTextAsync("Draining");
