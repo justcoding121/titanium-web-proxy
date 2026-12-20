@@ -645,7 +645,8 @@ internal static class Http1OverlapLoadGenerator
                         {
                             if (connection == null || !workload.KeepAlive || !connection.Matches(target))
                             {
-                                connection?.Dispose();
+                                if (connection != null)
+                                    await connection.DisposeAsync();
                                 connection = await Connection.OpenAsync(target, cts.Token);
                             }
 
@@ -678,14 +679,16 @@ internal static class Http1OverlapLoadGenerator
                                 latencies!.Add(requestSw.Elapsed.TotalMilliseconds);
                             }
 
-                            connection?.Dispose();
+                            if (connection != null)
+                                await connection.DisposeAsync();
                             connection = null;
                         }
                     }
                 }
                 finally
                 {
-                    connection?.Dispose();
+                    if (connection != null)
+                        await connection.DisposeAsync();
                 }
             }, CancellationToken.None);
         }
@@ -711,14 +714,17 @@ internal static class Http1OverlapLoadGenerator
             NegotiatedVersionHint: "1.1");
     }
 
-    internal sealed class Connection : IDisposable
+    internal sealed class Connection : IDisposable, IAsyncDisposable
     {
         private readonly TcpClient? tcp;
         private readonly Stream stream;
         private readonly string hostKey;
         private readonly byte[] readBuffer = new byte[64 * 1024];
+        private readonly CancellationTokenSource readCts = new();
+        private Task? pendingRead;
         private int readLen;
         private int readPos;
+        private int disposed;
 
         private Connection(TcpClient? tcp, Stream stream, string hostKey)
         {
@@ -791,16 +797,26 @@ internal static class Http1OverlapLoadGenerator
                 throw new InvalidOperationException("non-2xx status=" + status);
         }
 
-        private static async ValueTask<int> ReadAsyncOrEofAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+        private async ValueTask<int> ReadAsyncOrEofAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
         {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, readCts.Token);
+            var readTask = stream.ReadAsync(buffer, linked.Token).AsTask();
+            pendingRead = readTask;
             try
             {
-                return await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                return await readTask.ConfigureAwait(false);
             }
             catch (EndOfStreamException)
             {
                 await Task.Yield();
                 return 0; // treat as EOF
+            }
+            catch (OperationCanceledException)
+            {
+                // Yield off the native completion callback thread so the SslStream's
+                // Network.framework read fully unwinds before the caller disposes it.
+                await Task.Yield();
+                throw;
             }
         }
 
@@ -906,6 +922,31 @@ internal static class Http1OverlapLoadGenerator
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            readCts.Dispose();
+            try { stream.Dispose(); } catch { /* ignore */ }
+            try { tcp?.Dispose(); } catch { /* ignore */ }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            // Cancel any in-flight read and await it before disposing the SslStream. On macOS the
+            // Network.framework backend completes reads via a native callback that dereferences the
+            // freed context if the stream is disposed while a read is still pending (aborts the
+            // process). Awaiting the cancelled read lets the native operation unwind first.
+            readCts.Cancel();
+            var pending = pendingRead;
+            if (pending != null)
+            {
+                try { await pending.ConfigureAwait(false); } catch { /* ignore */ }
+            }
+
+            readCts.Dispose();
             try { stream.Dispose(); } catch { /* ignore */ }
             try { tcp?.Dispose(); } catch { /* ignore */ }
         }
