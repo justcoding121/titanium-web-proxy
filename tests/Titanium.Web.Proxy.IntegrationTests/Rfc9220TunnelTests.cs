@@ -550,12 +550,34 @@ public class Rfc9220TunnelTests
         Exception? last = null;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+            // Choose the shared port from a TCP bind(0) so it is guaranteed TCP-legal.
+            // Windows TCP and UDP excluded-port ranges are separate: a port that is
+            // UDP-legal can still be TCP-excluded and fail with WSAEACCES (10013). A
+            // fresh TCP bind(0) each attempt also advances past any contiguous excluded
+            // block instead of walking +1 sequential ephemeral ports.
+            int port;
+            using (var probe = new TcpListener(IPAddress.Loopback, 0))
+            {
+                probe.Start();
+                port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            }
+
+            QuicHttp3OriginServer origin;
             try
             {
-                return new QuicTcpPair(origin, new TcpWebSocketEchoOnPort(origin.Port));
+                origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
             }
-            catch (SocketException ex)
+            catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+            {
+                last = ex;
+                continue;
+            }
+
+            try
+            {
+                return new QuicTcpPair(origin, new TcpWebSocketEchoOnPort(port));
+            }
+            catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
             {
                 last = ex;
                 await origin.DisposeAsync();
