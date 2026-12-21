@@ -224,6 +224,34 @@ public sealed class QuicSlabAndPoolTests
         Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity - 2, queue._reserved);
     }
 
+    [TestMethod]
+    public async Task ShortHeaderQueueDrainsOnItsOwnReactorThread()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            queue.Post(new byte[] { 0x01, 0x02 }, 2);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue.DrainRunsForTest == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the receive reactor ran the drain");
+            Assert.IsTrue(queue.DrainThreadIdForTest > 0, "the receive reactor recorded its managed thread id");
+            Assert.AreNotEqual(
+                Environment.CurrentManagedThreadId,
+                queue.DrainThreadIdForTest,
+                "the drain runs on its own dedicated thread, not the caller or the thread pool");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
     private static QuicTransportParameters Parameters(
         ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {
