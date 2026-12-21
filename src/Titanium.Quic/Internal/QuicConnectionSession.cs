@@ -3404,8 +3404,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     private const int DrainSlices = 64;
 
     // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
-    // acknowledgements while the next datagrams are sealed. A full 64 KiB drain held the lock across every AEAD.
-    internal const int MaxPacketsPerDrain = 16;
+    // acknowledgements while the next datagrams are sealed. 32 full-MTU packets stay inside the 64 KiB flight and\n    // drain buffers, so a bulk body leaves in one batched sendmmsg/GSO call instead of several.
+    internal const int MaxPacketsPerDrain = 32;
 
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;

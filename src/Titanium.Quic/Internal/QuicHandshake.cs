@@ -3445,8 +3445,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     // How many 1-RTT packets one StageReady seals before it hands the lock back. The rest of the
-    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.
-    private const int MaxSealsPerStage = 16;
+    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.\n    // 32 full-MTU packets fit the 64 KiB flight buffer, so a bulk body is staged in one pass.
+    private const int MaxSealsPerStage = 32;
 
     private int _stageSeals;
 
