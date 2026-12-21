@@ -1156,11 +1156,12 @@ internal sealed class H3FlatRequestRunner
             {
                 if (!TryTakeFrame(1024 * 1024))
                 {
-                    // Frames already in the buffer coalesce up to 8 KiB. Flush before the next
-                    // socket read so a short prefix reaches the origin and it can answer early.
+                    // Frames already in the buffer coalesce up to the inline chunk budget. Flush
+                    // before the next socket read so a short prefix reaches the origin and it can
+                    // answer early.
                     if (filled > 0)
                     {
-                        await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                        await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                         await origin.FlushAsync(token).ConfigureAwait(false);
                         filled = 0;
                     }
@@ -1179,7 +1180,7 @@ internal sealed class H3FlatRequestRunner
                 {
                     if (filled > 0)
                     {
-                        await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                        await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                         await origin.FlushAsync(token).ConfigureAwait(false);
                         filled = 0;
                     }
@@ -1191,11 +1192,11 @@ internal sealed class H3FlatRequestRunner
                 if (_frameLength > 0)
                 {
                     var payload = _buf.AsMemory(_frameHeader, _frameLength);
-                    if (payload.Length >= CoalescedResponseBytes)
+                    if (payload.Length > MaxInlineChunkPayload)
                     {
                         if (filled > 0)
                         {
-                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                             filled = 0;
                         }
 
@@ -1204,18 +1205,18 @@ internal sealed class H3FlatRequestRunner
                     }
                     else
                     {
-                        if (filled > 0 && filled + payload.Length > pending.Length)
+                        if (filled > 0 && filled + payload.Length > MaxInlineChunkPayload)
                         {
-                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                             await origin.FlushAsync(token).ConfigureAwait(false);
                             filled = 0;
                         }
 
-                        payload.CopyTo(pending.AsMemory(filled));
+                        payload.CopyTo(pending.AsMemory(ChunkHeaderMax + filled));
                         filled += payload.Length;
-                        if (filled >= CoalescedResponseBytes)
+                        if (filled >= MaxInlineChunkPayload)
                         {
-                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                             await origin.FlushAsync(token).ConfigureAwait(false);
                             filled = 0;
                         }
@@ -1226,7 +1227,7 @@ internal sealed class H3FlatRequestRunner
             }
 
             if (filled > 0)
-                await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
 
             // Terminate the origin body before this pump reports the exchange complete. Publishing
             // first (FIN + the completion counter) let a waiter observe a finished exchange while the
@@ -1375,7 +1376,13 @@ internal sealed class H3FlatRequestRunner
         return got;
     }
 
-    private const int CoalescedResponseBytes = 8 * 1024;
+    // 64 KiB is the largest single SOH rent (<= 65,536 B), so the coalescing buffer never lands on
+    // the LOH. The chunk framing (hex length line + trailing CRLF) is reserved out of the same
+    // budget so a coalesced chunk is written from one buffer with no second copy.
+    internal const int CoalescedResponseBytes = 64 * 1024;
+    internal const int ChunkHeaderMax = 10; // 8 hex digits + CRLF
+    internal const int ChunkFramingOverhead = ChunkHeaderMax + 2; // + trailing CRLF
+    internal const int MaxInlineChunkPayload = CoalescedResponseBytes - ChunkFramingOverhead;
 
     private async Task WriteH3HeadersAsync(bool completeWrites)
     {
@@ -1522,25 +1529,114 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
-    internal static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
+    private static readonly byte[] CrLf = { (byte)'\r', (byte)'\n' };
+
+    /// <summary>
+    ///     Frames the coalesced payload already sitting at <c>pending[ChunkHeaderMax..]</c> as one
+    ///     HTTP/1.1 chunk and writes it in a single call. The chunk-size line is formatted into the
+    ///     reserved prefix and the trailing CRLF into the reserved suffix, so the payload is never
+    ///     copied a second time and no scratch buffer is rented.
+    /// </summary>
+    internal static ValueTask WriteCoalescedChunkAsync(Stream destination, byte[] pending, int payloadLength)
     {
-        var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
+        Span<byte> header = stackalloc byte[ChunkHeaderMax];
+        // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
+        Utf8Formatter.TryFormat(payloadLength, header[..8], out var headerLength, 'x');
+        header[headerLength++] = (byte)'\r';
+        header[headerLength++] = (byte)'\n';
+        var start = ChunkHeaderMax - headerLength;
+        header[..headerLength].CopyTo(pending.AsSpan(start));
+        var end = ChunkHeaderMax + payloadLength;
+        pending[end] = (byte)'\r';
+        pending[end + 1] = (byte)'\n';
+        return WriteBufferAsync(destination, pending, start, end + 2 - start);
+    }
+
+    internal static ValueTask WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
+    {
+        if (payload.Length > MaxInlineChunkPayload)
+            return WriteLargeH1ChunkAsync(destination, payload);
+
+        var scratch = ArrayPool<byte>.Shared.Rent(ChunkFramingOverhead + payload.Length);
+        // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
+        Utf8Formatter.TryFormat(payload.Length, scratch.AsSpan(0, 8), out var n, 'x');
+        scratch[n++] = (byte)'\r';
+        scratch[n++] = (byte)'\n';
+        payload.Span.CopyTo(scratch.AsSpan(n));
+        n += payload.Length;
+        scratch[n++] = (byte)'\r';
+        scratch[n++] = (byte)'\n';
+
+        ValueTask write;
         try
         {
-            // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
-            Utf8Formatter.TryFormat(payload.Length, scratch.AsSpan(0, 8), out var n, 'x');
-            scratch[n++] = (byte)'\r';
-            scratch[n++] = (byte)'\n';
-            payload.Span.CopyTo(scratch.AsSpan(n));
-            n += payload.Length;
-            scratch[n++] = (byte)'\r';
-            scratch[n++] = (byte)'\n';
-            await destination.WriteAsync(scratch.AsMemory(0, n)).ConfigureAwait(false);
+            write = destination.WriteAsync(scratch.AsMemory(0, n));
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+            throw;
+        }
+
+        if (write.IsCompletedSuccessfully)
+        {
+            write.GetAwaiter().GetResult();
+            ArrayPool<byte>.Shared.Return(scratch);
+            return default;
+        }
+
+        return AwaitWriteAndReturnAsync(write, scratch);
+    }
+
+    private static async ValueTask AwaitWriteAndReturnAsync(ValueTask write, byte[] scratch)
+    {
+        try
+        {
+            await write.ConfigureAwait(false);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(scratch);
         }
+    }
+
+    private static async ValueTask WriteLargeH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
+    {
+        // A payload larger than the inline SOH budget is framed with separate writes so no rented
+        // buffer ever exceeds 64 KiB (no LOH) and the payload is never copied.
+        var header = ArrayPool<byte>.Shared.Rent(ChunkFramingOverhead);
+        try
+        {
+            // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
+            Utf8Formatter.TryFormat(payload.Length, header.AsSpan(0, 8), out var n, 'x');
+            header[n++] = (byte)'\r';
+            header[n++] = (byte)'\n';
+            await destination.WriteAsync(header.AsMemory(0, n)).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
+
+        await destination.WriteAsync(payload).ConfigureAwait(false);
+        await destination.WriteAsync(CrLf).ConfigureAwait(false);
+    }
+
+    private static ValueTask WriteBufferAsync(Stream destination, byte[] buffer, int offset, int count)
+    {
+        var write = destination.WriteAsync(buffer.AsMemory(offset, count));
+        if (write.IsCompletedSuccessfully)
+        {
+            write.GetAwaiter().GetResult();
+            return default;
+        }
+
+        return AwaitWriteAsync(write);
+    }
+
+    private static async ValueTask AwaitWriteAsync(ValueTask write)
+    {
+        await write.ConfigureAwait(false);
     }
 
     private void Succeed()
