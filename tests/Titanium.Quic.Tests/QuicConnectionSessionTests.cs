@@ -380,10 +380,15 @@ public sealed class QuicConnectionSessionTests
             Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(5)));
         }));
         Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)));
+        Task releaser = Task.Run(async () =>
+        {
+            await Task.Delay(100);
+            release.Set();
+        });
         session.ScheduleFlush();
         Assert.IsTrue(session.QueuedFlushes > queuedWhileHeld, "a flush queues when another thread holds the gate");
-        release.Set();
         Assert.IsTrue(worker.Wait(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(releaser.Wait(TimeSpan.FromSeconds(5)));
         session.Dispose();
     }
 

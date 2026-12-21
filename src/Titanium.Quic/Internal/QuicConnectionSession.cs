@@ -16,7 +16,7 @@ using Titanium.Tls;
 namespace Titanium.Quic;
 
 /// <summary>One connection, its socket sends, and the single wait that drives loss and idle.</summary>
-internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
+internal sealed class QuicConnectionSession : IDisposable
 {
     internal const int ConnectionIdLength = 8;
 
@@ -79,6 +79,20 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     private int _actorState;
 
     private TaskCompletionSource<bool>? _flushIdle;
+
+    // The send reactor: one dedicated thread per connection runs the actor turns and posted flushes instead of
+    // re-queueing a thread-pool work item per burst. It waits on _reactorSignal and exits when the session is disposed.
+    private readonly SemaphoreSlim _reactorSignal = new(0, 1);
+
+    private Thread? _reactor;
+
+    private int _reactorStarted;
+
+    private int _reactorSignaled;
+
+    private int _reactorThreadId;
+
+    private int _reactorRuns;
 
     // Client bidirectional opens claim the next id (0, 4, 8, …) with one compare-exchange. The limit is the peer's
     // MAX_STREAMS, published under _gate whenever it rises. The flow creates the stream entry on the first write.
@@ -1244,7 +1258,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             QuicPathCounters.ActorSchedule();
         }
 
-        ThreadPool.UnsafeQueueUserWorkItem(new WriteSignalBatch(batch), preferLocal: false);
+        // Complete the captured writes on the thread that already holds the batch instead of queueing a pool item per burst.
+        // Each completion publishes its continuation asynchronously, so no reader code runs on this thread.
+        for (int i = 0; i < batch.Length; i++)
+        {
+            batch[i].Stream.CompleteCapturedWrite(batch[i].Error);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1706,7 +1725,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         Interlocked.Increment(ref _flushPosts);
-        ThreadPool.UnsafeQueueUserWorkItem(static state => ((QuicConnectionSession)state!).PostedFlush(), this, preferLocal: false);
+        // Signal the send reactor instead of queueing a pool item per receive burst. The reactor runs the flush on its
+        // own thread, so the receive loop is never parked on a send.
+        SignalReactor();
     }
 
     private void PostedFlush()
@@ -1821,14 +1842,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
                 if (runActorInline)
                 {
-                    // The caller is already a pool item (the posted flush), so the turn runs here instead of queueing a
-                    // second item. The state is Scheduled, exactly as the queued turn would find it.
                     Interlocked.Increment(ref _actorInlineRuns);
+                }
+
+                // Run the turn on the reactor thread, or signal the reactor from a writer thread, instead of queueing a
+                // pool work item per burst.
+                if (Environment.CurrentManagedThreadId == _reactorThreadId)
+                {
                     ExecuteActor();
                 }
                 else
                 {
-                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                    SignalReactor();
                 }
 
                 return true;
@@ -1966,8 +1991,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return true;
     }
 
-    void IThreadPoolWorkItem.Execute() => ExecuteActor();
-
     private void ExecuteActor()
     {
         if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorScheduled) != ActorScheduled)
@@ -1977,40 +2000,140 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         try
         {
-            if (ShouldDeferCoalescedBurst())
+            while (true)
             {
-                // Writers are still landing in this burst. Hand the turn back rather than spin on a pool worker: the queued
-                // turn that follows sees the whole burst and packs it into one datagram. The slot stays claimed (Scheduled), so
-                // no second turn is queued behind this one.
-                Interlocked.Exchange(ref _actorState, ActorScheduled);
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-                return;
-            }
+                if (ShouldDeferCoalescedBurst())
+                {
+                    // Writers are still landing in this burst. Yield this thread once and re-check; the deferral is bounded
+                    // by MaxBurstDeferrals and the dirty count, so the loop is finite and no pool item is queued.
+                    Thread.Yield();
+                    continue;
+                }
 
-            ValueTask flush = Pump(wait: false);
-            if (flush.IsCompletedSuccessfully)
-            {
-                flush.GetAwaiter().GetResult();
-                return;
-            }
-
-            if (flush.IsCompleted)
-            {
-                try
+                ValueTask flush = Pump(wait: false);
+                if (flush.IsCompletedSuccessfully)
                 {
                     flush.GetAwaiter().GetResult();
                 }
-                catch (Exception)
+                else if (flush.IsCompleted)
                 {
-                    // A completed flush already published its error. The actor must not throw on the pool.
+                    try
+                    {
+                        flush.GetAwaiter().GetResult();
+                    }
+                    catch (Exception)
+                    {
+                        // A completed flush already published its error. The actor must not throw on the reactor.
+                    }
+                }
+
+                // Pump leaves the state Idle when the turn is done, or Scheduled when TakeNext/FinishFlush asked for
+                // another turn. Run that turn on this thread instead of queueing a pool item.
+                if (Volatile.Read(ref _actorState) != ActorScheduled)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorScheduled) != ActorScheduled)
+                {
+                    return;
                 }
             }
         }
         catch (Exception)
         {
-            // The actor returns to the pool. The session records the failure on its own path.
+            // The session records the failure on its own path.
         }
     }
+
+    // Signals the send reactor that the actor has work. The reactor is one dedicated thread per connection, so a burst
+    // costs a semaphore wake on that thread instead of a thread-pool work item.
+    private void SignalReactor()
+    {
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return;
+        }
+
+        EnsureReactor();
+        WakeReactor();
+    }
+
+    private void WakeReactor()
+    {
+        if (Interlocked.Exchange(ref _reactorSignaled, 1) == 0)
+        {
+            _reactorSignal.Release();
+        }
+    }
+
+    private void EnsureReactor()
+    {
+        if (Volatile.Read(ref _reactorStarted) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _reactorStarted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var thread = new Thread(ReactorLoop)
+        {
+            IsBackground = true,
+            Name = "Titanium.Quic.SendReactor",
+        };
+        _reactor = thread;
+        thread.Start();
+    }
+
+    private void ReactorLoop()
+    {
+        _reactorThreadId = Environment.CurrentManagedThreadId;
+        while (true)
+        {
+            _reactorSignal.Wait();
+            Interlocked.Exchange(ref _reactorSignaled, 0);
+            if (Volatile.Read(ref _disposedFlag) != 0)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _reactorRuns);
+            try
+            {
+                if (Interlocked.Exchange(ref _flushPosted, 0) != 0)
+                {
+                    ScheduleFlush(runActorInline: true);
+                }
+
+                if (Volatile.Read(ref _actorState) == ActorScheduled)
+                {
+                    ExecuteActor();
+                }
+            }
+            catch (Exception)
+            {
+                // The session records the failure on its own path.
+            }
+        }
+    }
+
+    // Hands a rescheduled actor back to the reactor. On the reactor thread the ExecuteActor loop already re-checks the
+    // state, so only a caller on another thread (an async send continuation or an inline flush) signals it.
+    private void RescheduleActor()
+    {
+        if (Environment.CurrentManagedThreadId == _reactorThreadId)
+        {
+            return;
+        }
+
+        SignalReactor();
+    }
+
+    /// <summary>Test hook. How many times the send reactor woke and processed a signal.</summary>
+    internal int ReactorRunsForTest => Volatile.Read(ref _reactorRuns);
 
     internal void EnqueueDirty(ManagedQuicStream stream)
     {
@@ -2553,7 +2676,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 QuicPathCounters.ActorSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            RescheduleActor();
             return false;
         }
 
@@ -2659,7 +2782,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 QuicPathCounters.ActorSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            RescheduleActor();
             return;
         }
 
@@ -3348,6 +3471,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             flushIdle = _flushIdle;
             _flushIdle = null;
             Interlocked.Exchange(ref _actorState, ActorIdle);
+        }
+
+        if (Volatile.Read(ref _reactorStarted) != 0)
+        {
+            WakeReactor();
         }
 
         flushIdle?.TrySetResult(true);
@@ -4232,14 +4360,4 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal Exception? Error { get; } = error;
     }
 
-    private sealed class WriteSignalBatch(WriteSignal[] items) : IThreadPoolWorkItem
-    {
-        void IThreadPoolWorkItem.Execute()
-        {
-            for (int i = 0; i < items.Length; i++)
-            {
-                items[i].Stream.CompleteCapturedWrite(items[i].Error);
-            }
-        }
-    }
 }

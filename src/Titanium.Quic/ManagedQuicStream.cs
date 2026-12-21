@@ -1495,7 +1495,7 @@ public sealed class ManagedQuicStream : Stream
     // source and no state machine. It copies what has arrived; when nothing has, it parks on the stream, and the Notify that wakes it queues
     // it to the pool, where it looks again (a Notify is for every stream of the connection, so the look can come up empty and park again).
     // Its result is taken by the reader's await, on the pool thread that finished it, as the continuation of the task source it replaces was.
-    internal sealed class ReadOp : IValueTaskSource<int>, IThreadPoolWorkItem
+    internal sealed class ReadOp : IValueTaskSource<int>
     {
         private readonly ManagedQuicStream _owner;
 
@@ -1554,7 +1554,21 @@ public sealed class ManagedQuicStream : Stream
             return error is null ? new ValueTask<int>(result) : ValueTask.FromException<int>(error);
         }
 
-        internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        internal void Wake()
+        {
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
+#endif
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderResume();
+            }
+
+            if (Step(out int result, out Exception? error) == StepResult.Done)
+            {
+                Finish(result, error);
+            }
+        }
 
         // Completes a read whose bytes the connection already copied into its destination (a pre-pull), on the
         // thread that delivered them, instead of queueing a separate pool item to run Step. The continuation is
@@ -1564,22 +1578,6 @@ public sealed class ManagedQuicStream : Stream
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReaderInline();
-            }
-
-            if (Step(out int result, out Exception? error) == StepResult.Done)
-            {
-                Finish(result, error);
-            }
-        }
-
-        void IThreadPoolWorkItem.Execute()
-        {
-#if QUIC_TRACE
-            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
-#endif
-            if (QuicPathCounters.Enabled)
-            {
-                QuicPathCounters.ReaderResume();
             }
 
             if (Step(out int result, out Exception? error) == StepResult.Done)

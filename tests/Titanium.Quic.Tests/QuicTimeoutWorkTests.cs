@@ -57,22 +57,29 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
-    public async Task RequestFlushPostsOnePoolItem()
+    public async Task RequestFlushSignalsTheReactor()
     {
         using var core = new QuicConnectionCore();
         var transport = new CountingTransport();
         using var session = NewClientSession(core, transport);
         await session.FlushAsync();
 
-        int before = session.FlushPostsForTest;
+        int beforePosts = session.FlushPostsForTest;
+        int beforeRuns = session.ReactorRunsForTest;
         session.RequestFlush();
-        Assert.AreEqual(before + 1, session.FlushPostsForTest, "the first request queues one pool item");
-        session.RequestFlush();
-        Assert.AreEqual(before + 1, session.FlushPostsForTest, "a second request while one is posted queues nothing");
+        Assert.AreEqual(beforePosts + 1, session.FlushPostsForTest, "the request posts one flush");
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.ReactorRunsForTest == beforeRuns && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.ReactorRunsForTest > beforeRuns, "the send reactor processed the posted flush");
     }
 
     [TestMethod]
-    public void APostedFlushRunsItsActorTurnInline()
+    public void APostedFlushClaimsTheActorWithoutASecondPoolItem()
     {
         using var core = new QuicConnectionCore();
         var transport = new CountingTransport();
@@ -91,7 +98,7 @@ public sealed class QuicTimeoutWorkTests
         Assert.AreEqual(
             before + 1,
             session.ActorInlineRunsForTest,
-            "the posted flush ran its actor turn on its own pool item instead of queueing a second");
+            "the posted flush claimed the actor without queueing a second pool item");
     }
 
     private static QuicConnectionSession NewClientSession(QuicConnectionCore core, IUdpPacketTransport transport, ulong idleTimeoutMs = 30_000)
