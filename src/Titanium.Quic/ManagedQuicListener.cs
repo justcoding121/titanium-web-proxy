@@ -519,7 +519,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return new ListenerStep(false, taken, more, true);
         }
 
-        if (YieldListenerBurst(OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread, taken))
+        if (YieldListenerBurst(OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread, taken))
         {
             // A short burst stays on this thread. Only a run that has already taken the fairness cap
             // hops to the pool, so one packet does not pay for a yield.

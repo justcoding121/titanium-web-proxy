@@ -2742,7 +2742,17 @@ internal interface IReceiveSink
 /// </summary>
 internal sealed class QuicReassembly
 {
+    // A reassembly keeps its own released piece buffers up to this many bytes, so a lossy upload reuses them
+    // instead of renting from the shared pool on every gap. The shared pool trims on a Gen2 collection, and a
+    // 4 MiB upload that keeps losing a packet was allocating a fresh array for most of its out-of-order pieces.
+    // The budget also keeps every retained buffer at or below 65,536 bytes, off the LOH.
+    private const int MaxRetainedBytes = 65536;
+
+    private const int MaxRetainedPieces = 16;
+
     private readonly List<Piece> _pieces = [];
+
+    private readonly List<byte[]> _free = [];
 
     private int _cap;
 
@@ -2750,7 +2760,15 @@ internal sealed class QuicReassembly
 
     private int _held;
 
+    private int _retainedBytes;
+
     internal QuicReassembly(int cap) => _cap = cap;
+
+    /// <summary>Test hook. Buffers the reassembly is holding for reuse.</summary>
+    internal int RetainedPieceCount => _free.Count;
+
+    /// <summary>Test hook. Bytes the reassembly is holding for reuse.</summary>
+    internal int RetainedBytes => _retainedBytes;
 
     internal ulong Cursor => _cursor;
 
@@ -2778,6 +2796,13 @@ internal sealed class QuicReassembly
         }
 
         _pieces.Clear();
+        for (int i = 0; i < _free.Count; i++)
+        {
+            ArrayPool<byte>.Shared.Return(_free[i]);
+        }
+
+        _free.Clear();
+        _retainedBytes = 0;
         _held = 0;
     }
 
@@ -2829,7 +2854,7 @@ internal sealed class QuicReassembly
             return true;
         }
 
-        _pieces.Add(new Piece(ArrayPool<byte>.Shared.Rent(data.Length), data.Length, offset));
+        _pieces.Add(new Piece(RentPiece(data.Length), data.Length, offset));
         data.CopyTo(_pieces[^1].Data);
         _held += data.Length;
         return true;
@@ -2850,7 +2875,7 @@ internal sealed class QuicReassembly
                 {
                     _held -= piece.Length;
                     _pieces.RemoveAt(i);
-                    ArrayPool<byte>.Shared.Return(piece.Data);
+                    ReleasePiece(piece.Data);
                     moved = true;
                     break;
                 }
@@ -2865,11 +2890,46 @@ internal sealed class QuicReassembly
                 _cursor = end;
                 _held -= piece.Length;
                 _pieces.RemoveAt(i);
-                ArrayPool<byte>.Shared.Return(piece.Data);
+                ReleasePiece(piece.Data);
                 moved = true;
                 break;
             }
         }
+    }
+
+    private byte[] RentPiece(int length)
+    {
+        int best = -1;
+        for (int i = 0; i < _free.Count; i++)
+        {
+            byte[] candidate = _free[i];
+            if (candidate.Length >= length && (best < 0 || candidate.Length < _free[best].Length))
+            {
+                best = i;
+            }
+        }
+
+        if (best >= 0)
+        {
+            byte[] chosen = _free[best];
+            _free.RemoveAt(best);
+            _retainedBytes -= chosen.Length;
+            return chosen;
+        }
+
+        return ArrayPool<byte>.Shared.Rent(length);
+    }
+
+    private void ReleasePiece(byte[] data)
+    {
+        if (_free.Count < MaxRetainedPieces && data.Length <= MaxRetainedBytes && _retainedBytes + data.Length <= MaxRetainedBytes)
+        {
+            _free.Add(data);
+            _retainedBytes += data.Length;
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(data);
     }
 
     private struct Piece

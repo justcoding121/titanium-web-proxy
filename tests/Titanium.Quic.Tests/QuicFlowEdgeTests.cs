@@ -570,6 +570,62 @@ public sealed class QuicFlowEdgeTests
         };
     }
 
+    [TestMethod]
+    public void ADrainedPieceIsRetainedAndReusedByTheNextGap()
+    {
+        var sink = new CaptureSink();
+        var reassembly = new QuicReassembly(64);
+
+        // A gap at offset 0: the piece at offset 1 is held, then offset 0 fills the gap and drains it.
+        Assert.IsTrue(reassembly.Push(1, [2, 3, 4], 99, sink, out _));
+        Assert.AreEqual(0, reassembly.RetainedPieceCount, "a held piece is not retained while in use");
+        Assert.IsTrue(reassembly.Push(0, [1], 99, sink, out _));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, sink.Written);
+        Assert.AreEqual(1, reassembly.RetainedPieceCount, "the drained piece is kept for reuse");
+        Assert.IsTrue(reassembly.RetainedBytes > 0);
+
+        // A second gap reuses the retained buffer instead of renting a new one.
+        int retainedBefore = reassembly.RetainedPieceCount;
+        Assert.IsTrue(reassembly.Push(6, [7, 8], 99, sink, out _));
+        Assert.AreEqual(retainedBefore - 1, reassembly.RetainedPieceCount, "the gap took the retained buffer");
+        Assert.IsTrue(reassembly.Push(4, [5, 6], 99, sink, out _));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, sink.Written);
+        Assert.AreEqual(retainedBefore, reassembly.RetainedPieceCount, "the buffer came back after the drain");
+    }
+
+    [TestMethod]
+    public void DiscardReturnsEveryRetainedBuffer()
+    {
+        var sink = new CaptureSink();
+        var reassembly = new QuicReassembly(64);
+        Assert.IsTrue(reassembly.Push(1, [2, 3], 99, sink, out _));
+        Assert.IsTrue(reassembly.Push(0, [1], 99, sink, out _));
+        Assert.IsTrue(reassembly.RetainedPieceCount > 0);
+
+        reassembly.Discard();
+        Assert.AreEqual(0, reassembly.RetainedPieceCount);
+        Assert.AreEqual(0, reassembly.RetainedBytes);
+    }
+
+    [TestMethod]
+    public void AnOversizedPieceIsNotRetained()
+    {
+        var sink = new CaptureSink();
+        var reassembly = new QuicReassembly(200_000);
+        byte[] large = new byte[100_000];
+        Array.Fill(large, (byte)7);
+
+        // Offset 1 holds the oversized piece; offset 0 fills the gap and drains it.
+        Assert.IsTrue(reassembly.Push(1, large, 99, sink, out _));
+        Assert.IsTrue(reassembly.Push(0, [1], 99, sink, out _));
+        Assert.AreEqual(0, reassembly.RetainedPieceCount, "a piece above 64 KiB goes back to the shared pool");
+        Assert.AreEqual(0, reassembly.RetainedBytes);
+        Assert.AreEqual(100_001, sink.Written.Length);
+        Assert.AreEqual((byte)1, sink.Written[0]);
+        Assert.AreEqual((byte)7, sink.Written[1]);
+        Assert.AreEqual((byte)7, sink.Written[100_000]);
+    }
+
     private sealed class CaptureSink : IReceiveSink
     {
         private byte[] _written = new byte[256];

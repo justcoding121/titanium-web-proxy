@@ -1,12 +1,12 @@
 #pragma warning disable CA1416
 using System;
 using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net.Quic;
 using System.Net.Sockets;
-using System.Text;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1522,12 +1522,13 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
-    private static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
+    internal static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
     {
         var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
         try
         {
-            var n = Encoding.ASCII.GetBytes(payload.Length.ToString("x"), scratch);
+            // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
+            Utf8Formatter.TryFormat(payload.Length, scratch.AsSpan(0, 8), out var n, 'x');
             scratch[n++] = (byte)'\r';
             scratch[n++] = (byte)'\n';
             payload.Span.CopyTo(scratch.AsSpan(n));

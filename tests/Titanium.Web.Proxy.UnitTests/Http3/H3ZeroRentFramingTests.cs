@@ -5,6 +5,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -198,6 +199,31 @@ public sealed class H3ZeroRentFramingTests
         Assert.IsTrue(Http3QuicStream.PooledForTest >= 0);
         Assert.IsTrue(H3ShardedPool<object>.Shard() is >= 0 and < H3ShardedPool<object>.ShardCount,
             "the thread id is folded into a shard index");
+    }
+
+    [TestMethod]
+    public async Task WriteH1ChunkAsync_FormatsTheHexLengthLikeToString()
+    {
+        foreach (int length in new[] { 0, 1, 15, 16, 255, 256, 4095, 4096, 65535, 65536, 1_000_000 })
+        {
+            byte[] payload = new byte[length];
+            for (int i = 0; i < length; i++)
+            {
+                payload[i] = (byte)(i * 31);
+            }
+
+            using var destination = new MemoryStream();
+            await H3FlatRequestRunner.WriteH1ChunkAsync(destination, payload);
+            byte[] wire = destination.ToArray();
+
+            byte[] prefix = Encoding.ASCII.GetBytes(length.ToString("x") + "\r\n");
+            byte[] expected = new byte[prefix.Length + payload.Length + 2];
+            prefix.CopyTo(expected, 0);
+            payload.CopyTo(expected, prefix.Length);
+            expected[^2] = (byte)'\r';
+            expected[^1] = (byte)'\n';
+            CollectionAssert.AreEqual(expected, wire, "chunk length " + length);
+        }
     }
 
     private static int ReadStatus(byte[] block)

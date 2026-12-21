@@ -39,7 +39,7 @@ internal static class QuicTrace
             return;
         }
 
-        int stripe = Environment.CurrentManagedThreadId & (Stripes - 1);
+        int stripe = ThreadFacts.ManagedThreadId & (Stripes - 1);
         int slot = (Interlocked.Increment(ref Next[stripe * CounterStride]) - 1) & (StripeCapacity - 1);
         ref Event entry = ref Rings[stripe][slot];
         entry.Timestamp = Stopwatch.GetTimestamp();

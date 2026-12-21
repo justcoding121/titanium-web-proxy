@@ -3847,7 +3847,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             immediate = 0;
         }
 
-        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+        if (OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread)
         {
             // The datagram is already in the buffer. Linux completed that read on the shared poll
             // thread, and decrypting it there stalls every other socket on the same thread. One pool
