@@ -889,6 +889,13 @@ public sealed class ManagedQuicStream : Stream
     /// </summary>
     internal bool MayTakeBulkHandoff => Volatile.Read(ref _hasParkedBulk) != 0;
 
+    /// <summary>
+    /// When set, a bulk read that completes on the delivering thread publishes its continuation inline on that thread
+    /// instead of queueing a pool work item. Only the H3 relay no-hook DATA copy opts in; arbitrary user reads keep
+    /// the asynchronous publish so a blocking continuation never runs on the receive loop.
+    /// </summary>
+    internal bool InlineBulkReadContinuation { get; set; }
+
     internal bool TryMarkBulkDeferred() => Interlocked.CompareExchange(ref _bulkDeferred, 1, 0) == 0;
 
     internal void ClearBulkDeferred() => Interlocked.Exchange(ref _bulkDeferred, 0);
@@ -1503,6 +1510,8 @@ public sealed class ManagedQuicStream : Stream
 
         private Memory<byte> _buffer;
 
+        private bool _inlineContinuation;
+
         private CancellationTokenRegistration _registration;
 
         private bool _registered;
@@ -1528,7 +1537,7 @@ public sealed class ManagedQuicStream : Stream
         {
             Exception? error = _deliveryError;
             _deliveryError = null;
-            Finish(count, error);
+            Finish(count, error, _inlineContinuation);
         }
 
         internal void FailFromDelivery(Exception error) => Finish(0, error);
@@ -1537,6 +1546,7 @@ public sealed class ManagedQuicStream : Stream
         {
             _buffer = buffer;
             Token = token;
+            _inlineContinuation = _owner.InlineBulkReadContinuation && buffer.Length >= ReadAheadBytes;
             short version = _core.Version;
             if (Step(out int result, out Exception? error) == StepResult.Pending)
             {
@@ -1876,7 +1886,7 @@ public sealed class ManagedQuicStream : Stream
             }
         }
 
-        private void Finish(int result, Exception? error)
+        private void Finish(int result, Exception? error, bool inlineContinuation = false)
         {
             Unregister();
             // A direct handoff publishes on the receive thread and does not return through Step. Abort may have
@@ -1884,30 +1894,64 @@ public sealed class ManagedQuicStream : Stream
             // end is not delivered once the local read abort is visible. Cancel stays a cancellation.
             // The result is published under the same gate Abort uses to detach the read. A continuation that ran
             // inline could re-enter that gate, so it is always queued even when the caller is already on the pool.
+            if (!inlineContinuation)
+            {
+                lock (_owner._readGate)
+                {
+                    if (!TryPostLocked(ref result, ref error))
+                    {
+                        return;
+                    }
+
+                    _core.RunContinuationsAsynchronously = true;
+                    Publish(result, error);
+                }
+
+                return;
+            }
+
             lock (_owner._readGate)
             {
-                short version = _core.Version;
-                if (_postedVersion == version)
+                if (!TryPostLocked(ref result, ref error))
                 {
                     return;
                 }
 
-                if (error is not OperationCanceledException && _owner.IsReadAborted)
-                {
-                    error = _owner.ReadAbortException();
-                    result = 0;
-                }
+                _core.RunContinuationsAsynchronously = false;
+            }
 
-                _postedVersion = version;
-                _core.RunContinuationsAsynchronously = true;
-                if (error is null)
-                {
-                    _core.SetResult(result);
-                }
-                else
-                {
-                    _core.SetException(error);
-                }
+            // The hot-path copy continuation runs inline on the delivering thread. Publish outside the read gate so
+            // the continuation's next read can take the gate without re-entering it.
+            Publish(result, error);
+        }
+
+        private bool TryPostLocked(ref int result, ref Exception? error)
+        {
+            short version = _core.Version;
+            if (_postedVersion == version)
+            {
+                return false;
+            }
+
+            if (error is not OperationCanceledException && _owner.IsReadAborted)
+            {
+                error = _owner.ReadAbortException();
+                result = 0;
+            }
+
+            _postedVersion = version;
+            return true;
+        }
+
+        private void Publish(int result, Exception? error)
+        {
+            if (error is null)
+            {
+                _core.SetResult(result);
+            }
+            else
+            {
+                _core.SetException(error);
             }
         }
 

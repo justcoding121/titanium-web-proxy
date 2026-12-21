@@ -197,6 +197,12 @@ internal sealed class Http3Frame
         if (length == 0) return;
         var slice = sliceBytes > 0 ? sliceBytes : RelayUnitBytes;
         var buffer = ArrayPool<byte>.Shared.Rent(slice);
+        var quic = stream as Http3QuicStream;
+        if (quic is not null)
+        {
+            quic.InlineReadContinuation = true;
+        }
+
         try
         {
             var remaining = length;
@@ -220,6 +226,11 @@ internal sealed class Http3Frame
         }
         finally
         {
+            if (quic is not null)
+            {
+                quic.InlineReadContinuation = false;
+            }
+
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
