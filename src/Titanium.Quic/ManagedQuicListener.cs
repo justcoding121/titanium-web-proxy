@@ -782,18 +782,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // A burst's next datagram is usually already queued inside this window. The acknowledgement is not held longer than that.
     private static readonly long BulkFollowOnTicks = Math.Max(1, Stopwatch.Frequency * 30 / 1_000_000);
 
-    private static void DrainQueue(ShortHeaderQueue queue)
+    // Returns true when the drain handed itself off to the connection's dedicated receive reactor. The drain slot stays
+    // claimed across the handoff, so the reactor continues the same drain and no second drain can start.
+    private static bool DrainQueue(ShortHeaderQueue queue)
     {
         byte[][] batch = queue.Batch;
         int[] lengths = queue.Lengths;
         while (true)
         {
+            if (queue.TryHandoffToReactor())
+            {
+                return true;
+            }
+
             int taken = FillDrainBatch(queue, batch, lengths);
             if (taken == 0)
             {
                 if (StopEmptyDrain(queue))
                 {
-                    return;
+                    return false;
                 }
 
                 continue;
@@ -801,7 +808,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             if (ProcessDrainBatch(queue, batch, lengths, taken))
             {
-                return;
+                return false;
             }
         }
     }
@@ -1044,7 +1051,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     return;
                 }
 
-                DrainQueue(owner);
+                if (owner.DrainOnReactor)
+                {
+                    owner.ResumeDrain();
+                    return;
+                }
+
+                if (DrainQueue(owner))
+                {
+                    owner.WakeDrainThread();
+                }
             },
             (queue, batch, taken),
             CancellationToken.None,
@@ -1432,6 +1448,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // which is backpressure on the socket, not a drop and not a reorder.
         internal const int Capacity = 128;
 
+        // Queue depth at which a drain is long enough to move to the connection's dedicated receive reactor thread. A short
+        // drain (a request or two) stays on the thread pool so it keeps the posting thread's local-queue locality; a sustained
+        // burst (an upload) hands off to the reactor so the long drain does not pay a pool work item per pass.
+        internal const int ReactorQueueThreshold = 8;
+
         private readonly Queue<Queued> _items = new();
 
         private readonly List<TaskCompletionSource<bool>> _waiters = [];
@@ -1447,6 +1468,28 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // The condition a drain parks on for the next datagram of a burst. Signalled from Post once this queue's gate is
         // dropped, so the two gates are never nested in the opposite order.
         private readonly QuicDatagramSignal _signal = new();
+
+        // The receive reactor: one dedicated thread per connection, started lazily the first time a drain is long enough to
+        // hand off. It waits on _drainWakeGate and exits when the queue is closed.
+        private readonly object _drainWakeGate = new();
+
+        private Thread? _drainThread;
+
+        private int _drainThreadStarted;
+
+        private int _drainWakeSignaled;
+
+        private int _drainThreadId;
+
+        private int _drainRuns;
+
+        private int _closedFlag;
+
+        // 1 while the current drain runs on the dedicated reactor thread, 0 while it runs on the thread pool.
+        private int _drainOnReactor;
+
+        // Set by Post when a running thread-pool drain's queue grows past ReactorQueueThreshold, so the drain hands off.
+        private int _reactorHandoffRequested;
 
         /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
         internal IThreadPoolWorkItem Work { get; }
@@ -1534,6 +1577,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal void Post(byte[] datagram, int length)
         {
             bool start;
+            bool useReactor = false;
             lock (_gate)
             {
                 if (_closed)
@@ -1551,6 +1595,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (start)
                 {
                     _running = true;
+                    // A drain that starts with a backlog is already long: run it on the reactor. A drain that starts on a
+                    // single datagram stays on the thread pool and hands off later only if the queue grows past the threshold.
+                    useReactor = _items.Count > ReactorQueueThreshold;
+                    Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
+                    Volatile.Write(ref _reactorHandoffRequested, 0);
+                }
+                else if (_items.Count > ReactorQueueThreshold)
+                {
+                    Volatile.Write(ref _reactorHandoffRequested, 1);
                 }
             }
 
@@ -1565,7 +1618,128 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 QuicPathCounters.QueueSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
+            if (useReactor)
+            {
+                WakeDrainThread();
+            }
+            else
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
+            }
+        }
+
+        /// <summary>True while the current drain runs on the dedicated receive reactor thread.</summary>
+        internal bool DrainOnReactor => Volatile.Read(ref _drainOnReactor) != 0;
+
+        /// <summary>
+        /// Hands a running thread-pool drain to the dedicated receive reactor once its queue has grown past
+        /// <see cref="ReactorQueueThreshold"/>. The drain slot stays claimed, so the reactor continues the same drain.
+        /// </summary>
+        internal bool TryHandoffToReactor()
+        {
+            if (Volatile.Read(ref _drainOnReactor) != 0 || Volatile.Read(ref _reactorHandoffRequested) == 0)
+            {
+                return false;
+            }
+
+            Volatile.Write(ref _reactorHandoffRequested, 0);
+            Volatile.Write(ref _drainOnReactor, 1);
+            return true;
+        }
+
+        // Signals the receive reactor that this queue has a drain to run. The reactor is one dedicated thread per
+        // connection, so a long drain costs a monitor pulse on that thread instead of a thread-pool work item per pass.
+        internal void WakeDrainThread()
+        {
+            if (Volatile.Read(ref _closedFlag) != 0)
+            {
+                return;
+            }
+
+            EnsureDrainThread();
+            if (Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
+            {
+                lock (_drainWakeGate)
+                {
+                    Monitor.Pulse(_drainWakeGate);
+                }
+            }
+        }
+
+        private void EnsureDrainThread()
+        {
+            if (Volatile.Read(ref _drainThreadStarted) != 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _drainThreadStarted, 1, 0) != 0)
+            {
+                return;
+            }
+
+            var thread = new Thread(DrainLoop)
+            {
+                IsBackground = true,
+                Name = "Titanium.Quic.ReceiveReactor",
+            };
+            _drainThread = thread;
+            thread.Start();
+        }
+
+        private void DrainLoop()
+        {
+            Volatile.Write(ref _drainThreadId, ThreadFacts.ManagedThreadId);
+            while (true)
+            {
+                lock (_drainWakeGate)
+                {
+                    while (Volatile.Read(ref _drainWakeSignaled) == 0 && Volatile.Read(ref _closedFlag) == 0)
+                    {
+                        Monitor.Wait(_drainWakeGate);
+                    }
+                }
+
+                Interlocked.Exchange(ref _drainWakeSignaled, 0);
+                if (Volatile.Read(ref _closedFlag) != 0)
+                {
+                    return;
+                }
+
+                Interlocked.Increment(ref _drainRuns);
+                try
+                {
+                    if (DrainQueue(this))
+                    {
+                        WakeDrainThread();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // The session stopped while this drain was flushing. The drain ends; the process does not.
+                }
+                catch (Exception)
+                {
+                    // A connection that faults on its own thread must not take the drain down.
+                }
+            }
+        }
+
+        /// <summary>Test hook. How many times the receive reactor woke and ran a drain.</summary>
+        internal int DrainRunsForTest => Volatile.Read(ref _drainRuns);
+
+        /// <summary>Test hook. The managed id of the receive reactor thread, or 0 before it starts.</summary>
+        internal int DrainThreadIdForTest => Volatile.Read(ref _drainThreadId);
+
+        /// <summary>Signals the receive reactor to continue a drain that was deferred behind a flush.</summary>
+        internal void ResumeDrain()
+        {
+            if (Volatile.Read(ref _closedFlag) != 0)
+            {
+                return;
+            }
+
+            WakeDrainThread();
         }
 
         /// <summary>
@@ -1671,6 +1845,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             lock (_gate)
             {
                 _closed = true;
+                Volatile.Write(ref _closedFlag, 1);
                 leftover = _items.ToArray();
                 _items.Clear();
                 waiters = _waiters.ToArray();
@@ -1680,6 +1855,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             // A drain parked for the next datagram of a burst has to observe the close now, not when its budget ends.
             _signal.Close();
+            if (Volatile.Read(ref _drainThreadStarted) != 0 && Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
+            {
+                lock (_drainWakeGate)
+                {
+                    Monitor.Pulse(_drainWakeGate);
+                }
+            }
 
             for (int i = 0; i < leftover.Length; i++)
             {
@@ -1706,7 +1888,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 try
                 {
-                    DrainQueue(queue);
+                    if (DrainQueue(queue))
+                    {
+                        queue.WakeDrainThread();
+                    }
                 }
                 catch (OperationCanceledException)
                 {
