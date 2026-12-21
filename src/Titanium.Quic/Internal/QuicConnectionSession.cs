@@ -3388,14 +3388,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // connection does not keep the thread from a loss timer, cancellation, or other work. MsQuic inlines a short run the same way.
     private const int MaxInlineReceives = 16;
 
-    // A run of datagrams completed on the shared poll thread is handled on that thread up to this many before the loop
-    // hops to the pool, so one busy connection does not stall every other socket on the poll thread. Mirrors
-    // ManagedQuicListener.ListenerFairnessPackets.
-    internal const int ClientFairnessPackets = 8;
-
-    internal static bool YieldClientBurst(bool pollThread, int packetsTaken) =>
-        pollThread && packetsTaken >= ClientFairnessPackets;
-
     internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
 
     /// <summary>
@@ -3555,17 +3547,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal readonly bool ContinueLoop;
         internal readonly int Immediate;
         internal readonly int InlineCount;
-        internal readonly int BurstPackets;
         internal readonly ValueTask<UdpReceived> Carried;
         internal readonly bool HasCarried;
         internal readonly UdpReceived Received;
 
-        internal ClientLoop(bool continueLoop, int immediate, int inlineCount, ValueTask<UdpReceived> carried, bool hasCarried, UdpReceived received = default, int burstPackets = 0)
+        internal ClientLoop(bool continueLoop, int immediate, int inlineCount, ValueTask<UdpReceived> carried, bool hasCarried, UdpReceived received = default)
         {
             ContinueLoop = continueLoop;
             Immediate = immediate;
             InlineCount = inlineCount;
-            BurstPackets = burstPackets;
             Carried = carried;
             HasCarried = hasCarried;
             Received = received;
@@ -3584,7 +3574,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         using var race = new QuicReceiveRace(cancellationToken);
         int immediate = 0;
         int inlineCount = 0;
-        int burstPackets = 0;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
         try
@@ -3618,14 +3607,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 {
                     ValueTask<UdpReceived> pending = carried;
                     MarkReceiveConsumed(ref hasCarried);
-                    ClientLoop taken = await TakeClientDatagramAsync(race, pending, inlineCount, burstPackets, cancellationToken).ConfigureAwait(false);
+                    ClientLoop taken = await TakeClientDatagramAsync(race, pending, inlineCount, cancellationToken).ConfigureAwait(false);
                     immediate = taken.Immediate;
                     inlineCount = taken.InlineCount;
-                    burstPackets = taken.BurstPackets;
                     carried = taken.Carried;
                     hasCarried = taken.HasCarried;
-                    ValueTask flush = AcceptClientDatagram(buffer, taken.Received, wakes, ref spare, out int accepted);
-                    burstPackets += accepted;
+                    ValueTask flush = AcceptClientDatagram(buffer, taken.Received, wakes, ref spare);
                     await AwaitFlush(flush, cancellationToken).ConfigureAwait(false);
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
@@ -3783,7 +3770,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         QuicReceiveRace race,
         ValueTask<UdpReceived> pending,
         int inlineCount,
-        int burstPackets,
         CancellationToken cancellationToken)
     {
         bool useWatch = race.Watching;
@@ -3800,7 +3786,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         else
         {
             inlineCount = 0;
-            burstPackets = 0;
             if (useWatch)
             {
                 // A callback from the previous receive can complete this wait while the receive just hooked is still
@@ -3817,19 +3802,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             immediate = 0;
         }
 
-        if (YieldClientBurst(OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread, burstPackets))
+        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
         {
-            // A short burst stays on this thread. Only a run that has already taken the fairness cap
-            // hops to the pool, so one packet does not pay for a yield. The poll thread still yields
-            // after the cap, so one busy connection cannot stall every other socket on it.
-            burstPackets = 0;
+            // The datagram is already in the buffer. Linux completed that read on the shared poll
+            // thread, and decrypting it there stalls every other socket on the same thread. One pool
+            // hop puts this connection back beside the others and lets the poll thread wait again.
             await Task.Yield();
         }
 
-        return new ClientLoop(false, immediate, inlineCount, default, false, received, burstPackets);
+        return new ClientLoop(false, immediate, inlineCount, default, false, received);
     }
 
-    private ValueTask AcceptClientDatagram(byte[] buffer, UdpReceived received, List<ManagedQuicStream> wakes, ref byte[]? spare, out int accepted)
+    private ValueTask AcceptClientDatagram(byte[] buffer, UdpReceived received, List<ManagedQuicStream> wakes, ref byte[]? spare)
     {
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
@@ -3840,7 +3824,6 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         // had finished, both stalled this loop; the drain stays dark until a short run has arrived.
         int queued = 0;
         int taken = CountClientDatagrams(ref queued);
-        accepted = taken;
         PathInfo path = CurrentPath();
         ValueTask flush;
         try
