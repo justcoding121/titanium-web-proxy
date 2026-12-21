@@ -144,6 +144,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
     }
 
+    /// <summary>Starts a listener over a caller-supplied transport. Used by tests to drive the receive loop without a socket.</summary>
+    internal static ManagedQuicListener CreateForTest(
+        IUdpPacketTransport transport,
+        ManagedQuicConnectionOptionsCallback callback,
+        TimeSpan handshakeTimeout)
+    {
+        return new ManagedQuicListener(transport, callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
+    }
+
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
     /// <param name="datagram">The UDP payload. The caller may reuse the buffer after this task completes.</param>
     /// <param name="remote">The virtual remote address.</param>
@@ -455,8 +464,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
         // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
         // timer check, and what the cores staged is sent before that receive is posted.
+        //
+        // The drain below is a tight non-blocking loop: every datagram the socket already holds is taken and routed without an
+        // await per datagram, so a burst costs one wake and one batch completion instead of a continuation per packet. Only a
+        // datagram whose handling genuinely waits (a certificate callback, a full connection queue, an unknown-version reply)
+        // falls back to an await, and the next socket readiness is awaited once at the top of the next pass.
         touched.Clear();
-        Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+        ValueTask<Tracked?> firstAccept = AcceptReceivedAsync(buffer, received, cancellationToken);
+        Tracked? first = firstAccept.IsCompletedSuccessfully
+            ? firstAccept.Result
+            : await firstAccept.ConfigureAwait(false);
         if (!backlog)
         {
             if (first is not null)
@@ -472,19 +489,86 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         int taken = 1;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
+        bool drainQueued = backlog;
         while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
         {
-            ListenerStep step = await PumpListenerBatchAsync(buffer, touched, backlog, taken, cancellationToken).ConfigureAwait(false);
-            taken = step.Immediate;
-            backlog = true;
-            if (step.ContinueLoop)
+            if (drainQueued)
             {
-                continue;
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
+                // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
+                // datagrams on this socket, so a short handshake flight does not take that path.
+                int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
+                if (queued > 0)
+                {
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ListenerDrained(queued);
+                    }
+
+                    try
+                    {
+                        for (int i = 0; i < queued; i++)
+                        {
+                            ValueTask<Tracked?> accept = AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken);
+                            if (accept.IsCompletedSuccessfully)
+                            {
+                                NoteTouched(touched, accept.Result);
+                            }
+                            else
+                            {
+                                NoteTouched(touched, await accept.ConfigureAwait(false));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _transport.ReleaseQueued();
+                    }
+
+                    taken += queued;
+                    continue;
+                }
             }
 
-            carried = step.Carried;
-            hasCarried = step.HasCarried;
-            break;
+            drainQueued = true;
+            await CompleteBatchAsync(touched).ConfigureAwait(false);
+            ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+            if (!more.IsCompleted)
+            {
+                carried = more;
+                hasCarried = true;
+                break;
+            }
+
+            if (YieldListenerBurst(OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread, taken))
+            {
+                // A short burst stays on this thread. Only a run that has already taken the fairness cap
+                // hops to the pool, so one packet does not pay for a yield.
+                await Task.Yield();
+            }
+
+            UdpReceived again = await more.ConfigureAwait(false);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ListenerDrained(1);
+            }
+
+            ValueTask<Tracked?> next = AcceptReceivedAsync(buffer, again, cancellationToken);
+            if (next.IsCompletedSuccessfully)
+            {
+                NoteTouched(touched, next.Result);
+            }
+            else
+            {
+                NoteTouched(touched, await next.ConfigureAwait(false));
+            }
+
+            taken++;
         }
 
         await CompleteBatchAsync(touched).ConfigureAwait(false);
@@ -493,84 +577,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
         return new ListenerStep(false, 0, carried, hasCarried);
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<ListenerStep> PumpListenerBatchAsync(
-        byte[] buffer,
-        List<Tracked> touched,
-        bool backlog,
-        int taken,
-        CancellationToken cancellationToken)
-    {
-        if (backlog)
-        {
-            int drained = await DrainQueuedListenerAsync(touched, taken, cancellationToken).ConfigureAwait(false);
-            if (drained > 0)
-            {
-                return new ListenerStep(true, taken + drained, default, false);
-            }
-        }
-
-        await CompleteBatchAsync(touched).ConfigureAwait(false);
-        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
-        if (!more.IsCompleted)
-        {
-            return new ListenerStep(false, taken, more, true);
-        }
-
-        if (YieldListenerBurst(OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread, taken))
-        {
-            // A short burst stays on this thread. Only a run that has already taken the fairness cap
-            // hops to the pool, so one packet does not pay for a yield.
-            await Task.Yield();
-        }
-
-        UdpReceived again = await more.ConfigureAwait(false);
-        if (QuicPathCounters.Enabled)
-        {
-            QuicPathCounters.ListenerDrained(1);
-        }
-
-        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
-        return new ListenerStep(true, taken + 1, default, false);
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> DrainQueuedListenerAsync(List<Tracked> touched, int taken, CancellationToken cancellationToken)
-    {
-#if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
-#endif
-        // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
-        // datagrams on this socket, so a short handshake flight does not take that path.
-        int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
-#if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
-#endif
-        if (queued <= 0)
-        {
-            return 0;
-        }
-
-        if (QuicPathCounters.Enabled)
-        {
-            QuicPathCounters.ListenerDrained(queued);
-        }
-
-        try
-        {
-            for (int i = 0; i < queued; i++)
-            {
-                NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
-            }
-        }
-        finally
-        {
-            _transport.ReleaseQueued();
-        }
-
-        return queued;
     }
 
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
