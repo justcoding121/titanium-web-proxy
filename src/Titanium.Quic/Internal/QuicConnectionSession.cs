@@ -2384,6 +2384,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal int High { get; init; }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendPumpSlow(ValueTask<int> send, ReadOnlyMemory<byte>[] slices, byte[]? buffer, PumpCursor cursor)
     {
         var pump = new SlowPump
@@ -3289,9 +3290,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct)
     {
+        // A pre-pulled read already has its bytes in the destination, so it is completed on this thread instead of
+        // queueing a pool item to run Step. The continuation is still published asynchronously.
         for (int i = 0; i < direct.Count; i++)
         {
-            direct[i].Wake();
+            direct[i].CompletePrePulled();
         }
 
         if (notify.Count > 0)

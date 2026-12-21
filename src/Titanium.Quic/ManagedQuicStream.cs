@@ -1556,6 +1556,22 @@ public sealed class ManagedQuicStream : Stream
 
         internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
 
+        // Completes a read whose bytes the connection already copied into its destination (a pre-pull), on the
+        // thread that delivered them, instead of queueing a separate pool item to run Step. The continuation is
+        // still published asynchronously, so the reader's code never runs on the delivering thread.
+        internal void CompletePrePulled()
+        {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderInline();
+            }
+
+            if (Step(out int result, out Exception? error) == StepResult.Done)
+            {
+                Finish(result, error);
+            }
+        }
+
         void IThreadPoolWorkItem.Execute()
         {
 #if QUIC_TRACE
