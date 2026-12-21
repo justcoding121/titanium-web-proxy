@@ -103,6 +103,31 @@ public sealed class QuicPacketProtectorTests
     }
 
     [TestMethod]
+    public void OpenFromHandlesALongHeaderWithALargeToken()
+    {
+        using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        byte[] token = new byte[600];
+        for (int i = 0; i < token.Length; i++)
+        {
+            token[i] = (byte)i;
+        }
+
+        byte[] initial = new byte[1024];
+        int written = QuicPackets.SealLong(initial, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, token), 9, Payload, protector, 0);
+        int offset = written - Payload.Length - 16 - 2;
+        Assert.IsTrue(offset + 4 > 128, "the header copy is larger than the stack buffer");
+
+        byte[] plain = new byte[Payload.Length];
+        Assert.IsTrue(protector.OpenFrom(initial.AsSpan(0, written), offset, largest: 0, out ulong number, plain, out int length, out _));
+        Assert.AreEqual(9UL, number);
+        CollectionAssert.AreEqual(Payload, plain[..length]);
+
+        byte[] damaged = initial[..written];
+        damaged[^1] ^= 0x01;
+        Assert.IsFalse(protector.OpenFrom(damaged, offset, largest: 0, out _, plain, out _, out _), "a damaged long header is rejected and its rented buffer returned");
+    }
+
+    [TestMethod]
     public void ALongPacketPadsToTheMinimumAndCarriesAToken()
     {
         using var protector = QuicPacketProtector.FromSecret(new byte[32], QuicProtection.Initial);

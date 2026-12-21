@@ -319,10 +319,32 @@ internal sealed class QuicPacketProtector : IDisposable
         }
 
         int copyLength = packetNumberOffset + 4;
-        Span<byte> header = copyLength <= 128 ? stackalloc byte[128] : new byte[copyLength];
-        header = header[..copyLength];
-        packet[..copyLength].CopyTo(header);
-        if (!_header.Remove(header, packetNumberOffset, packet.Slice(copyLength, 16)))
+        if (copyLength <= 128)
+        {
+            Span<byte> header = stackalloc byte[128];
+            return OpenFromHeader(packet, packetNumberOffset, largest, header[..copyLength], plaintext, out packetNumber, out plaintextLength, out firstByte);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(copyLength);
+        try
+        {
+            return OpenFromHeader(packet, packetNumberOffset, largest, rented.AsSpan(0, copyLength), plaintext, out packetNumber, out plaintextLength, out firstByte);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private bool OpenFromHeader(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, Span<byte> header, Span<byte> plaintext, out ulong packetNumber, out int plaintextLength, out byte firstByte)
+    {
+        packetNumber = 0;
+        plaintextLength = 0;
+        firstByte = 0;
+        packet[..header.Length].CopyTo(header);
+        if (!_header.Remove(header, packetNumberOffset, packet.Slice(header.Length, 16)))
         {
             return false;
         }

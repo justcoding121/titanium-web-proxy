@@ -41,7 +41,11 @@ internal readonly struct QuicPlaintextSpan
 /// </summary>
 internal sealed class QuicPlaintextSpans
 {
-    private QuicPlaintextSpan[] _spans = new QuicPlaintextSpan[4];
+    private const int InitialSpanCapacity = 8;
+
+    private QuicPlaintextSpan[] _spans = new QuicPlaintextSpan[InitialSpanCapacity];
+
+    private bool _inPool;
 
     internal int Count;
 
@@ -50,8 +54,11 @@ internal sealed class QuicPlaintextSpans
     /// <summary>The frame buffer the header span views, rented from <see cref="QuicBufferCache"/>.</summary>
     internal byte[]? HeaderBuffer;
 
-    /// <summary>True when <see cref="HeaderBuffer"/> was rented from the buffer cache and must be returned on release. A retransmission copy of an Initial or Handshake payload is an exact array and is only zeroed, never returned.</summary>
+    /// <summary>True when <see cref="HeaderBuffer"/> was rented from the buffer cache and must be returned on release. An oversized payload copy is an exact array and is only zeroed, never returned.</summary>
     internal bool Pooled;
+
+    /// <summary>Current span-array capacity, for a test that asserts the common path does not resize.</summary>
+    internal int Capacity => _spans.Length;
 
     internal void AddHeader(byte[] array, int offset, int length)
     {
@@ -68,6 +75,26 @@ internal sealed class QuicPlaintextSpans
         return spans;
     }
 
+    /// <summary>Wraps an already-copied contiguous payload, renting the span list from the connection's pool.</summary>
+    internal static QuicPlaintextSpans FromCopy(QuicBufferCache buffers, byte[] copy, int length, bool pooled)
+    {
+        QuicPlaintextSpans spans = buffers.RentSpans();
+        spans.HeaderBuffer = copy;
+        spans.Pooled = pooled;
+        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
+        return spans;
+    }
+
+    /// <summary>Resets a pooled instance for its next owner.</summary>
+    internal void ResetForRent()
+    {
+        _inPool = false;
+        Count = 0;
+        TotalLength = 0;
+        HeaderBuffer = null;
+        Pooled = false;
+    }
+
     internal void AddPayload(QuicSendBuffer source, long offset, int length)
     {
         (byte[] array, int blockOffset) = source.PayloadSpan(offset);
@@ -78,11 +105,16 @@ internal sealed class QuicPlaintextSpans
     internal ReadOnlySpan<QuicPlaintextSpan> Spans => _spans.AsSpan(0, Count);
 
     /// <summary>
-    /// Drops every payload reference and returns the header buffer (zeroed) to the slab exactly once. A second call is a
-    /// no-op, so a span list can be released defensively.
+    /// Drops every payload reference and returns the header buffer (zeroed) to the slab exactly once, then returns the
+    /// span list itself to the connection's pool. A second call is a no-op, so a span list can be released defensively.
     /// </summary>
     internal void Release(QuicBufferCache buffers)
     {
+        if (_inPool)
+        {
+            return;
+        }
+
         for (int i = 0; i < Count; i++)
         {
             QuicPlaintextSpan span = _spans[i];
@@ -91,6 +123,8 @@ internal sealed class QuicPlaintextSpans
             {
                 source.Release(span.SourceOffset, span.Length);
             }
+
+            _spans[i] = default;
         }
 
         byte[]? header = HeaderBuffer;
@@ -108,6 +142,8 @@ internal sealed class QuicPlaintextSpans
         Count = 0;
         TotalLength = 0;
         Pooled = false;
+        _inPool = true;
+        buffers.ReturnSpans(this);
     }
 
     /// <summary>

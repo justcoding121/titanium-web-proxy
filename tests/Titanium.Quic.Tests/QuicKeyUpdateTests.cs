@@ -162,6 +162,30 @@ public sealed class QuicKeyUpdateTests
         Assert.AreEqual(QuicKeyUpdate.AeadLimitReached, server.CloseError);
     }
 
+    [TestMethod]
+    public void TryReceiveHandlesALongHeaderBuffer()
+    {
+        using var update = new QuicKeyUpdate();
+        update.InstallSend(new byte[32], QuicProtection.Initial);
+        update.InstallRecv(new byte[32], QuicProtection.Initial);
+
+        byte[] destinationId = new byte[200];
+        byte[] payload = [0x01, 0x02, 0x03, 0x04];
+        byte[] packet = new byte[512];
+        int written = QuicPackets.SealShort(packet, destinationId, 7, payload, update.Send);
+        int offset = 1 + destinationId.Length;
+        Assert.IsTrue(offset + 4 > 128, "the header copy is larger than the stack buffer");
+
+        byte[] plain = new byte[payload.Length];
+        Assert.IsTrue(update.TryReceive(packet.AsSpan(0, written), offset, largest: null, plain, Now, TimeSpan.FromSeconds(1), out QuicKeyUpdate.ReceiveOpen opened));
+        Assert.AreEqual(7UL, opened.PacketNumber);
+        CollectionAssert.AreEqual(payload, plain[..opened.PlaintextLength]);
+
+        byte[] damaged = packet[..written];
+        damaged[^1] ^= 0x01;
+        Assert.IsFalse(update.TryReceive(damaged, offset, largest: null, plain, Now, TimeSpan.FromSeconds(1), out _), "a damaged packet is rejected and its rented header buffer returned");
+    }
+
     private static void Connect(QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate)
     {
         client.StartClient(Path, ClientId, ServerId, Parameters(client: true));

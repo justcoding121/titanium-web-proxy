@@ -2187,10 +2187,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
             else
             {
-                copy = QuicPayloadCopies.Copy(_buffers, payload, kind == QuicPacketKind.OneRtt, out copyPooled);
+                copy = QuicPayloadCopies.Copy(_buffers, payload, out copyPooled);
             }
 
-            QuicPlaintextSpans retransmit = QuicPlaintextSpans.FromCopy(copy, payload.Length, copyPooled);
+            QuicPlaintextSpans retransmit = QuicPlaintextSpans.FromCopy(_buffers, copy, payload.Length, copyPooled);
             var single = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
             int result = SealReserved(kind, protector, MemoryMarshal.CreateReadOnlySpan(ref single, 1), minimumDatagram, extras, ref buffer, retransmit);
             if (result == 0)
@@ -3675,7 +3675,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        cursor.Spans = new QuicPlaintextSpans();
+        cursor.Spans = _buffers.RentSpans();
         if (cursor.AckLength > 0)
         {
             cursor.PendingAck[..cursor.AckLength].CopyTo(cursor.Frame);

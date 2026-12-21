@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Titanium.Quic;
 
@@ -58,6 +59,9 @@ internal sealed class QuicBufferCache
     /// <summary>Small slots a closed connection leaves behind. An idle connection keeps its slab, so a keep-alive costs nothing.</summary>
     private const int RetainedSmallSlots = 16;
 
+    /// <summary>Largest span-array capacity a pooled span list keeps. A packet with more spans is rare and its list is left to the collector.</summary>
+    private const int MaxRetainedSpanCapacity = 64;
+
     private readonly byte[]?[] _small = new byte[]?[SmallSlots];
 
     private int _smallCount;
@@ -65,6 +69,8 @@ internal sealed class QuicBufferCache
     private readonly byte[]?[] _large = new byte[]?[LargeSlots];
 
     private int _largeCount;
+
+    private readonly Stack<QuicPlaintextSpans> _spans = new();
 
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
@@ -142,6 +148,28 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>Rents a span list for one packet, reusing a released instance when the pool has one.</summary>
+    internal QuicPlaintextSpans RentSpans()
+    {
+        if (_spans.Count > 0)
+        {
+            QuicPlaintextSpans spans = _spans.Pop();
+            spans.ResetForRent();
+            return spans;
+        }
+
+        return new QuicPlaintextSpans();
+    }
+
+    /// <summary>Returns a released span list to the pool unless its span array grew past the retained capacity.</summary>
+    internal void ReturnSpans(QuicPlaintextSpans spans)
+    {
+        if (spans.Capacity <= MaxRetainedSpanCapacity)
+        {
+            _spans.Push(spans);
+        }
+    }
+
     /// <summary>
     /// Returns every slot above the retained floor to the shared pool. Called when a connection closes, so its slab does not
     /// outlive it while the process keeps running.
@@ -167,8 +195,13 @@ internal sealed class QuicBufferCache
                 System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
             }
         }
+
+        _spans.Clear();
     }
 
     /// <summary>Buffers the slab is holding, for a test that asserts the send path stopped allocating.</summary>
     internal int CountForTest => _smallCount + _largeCount;
+
+    /// <summary>Span lists the pool is holding, for a test that asserts the send path stopped allocating.</summary>
+    internal int SpanPoolCountForTest => _spans.Count;
 }

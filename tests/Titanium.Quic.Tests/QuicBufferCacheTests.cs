@@ -151,7 +151,7 @@ public sealed class QuicBufferCacheTests
     public void AReturnedBufferIsClearedOverItsUsedPrefix()
     {
         var cache = new QuicBufferCache();
-        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 1, 2, 3, 4 }, pool: true, out bool pooled);
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 1, 2, 3, 4 }, out bool pooled);
         Assert.IsTrue(pooled);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, copy.AsSpan(0, 4).ToArray());
 
@@ -162,14 +162,50 @@ public sealed class QuicBufferCacheTests
     }
 
     [TestMethod]
-    public void AnUnpooledCopyIsAnExactArrayAndIsNotReturned()
+    public void ANonOneRttPayloadCopyIsPooledIntoTheSlab()
     {
         var cache = new QuicBufferCache();
-        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 9, 9 }, pool: false, out bool pooled);
-        Assert.IsFalse(pooled);
-        Assert.AreEqual(2, copy.Length);
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[] { 9, 9 }, out bool pooled);
+        Assert.IsTrue(pooled, "a non-OneRtt payload is pooled like a OneRtt one");
+        Assert.AreEqual(QuicBufferCache.SmallBytes, copy.Length);
 
         QuicPlaintextSpans.FromCopy(copy, 2, pooled).Release(cache);
+        Assert.AreEqual(1, cache.CountForTest, "the copy is returned to the slab");
+    }
+
+    [TestMethod]
+    public void AnEmptyPayloadCopyIsTheSharedEmptyArray()
+    {
+        var cache = new QuicBufferCache();
+        byte[] copy = QuicPayloadCopies.Copy(cache, ReadOnlySpan<byte>.Empty, out bool pooled);
+        Assert.IsFalse(pooled);
+        Assert.AreSame(Array.Empty<byte>(), copy);
+        Assert.AreEqual(0, cache.CountForTest);
+    }
+
+    [TestMethod]
+    public void APayloadAtThePoolingLimitIsPooled()
+    {
+        var cache = new QuicBufferCache();
+        byte[] payload = new byte[QuicPayloadCopies.MaxPooledPayloadBytes];
+        byte[] copy = QuicPayloadCopies.Copy(cache, payload, out bool pooled);
+        Assert.IsTrue(pooled);
+        Assert.IsTrue(copy.Length >= payload.Length);
+
+        QuicPlaintextSpans.FromCopy(copy, payload.Length, pooled).Release(cache);
+        Assert.AreEqual(0, cache.CountForTest, "a shared-pool rent is not kept in the slab");
+    }
+
+    [TestMethod]
+    public void AnOversizedPayloadCopyIsAnExactArrayAndIsNotReturned()
+    {
+        var cache = new QuicBufferCache();
+        byte[] payload = new byte[QuicPayloadCopies.MaxPooledPayloadBytes + 1];
+        byte[] copy = QuicPayloadCopies.Copy(cache, payload, out bool pooled);
+        Assert.IsFalse(pooled, "a payload above the SOH limit is not pooled");
+        Assert.AreEqual(payload.Length, copy.Length);
+
+        QuicPlaintextSpans.FromCopy(copy, payload.Length, pooled).Release(cache);
         Assert.AreEqual(0, cache.CountForTest);
     }
 
@@ -229,7 +265,7 @@ public sealed class QuicBufferCacheTests
     {
         var cache = new QuicBufferCache();
         byte[] packet = cache.Rent(1400);
-        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[1000], pool: true, out bool pooled);
+        byte[] copy = QuicPayloadCopies.Copy(cache, new byte[1000], out bool pooled);
         Assert.IsTrue(pooled);
 
         cache.Return(packet);

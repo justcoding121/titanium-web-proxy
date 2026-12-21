@@ -25,9 +25,18 @@ internal readonly struct QuicRetransmit
 /// </summary>
 internal static class QuicPayloadCopies
 {
-    internal static byte[] Copy(QuicBufferCache buffers, ReadOnlySpan<byte> payload, bool pool, out bool pooled)
+    /// <summary>Largest payload copied into a pooled buffer. Above this the copy is an exact array so it never reaches the large-object heap.</summary>
+    internal const int MaxPooledPayloadBytes = 65536;
+
+    internal static byte[] Copy(QuicBufferCache buffers, ReadOnlySpan<byte> payload, out bool pooled)
     {
-        if (!pool || payload.IsEmpty)
+        if (payload.IsEmpty)
+        {
+            pooled = false;
+            return Array.Empty<byte>();
+        }
+
+        if (payload.Length > MaxPooledPayloadBytes)
         {
             pooled = false;
             return payload.ToArray();
