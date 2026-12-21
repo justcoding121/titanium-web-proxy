@@ -1847,7 +1847,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
                 // Run the turn on the reactor thread, or signal the reactor from a writer thread, instead of queueing a
                 // pool work item per burst.
-                if (Environment.CurrentManagedThreadId == _reactorThreadId)
+                if (ThreadFacts.ManagedThreadId == _reactorThreadId)
                 {
                     ExecuteActor();
                 }
@@ -2090,7 +2090,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void ReactorLoop()
     {
-        _reactorThreadId = Environment.CurrentManagedThreadId;
+        _reactorThreadId = ThreadFacts.ManagedThreadId;
         while (true)
         {
             _reactorSignal.Wait();
@@ -2124,7 +2124,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // state, so only a caller on another thread (an async send continuation or an inline flush) signals it.
     private void RescheduleActor()
     {
-        if (Environment.CurrentManagedThreadId == _reactorThreadId)
+        if (ThreadFacts.ManagedThreadId == _reactorThreadId)
         {
             return;
         }
@@ -2134,6 +2134,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>Test hook. How many times the send reactor woke and processed a signal.</summary>
     internal int ReactorRunsForTest => Volatile.Read(ref _reactorRuns);
+
+    /// <summary>Test hook. The managed id of the send reactor thread, or 0 before it starts.</summary>
+    internal int ReactorThreadIdForTest => Volatile.Read(ref _reactorThreadId);
 
     internal void EnqueueDirty(ManagedQuicStream stream)
     {

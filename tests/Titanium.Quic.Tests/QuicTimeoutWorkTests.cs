@@ -79,6 +79,30 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    public async Task TheSendReactorRecordsItsManagedThreadId()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new CountingTransport();
+        using var session = NewClientSession(core, transport);
+        await session.FlushAsync();
+
+        int beforeRuns = session.ReactorRunsForTest;
+        session.RequestFlush();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.ReactorRunsForTest == beforeRuns && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.ReactorRunsForTest > beforeRuns, "the send reactor ran");
+        Assert.IsTrue(session.ReactorThreadIdForTest > 0, "the reactor recorded its managed thread id");
+        Assert.AreNotEqual(
+            Environment.CurrentManagedThreadId,
+            session.ReactorThreadIdForTest,
+            "the reactor runs on its own dedicated thread");
+    }
+
+    [TestMethod]
     public void APostedFlushClaimsTheActorWithoutASecondPoolItem()
     {
         using var core = new QuicConnectionCore();
