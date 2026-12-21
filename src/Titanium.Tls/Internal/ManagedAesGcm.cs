@@ -1044,8 +1044,10 @@ internal sealed class ManagedAesGcm : IDisposable
     /// 16-byte block at the end of a span is buffered: its ciphertext is written immediately from the keystream, and its GHASH is deferred until
     /// the next span completes the block or <see cref="Finish"/> runs.
     /// </summary>
-    internal sealed class Stream
+    internal ref struct Stream
     {
+        private static readonly Vector128<byte> LaneIndices = Vector128.Create((byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
         private readonly ManagedAesGcm _gcm;
         private Vector128<uint> _iv;
         private Vector128<byte> _mask;
@@ -1053,8 +1055,8 @@ internal sealed class ManagedAesGcm : IDisposable
         private uint _counter;
         private ulong _aadBits;
         private ulong _plaintextBits;
-        private readonly byte[] _partial = new byte[16];
-        private readonly byte[] _partialKey = new byte[16];
+        private Vector128<byte> _partial;
+        private Vector128<byte> _partialKey;
         private int _partialLength;
         private bool _finished;
 
@@ -1077,6 +1079,8 @@ internal sealed class ManagedAesGcm : IDisposable
             _counter = 2;
             _aadBits = (ulong)associatedData.Length * 8;
             _plaintextBits = 0;
+            _partial = default;
+            _partialKey = default;
             _partialLength = 0;
             _finished = false;
 
@@ -1116,18 +1120,22 @@ internal sealed class ManagedAesGcm : IDisposable
 
             int at = 0;
 
-            // Complete the partial block left by the previous call, if any.
+            // Complete the partial block left by the previous call, if any. The keystream is shifted into place and the
+            // plaintext XORed a whole vector at a time, so a span boundary costs no scalar byte loop.
             if (_partialLength > 0)
             {
                 int need = 16 - _partialLength;
                 int take = Math.Min(need, plaintext.Length);
-                for (int j = 0; j < take; j++)
-                {
-                    byte c = (byte)(plaintext[at + j] ^ _partialKey[_partialLength + j]);
-                    ciphertext[at + j] = c;
-                    _partial[_partialLength + j] = c;
-                }
-
+                Span<byte> chunk = stackalloc byte[16];
+                chunk.Clear();
+                plaintext[..take].CopyTo(chunk);
+                Vector128<byte> p = Vector128.Create<byte>(chunk);
+                Vector128<byte> c = p ^ ShiftRightBytes(_partialKey, _partialLength);
+                Vector128<byte> keep = Vector128.LessThan(LaneIndices, Vector128.Create((byte)take));
+                c = Vector128.ConditionalSelect(keep, c, Vector128<byte>.Zero);
+                c.CopyTo(chunk);
+                chunk[..take].CopyTo(ciphertext[..take]);
+                _partial |= ShiftLeftBytes(c, _partialLength);
                 _partialLength += take;
                 at += take;
                 if (_partialLength < 16)
@@ -1135,7 +1143,7 @@ internal sealed class ManagedAesGcm : IDisposable
                     return;
                 }
 
-                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(_partial)).AsUInt64(), _gcm._h1);
+                _y = Multiply(_y ^ Reflect(_partial).AsUInt64(), _gcm._h1);
                 _partialLength = 0;
             }
 
@@ -1164,15 +1172,17 @@ internal sealed class ManagedAesGcm : IDisposable
                 int rest = length - at;
                 if (rest > 0)
                 {
-                    _gcm.EncryptBlock(WithCounter(_iv, _counter++)).CopyTo(_partialKey);
-                    Array.Clear(_partial);
-                    for (int j = 0; j < rest; j++)
-                    {
-                        byte c = (byte)(plaintext[at + j] ^ _partialKey[j]);
-                        ciphertext[at + j] = c;
-                        _partial[j] = c;
-                    }
-
+                    Vector128<byte> k = _gcm.EncryptBlock(WithCounter(_iv, _counter++));
+                    Span<byte> chunk = stackalloc byte[16];
+                    chunk.Clear();
+                    plaintext.Slice(at, rest).CopyTo(chunk);
+                    Vector128<byte> p = Vector128.Create<byte>(chunk);
+                    Vector128<byte> c = p ^ k;
+                    c.CopyTo(chunk);
+                    chunk[..rest].CopyTo(ciphertext.Slice(at, rest));
+                    Vector128<byte> keep = Vector128.LessThan(LaneIndices, Vector128.Create((byte)rest));
+                    _partial = Vector128.ConditionalSelect(keep, c, Vector128<byte>.Zero);
+                    _partialKey = k;
                     _partialLength = rest;
                 }
             }
@@ -1194,7 +1204,7 @@ internal sealed class ManagedAesGcm : IDisposable
 
             if (_partialLength > 0)
             {
-                _y = Multiply(_y ^ Reflect(Vector128.Create<byte>(_partial)).AsUInt64(), _gcm._h1);
+                _y = Multiply(_y ^ Reflect(_partial).AsUInt64(), _gcm._h1);
                 _partialLength = 0;
             }
 
@@ -1205,6 +1215,26 @@ internal sealed class ManagedAesGcm : IDisposable
             Vector128<byte> result = Reflect(_y.AsByte()) ^ _mask;
             result.CopyTo(tag);
             _finished = true;
+        }
+
+        // Shifts a 16-byte vector toward the low lanes by count bytes, zero-filling the high lanes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<byte> ShiftRightBytes(Vector128<byte> value, int count)
+        {
+            Vector128<byte> shifted = LaneIndices + Vector128.Create((byte)count);
+            Vector128<byte> inRange = Vector128.LessThan(shifted, Vector128.Create((byte)16));
+            Vector128<byte> indices = Vector128.ConditionalSelect(inRange, shifted, Vector128.Create((byte)0x80));
+            return Vector128.Shuffle(value, indices);
+        }
+
+        // Shifts a 16-byte vector toward the high lanes by count bytes, zero-filling the low lanes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<byte> ShiftLeftBytes(Vector128<byte> value, int count)
+        {
+            Vector128<byte> countVector = Vector128.Create((byte)count);
+            Vector128<byte> inRange = Vector128.GreaterThanOrEqual(LaneIndices, countVector);
+            Vector128<byte> indices = Vector128.ConditionalSelect(inRange, LaneIndices - countVector, Vector128.Create((byte)0x80));
+            return Vector128.Shuffle(value, indices);
         }
     }
 }
