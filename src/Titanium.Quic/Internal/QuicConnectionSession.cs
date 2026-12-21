@@ -2135,12 +2135,6 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. How many times the send reactor woke and processed a signal.</summary>
     internal int ReactorRunsForTest => Volatile.Read(ref _reactorRuns);
 
-    /// <summary>Test hook. The number of slices the most recent slow-client refill drained in one pass.</summary>
-    internal int LastSlowRefillSlices { get; private set; }
-
-    /// <summary>Test hook. How many slow-client refills ran.</summary>
-    internal int SlowRefillCalls { get; private set; }
-
     internal void EnqueueDirty(ManagedQuicStream stream)
     {
         if (!stream.TryMarkQueued())
@@ -2594,7 +2588,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool ContinueSlowPump(ReadOnlyMemory<byte>[] slices, ref SlowPump pump, int attempt, out ValueTask<int> pending)
     {
-        SlowRefillCalls++;
         if (!TakeNext(ref pump.Buffer, slices, ref pump.Count, ref pump.More, ref pump.FlightHeld, ref pump.High))
         {
             ReturnDrainBuffers(pump.Buffer, slices, pump.High);
@@ -2602,7 +2595,6 @@ internal sealed class QuicConnectionSession : IDisposable
             return false;
         }
 
-        LastSlowRefillSlices = pump.Count;
         if (TryTransmit(slices, pump.Count, out pending, out Exception? nextError))
         {
             return true;
@@ -2735,9 +2727,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
             }
 
-            // The send pump refills from the whole slice array in one pass, so a slow client advances more than one
-            // drain batch per park/resume instead of parking again after every MaxPacketsPerDrain slices.
-            cursor.Produced = DrainHeld(ref cursor.Buffer, slices, out cursor.More, ref cursor.FlightHeld, slices.Length);
+            cursor.Produced = DrainHeld(ref cursor.Buffer, slices, out cursor.More, ref cursor.FlightHeld);
             cursor.Count = cursor.Produced;
             if (cursor.Produced > cursor.High)
             {
@@ -3614,7 +3604,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     // The caller holds _gate. One clock reading and one StageReady cover the whole batch.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int DrainHeld(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, out bool more, ref bool flightHeld, int maxPackets = MaxPacketsPerDrain)
+    private int DrainHeld(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, out bool more, ref bool flightHeld)
     {
         more = false;
         if (_disposed)
@@ -3628,7 +3618,7 @@ internal sealed class QuicConnectionSession : IDisposable
         int count = 0;
         int budgetUsed = 0;
         int copyAt = 0;
-        while (count < maxPackets)
+        while (count < MaxPacketsPerDrain)
         {
             DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
             if (step == DrainStep.More)
@@ -3643,7 +3633,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
         }
 
-        if (count >= maxPackets && _core.HasPendingTransmit())
+        if (count >= MaxPacketsPerDrain && _core.HasPendingTransmit())
             more = true;
 
         // A send in this drain can arm a loss deadline, and the receive loop reads the deadline without the gate.
