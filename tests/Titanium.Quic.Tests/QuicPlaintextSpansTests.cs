@@ -24,30 +24,20 @@ public sealed class QuicPlaintextSpansTests
     }
 
     [TestMethod]
-    public void DiscardAssertsWhenABlockIsStillReferenced()
+    public void DiscardKeepsAReferencedBlockUntilReleased()
     {
-#if DEBUG
         var send = new QuicSendBuffer();
         send.Write(new byte[100]);
         send.Frame(100);
         send.Retain(0, 100);
 
-        bool threw = false;
-        try
-        {
-            send.Discard();
-        }
-        catch (Exception ex)
-        {
-            threw = true;
-            // VSTest turns a Debug.Assert failure into DebugAssertException.
-            StringAssert.Contains(ex.GetType().Name, "Assert", "the failure is the debug assert");
-        }
+        send.Discard();
+        Assert.AreEqual(1, send.PooledBlockCount, "a referenced block survives Discard");
+        Assert.IsTrue(send.HasReferences, "the span list still references the block");
 
-        Assert.IsTrue(threw, "Discard must fail when a block is still referenced");
-#else
-        Assert.Inconclusive("Debug.Assert is compiled out in Release builds.");
-#endif
+        send.Release(0, 100);
+        Assert.AreEqual(0, send.PooledBlockCount, "Release returns the discarded block once the last reference drops");
+        Assert.IsFalse(send.HasReferences);
     }
 
     [TestMethod]

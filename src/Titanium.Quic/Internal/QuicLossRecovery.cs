@@ -244,7 +244,7 @@ internal sealed class QuicLossRecovery
             _largestAcked[space] = largest;
         }
 
-        Pending.Clear();
+        ClearPending();
         List<Flight> newly = _newlyAcked;
         newly.Clear();
         RemoveAcked(space, largest, ranges, rangeCount, newly);
@@ -355,7 +355,7 @@ internal sealed class QuicLossRecovery
 
     internal void OnTimeout(DateTimeOffset now)
     {
-        Pending.Clear();
+        ClearPending();
         DatagramProbePending = false;
         if (HandshakeConfirmed)
         {
@@ -404,6 +404,24 @@ internal sealed class QuicLossRecovery
 
     internal List<QuicRetransmit> Pending { get; } = [];
 
+    /// <summary>
+    /// Drops the queued retransmissions. A payload the flight no longer names is released here, because the
+    /// retransmission that would have sealed it is being abandoned.
+    /// </summary>
+    private void ClearPending()
+    {
+        for (int i = 0; i < Pending.Count; i++)
+        {
+            QuicRetransmit entry = Pending[i];
+            if (entry.ReleaseAfterSeal)
+            {
+                entry.Payload?.Release(_buffers);
+            }
+        }
+
+        Pending.Clear();
+    }
+
     internal void DiscardInitial() => Discard(0);
 
     internal void DiscardHandshake() => Discard(1);
@@ -432,7 +450,7 @@ internal sealed class QuicLossRecovery
 
     private void DeclareLost(int space, DateTimeOffset now)
     {
-        Pending.Clear();
+        ClearPending();
         if (_largestAcked[space] is not ulong largest)
         {
             return;

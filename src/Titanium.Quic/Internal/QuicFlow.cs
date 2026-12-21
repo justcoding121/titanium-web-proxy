@@ -2142,8 +2142,6 @@ internal sealed class QuicSendBuffer
 
     private readonly List<Block> _blocks = [];
 
-    private bool _discarded;
-
     private long _framed;
 
     private long _credited;
@@ -2283,7 +2281,6 @@ internal sealed class QuicSendBuffer
     internal void FastForward(long offset)
     {
         Discard();
-        _discarded = false;
         _framed = offset;
         _credited = offset;
         _end = offset;
@@ -2343,7 +2340,7 @@ internal sealed class QuicSendBuffer
         int index = BlockOf(offset);
         Block block = _blocks[index];
         block.Refs--;
-        if (_discarded && block.Refs == 0)
+        if (block.Discarded && block.Refs == 0)
         {
             ArrayPool<byte>.Shared.Return(block.Data);
             _blocks.RemoveAt(index);
@@ -2386,7 +2383,6 @@ internal sealed class QuicSendBuffer
     internal void ResetState()
     {
         Discard();
-        _discarded = false;
         _framed = 0;
         _credited = 0;
         _end = 0;
@@ -2414,16 +2410,18 @@ internal sealed class QuicSendBuffer
 
     internal void Discard()
     {
-        _discarded = true;
         for (int i = _blocks.Count - 1; i >= 0; i--)
         {
-            if (_blocks[i].Refs > 0)
+            Block block = _blocks[i];
+            if (block.Refs > 0)
             {
                 // An in-flight span list still views this block. Keep it until Release drops the last reference.
+                block.Discarded = true;
+                _blocks[i] = block;
                 continue;
             }
 
-            ArrayPool<byte>.Shared.Return(_blocks[i].Data);
+            ArrayPool<byte>.Shared.Return(block.Data);
             _blocks.RemoveAt(i);
         }
     }
@@ -2471,6 +2469,7 @@ internal sealed class QuicSendBuffer
             Capacity = capacity;
             Length = 0;
             Refs = 0;
+            Discarded = false;
         }
 
         internal byte[] Data;
@@ -2483,6 +2482,9 @@ internal sealed class QuicSendBuffer
 
         /// <summary>Span lists that still reference this block. <see cref="QuicSendBuffer.Collect"/> keeps it until zero.</summary>
         internal int Refs;
+
+        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release"/> returns it when the last reference drops.</summary>
+        internal bool Discarded;
     }
 }
 
