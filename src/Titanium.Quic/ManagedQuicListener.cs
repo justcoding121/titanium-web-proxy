@@ -536,7 +536,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(true, taken + 1, default, false);
     }
 
-    private async Task<int> DrainQueuedListenerAsync(List<Tracked> touched, int taken, CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> DrainQueuedListenerAsync(List<Tracked> touched, int taken, CancellationToken cancellationToken)
     {
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
@@ -603,17 +604,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private Task CompleteBatchAsync(List<Tracked> touched)
+    private ValueTask CompleteBatchAsync(List<Tracked> touched)
     {
         if (touched.Count == 0)
         {
-            return Task.CompletedTask;
+            return ValueTask.CompletedTask;
         }
 
         return CompleteBatchSlowAsync(touched);
     }
 
-    private async Task CompleteBatchSlowAsync(List<Tracked> touched)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask CompleteBatchSlowAsync(List<Tracked> touched)
     {
         for (int i = 0; i < touched.Count; i++)
         {
@@ -800,20 +802,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private static int FillDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths)
     {
-        int taken = 0;
-        while (taken < DrainBatch)
-        {
-            ShortHeaderQueue.Queued datagram = queue.Take();
-            if (datagram.Buffer is null)
-            {
-                break;
-            }
-
-            batch[taken] = datagram.Buffer;
-            lengths[taken] = datagram.Length;
-            taken++;
-        }
-
+        int taken = queue.TakeBatch(batch, lengths, DrainBatch);
         if (taken > 0)
         {
             // These datagrams are the posts the signal recorded. Clearing here, before the drain can park, is what keeps the
@@ -1027,8 +1016,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             queue.Slab.Return(batch[i]);
             batch[i] = null!;
-            queue.Release();
         }
+
+        queue.ReleaseBatch(taken);
     }
 
     // A flush that had to wait finishes its own pass off the pool. A cancelled flush is a closing connection, and it ends the
@@ -1422,7 +1412,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// A connection that stalls while it decrypts or sends cannot hold up the listener, which is what a single receive loop with
     /// every connection on it did: one slow worker stopped the next datagram from being read for every other connection.
     /// </summary>
-    private sealed class ShortHeaderQueue
+    internal sealed class ShortHeaderQueue
     {
         // Datagrams in flight for one connection: queued plus the batch being handled. Past this the listener waits for a slot,
         // which is backpressure on the socket, not a drop and not a reorder.
@@ -1564,12 +1554,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
         }
 
-        /// <summary>Takes the next datagram. An empty queue does not end the drain: <see cref="Stop"/> does, under the same gate.</summary>
-        internal Queued Take()
+        /// <summary>
+        /// Takes up to <paramref name="max"/> datagrams under one gate acquisition, in FIFO order. An empty queue does not end
+        /// the drain: <see cref="Stop"/> does, under the same gate.
+        /// </summary>
+        internal int TakeBatch(byte[][] batch, int[] lengths, int max)
         {
             lock (_gate)
             {
-                return _items.Count == 0 ? default : _items.Dequeue();
+                int taken = 0;
+                while (taken < max && _items.Count > 0)
+                {
+                    Queued item = _items.Dequeue();
+                    batch[taken] = item.Buffer!;
+                    lengths[taken] = item.Length;
+                    taken++;
+                }
+
+                return taken;
             }
         }
 
@@ -1616,22 +1618,36 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
-        /// <summary>Gives a slot back once its datagram has been handled.</summary>
-        internal void Release()
+        /// <summary>Gives <paramref name="count"/> slots back under one gate acquisition, waking waiters in FIFO order.</summary>
+        internal void ReleaseBatch(int count)
         {
-            TaskCompletionSource<bool>? waiter = null;
+            if (count <= 0)
+            {
+                return;
+            }
+
+            List<TaskCompletionSource<bool>>? woken = null;
             lock (_gate)
             {
-                _reserved--;
-                if (_waiters.Count > 0 && _reserved < Capacity)
+                _reserved -= count;
+                while (_waiters.Count > 0 && _reserved < Capacity)
                 {
                     _reserved++;
-                    waiter = _waiters[0];
+                    woken ??= new List<TaskCompletionSource<bool>>(Math.Min(count, _waiters.Count));
+                    woken.Add(_waiters[0]);
                     _waiters.RemoveAt(0);
                 }
             }
 
-            waiter?.TrySetResult(true);
+            if (woken is null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < woken.Count; i++)
+            {
+                woken[i].TrySetResult(true);
+            }
         }
 
         internal void Close()

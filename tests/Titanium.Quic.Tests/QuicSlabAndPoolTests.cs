@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -147,6 +150,80 @@ public sealed class QuicSlabAndPoolTests
             }
         });
     }
+    [TestMethod]
+    public async Task ShortHeaderQueueTakeBatchPreservesOrderAndReleaseBatchReleasesEachSlotOnce()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        // Keep Post from scheduling a background drain so the test owns the queue items.
+        typeof(ManagedQuicListener.ShortHeaderQueue)
+            .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(queue, true);
+
+        const int count = 5;
+        for (int i = 0; i < count; i++)
+        {
+            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            queue.Post(new byte[] { (byte)i, 0xAA }, 2);
+        }
+
+        Assert.AreEqual(count, queue._reserved);
+
+        int max = queue.Batch.Length;
+        var batch = new byte[max][];
+        var lengths = new int[max];
+        Assert.AreEqual(3, queue.TakeBatch(batch, lengths, 3));
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.AreEqual(i, batch[i][0], "FIFO order at " + i);
+            Assert.AreEqual(2, lengths[i]);
+        }
+
+        // Taking does not release the slot; the drain still owns it until it finishes the batch.
+        Assert.AreEqual(count, queue._reserved);
+
+        queue.ReleaseBatch(3);
+        Assert.AreEqual(2, queue._reserved);
+
+        Assert.AreEqual(2, queue.TakeBatch(batch, lengths, max));
+        Assert.AreEqual(3, batch[0][0]);
+        Assert.AreEqual(4, batch[1][0]);
+        Assert.AreEqual(0, queue.TakeBatch(batch, lengths, max));
+
+        queue.ReleaseBatch(2);
+        Assert.AreEqual(0, queue._reserved);
+
+        // A zero-count release is a no-op and must not underflow the reservation count.
+        queue.ReleaseBatch(0);
+        Assert.AreEqual(0, queue._reserved);
+    }
+
+    [TestMethod]
+    public async Task ShortHeaderQueueReleaseBatchWakesWaitersInFifoOrder()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        typeof(ManagedQuicListener.ShortHeaderQueue)
+            .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(queue, true);
+
+        for (int i = 0; i < ManagedQuicListener.ShortHeaderQueue.Capacity; i++)
+        {
+            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+        }
+
+        ValueTask<bool> first = queue.ReserveAsync(CancellationToken.None);
+        ValueTask<bool> second = queue.ReserveAsync(CancellationToken.None);
+        Assert.IsFalse(first.IsCompleted, "the queue is at capacity, so the first waiter must park");
+        Assert.IsFalse(second.IsCompleted, "the queue is at capacity, so the second waiter must park");
+
+        queue.ReleaseBatch(2);
+        Assert.IsTrue(await first);
+        Assert.IsTrue(await second);
+        Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity, queue._reserved);
+
+        queue.ReleaseBatch(2);
+        Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity - 2, queue._reserved);
+    }
+
     private static QuicTransportParameters Parameters(
         ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {

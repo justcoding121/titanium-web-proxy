@@ -379,6 +379,42 @@ public sealed class QuicListenerPathTests
         AssertPattern(await back, seed: 9);
     }
 
+    [TestMethod]
+    public async Task ABurstOfShortHeaderDatagramsArrivesInOrder()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromSeconds(10));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+
+        const int messages = 64;
+        const int messageBytes = 64;
+        Task<byte[]> read = ReceiveAsync(server, messages * messageBytes, cancel.Token);
+        await using ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        for (int i = 0; i < messages; i++)
+        {
+            var message = new byte[messageBytes];
+            for (int b = 0; b < message.Length; b++)
+            {
+                message[b] = (byte)((i * 17) + b);
+            }
+
+            await outbound.WriteAsync(message, cancel.Token);
+        }
+
+        await outbound.CompleteWritesAsync(cancel.Token);
+        byte[] received = await read;
+        for (int i = 0; i < messages; i++)
+        {
+            for (int b = 0; b < messageBytes; b++)
+            {
+                Assert.AreEqual((byte)((i * 17) + b), received[(i * messageBytes) + b], "byte " + b + " of message " + i);
+            }
+        }
+    }
+
     private static async Task<byte[]> CaptureInitialAsync(CancellationToken cancellationToken)
     {
         using var sink = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
