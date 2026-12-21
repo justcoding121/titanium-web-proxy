@@ -481,8 +481,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private readonly byte[] _peek = new byte[1];
 
-    // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
-    private const int CoalescedMessages = 16;
+    // A coalescing read takes up to this many messages at once, matching the batch capacity and the listener's
+    // per-wake datagram bound so one recvmmsg can pull a full batch. Each message can hold many datagrams, and
+    // what is not handed out yet stays in the batch.
+    private const int CoalescedMessages = LinuxUdp.ReceiveBatch.Capacity;
 
     public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {

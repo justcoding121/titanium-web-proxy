@@ -450,9 +450,18 @@ internal sealed class QuicLossRecovery
 
     private void DeclareLost(int space, DateTimeOffset now)
     {
-        ClearPending();
         if (_largestAcked[space] is not ulong largest)
         {
+            return;
+        }
+
+        // Every packet still in flight was sent after the largest acknowledged number, so none can be
+        // declared lost by this acknowledgement. Skipping the scan keeps the common in-order ACK from
+        // walking the flight a second time after RemoveAcked.
+        List<Flight> flight = _flight[space];
+        if (flight.Count == 0 || flight[0].Number > largest)
+        {
+            _lossTime[space] = null;
             return;
         }
 
@@ -934,28 +943,45 @@ internal sealed class QuicLossRecovery
             smallest = rangeEnd - ranges[i].Length;
         }
 
-        CompactAcked(flight, largest, firstStart, smallest, ranges, rangeCount, newly);
+        CompactAcked(flight, smallest, ranges, rangeCount, newly);
     }
 
     // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
+    // The flight is ascending and the ACK ranges are descending, so the range cursor walks upward once as the flight
+    // advances instead of re-scanning every range for every packet.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void CompactAcked(
         List<Flight> flight,
-        ulong largest,
-        ulong firstStart,
         ulong smallest,
         ReadOnlySpan<QuicAckRange> ranges,
         int rangeCount,
         List<Flight> newly)
     {
+        int range = rangeCount - 1;
+        ulong rangeStart = smallest;
+        ulong rangeEnd = rangeStart + ranges[range].Length;
         int write = 0;
         for (int read = 0; read < flight.Count; read++)
         {
             Flight packet = flight[read];
             ulong number = packet.Number;
-            bool acked = number <= largest
-                && number >= smallest
-                && (number >= firstStart || Covers(firstStart, ranges, rangeCount, number));
+            while (range >= 0 && number > rangeEnd)
+            {
+                if (range == 0)
+                {
+                    range = -1;
+                    break;
+                }
+
+                // Move up to the next higher range: its end is this range's start plus the gap and the two
+                // numbers the gap excludes (RFC 9000 section 19.3.1).
+                ulong nextStart = rangeEnd + ranges[range].Gap + 2;
+                range--;
+                rangeStart = nextStart;
+                rangeEnd = rangeStart + ranges[range].Length;
+            }
+
+            bool acked = range >= 0 && number >= rangeStart && number <= rangeEnd;
             if (acked)
             {
                 newly.Add(packet);
@@ -974,31 +1000,6 @@ internal sealed class QuicLossRecovery
         {
             flight.RemoveRange(write, flight.Count - write);
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool Covers(ulong firstStart, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ulong number)
-    {
-        ulong smallest = firstStart;
-        for (int i = 1; i < rangeCount; i++)
-        {
-            ulong rangeEnd = smallest - ranges[i].Gap - 2;
-            if (number > rangeEnd)
-            {
-                // ACK ranges are strictly descending, so once number exceeds rangeEnd no later range can cover it.
-                return false;
-            }
-
-            ulong rangeStart = rangeEnd - ranges[i].Length;
-            if (number >= rangeStart)
-            {
-                return true;
-            }
-
-            smallest = rangeStart;
-        }
-
-        return false;
     }
 
     private static int Space(QuicPacketKind kind)
