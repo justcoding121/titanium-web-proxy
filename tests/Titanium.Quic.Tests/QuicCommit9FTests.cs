@@ -65,6 +65,16 @@ public sealed class QuicCommit9FTests
     }
 
     [TestMethod]
+    public void ClientYieldsOnlyAfterTheFairnessCap()
+    {
+        Assert.IsFalse(QuicConnectionSession.YieldClientBurst(false, QuicConnectionSession.ClientFairnessPackets));
+        Assert.IsFalse(QuicConnectionSession.YieldClientBurst(true, 1));
+        Assert.IsFalse(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets - 1));
+        Assert.IsTrue(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets));
+        Assert.IsTrue(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets + 4));
+    }
+
+    [TestMethod]
     public void LinuxSendClassifiesDontWaitResults()
     {
         Assert.IsTrue(LinuxUdp.IsWouldBlock(LinuxUdp.AgainErrno));
