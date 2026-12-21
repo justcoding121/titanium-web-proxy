@@ -726,14 +726,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         ShortHeaderQueue queue = tracked.Queue ??= NewQueue(tracked);
         ValueTask<bool> reserved = queue.ReserveAsync(cancellationToken);
-        byte[] copy = ArrayPool<byte>.Shared.Rent(datagram.Length);
+        byte[] copy = queue.Slab.Rent(datagram.Length);
         datagram.CopyTo(copy);
         int length = datagram.Length;
         if (reserved.IsCompletedSuccessfully)
         {
             if (!reserved.Result)
             {
-                ArrayPool<byte>.Shared.Return(copy);
+                queue.Slab.Return(copy);
                 return new ValueTask<Tracked?>((Tracked?)null);
             }
 
@@ -748,7 +748,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         if (!await reserved.ConfigureAwait(false))
         {
-            ArrayPool<byte>.Shared.Return(copy);
+            queue.Slab.Return(copy);
             return null;
         }
 
@@ -1025,7 +1025,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         for (int i = 0; i < taken; i++)
         {
-            ArrayPool<byte>.Shared.Return(batch[i]);
+            queue.Slab.Return(batch[i]);
             batch[i] = null!;
             queue.Release();
         }
@@ -1466,6 +1466,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal ShortHeaderQueue() => Work = new DrainItem(this);
 
+        /// <summary>Bounded pool of datagram buffers for this connection's short-header queue.</summary>
+        internal ShortHeaderDatagramSlab Slab { get; } = new();
+
         internal int Count
         {
             get
@@ -1532,7 +1535,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (_closed)
                 {
                     _reserved--;
-                    ArrayPool<byte>.Shared.Return(datagram);
+                    Slab.Return(datagram);
                     return;
                 }
 
@@ -1650,7 +1653,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             for (int i = 0; i < leftover.Length; i++)
             {
-                ArrayPool<byte>.Shared.Return(leftover[i].Buffer!);
+                Slab.Return(leftover[i].Buffer!);
             }
 
             for (int i = 0; i < waiters.Length; i++)
@@ -1732,5 +1735,131 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         public void Dispose()
         {
         }
+    }
+}
+
+/// <summary>
+/// A bounded, thread-safe pool of short-header datagram buffers owned by one connection's queue.
+/// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
+/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Each class keeps at most
+/// <see cref="MaxPerClass"/> buffers (256 total across all classes), and every buffer is SOH
+/// (at most 65,536 B, no LOH). A rent from an empty class falls back to <see cref="ArrayPool{T}.Shared"/>;
+/// a return to a full class falls back to <see cref="ArrayPool{T}.Shared"/>.
+/// </summary>
+internal sealed class ShortHeaderDatagramSlab
+{
+    // Per-class cap. Four classes * 64 = 256 buffers maximum, so the slab cannot grow unboundedly.
+    internal const int MaxPerClass = 64;
+
+    internal const int MaxBuffers = MaxPerClass * 4;
+
+    // Power-of-two class sizes, all <= 65,536 B (SOH). ArrayPool<byte>.Shared returns the smallest
+    // power-of-two bucket >= the request, so a buffer's Length maps back to its class unambiguously.
+    private static readonly int[] ClassSizes = [2048, 4096, 16384, 65536];
+
+    private readonly object _gate = new();
+
+    private readonly byte[][][] _stacks = new byte[ClassSizes.Length][][];
+
+    private readonly int[] _counts = new int[ClassSizes.Length];
+
+    internal ShortHeaderDatagramSlab()
+    {
+        for (int i = 0; i < _stacks.Length; i++)
+        {
+            _stacks[i] = new byte[MaxPerClass][];
+        }
+    }
+
+    /// <summary>Total buffers currently held by the slab across all classes.</summary>
+    internal int PooledCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int total = 0;
+                for (int i = 0; i < _counts.Length; i++)
+                {
+                    total += _counts[i];
+                }
+
+                return total;
+            }
+        }
+    }
+
+    /// <summary>Returns a buffer of at least <paramref name="length"/> bytes, reusing a pooled slot when one is free.</summary>
+    internal byte[] Rent(int length)
+    {
+        int cls = ClassOf(length);
+        if (cls < 0)
+        {
+            return ArrayPool<byte>.Shared.Rent(length);
+        }
+
+        lock (_gate)
+        {
+            int count = _counts[cls];
+            if (count > 0)
+            {
+                count--;
+                byte[] buffer = _stacks[cls][count];
+                _stacks[cls][count] = null!;
+                _counts[cls] = count;
+                return buffer;
+            }
+        }
+
+        return ArrayPool<byte>.Shared.Rent(ClassSizes[cls]);
+    }
+
+    /// <summary>Returns a buffer to the slab, or to <see cref="ArrayPool{T}.Shared"/> when its class is full.</summary>
+    internal void Return(byte[] buffer)
+    {
+        int cls = ClassOf(buffer.Length);
+        if (cls < 0 || buffer.Length < ClassSizes[cls])
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            return;
+        }
+
+        lock (_gate)
+        {
+            int count = _counts[cls];
+            if (count < MaxPerClass)
+            {
+                _stacks[cls][count] = buffer;
+                _counts[cls] = count + 1;
+                return;
+            }
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    private static int ClassOf(int length)
+    {
+        if (length <= ClassSizes[0])
+        {
+            return 0;
+        }
+
+        if (length <= ClassSizes[1])
+        {
+            return 1;
+        }
+
+        if (length <= ClassSizes[2])
+        {
+            return 2;
+        }
+
+        if (length <= ClassSizes[3])
+        {
+            return 3;
+        }
+
+        return -1;
     }
 }

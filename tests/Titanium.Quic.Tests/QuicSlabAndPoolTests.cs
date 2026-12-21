@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Titanium.Quic.Tests;
@@ -71,6 +72,81 @@ public sealed class QuicSlabAndPoolTests
         Assert.IsTrue(flow.AcceptStream(gap, 4, [], out _, fin: true));
     }
 
+    [TestMethod]
+    public void SlabRentReturnsBufferAtLeastRequestedLengthAndStaysSoh()
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        int[] lengths = [1, 100, 1500, 2048, 2049, 4096, 5000, 16384, 20000, 65536];
+        foreach (int length in lengths)
+        {
+            byte[] buffer = slab.Rent(length);
+            Assert.IsTrue(buffer.Length >= length, $"Rent({length}) returned {buffer.Length}");
+            Assert.IsTrue(buffer.Length <= 65536, $"Rent({length}) returned LOH buffer {buffer.Length}");
+            slab.Return(buffer);
+        }
+    }
+
+    [TestMethod]
+    public void SlabReturnMakesBufferAvailableForLaterRent()
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        byte[] first = slab.Rent(100);
+        Assert.AreEqual(0, slab.PooledCount);
+        slab.Return(first);
+        Assert.AreEqual(1, slab.PooledCount);
+        byte[] second = slab.Rent(100);
+        Assert.AreSame(first, second);
+        Assert.AreEqual(0, slab.PooledCount);
+    }
+
+    [TestMethod]
+    public void SlabIsBoundedAndFallsBackToArrayPoolWhenFull()
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        var buffers = new byte[ShortHeaderDatagramSlab.MaxPerClass][];
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            buffers[i] = slab.Rent(100);
+        }
+
+        // Rent one more while the slab is empty; it comes from ArrayPool.
+        byte[] extra = slab.Rent(100);
+
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            slab.Return(buffers[i]);
+        }
+
+        Assert.AreEqual(ShortHeaderDatagramSlab.MaxPerClass, slab.PooledCount);
+
+        // Returning the extra buffer while the class is full must fall back to ArrayPool.
+        slab.Return(extra);
+        Assert.AreEqual(ShortHeaderDatagramSlab.MaxPerClass, slab.PooledCount);
+    }
+
+    [TestMethod]
+    public void SlabConcurrentRentReturnIsSafe()
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        Parallel.For(0, 8, _ =>
+        {
+            for (int i = 0; i < 2000; i++)
+            {
+                int length = (i % 5) switch
+                {
+                    0 => 100,
+                    1 => 2000,
+                    2 => 5000,
+                    3 => 20000,
+                    _ => 60000,
+                };
+                byte[] buffer = slab.Rent(length);
+                Assert.IsTrue(buffer.Length >= length);
+                buffer[0] = 0x5A;
+                slab.Return(buffer);
+            }
+        });
+    }
     private static QuicTransportParameters Parameters(
         ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {
