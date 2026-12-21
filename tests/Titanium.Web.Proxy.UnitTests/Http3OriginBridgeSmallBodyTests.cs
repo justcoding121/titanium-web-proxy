@@ -244,4 +244,28 @@ public class Http3OriginBridgeSmallBodyTests
             try { http.Close(); } catch { /* ignore */ }
         }
     }
+
+    [TestMethod]
+    public async Task ReadSmallRequestBodyAsync_ReturnsExactLengthBody()
+    {
+        var body = new byte[1234];
+        for (var i = 0; i < body.Length; i++)
+            body[i] = (byte)(i % 251);
+
+        using var wire = new MemoryStream();
+        await Http3Frame.WriteAsync(wire, Http3FrameType.Data, body, CancellationToken.None);
+        wire.Position = 0;
+
+        using var proxy = new ProxyServer(false, false, false);
+        var stream = new Http3QuicStream(wire, requiresExplicitFlush: false, atReadEnd: false);
+
+        var method = typeof(Http3RequestStream).GetMethod("ReadSmallRequestBodyAsync", PrivateStatic)
+            ?? throw new InvalidOperationException("ReadSmallRequestBodyAsync was not found.");
+
+        var result = await (Task<byte[]>)method.Invoke(
+            null, [stream, body.Length, proxy, CancellationToken.None])!;
+
+        Assert.AreEqual(body.Length, result.Length);
+        CollectionAssert.AreEqual(body, result);
+    }
 }

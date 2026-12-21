@@ -1638,8 +1638,7 @@ internal static partial class Http3RequestStream
 
     /// <summary>
     ///     Reads a known-length POST/PUT body of at most <see cref="H3SessionlessDispatch.MaxSmallBodyBytes"/>
-    ///     into an exact buffer. The read itself uses a pooled array so a larger rented buffer is never
-    ///     treated as the content length.
+    ///     directly into a single exact-length buffer, so the stream payload is copied exactly once.
     /// </summary>
     private static async Task<byte[]> ReadSmallRequestBodyAsync(
         Http3QuicStream stream, int length, ProxyServer server, CancellationToken ct)
@@ -1650,79 +1649,70 @@ internal static partial class Http3RequestStream
             return [];
         }
 
-        var pooled = server.BufferPool.GetBuffer(length);
-        try
+        var exact = new byte[length];
+        var filled = 0;
+        while (filled < length)
         {
-            var filled = 0;
-            while (filled < length)
+            var frame = await Http3Frame.ReadAsync(stream, Math.Max(length, 1), ct);
+            if (frame is null)
+                throw new Http3StreamException(Http3ErrorCode.MessageError, "Small request body ended early.");
+            try
             {
-                var frame = await Http3Frame.ReadAsync(stream, Math.Max(length, 1), ct);
-                if (frame is null)
-                    throw new Http3StreamException(Http3ErrorCode.MessageError, "Small request body ended early.");
-                try
+                if (frame.Type == Http3FrameType.Data)
                 {
-                    if (frame.Type == Http3FrameType.Data)
-                    {
-                        if (filled + frame.Payload.Length > length)
-                        {
-                            throw new Http3StreamException(Http3ErrorCode.MessageError,
-                                "Small request body exceeded content-length.");
-                        }
-
-                        frame.Payload.Span.CopyTo(pooled.AsSpan(filled));
-                        filled += frame.Payload.Length;
-                    }
-                    else if (frame.Type == Http3FrameType.Headers)
-                    {
-                        if (filled != length)
-                        {
-                            throw new Http3StreamException(Http3ErrorCode.MessageError,
-                                "Request trailers arrived before the declared body.");
-                        }
-
-                        break;
-                    }
-                    else
-                    {
-                        throw new Http3StreamException(Http3ErrorCode.FrameUnexpected,
-                            $"Unexpected frame type 0x{frame.Type:X} in a small request body.");
-                    }
-                }
-                finally
-                {
-                    frame.ReturnPayload();
-                }
-            }
-
-            while (true)
-            {
-                var fin = await Http3Frame.ReadAsync(stream, 16 * 1024, ct);
-                if (fin is null)
-                    break;
-                try
-                {
-                    if (fin.Type == Http3FrameType.Headers)
-                        continue;
-                    if (fin.Type != Http3FrameType.Data || fin.Payload.Length > 0)
+                    if (filled + frame.Payload.Length > length)
                     {
                         throw new Http3StreamException(Http3ErrorCode.MessageError,
-                            "Small request body continued after content-length.");
+                            "Small request body exceeded content-length.");
                     }
+
+                    frame.Payload.Span.CopyTo(exact.AsSpan(filled));
+                    filled += frame.Payload.Length;
                 }
-                finally
+                else if (frame.Type == Http3FrameType.Headers)
                 {
-                    fin.ReturnPayload();
+                    if (filled != length)
+                    {
+                        throw new Http3StreamException(Http3ErrorCode.MessageError,
+                            "Request trailers arrived before the declared body.");
+                    }
+
+                    break;
+                }
+                else
+                {
+                    throw new Http3StreamException(Http3ErrorCode.FrameUnexpected,
+                        $"Unexpected frame type 0x{frame.Type:X} in a small request body.");
                 }
             }
+            finally
+            {
+                frame.ReturnPayload();
+            }
+        }
 
-            var exact = new byte[length];
-            pooled.AsSpan(0, length).CopyTo(exact);
-            return exact;
-        }
-        finally
+        while (true)
         {
-            server.BufferPool.ReturnBuffer(pooled);
+            var fin = await Http3Frame.ReadAsync(stream, 16 * 1024, ct);
+            if (fin is null)
+                break;
+            try
+            {
+                if (fin.Type == Http3FrameType.Headers)
+                    continue;
+                if (fin.Type != Http3FrameType.Data || fin.Payload.Length > 0)
+                {
+                    throw new Http3StreamException(Http3ErrorCode.MessageError,
+                        "Small request body continued after content-length.");
+                }
+            }
+            finally
+            {
+                fin.ReturnPayload();
+            }
         }
+
+        return exact;
     }
 
     /// <summary>
