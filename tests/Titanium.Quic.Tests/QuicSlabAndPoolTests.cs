@@ -328,6 +328,42 @@ public sealed class QuicSlabAndPoolTests
         }
     }
 
+    [TestMethod]
+    public async Task ShortHeaderQueuePreferReactorStartsNextDrainOnReactor()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            var running = typeof(ManagedQuicListener.ShortHeaderQueue)
+                .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            running.SetValue(queue, true);
+
+            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            PostRented(queue);
+            Assert.IsFalse(queue.DrainOnReactor, "a single datagram does not prefer the reactor");
+
+            queue.PreferReactor();
+            Assert.IsTrue(queue.DrainOnReactor, "a deferred flush marks the connection as preferring the reactor");
+
+            running.SetValue(queue, false);
+            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            PostRented(queue);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue.DrainRunsForTest == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the next drain ran on the receive reactor");
+            Assert.IsTrue(queue.DrainThreadIdForTest > 0, "the receive reactor recorded its managed thread id");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
     private static QuicTransportParameters Parameters(
         ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {

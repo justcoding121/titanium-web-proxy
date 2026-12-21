@@ -1051,16 +1051,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     return;
                 }
 
-                if (owner.DrainOnReactor)
-                {
-                    owner.ResumeDrain();
-                    return;
-                }
-
-                if (DrainQueue(owner))
-                {
-                    owner.WakeDrainThread();
-                }
+                // A flush that had to wait is a heavy drain (a full send buffer), so this connection prefers the reactor
+                // from here on and the deferred pass resumes there instead of on the flush completion thread.
+                owner.PreferReactor();
+                owner.ResumeDrain();
             },
             (queue, batch, taken),
             CancellationToken.None,
@@ -1491,6 +1485,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // Set by Post when a running thread-pool drain's queue grows past ReactorQueueThreshold, so the drain hands off.
         private int _reactorHandoffRequested;
 
+        // Sticky per connection: set once a drain proves heavy (a deferred flush), so later drains start on the reactor.
+        private int _preferReactor;
+
         /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
         internal IThreadPoolWorkItem Work { get; }
 
@@ -1595,9 +1592,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (start)
                 {
                     _running = true;
-                    // A drain that starts with a backlog is already long: run it on the reactor. A drain that starts on a
-                    // single datagram stays on the thread pool and hands off later only if the queue grows past the threshold.
-                    useReactor = _items.Count > ReactorQueueThreshold;
+                    // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
+                    // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
+                    // queue grows past the threshold or a flush has to wait.
+                    useReactor = Volatile.Read(ref _preferReactor) != 0 || _items.Count > ReactorQueueThreshold;
                     Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
                     Volatile.Write(ref _reactorHandoffRequested, 0);
                 }
@@ -1630,6 +1628,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         /// <summary>True while the current drain runs on the dedicated receive reactor thread.</summary>
         internal bool DrainOnReactor => Volatile.Read(ref _drainOnReactor) != 0;
+
+        /// <summary>Marks this connection as preferring the receive reactor for its drains.</summary>
+        internal void PreferReactor()
+        {
+            Volatile.Write(ref _preferReactor, 1);
+            Volatile.Write(ref _drainOnReactor, 1);
+        }
 
         /// <summary>
         /// Hands a running thread-pool drain to the dedicated receive reactor once its queue has grown past
