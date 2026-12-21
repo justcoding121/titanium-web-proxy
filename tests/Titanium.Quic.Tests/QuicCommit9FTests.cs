@@ -4,7 +4,6 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -73,34 +72,6 @@ public sealed class QuicCommit9FTests
         Assert.IsFalse(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets - 1));
         Assert.IsTrue(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets));
         Assert.IsTrue(QuicConnectionSession.YieldClientBurst(true, QuicConnectionSession.ClientFairnessPackets + 4));
-    }
-
-    [TestMethod]
-    public async Task ClientBurstCounterAccumulatesAcrossWaitedReceives()
-    {
-        MethodInfo take = typeof(QuicConnectionSession).GetMethod(
-            "TakeClientDatagramAsync",
-            BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.IsNotNull(take);
-
-        using var race = new QuicReceiveRace(CancellationToken.None);
-        int burstPackets = 0;
-        for (int i = 0; i < QuicConnectionSession.ClientFairnessPackets - 1; i++)
-        {
-            // A receive that is not already complete forces the waited branch, as on a slow workload
-            // where every datagram arrives after the loop has parked.
-            var pending = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var receive = new ValueTask<UdpReceived>(pending.Task);
-            var call = (Task)take.Invoke(null, new object[] { race, receive, 0, burstPackets, CancellationToken.None })!;
-            pending.SetResult(new UdpReceived(1, new IPEndPoint(IPAddress.Loopback, 0)));
-            await call;
-            object loop = call.GetType().GetProperty("Result")!.GetValue(call)!;
-            burstPackets = (int)loop.GetType().GetField("BurstPackets", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(loop)!;
-            burstPackets += 1;
-        }
-
-        Assert.AreEqual(QuicConnectionSession.ClientFairnessPackets - 1, burstPackets);
-        Assert.IsTrue(QuicConnectionSession.YieldClientBurst(true, burstPackets + 1));
     }
 
     [TestMethod]

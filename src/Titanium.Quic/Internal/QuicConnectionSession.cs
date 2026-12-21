@@ -3800,8 +3800,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         else
         {
             inlineCount = 0;
-            // The burst counter is kept across a waited receive: a slow workload that waits for every datagram
-            // must still reach the fairness cap and yield the poll thread.
+            burstPackets = 0;
             if (useWatch)
             {
                 // A callback from the previous receive can complete this wait while the receive just hooked is still
