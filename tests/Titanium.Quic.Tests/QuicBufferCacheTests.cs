@@ -155,7 +155,7 @@ public sealed class QuicBufferCacheTests
         Assert.IsTrue(pooled);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, copy.AsSpan(0, 4).ToArray());
 
-        QuicPayloadCopies.Release(cache, copy, 4, pooled);
+        QuicPlaintextSpans.FromCopy(copy, 4, pooled).Release(cache);
         byte[] reused = cache.Rent(4);
         Assert.AreSame(copy, reused);
         CollectionAssert.AreEqual(new byte[] { 0, 0, 0, 0 }, reused.AsSpan(0, 4).ToArray(), "plaintext is cleared before reuse");
@@ -169,7 +169,7 @@ public sealed class QuicBufferCacheTests
         Assert.IsFalse(pooled);
         Assert.AreEqual(2, copy.Length);
 
-        QuicPayloadCopies.Release(cache, copy, 2, pooled);
+        QuicPlaintextSpans.FromCopy(copy, 2, pooled).Release(cache);
         Assert.AreEqual(0, cache.CountForTest);
     }
 
@@ -233,7 +233,7 @@ public sealed class QuicBufferCacheTests
         Assert.IsTrue(pooled);
 
         cache.Return(packet);
-        QuicPayloadCopies.Release(cache, copy, 1000, pooled);
+        QuicPlaintextSpans.FromCopy(copy, 1000, pooled).Release(cache);
         Assert.AreEqual(2, cache.CountForTest, "both slots are back in the slab, so neither reached the shared pool");
     }
 }

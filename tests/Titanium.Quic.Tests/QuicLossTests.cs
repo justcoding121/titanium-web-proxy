@@ -39,9 +39,9 @@ public sealed class QuicLossTests
         var controller = new QuicNewReno();
         var loss = new QuicLossRecovery(controller);
         byte[] payload = [0x01];
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, Spans(payload));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, Spans(payload));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, Spans(payload));
         var ranges = new QuicAckRange[1];
         ranges[0] = new QuicAckRange { Length = 0 };
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 2, TimeSpan.Zero, ranges, 1, Now));
@@ -56,7 +56,7 @@ public sealed class QuicLossTests
         var controller = new QuicNewReno();
         var loss = new QuicLossRecovery(controller);
         byte[] payload = [0x01];
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, Spans(payload));
         var ranges = new QuicAckRange[1];
         ranges[0] = new QuicAckRange { Length = 0 };
         DateTimeOffset sample = Now + TimeSpan.FromMilliseconds(50);
@@ -64,10 +64,10 @@ public sealed class QuicLossTests
 
         DateTimeOffset first = sample + TimeSpan.FromMilliseconds(10);
         DateTimeOffset later = first + TimeSpan.FromSeconds(10);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, first, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, first, Spans(payload));
         for (ulong number = 2; number <= 5; number++)
         {
-            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, later, payload);
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, later, Spans(payload));
         }
 
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 5, TimeSpan.Zero, ranges, 1, later));
@@ -102,6 +102,8 @@ public sealed class QuicLossTests
         Assert.AreEqual(QuicFrameReader.ProtocolViolation, client.CloseError);
     }
 
+
+    private static QuicPlaintextSpans Spans(byte[] payload) => QuicPlaintextSpans.FromCopy(payload, payload.Length, pooled: false);
     private static TimeSpan ProbeTimeout()
     {
         long rtt = QuicLossRecovery.InitialRtt.Ticks;

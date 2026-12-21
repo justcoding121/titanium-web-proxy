@@ -1816,7 +1816,9 @@ internal sealed class QuicFlow
     {
         // Client-initiated bidirectional ids are 0, 4, 8, … A server request stream and a client
         // request stream are both that shape. Other kinds stay unpooled.
-        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap)
+        // A send buffer whose blocks are still referenced by in-flight span lists cannot be scrubbed
+        // and reused: the offsets would restart under the live spans. Let it retire instead.
+        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap || stream.Send.HasReferences)
         {
             return false;
         }
@@ -2113,6 +2115,9 @@ internal readonly struct Outgoing
 
     internal int Length => _length;
 
+    /// <summary>The send buffer this slice views, for a span list that references the block without copying.</summary>
+    internal QuicSendBuffer Buffer => _buffer;
+
     /// <summary>Bytes from <paramref name="at"/> up to the end of the block that holds it.</summary>
     internal int UntilBlockEnd(long at) => _buffer.UntilBlockEnd(at);
 
@@ -2136,6 +2141,8 @@ internal sealed class QuicSendBuffer
     internal const int MidSlab = 4096;
 
     private readonly List<Block> _blocks = [];
+
+    private bool _discarded;
 
     private long _framed;
 
@@ -2276,6 +2283,7 @@ internal sealed class QuicSendBuffer
     internal void FastForward(long offset)
     {
         Discard();
+        _discarded = false;
         _framed = offset;
         _credited = offset;
         _end = offset;
@@ -2335,7 +2343,31 @@ internal sealed class QuicSendBuffer
         int index = BlockOf(offset);
         Block block = _blocks[index];
         block.Refs--;
+        if (_discarded && block.Refs == 0)
+        {
+            ArrayPool<byte>.Shared.Return(block.Data);
+            _blocks.RemoveAt(index);
+            return;
+        }
+
         _blocks[index] = block;
+    }
+
+    /// <summary>True when any block is still referenced by an in-flight span list.</summary>
+    internal bool HasReferences
+    {
+        get
+        {
+            for (int i = 0; i < _blocks.Count; i++)
+            {
+                if (_blocks[i].Refs > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
     }
 
     /// <summary>The pooled array and its offset that hold the byte at <paramref name="at"/>, for a span list that references the block without copying.</summary>
@@ -2354,6 +2386,7 @@ internal sealed class QuicSendBuffer
     internal void ResetState()
     {
         Discard();
+        _discarded = false;
         _framed = 0;
         _credited = 0;
         _end = 0;
@@ -2381,13 +2414,18 @@ internal sealed class QuicSendBuffer
 
     internal void Discard()
     {
-        for (int i = 0; i < _blocks.Count; i++)
+        _discarded = true;
+        for (int i = _blocks.Count - 1; i >= 0; i--)
         {
-            Debug.Assert(_blocks[i].Refs == 0, "A source block is still referenced by a span list.");
-            ArrayPool<byte>.Shared.Return(_blocks[i].Data);
-        }
+            if (_blocks[i].Refs > 0)
+            {
+                // An in-flight span list still views this block. Keep it until Release drops the last reference.
+                continue;
+            }
 
-        _blocks.Clear();
+            ArrayPool<byte>.Shared.Return(_blocks[i].Data);
+            _blocks.RemoveAt(i);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

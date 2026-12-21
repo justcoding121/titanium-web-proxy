@@ -50,10 +50,22 @@ internal sealed class QuicPlaintextSpans
     /// <summary>The frame buffer the header span views, rented from <see cref="QuicBufferCache"/>.</summary>
     internal byte[]? HeaderBuffer;
 
+    /// <summary>True when <see cref="HeaderBuffer"/> was rented from the buffer cache and must be returned on release. A retransmission copy of an Initial or Handshake payload is an exact array and is only zeroed, never returned.</summary>
+    internal bool Pooled;
+
     internal void AddHeader(byte[] array, int offset, int length)
     {
         HeaderBuffer = array;
+        Pooled = true;
         Add(new QuicPlaintextSpan(array, offset, length, null, 0));
+    }
+
+    /// <summary>Wraps an already-copied contiguous payload as a single-span list, for the non-STREAM send path.</summary>
+    internal static QuicPlaintextSpans FromCopy(byte[] copy, int length, bool pooled)
+    {
+        var spans = new QuicPlaintextSpans { HeaderBuffer = copy, Pooled = pooled };
+        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
+        return spans;
     }
 
     internal void AddPayload(QuicSendBuffer source, long offset, int length)
@@ -85,12 +97,17 @@ internal sealed class QuicPlaintextSpans
         if (header is not null)
         {
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(header.AsSpan());
-            buffers.Return(header);
+            if (Pooled)
+            {
+                buffers.Return(header);
+            }
+
             HeaderBuffer = null;
         }
 
         Count = 0;
         TotalLength = 0;
+        Pooled = false;
     }
 
     /// <summary>

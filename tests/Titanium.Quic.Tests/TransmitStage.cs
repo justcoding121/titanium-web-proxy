@@ -11,7 +11,7 @@ internal static class TransmitStage
         bool track = false,
         QuicPacketKind kind = default,
         ulong number = 0,
-        byte[]? payload = null,
+        QuicPlaintextSpans? payload = null,
         bool probe = false,
         bool pmtu = false,
         bool exempt = false) =>

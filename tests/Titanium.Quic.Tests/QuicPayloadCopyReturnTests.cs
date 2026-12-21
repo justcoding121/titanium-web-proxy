@@ -24,10 +24,10 @@ public sealed class QuicPayloadCopyReturnTests
         byte[] copy = buffers.Rent(64);
         copy[0] = 0x08;
         int cachedBefore = buffers.CountForTest;
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, copy, new QuicLossRecovery.SentTail(false, 1, true));
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, copy);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, copy);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, copy);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: true));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: false));
 
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(1, loss.Pending.Count);
@@ -47,7 +47,7 @@ public sealed class QuicPayloadCopyReturnTests
         // acknowledgement that later removes the packet is what returns it.
         byte[] copy = buffers.Rent(64);
         copy[0] = 0x08;
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, copy, new QuicLossRecovery.SentTail(false, 1, true));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: true));
         loss.OnTimeout(Now);
 
         Assert.IsTrue(loss.Pending.Count > 0, "a probe resent the oldest packet");
@@ -58,20 +58,19 @@ public sealed class QuicPayloadCopyReturnTests
     }
 
     [TestMethod]
-    public void AnUnownedPayloadStaysWithItsCaller()
+    public void AnUnpooledPayloadIsReleasedButNotReturnedToTheSlab()
     {
         var buffers = new QuicBufferCache();
         var loss = new QuicLossRecovery(new QuicNewReno(), buffers);
-        byte[] payload = [0x01];
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, payload);
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, payload);
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
 
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(1, loss.Pending.Count);
-        Assert.IsFalse(loss.Pending[0].ReleaseAfterSeal, "an unpooled payload is the caller's and stays with it");
-        CollectionAssert.AreEqual(new byte[] { 0x01 }, loss.Pending[0].Payload);
+        Assert.IsTrue(loss.Pending[0].ReleaseAfterSeal, "a declared-lost payload is released once the resend seals it");
+        CollectionAssert.AreEqual(new byte[] { 0x01 }, loss.Pending[0].Payload!.Spans[0].AsSpan().ToArray());
     }
 
     [TestMethod]
@@ -82,7 +81,7 @@ public sealed class QuicPayloadCopyReturnTests
         byte[] copy = buffers.Rent(64);
         copy[0] = 0x08;
         int cachedBefore = buffers.CountForTest;
-        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, copy, new QuicLossRecovery.SentTail(false, 1, true));
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy(copy, 64, pooled: true));
 
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 0, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(0, loss.Pending.Count);

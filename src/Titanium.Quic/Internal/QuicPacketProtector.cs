@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using Titanium.Tls;
 
 namespace Titanium.Quic;
@@ -92,36 +93,50 @@ internal sealed class QuicPacketProtector : IDisposable
         return protector;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    /// <summary>Convenience overload that seals a single contiguous plaintext span, for tests and non-STREAM callers.</summary>
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<byte> plaintext)
     {
+        byte[] copy = plaintext.ToArray();
+        var span = new QuicPlaintextSpan(copy, 0, plaintext.Length, null, 0);
+        return Seal(destination, headerLength, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<QuicPlaintextSpan> plaintext)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (headerLength < 1 || destination.Length < headerLength + plaintext.Length + 16)
+        int plaintextLength = 0;
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            plaintextLength += plaintext[i].Length;
+        }
+
+        if (headerLength < 1 || destination.Length < headerLength + plaintextLength + 16)
         {
             return 0;
         }
 
         int packetNumberLength = (destination[0] & 0x03) + 1;
         int packetNumberOffset = headerLength - packetNumberLength;
-        if (packetNumberOffset < 1 || packetNumberOffset + 4 + 16 > headerLength + plaintext.Length + 16)
+        if (packetNumberOffset < 1 || packetNumberOffset + 4 + 16 > headerLength + plaintextLength + 16)
         {
             return 0;
         }
 
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
-        Span<byte> tag = destination.Slice(headerLength + plaintext.Length, 16);
+        Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
-        Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
+        EncryptSpans(nonce, plaintext, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength]);
 
         if (probe)
         {
-            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintext.Length);
+            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintextLength);
         }
 
-        int total = headerLength + plaintext.Length + 16;
+        int total = headerLength + plaintextLength + 16;
         if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
         {
             return 0;
@@ -229,13 +244,57 @@ internal sealed class QuicPacketProtector : IDisposable
         {
             _chacha.Encrypt(nonce, plaintext, ciphertext, tag, header);
         }
-        else if (_managed is not null)
-        {
-            _managed.Encrypt(nonce, plaintext, ciphertext, tag, header);
-        }
         else
         {
             _aead!.Encrypt(nonce, plaintext, ciphertext, tag, header);
+        }
+    }
+
+    /// <summary>
+    /// Seals a span list. The managed AES-GCM streams each span through one GHASH accumulator, so the plaintext is never
+    /// assembled; the platform cipher and ChaCha20Poly1305 assemble a contiguous scratch buffer for the one-shot call.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EncryptSpans(ReadOnlySpan<byte> nonce, ReadOnlySpan<QuicPlaintextSpan> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> header)
+    {
+        if (_managed is not null)
+        {
+            ManagedAesGcm.Stream stream = _managed.CreateStream();
+            stream.Init(nonce, header);
+            int at = 0;
+            for (int i = 0; i < plaintext.Length; i++)
+            {
+                QuicPlaintextSpan span = plaintext[i];
+                stream.Process(span.AsSpan(), ciphertext.Slice(at, span.Length));
+                at += span.Length;
+            }
+
+            stream.Finish(tag);
+            return;
+        }
+
+        int total = 0;
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            total += plaintext[i].Length;
+        }
+
+        byte[]? rented = total <= 1500 ? null : ArrayPool<byte>.Shared.Rent(total);
+        Span<byte> scratch = rented is null ? stackalloc byte[1500] : rented;
+        scratch = scratch[..total];
+        int written = 0;
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            QuicPlaintextSpan span = plaintext[i];
+            span.AsSpan().CopyTo(scratch.Slice(written, span.Length));
+            written += span.Length;
+        }
+
+        Encrypt(nonce, scratch, ciphertext, tag, header);
+        CryptographicOperations.ZeroMemory(scratch);
+        if (rented is not null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -409,13 +468,27 @@ internal static class QuicPackets
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int SealLong(
         Span<byte> destination,
         QuicPacketKind kind,
         LongHeaderIds ids,
         ulong packetNumber,
         ReadOnlySpan<byte> payload,
+        QuicPacketProtector protector,
+        int minimumDatagram)
+    {
+        byte[] copy = payload.ToArray();
+        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
+        return SealLong(destination, kind, ids, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1), protector, minimumDatagram);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static int SealLong(
+        Span<byte> destination,
+        QuicPacketKind kind,
+        LongHeaderIds ids,
+        ulong packetNumber,
+        ReadOnlySpan<QuicPlaintextSpan> payload,
         QuicPacketProtector protector,
         int minimumDatagram)
     {
@@ -430,8 +503,14 @@ internal static class QuicPackets
         {
             tokenField = QuicVarInt.Encode((ulong)token.Length, tokenScratch) + token.Length;
         }
+        int payloadLength = 0;
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payloadLength += payload[i].Length;
+        }
+
         int lengthField = 1;
-        int plainLength = payload.Length;
+        int plainLength = payloadLength;
         Span<byte> lengthScratch = stackalloc byte[8];
         for (int pass = 0; pass < 4; pass++)
         {
@@ -448,11 +527,11 @@ internal static class QuicPackets
             }
 
             lengthField = needed;
-            plainLength = payload.Length;
+            plainLength = payloadLength;
         }
 
         int headerLength = 7 + destinationId.Length + sourceId.Length + tokenField + lengthField + packetNumberLength;
-        if (destination.Length < headerLength + plainLength + 16 || plainLength < payload.Length)
+        if (destination.Length < headerLength + plainLength + 16 || plainLength < payloadLength)
         {
             return 0;
         }
@@ -488,22 +567,24 @@ internal static class QuicPackets
 
         at += packetNumberLength;
         // A rented array is dirty. The PADDING frames that fill the tail must be 0x00.
-        byte[]? rented = plainLength <= 1500 ? null : ArrayPool<byte>.Shared.Rent(plainLength);
-        Span<byte> padded = rented is null ? stackalloc byte[1500] : rented;
-        padded = padded[..plainLength];
-        payload.CopyTo(padded);
-        padded[payload.Length..].Clear();
-        int written = protector.Seal(destination, at, packetNumber, padded);
-        CryptographicOperations.ZeroMemory(padded);
-        if (rented is not null)
+        byte[] rented = ArrayPool<byte>.Shared.Rent(plainLength);
+        Span<byte> padded = rented.AsSpan(0, plainLength);
+        int written = 0;
+        for (int i = 0; i < payload.Length; i++)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            QuicPlaintextSpan span = payload[i];
+            span.AsSpan().CopyTo(padded.Slice(written, span.Length));
+            written += span.Length;
         }
 
-        return written;
+        padded[payloadLength..].Clear();
+        var single = new QuicPlaintextSpan(rented, 0, plainLength, null, 0);
+        int result = protector.Seal(destination, at, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref single, 1));
+        CryptographicOperations.ZeroMemory(padded);
+        ArrayPool<byte>.Shared.Return(rented);
+        return result;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int SealShort(
         Span<byte> destination,
         ReadOnlySpan<byte> destinationId,
@@ -512,9 +593,29 @@ internal static class QuicPackets
         QuicPacketProtector protector,
         bool keyPhase = false)
     {
+        byte[] copy = payload.ToArray();
+        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
+        return SealShort(destination, destinationId, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1), protector, keyPhase);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static int SealShort(
+        Span<byte> destination,
+        ReadOnlySpan<byte> destinationId,
+        ulong packetNumber,
+        ReadOnlySpan<QuicPlaintextSpan> payload,
+        QuicPacketProtector protector,
+        bool keyPhase = false)
+    {
         const int packetNumberLength = 2;
         int headerLength = 1 + destinationId.Length + packetNumberLength;
-        if (destination.Length < headerLength + payload.Length + 16)
+        int payloadLength = 0;
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payloadLength += payload[i].Length;
+        }
+
+        if (destination.Length < headerLength + payloadLength + 16)
         {
             return 0;
         }

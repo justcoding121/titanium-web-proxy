@@ -133,4 +133,39 @@ public sealed class QuicPacketProtectorTests
         Assert.IsTrue(QuicPackets.SealShort(new byte[128], new byte[20], 1, Payload, protector) > 0);
         Assert.IsTrue(QuicPackets.SealShort(new byte[64], ReadOnlySpan<byte>.Empty, 1, Payload, protector) > 0);
     }
+
+    [TestMethod]
+    public void MultiSpanSealMatchesContiguousSeal()
+    {
+        // The managed AES-128-GCM streams each span through one GHASH accumulator, and the ChaCha20-Poly1305 fallback
+        // assembles a scratch buffer. Both must seal a header+payload span list byte-identically to the same bytes as
+        // one contiguous span.
+        QuicProtection[] protections = new QuicProtection[2];
+        protections[0] = QuicProtection.Initial;
+        protections[1] = new QuicProtection(HashAlgorithmName.SHA256, QuicPacketCipher.ChaCha20Poly1305, 32);
+        foreach (QuicProtection protection in protections)
+        {
+            using QuicPacketProtector protector = protection.Cipher == QuicPacketCipher.Aes128Gcm
+                ? QuicPacketProtector.FromInitial(DestinationId, client: true)
+                : QuicPacketProtector.FromSecret(new byte[32], protection);
+
+            byte[] header = [0x01, 0x02, 0x03];
+            byte[] payload = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB];
+            byte[] contiguous = new byte[header.Length + payload.Length];
+            header.CopyTo(contiguous, 0);
+            payload.CopyTo(contiguous, header.Length);
+
+            byte[] single = new byte[128];
+            int singleWritten = QuicPackets.SealShort(single, DestinationId, 0x0201, contiguous, protector);
+
+            QuicPlaintextSpan[] spans = new QuicPlaintextSpan[2];
+            spans[0] = new QuicPlaintextSpan(header, 0, header.Length, null, 0);
+            spans[1] = new QuicPlaintextSpan(payload, 0, payload.Length, null, 0);
+            byte[] multi = new byte[128];
+            int multiWritten = QuicPackets.SealShort(multi, DestinationId, 0x0201, spans, protector);
+
+            Assert.AreEqual(singleWritten, multiWritten);
+            CollectionAssert.AreEqual(single.AsSpan(0, singleWritten).ToArray(), multi.AsSpan(0, multiWritten).ToArray());
+        }
+    }
 }
