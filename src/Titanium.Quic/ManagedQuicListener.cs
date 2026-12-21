@@ -1154,9 +1154,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 continue;
             }
 
-            tracked[i].Session.Timeout(now);
-            tracked[i].Session.RequestFlush();
-            tracked[i].Session.NotifyStreams();
+            tracked[i].Session.Timeout(now, out bool flush, out bool notify);
+            if (flush)
+            {
+                tracked[i].Session.RequestFlush();
+            }
+
+            if (notify)
+            {
+                tracked[i].Session.NotifyStreams();
+            }
+
             if (Expire(tracked[i]))
             {
                 tracked[i].Session.RequestFlush();

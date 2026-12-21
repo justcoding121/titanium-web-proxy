@@ -233,11 +233,24 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // a full socket buffer blocks until the peer's acknowledgement is read, and only this loop can read it.
     private int _flushPosted;
 
+    // Test hook: counts the pool items RequestFlush actually queued.
+    private int _flushPosts;
+
+    // Test hook: counts actor turns a posted flush ran on its own pool item instead of queueing a second one.
+    private int _actorInlineRuns;
+
+    internal int FlushPostsForTest => Volatile.Read(ref _flushPosts);
+
+    internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
+
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
     internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
 
     /// <summary>Test hook. Turns on multiplexed write coalescing without starting the receive loop.</summary>
     internal void EnableCoalesceForTest() => EnableCoalescedWrites();
+
+    /// <summary>Test hook. Runs the posted-flush body on the caller's thread.</summary>
+    internal void PostedFlushForTest() => PostedFlush();
 
     /// <summary>Test hook. Runs <paramref name="action"/> while this session holds the send gate.</summary>
     internal void RunWithGate(Action action)
@@ -834,8 +847,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Timeout(DateTimeOffset now)
+    internal void Timeout(DateTimeOffset now) => Timeout(now, out _, out _);
+
+    /// <summary>
+    /// Runs the connection's due timers and reports what the timeout left for the listener to do: a flush when the core
+    /// staged a packet, and a reader wake when the connection is closed. A tick with no due deadline, or one that staged
+    /// nothing and did not close, reports neither, so an idle connection does not queue a pool item or scan its streams.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void Timeout(DateTimeOffset now, out bool flush, out bool notify)
     {
+        flush = false;
+        notify = false;
         lock (_gate)
         {
             if (_disposed)
@@ -855,6 +878,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
             }
 
+            // A connection closed by the application moves the closed flag but wakes nobody; the listener's tick is where
+            // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
+            notify = _core.IsClosed;
+            flush = _core.HasPendingTransmit();
             PublishNextTimeoutLocked();
         }
     }
@@ -1647,9 +1674,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// Queues a send without waiting. Bytes are already in the connection send buffer; a synchronous socket send finishes
     /// before this returns, and a send that has to wait is finished by the actor after the caller has moved on.
     /// </summary>
-    internal void ScheduleFlush()
+    internal void ScheduleFlush() => ScheduleFlush(runActorInline: false);
+
+    private void ScheduleFlush(bool runActorInline)
     {
-        ValueTask flush = StartFlush(wait: false);
+        ValueTask flush = StartFlush(wait: false, runActorInline);
         if (flush.IsCompletedSuccessfully)
         {
             flush.GetAwaiter().GetResult();
@@ -1676,6 +1705,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             return;
         }
 
+        Interlocked.Increment(ref _flushPosts);
         ThreadPool.UnsafeQueueUserWorkItem(static state => ((QuicConnectionSession)state!).PostedFlush(), this, preferLocal: false);
     }
 
@@ -1684,7 +1714,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         Interlocked.Exchange(ref _flushPosted, 0);
         try
         {
-            ScheduleFlush();
+            // This is already a pool item, so an actor turn it would schedule runs here instead of queueing a second
+            // item. One posted flush is one pool item, not two.
+            ScheduleFlush(runActorInline: true);
         }
         catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
         {
@@ -1694,7 +1726,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private ValueTask StartFlush(bool wait)
+    private ValueTask StartFlush(bool wait, bool runActorInline = false)
     {
         // A multiplexed client writer must not seal or send, and must not take _gate just to set a bit. The turn is one
         // pool item, and every stream that dirtied itself before that item runs is packed by the same StageReady. A flush
@@ -1708,14 +1740,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             if (Monitor.IsEntered(_gate))
             {
                 QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline: false);
                 return default;
             }
 
             if (!TrySampleGateState(out bool idle, out bool dirty))
             {
                 QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline);
                 return default;
             }
 
@@ -1725,7 +1757,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             {
                 if (!idle)
                     QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline);
                 return default;
             }
 
@@ -1757,7 +1789,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ScheduleActor()
+    private void ScheduleActor(bool runActorInline = false)
     {
         if (Volatile.Read(ref _disposedFlag) != 0)
         {
@@ -1767,7 +1799,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int state = Volatile.Read(ref _actorState);
         while (true)
         {
-            if (TryClaimActor(state))
+            if (TryClaimActor(state, runActorInline))
             {
                 return;
             }
@@ -1776,7 +1808,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
-    private bool TryClaimActor(int state)
+    private bool TryClaimActor(int state, bool runActorInline)
     {
         if (state == ActorIdle)
         {
@@ -1787,7 +1819,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     QuicPathCounters.ActorSchedule();
                 }
 
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                if (runActorInline)
+                {
+                    // The caller is already a pool item (the posted flush), so the turn runs here instead of queueing a
+                    // second item. The state is Scheduled, exactly as the queued turn would find it.
+                    Interlocked.Increment(ref _actorInlineRuns);
+                    ExecuteActor();
+                }
+                else
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                }
+
                 return true;
             }
         }
@@ -1923,7 +1966,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return true;
     }
 
-    void IThreadPoolWorkItem.Execute()
+    void IThreadPoolWorkItem.Execute() => ExecuteActor();
+
+    private void ExecuteActor()
     {
         if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorScheduled) != ActorScheduled)
         {
