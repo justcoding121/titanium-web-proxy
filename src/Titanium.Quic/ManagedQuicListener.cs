@@ -1044,7 +1044,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     return;
                 }
 
-                owner.ResumeDrain();
+                DrainQueue(owner);
             },
             (queue, batch, taken),
             CancellationToken.None,
@@ -1448,21 +1448,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // dropped, so the two gates are never nested in the opposite order.
         private readonly QuicDatagramSignal _signal = new();
 
-        // The receive reactor: one dedicated thread per connection runs the short-header drain instead of queueing a
-        // thread-pool work item per burst. It waits on _drainWakeGate and exits when the queue is closed.
-        private readonly object _drainWakeGate = new();
-
-        private Thread? _drainThread;
-
-        private int _drainThreadStarted;
-
-        private int _drainWakeSignaled;
-
-        private int _drainThreadId;
-
-        private int _drainRuns;
-
-        private int _closedFlag;
+        /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
+        internal IThreadPoolWorkItem Work { get; }
 
         /// <summary>
         /// Scratch for one drain pass. Only one drain runs for a queue at a time (the slot is claimed in <see cref="Post"/> and
@@ -1480,6 +1467,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal List<ManagedQuicStream.ReadOp> PendingDirect { get; } = new(2);
 
         internal int DatagramsSinceBulk;
+
+        internal ShortHeaderQueue() => Work = new DrainItem(this);
 
         /// <summary>Bounded pool of datagram buffers for this connection's short-header queue.</summary>
         internal ShortHeaderDatagramSlab Slab { get; } = new();
@@ -1576,94 +1565,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 QuicPathCounters.QueueSchedule();
             }
 
-            WakeDrainThread();
-        }
-
-        // Signals the receive reactor that this queue has a drain to run. The reactor is one dedicated thread per
-        // connection, so a burst costs a monitor pulse on that thread instead of a thread-pool work item.
-        private void WakeDrainThread()
-        {
-            EnsureDrainThread();
-            if (Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
-            {
-                lock (_drainWakeGate)
-                {
-                    Monitor.Pulse(_drainWakeGate);
-                }
-            }
-        }
-
-        private void EnsureDrainThread()
-        {
-            if (Volatile.Read(ref _drainThreadStarted) != 0)
-            {
-                return;
-            }
-
-            if (Interlocked.CompareExchange(ref _drainThreadStarted, 1, 0) != 0)
-            {
-                return;
-            }
-
-            var thread = new Thread(DrainLoop)
-            {
-                IsBackground = true,
-                Name = "Titanium.Quic.ReceiveReactor",
-            };
-            _drainThread = thread;
-            thread.Start();
-        }
-
-        private void DrainLoop()
-        {
-            Volatile.Write(ref _drainThreadId, ThreadFacts.ManagedThreadId);
-            while (true)
-            {
-                lock (_drainWakeGate)
-                {
-                    while (Volatile.Read(ref _drainWakeSignaled) == 0 && Volatile.Read(ref _closedFlag) == 0)
-                    {
-                        Monitor.Wait(_drainWakeGate);
-                    }
-                }
-
-                Interlocked.Exchange(ref _drainWakeSignaled, 0);
-                if (Volatile.Read(ref _closedFlag) != 0)
-                {
-                    return;
-                }
-
-                Interlocked.Increment(ref _drainRuns);
-                try
-                {
-                    DrainQueue(this);
-                }
-                catch (OperationCanceledException)
-                {
-                    // The session stopped while this drain was flushing. The drain ends; the process does not.
-                }
-                catch (Exception)
-                {
-                    // A connection that faults on its own thread must not take the drain down.
-                }
-            }
-        }
-
-        /// <summary>Test hook. How many times the receive reactor woke and ran a drain.</summary>
-        internal int DrainRunsForTest => Volatile.Read(ref _drainRuns);
-
-        /// <summary>Test hook. The managed id of the receive reactor thread, or 0 before it starts.</summary>
-        internal int DrainThreadIdForTest => Volatile.Read(ref _drainThreadId);
-
-        /// <summary>Signals the receive reactor to continue a drain that was deferred behind a flush.</summary>
-        internal void ResumeDrain()
-        {
-            if (Volatile.Read(ref _closedFlag) != 0)
-            {
-                return;
-            }
-
-            WakeDrainThread();
+            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
         }
 
         /// <summary>
@@ -1769,7 +1671,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             lock (_gate)
             {
                 _closed = true;
-                Volatile.Write(ref _closedFlag, 1);
                 leftover = _items.ToArray();
                 _items.Clear();
                 waiters = _waiters.ToArray();
@@ -1779,13 +1680,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             // A drain parked for the next datagram of a burst has to observe the close now, not when its budget ends.
             _signal.Close();
-            if (Volatile.Read(ref _drainThreadStarted) != 0 && Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
-            {
-                lock (_drainWakeGate)
-                {
-                    Monitor.Pulse(_drainWakeGate);
-                }
-            }
 
             for (int i = 0; i < leftover.Length; i++)
             {
@@ -1804,6 +1698,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             internal byte[]? Buffer { get; } = buffer;
 
             internal int Length { get; } = length;
+        }
+
+        private sealed class DrainItem(ShortHeaderQueue queue) : IThreadPoolWorkItem
+        {
+            void IThreadPoolWorkItem.Execute()
+            {
+                try
+                {
+                    DrainQueue(queue);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The session stopped while this drain was flushing. The drain ends; the process does not.
+                }
+            }
         }
 
         internal ManagedQuicListener Owner { get; set; } = null!;
