@@ -742,7 +742,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return false;
             }
 
-            frame[..count].CopyTo(cursor.Frame.AsSpan(cursor.PacketAt));
+            frame[..count].CopyTo(cursor.Frame.AsSpan(cursor.FrameAt));
+            cursor.Spans!.AddHeader(cursor.Frame, cursor.FrameAt, count);
+            cursor.FrameAt += count;
             cursor.PacketAt += count;
             if (cursor.PacketAt > cursor.Dirty)
             {

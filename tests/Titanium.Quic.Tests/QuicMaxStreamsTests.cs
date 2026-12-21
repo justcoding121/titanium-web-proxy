@@ -89,6 +89,47 @@ public sealed class QuicMaxStreamsTests
     }
 
     [TestMethod]
+    public void AStagedFinCarriesMaxStreamsInTheSealedPacket()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate, bidi: 16, uni: 16);
+        Assert.AreEqual(16, OpenUntilBlocked(client, unidirectional: false));
+
+        // Three retirements stay silent; the fourth raises the advertised limit to 20.
+        RetireBidirectional(client, server, streamId: 0, expect: null);
+        RetireBidirectional(client, server, streamId: 4, expect: null);
+        RetireBidirectional(client, server, streamId: 8, expect: null);
+        Assert.AreEqual(0, server.MaxStreamsBidiFramesSent);
+        Assert.AreEqual(16UL, client.PeerBidirectionalStreamLimit);
+
+        // The fourth stream is answered with a staged FIN (SendStream with completeWrites), which
+        // appends the pending MAX_STREAMS to the same packet through TryAppendPendingMaxStreams.
+        const ulong streamId = 12;
+        Assert.AreEqual(1, client.SendStream(streamId, [0x01]));
+        client.FinishStream(streamId);
+        Assert.IsTrue(PumpUntil(client, server, () => server.IsStreamReadClosed(streamId, 1)));
+
+        Assert.AreEqual(1, server.SendStream(streamId, [0x02], completeWrites: true));
+        Assert.AreEqual(1, server.MaxStreamsBidiFramesSent);
+        Assert.AreEqual(20UL, server.LastMaxStreamsBidiSent);
+
+        // Capture the sealed datagram and deliver it to the client. The MAX_STREAMS frame must be
+        // inside the sealed packet, not merely counted as sent on the server.
+        byte[] buffer = new byte[16384];
+        int count = server.PollTransmit(Now, buffer, out PathInfo path);
+        Assert.IsTrue(count > 0, "the staged FIN packet was not sealed");
+        client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+
+        Assert.AreEqual(20UL, client.PeerBidirectionalStreamLimit);
+        Assert.IsTrue(client.TryAllocateLocal(unidirectional: false, out ulong pastTheInitial));
+        Assert.AreEqual(64UL, pastTheInitial);
+        Assert.IsFalse(server.IsClosed);
+        Assert.IsFalse(client.IsClosed);
+    }
+
+    [TestMethod]
     public void AMaxStreamsAboveTheLimitIsRejectedAndALowerLimitIsIgnored()
     {
         using X509Certificate2 certificate = Certificate();
