@@ -35,8 +35,6 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
 
     private const int IPv6Payload = 65527;
 
-    private const int LinuxReusePort = 15;
-
     private readonly Socket _socket;
 
     private readonly LinuxIoUringUdpPort _port;
@@ -85,14 +83,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
         try
         {
             socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-            try
-            {
-                socket.SetSocketOption(SocketOptionLevel.Socket, (SocketOptionName)LinuxReusePort, 1);
-            }
-            catch (SocketException)
-            {
-                // SO_REUSEPORT is optional. The socket still binds.
-            }
+            SocketOptionInterop.SetReusePort(socket);
 
             if (receiveBufferBytes > 0)
             {
