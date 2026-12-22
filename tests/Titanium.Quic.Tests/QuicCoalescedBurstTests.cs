@@ -175,7 +175,7 @@ public sealed class QuicCoalescedBurstTests
         int beforeRuns = session.ReactorRunsForTest;
         session.RequestFlush();
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (session.ReactorRunsForTest == beforeRuns && DateTime.UtcNow < deadline)
+        while (session.DirtyCountForTest() != 0 && DateTime.UtcNow < deadline)
         {
             await Task.Delay(10);
         }
