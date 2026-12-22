@@ -151,7 +151,7 @@ public sealed class QuicSlabAndPoolTests
         });
     }
     [TestMethod]
-    public async Task ShortHeaderQueueTakeBatchPreservesOrderAndReleaseBatchReleasesEachSlotOnce()
+    public void ShortHeaderQueueTakeBatchPreservesOrderAndReleaseBatchReleasesEachSlotOnce()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
         // Keep Post from scheduling a background drain so the test owns the queue items.
@@ -162,7 +162,7 @@ public sealed class QuicSlabAndPoolTests
         const int count = 5;
         for (int i = 0; i < count; i++)
         {
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             queue.Post(new byte[] { (byte)i, 0xAA }, 2);
         }
 
@@ -198,30 +198,48 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
-    public async Task ShortHeaderQueueReleaseBatchWakesWaitersInFifoOrder()
+    public void ShortHeaderQueueCapacityIsRaisedAndBounded()
+    {
+        Assert.IsTrue(
+            ManagedQuicListener.ShortHeaderQueue.Capacity >= 512,
+            "the per-connection queue must hold a sustained upload burst without dropping");
+        Assert.IsTrue(
+            ManagedQuicListener.ShortHeaderQueue.Capacity <= 1024,
+            "the per-connection queue must stay bounded");
+    }
+
+    [TestMethod]
+    public void ShortHeaderQueueFullDropsWithoutBlocking()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
-        typeof(ManagedQuicListener.ShortHeaderQueue)
-            .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(queue, true);
-
-        for (int i = 0; i < ManagedQuicListener.ShortHeaderQueue.Capacity; i++)
+        try
         {
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            for (int i = 0; i < ManagedQuicListener.ShortHeaderQueue.Capacity; i++)
+            {
+                Assert.IsTrue(queue.TryReserve());
+            }
+
+            // A full queue refuses the slot at once instead of parking the shared listener on a waiter.
+            Assert.IsFalse(queue.TryReserve(), "a full queue must refuse the slot without waiting");
+            Assert.AreEqual(1, queue.DroppedForTest, "the refused datagram is counted as a drop");
+            Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity, queue._reserved);
+
+            queue.ReleaseBatch(2);
+            Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity - 2, queue._reserved);
+            Assert.IsTrue(queue.TryReserve(), "a released slot is available again");
         }
+        finally
+        {
+            queue.Close();
+        }
+    }
 
-        ValueTask<bool> first = queue.ReserveAsync(CancellationToken.None);
-        ValueTask<bool> second = queue.ReserveAsync(CancellationToken.None);
-        Assert.IsFalse(first.IsCompleted, "the queue is at capacity, so the first waiter must park");
-        Assert.IsFalse(second.IsCompleted, "the queue is at capacity, so the second waiter must park");
-
-        queue.ReleaseBatch(2);
-        Assert.IsTrue(await first);
-        Assert.IsTrue(await second);
-        Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity, queue._reserved);
-
-        queue.ReleaseBatch(2);
-        Assert.AreEqual(ManagedQuicListener.ShortHeaderQueue.Capacity - 2, queue._reserved);
+    [TestMethod]
+    public void ShortHeaderQueueClosedRefusesReservation()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        queue.Close();
+        Assert.IsFalse(queue.TryReserve(), "a closed queue refuses the slot");
     }
 
     private static void PostRented(ManagedQuicListener.ShortHeaderQueue queue)
@@ -238,7 +256,7 @@ public sealed class QuicSlabAndPoolTests
         var queue = new ManagedQuicListener.ShortHeaderQueue();
         try
         {
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
             var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -258,7 +276,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
-    public async Task ShortHeaderQueueRequestsReactorHandoffOnlyPastThreshold()
+    public void ShortHeaderQueueRequestsReactorHandoffOnlyPastThreshold()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
         try
@@ -269,13 +287,13 @@ public sealed class QuicSlabAndPoolTests
 
             for (int i = 0; i < ManagedQuicListener.ShortHeaderQueue.ReactorQueueThreshold; i++)
             {
-                Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+                Assert.IsTrue(queue.TryReserve());
                 PostRented(queue);
             }
 
             Assert.IsFalse(queue.TryHandoffToReactor(), "a queue at the threshold stays on the thread pool");
 
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
             Assert.IsTrue(queue.TryHandoffToReactor(), "a queue past the threshold hands off to the reactor");
@@ -289,7 +307,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
-    public async Task ShortHeaderQueueLongDrainRunsOnItsOwnReactorThread()
+    public async Task ShortHeaderQueueLongDrainRunsOnSharedReactorPool()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
         try
@@ -300,13 +318,13 @@ public sealed class QuicSlabAndPoolTests
 
             for (int i = 0; i <= ManagedQuicListener.ShortHeaderQueue.ReactorQueueThreshold; i++)
             {
-                Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+                Assert.IsTrue(queue.TryReserve());
                 PostRented(queue);
             }
 
             // Release the drain slot so the next Post starts a drain with the backlog already past the threshold.
             running.SetValue(queue, false);
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
             var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -315,12 +333,114 @@ public sealed class QuicSlabAndPoolTests
                 await Task.Delay(10);
             }
 
-            Assert.IsTrue(queue.DrainRunsForTest > 0, "the receive reactor ran the long drain");
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the shared receive reactor pool ran the long drain");
             Assert.IsTrue(queue.DrainThreadIdForTest > 0, "the receive reactor recorded its managed thread id");
             Assert.AreNotEqual(
                 Environment.CurrentManagedThreadId,
                 queue.DrainThreadIdForTest,
-                "the long drain runs on its own dedicated thread, not the caller or the thread pool");
+                "the long drain runs on a shared reactor thread, not the caller");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
+    [TestMethod]
+    public async Task ReceiveReactorPoolIsSharedAndBounded()
+    {
+        Assert.IsTrue(
+            ManagedQuicListener.ReceiveReactorPool.ThreadCountForTest is >= 2 and <= 8,
+            "the shared reactor pool has a small fixed thread count");
+
+        const int queues = 16;
+        var created = new ManagedQuicListener.ShortHeaderQueue[queues];
+        try
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                var queue = new ManagedQuicListener.ShortHeaderQueue();
+                created[i] = queue;
+                queue.PreferReactor();
+                Assert.IsTrue(queue.TryReserve());
+                PostRented(queue);
+            }
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                bool allRan = true;
+                for (int i = 0; i < queues; i++)
+                {
+                    if (created[i].DrainRunsForTest == 0)
+                    {
+                        allRan = false;
+                        break;
+                    }
+                }
+
+                if (allRan)
+                {
+                    break;
+                }
+
+                await Task.Delay(10);
+            }
+
+            var threads = new HashSet<int>();
+            for (int i = 0; i < queues; i++)
+            {
+                Assert.IsTrue(created[i].DrainRunsForTest > 0, "queue " + i + " ran on the shared reactor pool");
+                threads.Add(created[i].DrainThreadIdForTest);
+            }
+
+            Assert.IsTrue(
+                threads.Count <= ManagedQuicListener.ReceiveReactorPool.ThreadCountForTest,
+                "the reactor threads are shared across connections, not one per connection");
+        }
+        finally
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                created[i]?.Close();
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task ShortHeaderQueueDeferredFlushResumesInlineAndReturnsTheBatch()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            typeof(ManagedQuicListener.ShortHeaderQueue)
+                .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(queue, true);
+
+            Assert.IsTrue(queue.TryReserve());
+            byte[] buffer = queue.Slab.Rent(2);
+            buffer[0] = 0x01;
+            buffer[1] = 0x02;
+            var batch = new byte[queue.Batch.Length][];
+            batch[0] = buffer;
+
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var flush = new ValueTask(completion.Task);
+            MethodInfo drainAfterFlush = typeof(ManagedQuicListener)
+                .GetMethod("DrainAfterFlush", BindingFlags.NonPublic | BindingFlags.Static)!;
+            drainAfterFlush.Invoke(null, [queue, batch, 1, flush]);
+
+            // The flush has not completed, so the batch is still held and the slot is still reserved.
+            Assert.AreEqual(1, queue._reserved, "the deferred flush holds the batch until it completes");
+
+            completion.SetResult(true);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue._reserved != 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(0, queue._reserved, "the inline continuation returned the batch and released the slot");
         }
         finally
         {
@@ -356,7 +476,7 @@ public sealed class QuicSlabAndPoolTests
                 .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!;
             running.SetValue(queue, true);
 
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
             Assert.IsFalse(queue.PrefersReactorForTest, "a single datagram does not prefer the reactor");
 
@@ -364,7 +484,7 @@ public sealed class QuicSlabAndPoolTests
             Assert.IsTrue(queue.PrefersReactorForTest, "a long drain marks the connection as preferring the reactor");
 
             running.SetValue(queue, false);
-            Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
+            Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
             var deadline = DateTime.UtcNow.AddSeconds(5);
