@@ -907,6 +907,12 @@ internal sealed class H3FlatRequestRunner
         // Headers are already on the origin. One task copies the request body. The other relays
         // the response. Each stream has one reader and one writer.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_token);
+        // The known-length body copy is the only reader of this stream while the pump runs. Let its bulk
+        // reads publish their continuation inline on the QUIC drain thread, so the origin write runs there
+        // instead of after a ThreadPool hop. The copy loop only continues inline while each origin write
+        // completes synchronously; the first incomplete write yields back to the pool.
+        if (_requestContentLength >= 0)
+            _stream.InlineReadContinuation = true;
         var pump = _requestContentLength >= 0
             ? CopyH3BodyKnownLengthAsync(_requestContentLength, linked.Token)
             : CopyH3BodyAsChunksAsync(linked.Token);
@@ -1023,7 +1029,9 @@ internal sealed class H3FlatRequestRunner
         if (remaining > 0 && _filled > 0)
         {
             var take = (int)Math.Min(_filled, remaining);
-            await origin.WriteAsync(_buf.AsMemory(0, take), token).ConfigureAwait(false);
+            var write = origin.WriteAsync(_buf.AsMemory(0, take), token);
+            if (!write.IsCompletedSuccessfully)
+                await write.ConfigureAwait(false);
             ConsumeBytes(take);
             remaining -= take;
         }
@@ -1047,7 +1055,9 @@ internal sealed class H3FlatRequestRunner
                     filled += n;
                 }
 
-                await origin.WriteAsync(buffer.AsMemory(0, want), token).ConfigureAwait(false);
+                var write = origin.WriteAsync(buffer.AsMemory(0, want), token);
+                if (!write.IsCompletedSuccessfully)
+                    await write.ConfigureAwait(false);
                 remaining -= want;
             }
         }
@@ -1118,7 +1128,9 @@ internal sealed class H3FlatRequestRunner
                 if (header.Value.Length > 0)
                 {
                     await CopyBodyPayloadToOriginAsync(header.Value.Length, origin, token).ConfigureAwait(false);
-                    await origin.FlushAsync(token).ConfigureAwait(false);
+                    var flush = origin.FlushAsync(token);
+                    if (!flush.IsCompletedSuccessfully)
+                        await flush.ConfigureAwait(false);
                     remaining -= header.Value.Length;
                 }
             }
