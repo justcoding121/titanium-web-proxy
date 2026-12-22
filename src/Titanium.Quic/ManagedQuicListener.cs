@@ -979,19 +979,49 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        queue.Session.PublishInbound(queue.PendingNotify, queue.PendingDirect);
-        queue.PendingNotify.Clear();
-        queue.PendingDirect.Clear();
+        try
+        {
+            queue.Session.PublishInbound(queue.PendingNotify, queue.PendingDirect);
+        }
+        finally
+        {
+            // Clear even when a completion faults so a second delivery cannot publish the same wake twice.
+            queue.PendingNotify.Clear();
+            queue.PendingDirect.Clear();
+        }
     }
 
     // A drain that ends because the session stopped (a cancelled flush or a fault) must still finish its deferred bulk
-    // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it.
+    // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it. StopDrain is safe to
+    // call more than once and never throws: the deferred and pending lists are taken out before the work runs, so a
+    // second call sees empty lists, and a fault in one finish cannot escape the stop.
     private static void StopDrain(ShortHeaderQueue queue)
     {
         try
         {
-            FinishBulk(queue, force: true);
-            DeliverPending(queue);
+            try
+            {
+                List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
+                if (deferred.Count > 0)
+                {
+                    queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
+                }
+
+                queue.DatagramsSinceBulk = 0;
+            }
+            catch (Exception)
+            {
+                // A fault while finishing a deferred bulk read must not escape the drain stop.
+            }
+
+            try
+            {
+                DeliverPending(queue);
+            }
+            catch (Exception)
+            {
+                // A fault while publishing pending wakes must not escape the drain stop.
+            }
         }
         finally
         {
@@ -1636,6 +1666,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         // Bulk reads deferred across consecutive batches of this drain. One drain owns the queue, so these lists are not shared.
         internal List<ManagedQuicStream> DeferredBulk { get; } = new(2);
+
+        /// <summary>
+        /// Moves the deferred bulk reads out of the queue so a second stop sees an empty list. The drain slot
+        /// serializes access to the list, so no lock is needed.
+        /// </summary>
+        internal List<ManagedQuicStream> TakeDeferredBulk()
+        {
+            if (DeferredBulk.Count == 0)
+            {
+                return DeferredBulk;
+            }
+
+            var taken = new List<ManagedQuicStream>(DeferredBulk);
+            DeferredBulk.Clear();
+            return taken;
+        }
 
         internal List<ManagedQuicStream> PendingNotify { get; } = new(4);
 

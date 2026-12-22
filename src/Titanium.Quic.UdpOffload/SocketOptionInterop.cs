@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.IO;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
@@ -15,6 +17,11 @@ internal static unsafe partial class SocketOptionInterop
 
     internal const int SoReusePort = 15;
 
+    // Linux errno values for options the kernel or a seccomp filter refuses.
+    private const int EINVAL = 22;
+
+    private const int EOPNOTSUPP = 95;
+
     [LibraryImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
     private static partial int SetSockOptRaw(int descriptor, int level, int option, int* value, uint length);
 
@@ -22,8 +29,10 @@ internal static unsafe partial class SocketOptionInterop
     private static partial int GetSockOptRaw(int descriptor, int level, int option, int* value, uint* length);
 
     /// <summary>
-    /// Applies SO_REUSEPORT on Linux with a raw <c>setsockopt</c>. A failure is surfaced as a
-    /// <see cref="SocketException"/> carrying the errno rather than swallowed. On other platforms this is a no-op.
+    /// Applies SO_REUSEPORT on Linux with a raw <c>setsockopt</c>. The option is optional: a kernel or seccomp
+    /// filter that refuses it with <c>EOPNOTSUPP</c> or <c>EINVAL</c> logs a warning and the socket still binds.
+    /// Any other errno is surfaced as an <see cref="IOException"/> carrying the errno and its name. On other
+    /// platforms this is a no-op.
     /// </summary>
     internal static void SetReusePort(Socket socket)
     {
@@ -35,7 +44,15 @@ internal static unsafe partial class SocketOptionInterop
         int value = 1;
         if (SetSockOptRaw((int)socket.Handle, SolSocket, SoReusePort, &value, sizeof(int)) != 0)
         {
-            throw new SocketException(Marshal.GetLastPInvokeError());
+            int errno = Marshal.GetLastPInvokeError();
+            if (errno == EOPNOTSUPP || errno == EINVAL)
+            {
+                Trace.TraceWarning(
+                    $"setsockopt(SO_REUSEPORT) is not supported on this kernel: errno {errno} ({ErrnoName(errno)}). Continuing without SO_REUSEPORT.");
+                return;
+            }
+
+            throw new IOException($"setsockopt(SO_REUSEPORT) failed: errno {errno} ({ErrnoName(errno)})");
         }
     }
 
@@ -63,4 +80,18 @@ internal static unsafe partial class SocketOptionInterop
         value = result;
         return true;
     }
+
+    private static string ErrnoName(int errno) => errno switch
+    {
+        1 => "EPERM",
+        9 => "EBADF",
+        13 => "EACCES",
+        14 => "EFAULT",
+        EINVAL => "EINVAL",
+        88 => "ENOTSOCK",
+        92 => "ENOPROTOOPT",
+        EOPNOTSUPP => "EOPNOTSUPP",
+        105 => "ENOBUFS",
+        _ => "unknown",
+    };
 }
