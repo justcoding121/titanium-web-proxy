@@ -1719,6 +1719,15 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal void RequestFlush()
     {
+        // A turn that is already running or queued drains the new work on its own: the in-flight pump re-checks the
+        // actor state after its current send completes, and a queued turn runs the drain. Waking the reactor here
+        // would only park it on the gate to set a bit, which is the per-flush semaphore round-trip a slow client
+        // pays on every acknowledgement.
+        if (TryMarkActorBusy())
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _flushPosted, 1) != 0)
         {
             return;
@@ -1728,6 +1737,33 @@ internal sealed class QuicConnectionSession : IDisposable
         // Signal the send reactor instead of queueing a pool item per receive burst. The reactor runs the flush on its
         // own thread, so the receive loop is never parked on a send.
         SignalReactor();
+    }
+
+    // Marks the actor as having more work when a turn is already running or queued. Returns false when the actor is
+    // idle and a new turn must be started.
+    private bool TryMarkActorBusy()
+    {
+        int state = Volatile.Read(ref _actorState);
+        while (true)
+        {
+            if (state == ActorRunning)
+            {
+                if (Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning) == ActorRunning)
+                {
+                    return true;
+                }
+
+                state = Volatile.Read(ref _actorState);
+                continue;
+            }
+
+            if (state == ActorRunningMore || state == ActorScheduled)
+            {
+                return true;
+            }
+
+            return false;
+        }
     }
 
     private void PostedFlush()
