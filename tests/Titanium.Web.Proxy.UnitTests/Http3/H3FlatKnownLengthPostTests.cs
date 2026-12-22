@@ -495,6 +495,40 @@ public sealed class H3FlatKnownLengthPostTests
         }
     }
 
+    [TestMethod]
+    public async Task KnownLengthPost_TruncatedChunkedOriginResponse_RelaysPartialBodyAndClosesOrigin()
+    {
+        await using var origin = new Origin(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+            "5\r\nhello\r\n");
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, origin.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{origin.Port}"),
+                (":path", "/truncated-chunked-response"),
+                ("content-length", "7"));
+            await request.WriteAsync(Frame(0x0, "payload"u8.ToArray()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(7, origin.ReceivedBodyBytes);
+            Assert.AreEqual(1, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual("hello", await ReadBodyAsync(response));
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
     private static async Task<string> ReadBodyAsync(byte[] response)
     {
         using var stream = new MemoryStream(response);
