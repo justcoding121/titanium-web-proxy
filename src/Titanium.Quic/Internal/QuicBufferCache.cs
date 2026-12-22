@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace Titanium.Quic;
@@ -79,7 +78,9 @@ internal sealed class QuicBufferCache
     /// <summary>Stream send slots the connection keeps. A bulk body holds a few 64 KiB blocks in flight at once.</summary>
     private const int StreamSlots = 8;
 
-    private readonly ConcurrentStack<byte[]> _stream = new();
+    private readonly Stack<byte[]> _stream = new();
+
+    private readonly object _streamGate = new();
 
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
@@ -165,9 +166,12 @@ internal sealed class QuicBufferCache
             return System.Buffers.ArrayPool<byte>.Shared.Rent(minimum);
         }
 
-        if (_stream.TryPop(out byte[]? cached))
+        lock (_streamGate)
         {
-            return cached;
+            if (_stream.Count > 0)
+            {
+                return _stream.Pop();
+            }
         }
 
         return GC.AllocateUninitializedArray<byte>(StreamBytes);
@@ -181,10 +185,16 @@ internal sealed class QuicBufferCache
             return;
         }
 
-        if (buffer.Length == StreamBytes && _stream.Count < StreamSlots)
+        if (buffer.Length == StreamBytes)
         {
-            _stream.Push(buffer);
-            return;
+            lock (_streamGate)
+            {
+                if (_stream.Count < StreamSlots)
+                {
+                    _stream.Push(buffer);
+                    return;
+                }
+            }
         }
 
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
@@ -239,9 +249,12 @@ internal sealed class QuicBufferCache
         }
 
         _spans.Clear();
-        while (_stream.TryPop(out byte[]? stream))
+        lock (_streamGate)
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(stream);
+            while (_stream.Count > 0)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(_stream.Pop());
+            }
         }
     }
 
@@ -252,5 +265,14 @@ internal sealed class QuicBufferCache
     internal int SpanPoolCountForTest => _spans.Count;
 
     /// <summary>Stream send buffers the pool is holding, for a test that asserts the send path stopped allocating.</summary>
-    internal int StreamPoolCountForTest => _stream.Count;
+    internal int StreamPoolCountForTest
+    {
+        get
+        {
+            lock (_streamGate)
+            {
+                return _stream.Count;
+            }
+        }
+    }
 }

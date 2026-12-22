@@ -1,7 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -3603,13 +3602,18 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private const int SlicePoolCap = 8;
 
-    private readonly ConcurrentStack<ReadOnlyMemory<byte>[]> _slicePool = new();
+    private readonly Stack<ReadOnlyMemory<byte>[]> _slicePool = new();
+
+    private readonly object _sliceGate = new();
 
     private ReadOnlyMemory<byte>[] RentSlices()
     {
-        if (_slicePool.TryPop(out ReadOnlyMemory<byte>[]? cached))
+        lock (_sliceGate)
         {
-            return cached;
+            if (_slicePool.Count > 0)
+            {
+                return _slicePool.Pop();
+            }
         }
 
         return ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
@@ -3617,10 +3621,16 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void ReturnSlices(ReadOnlyMemory<byte>[] slices)
     {
-        if (slices.Length == DrainSlices && _slicePool.Count < SlicePoolCap)
+        if (slices.Length == DrainSlices)
         {
-            _slicePool.Push(slices);
-            return;
+            lock (_sliceGate)
+            {
+                if (_slicePool.Count < SlicePoolCap)
+                {
+                    _slicePool.Push(slices);
+                    return;
+                }
+            }
         }
 
         ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
