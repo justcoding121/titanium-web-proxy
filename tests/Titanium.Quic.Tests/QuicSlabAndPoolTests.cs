@@ -502,6 +502,74 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    public async Task ReceiveReactorPoolCoalescedBurstDrainsEveryQueueAndParks()
+    {
+        const int queues = 256;
+        var created = new ManagedQuicListener.ShortHeaderQueue[queues];
+        try
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                created[i] = new ManagedQuicListener.ShortHeaderQueue();
+                created[i].PreferReactor();
+            }
+
+            // Enqueue the whole burst from one thread so the pool sees many wakes while its reactors are still waking.
+            // The coalescing path must collapse those wakes without dropping any queue.
+            for (int i = 0; i < queues; i++)
+            {
+                Assert.IsTrue(created[i].TryReserve());
+                PostRented(created[i]);
+            }
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                bool allRan = true;
+                for (int i = 0; i < queues; i++)
+                {
+                    if (created[i].DrainRunsForTest == 0)
+                    {
+                        allRan = false;
+                        break;
+                    }
+                }
+
+                if (allRan)
+                {
+                    break;
+                }
+
+                await Task.Delay(10);
+            }
+
+            for (int i = 0; i < queues; i++)
+            {
+                Assert.IsTrue(created[i].DrainRunsForTest > 0, "queue " + i + " lost its coalesced reactor wakeup");
+            }
+
+            // Once the burst is drained the reactors must park on the monitor rather than spin on a semaphore.
+            var parkDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (ManagedQuicListener.ReceiveReactorPool.ParkedForTest == 0 && DateTime.UtcNow < parkDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(
+                ManagedQuicListener.ReceiveReactorPool.ParkedForTest > 0,
+                "an idle receive reactor parks instead of spinning");
+        }
+        finally
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                created[i]?.Close();
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task ShortHeaderQueueDeferredFlushResumesInlineAndReturnsTheBatch()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
