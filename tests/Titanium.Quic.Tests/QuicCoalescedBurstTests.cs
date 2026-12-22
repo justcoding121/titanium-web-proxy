@@ -163,6 +163,50 @@ public sealed class QuicCoalescedBurstTests
             "the decision took " + stopwatch.ElapsedMilliseconds + " ms; it must not wait on a clock at all");
     }
 
+    [TestMethod]
+    public async Task ADeferredTurnHandsBackToTheReactorAndStillRuns()
+    {
+        using var session = NewSession();
+        session.EnableCoalesceForTest();
+        ManagedQuicStream first = AddBidirectional(session, 0);
+        AddBidirectional(session, 4);
+        session.EnqueueDirty(first);
+
+        int beforeRuns = session.ReactorRunsForTest;
+        session.RequestFlush();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.ReactorRunsForTest == beforeRuns && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.ReactorRunsForTest > beforeRuns, "the reactor ran the deferred turn");
+        Assert.AreEqual(0, session.DirtyCountForTest(), "the deferred turn still drained the staged stream");
+    }
+
+    [TestMethod]
+    public async Task TheReactorBlocksWhenIdleInsteadOfSpinning()
+    {
+        using var session = NewSession();
+        session.EnableCoalesceForTest();
+        ManagedQuicStream first = AddBidirectional(session, 0);
+        AddBidirectional(session, 4);
+        session.EnqueueDirty(first);
+
+        int beforeRuns = session.ReactorRunsForTest;
+        session.RequestFlush();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.ReactorRunsForTest == beforeRuns && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.ReactorRunsForTest > beforeRuns, "the reactor ran");
+        await Task.Delay(100);
+        int settled = session.ReactorRunsForTest;
+        await Task.Delay(200);
+        Assert.AreEqual(settled, session.ReactorRunsForTest, "an idle reactor must block on its signal, not spin");
+    }
     private static QuicConnectionSession NewSession()
     {
         var core = new QuicConnectionCore();

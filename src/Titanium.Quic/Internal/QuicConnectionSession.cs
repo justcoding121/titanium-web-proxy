@@ -2004,10 +2004,12 @@ internal sealed class QuicConnectionSession : IDisposable
             {
                 if (ShouldDeferCoalescedBurst())
                 {
-                    // Writers are still landing in this burst. Yield this thread once and re-check; the deferral is bounded
-                    // by MaxBurstDeferrals and the dirty count, so the loop is finite and no pool item is queued.
-                    Thread.Yield();
-                    continue;
+                    // Writers are still landing in this burst. Hand the turn back to the reactor instead of spinning on the
+                    // reactor thread: the next turn sees the whole burst and packs it into one datagram. The slot stays
+                    // claimed (Scheduled), so no second turn is queued behind this one.
+                    Interlocked.Exchange(ref _actorState, ActorScheduled);
+                    SignalReactor();
+                    return;
                 }
 
                 ValueTask flush = Pump(wait: false);
