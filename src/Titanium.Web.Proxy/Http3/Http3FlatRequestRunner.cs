@@ -771,6 +771,7 @@ internal sealed class H3FlatRequestRunner
         _writeAwaiter.UnsafeOnCompleted(_continue);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FinishComplexAsync()
     {
         var server = _connection.ServerForRunner;

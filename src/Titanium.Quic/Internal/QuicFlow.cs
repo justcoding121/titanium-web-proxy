@@ -2140,7 +2140,7 @@ internal sealed class QuicSendBuffer
 
     internal const int MidSlab = 4096;
 
-    private readonly List<Block> _blocks = [];
+    private readonly List<Block> _blocks = new(16);
 
     private long _framed;
 

@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Exceptions;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using Titanium.Web.Proxy.StreamExtended.Network;
@@ -150,7 +151,10 @@ internal class LimitedStream : Stream
         if (System.Runtime.InteropServices.MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out var segment) &&
             segment.Array != null)
         {
-            res = await baseReader.ReadAsync(segment.Array, segment.Offset, toRead, cancellationToken);
+            // Route through the pooled ValueTask Memory overload so the origin read allocates nothing.
+            res = baseReader is HttpStream httpStream
+                ? await httpStream.ReadAsync(buffer.Slice(0, toRead), cancellationToken)
+                : await baseReader.ReadAsync(segment.Array, segment.Offset, toRead, cancellationToken);
         }
         else
         {
@@ -158,7 +162,9 @@ internal class LimitedStream : Stream
             try
             {
                 var slice = Math.Min(toRead, rented.Length);
-                res = await baseReader.ReadAsync(rented, 0, slice, cancellationToken);
+                res = baseReader is HttpStream httpStream
+                    ? await httpStream.ReadAsync(rented.AsMemory(0, slice), cancellationToken)
+                    : await baseReader.ReadAsync(rented, 0, slice, cancellationToken);
                 rented.AsMemory(0, res).CopyTo(buffer);
             }
             finally
