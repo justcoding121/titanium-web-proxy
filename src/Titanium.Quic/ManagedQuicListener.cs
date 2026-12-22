@@ -1617,11 +1617,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     if (Pending.TryDequeue(out queue))
                     {
                         _pendingCount--;
-                    }
-
-                    if (_wakeTokens > 0)
-                    {
-                        _wakeTokens--;
+                        if (_wakeTokens > 0)
+                        {
+                            _wakeTokens--;
+                        }
                     }
                 }
 
