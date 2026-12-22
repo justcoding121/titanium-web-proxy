@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Titanium.Quic;
 
@@ -69,7 +70,20 @@ internal sealed class QuicLossRecovery
 
     private readonly List<Flight>[] _flight = [[], [], [], []];
 
-    private readonly List<DateTimeOffset> _ackedSendTimes = [];
+    // True while each space's flight is in ascending packet-number order, which lets the ack and loss scans stop at
+    // the first packet above the acknowledged range and bulk-copy the survivor tail. A packet sent with a lower number
+    // than the previous one (a PMTU probe can do this) clears the flag for that space until the flight empties.
+    private readonly bool[] _flightAscending = [true, true, true, true];
+
+    // The send times of the most recently acknowledged packets, read only by the persistent-congestion check. A fixed
+    // ring keeps the newest entries without a List growth or a periodic scan over the flight.
+    private const int AckedSendTimesCapacity = 256;
+
+    private readonly DateTimeOffset[] _ackedSendTimes = new DateTimeOffset[AckedSendTimesCapacity];
+
+    private int _ackedSendTimesHead;
+
+    private int _ackedSendTimesCount;
 
     // Scratch lists for one acknowledgement. The loss detector is driven by one caller at a time, and none of these is
     // held across a call, so each is cleared and reused instead of allocated (with a growing array) for every ACK.
@@ -220,7 +234,13 @@ internal sealed class QuicLossRecovery
             return;
         }
 
-        _flight[space].Add(new Flight
+        List<Flight> flight = _flight[space];
+        if (flight.Count > 0 && number <= flight[^1].Number)
+        {
+            _flightAscending[space] = false;
+        }
+
+        flight.Add(new Flight
         {
             Number = number,
             Sent = sent,
@@ -279,12 +299,11 @@ internal sealed class QuicLossRecovery
                 continue;
             }
 
-            _ackedSendTimes.Add(packet.Sent);
+            RecordAckedSendTime(packet.Sent);
             _controller.OnAcked(packet.Bytes, packet.Sent, now, grow);
         }
 
         DeclareLost(space, now);
-        PruneAckedSendTimes();
         newly.Clear();
         _ptoCount = 0;
         Arm(now);
@@ -294,52 +313,20 @@ internal sealed class QuicLossRecovery
     // The send times of acknowledged packets are read only by the persistent-congestion check, which asks whether an
     // acknowledged packet was sent between the earliest and the latest of the packets just declared lost. Those packets are in
     // flight now or are sent later, so no send time older than the oldest packet still in flight can ever fall between them.
-    // Without this trim the list grew by one entry per acknowledged packet for the life of the connection. The scan over the
-    // packets in flight is paid once the list passes AckedSendTimesLimit, not on every acknowledgement (a first version that
-    // scanned from 32 entries read +1.7% on bulk time).
-    private const int AckedSendTimesLimit = 256;
-
-    private void PruneAckedSendTimes()
+    // A fixed ring of the newest entries bounds the memory and removes the periodic scan over the flight.
+    private void RecordAckedSendTime(DateTimeOffset sent)
     {
-        if (_ackedSendTimes.Count <= AckedSendTimesLimit)
+        _ackedSendTimes[_ackedSendTimesHead] = sent;
+        _ackedSendTimesHead = (_ackedSendTimesHead + 1) & (AckedSendTimesCapacity - 1);
+        if (_ackedSendTimesCount < AckedSendTimesCapacity)
         {
-            return;
+            _ackedSendTimesCount++;
         }
-
-        DateTimeOffset? oldest = null;
-        for (int space = 0; space < _flight.Length; space++)
-        {
-            List<Flight> flight = _flight[space];
-            for (int i = 0; i < flight.Count; i++)
-            {
-                if (oldest is null || flight[i].Sent < oldest)
-                {
-                    oldest = flight[i].Sent;
-                }
-            }
-        }
-
-        if (oldest is not DateTimeOffset floor)
-        {
-            _ackedSendTimes.Clear();
-            return;
-        }
-
-        int kept = 0;
-        for (int i = 0; i < _ackedSendTimes.Count; i++)
-        {
-            if (_ackedSendTimes[i] >= floor)
-            {
-                _ackedSendTimes[kept++] = _ackedSendTimes[i];
-            }
-        }
-
-        _ackedSendTimes.RemoveRange(kept, _ackedSendTimes.Count - kept);
     }
 
     /// <summary>
-    /// Returns an acknowledged packet's payload copy to the pool. A copy that the retransmit list still names stays out of the pool:
-    /// a list from an earlier timeout or loss is replayed by the next acknowledgement that clears nothing.
+    /// Returns an acknowledged packet's payload copy to the pool. The caller clears the retransmit list before this runs,
+    /// so no queued retransmission still names the copy.
     /// </summary>
     private void ReleasePayload(in Flight packet)
     {
@@ -347,14 +334,6 @@ internal sealed class QuicLossRecovery
         if (payload is null)
         {
             return;
-        }
-
-        for (int i = 0; i < Pending.Count; i++)
-        {
-            if (ReferenceEquals(Pending[i].Payload, payload))
-            {
-                return;
-            }
         }
 
         payload.Release(_buffers);
@@ -444,6 +423,7 @@ internal sealed class QuicLossRecovery
         }
 
         _flight[space].Clear();
+        _flightAscending[space] = true;
         _lossTime[space] = null;
         _lastAckEliciting[space] = null;
         if (bytes > 0)
@@ -491,10 +471,19 @@ internal sealed class QuicLossRecovery
         DateTimeOffset? next = null;
         lost.Clear();
         List<Flight> flight = _flight[space];
+        bool ascending = _flightAscending[space];
+        int count = flight.Count;
         int write = 0;
-        for (int read = 0; read < flight.Count; read++)
+        int read = 0;
+        for (; read < count; read++)
         {
             Flight packet = flight[read];
+            if (ascending && packet.Number > largest)
+            {
+                // The flight is ascending, so every remaining packet is above largest and MarkLost would return false.
+                break;
+            }
+
             if (MarkLost(packet, largest, lostBefore, delay, ref next))
             {
                 lost.Add(packet);
@@ -509,9 +498,24 @@ internal sealed class QuicLossRecovery
             write++;
         }
 
-        if (write < flight.Count)
+        if (read < count)
         {
-            flight.RemoveRange(write, flight.Count - write);
+            if (write != read)
+            {
+                CollectionsMarshal.AsSpan(flight).Slice(read, count - read).CopyTo(CollectionsMarshal.AsSpan(flight).Slice(write));
+            }
+
+            write += count - read;
+        }
+
+        if (write < count)
+        {
+            flight.RemoveRange(write, count - write);
+        }
+
+        if (flight.Count == 0)
+        {
+            _flightAscending[space] = true;
         }
 
         return next;
@@ -649,7 +653,7 @@ internal sealed class QuicLossRecovery
             return false;
         }
 
-        for (int i = 0; i < _ackedSendTimes.Count; i++)
+        for (int i = 0; i < _ackedSendTimesCount; i++)
         {
             DateTimeOffset acked = _ackedSendTimes[i];
             if (acked > start && acked < end)
@@ -715,22 +719,16 @@ internal sealed class QuicLossRecovery
     private void Arm(DateTimeOffset now)
     {
         _ = now;
-        if (EarliestLoss() is int)
+        DateTimeOffset? soonest = null;
+        for (int i = 0; i < _lossTime.Length; i++)
         {
-            DateTimeOffset? soonest = null;
-            for (int i = 0; i < _lossTime.Length; i++)
+            if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
             {
-                if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
-                {
-                    soonest = due;
-                }
+                soonest = due;
             }
-
-            Timeout = soonest;
-            return;
         }
 
-        Timeout = EarliestPto();
+        Timeout = soonest ?? EarliestPto();
     }
 
     private DateTimeOffset? EarliestPto()
@@ -915,14 +913,23 @@ internal sealed class QuicLossRecovery
             return;
         }
 
+        bool ascending = _flightAscending[space];
         ulong firstStart = largest - ranges[0].Length;
         if (rangeCount == 1)
         {
             // Common case: single contiguous ACK range [firstStart..largest]. Two comparisons per flight packet, zero allocation.
+            int count = flight.Count;
             int write = 0;
-            for (int read = 0; read < flight.Count; read++)
+            int read = 0;
+            for (; read < count; read++)
             {
                 Flight packet = flight[read];
+                if (ascending && packet.Number > largest)
+                {
+                    // The flight is ascending, so every remaining packet is above the range and survives.
+                    break;
+                }
+
                 if (packet.Number >= firstStart && packet.Number <= largest)
                 {
                     newly.Add(packet);
@@ -937,9 +944,24 @@ internal sealed class QuicLossRecovery
                 write++;
             }
 
-            if (write < flight.Count)
+            if (read < count)
             {
-                flight.RemoveRange(write, flight.Count - write);
+                if (write != read)
+                {
+                    CollectionsMarshal.AsSpan(flight).Slice(read, count - read).CopyTo(CollectionsMarshal.AsSpan(flight).Slice(write));
+                }
+
+                write += count - read;
+            }
+
+            if (write < count)
+            {
+                flight.RemoveRange(write, count - write);
+            }
+
+            if (flight.Count == 0)
+            {
+                _flightAscending[space] = true;
             }
 
             return;
@@ -952,7 +974,11 @@ internal sealed class QuicLossRecovery
             smallest = rangeEnd - ranges[i].Length;
         }
 
-        CompactAcked(flight, smallest, ranges, rangeCount, newly);
+        CompactAcked(flight, smallest, ranges, rangeCount, newly, ascending);
+        if (flight.Count == 0)
+        {
+            _flightAscending[space] = true;
+        }
     }
 
     // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
@@ -964,13 +990,16 @@ internal sealed class QuicLossRecovery
         ulong smallest,
         ReadOnlySpan<QuicAckRange> ranges,
         int rangeCount,
-        List<Flight> newly)
+        List<Flight> newly,
+        bool ascending)
     {
         int range = rangeCount - 1;
         ulong rangeStart = smallest;
         ulong rangeEnd = rangeStart + ranges[range].Length;
+        int count = flight.Count;
         int write = 0;
-        for (int read = 0; read < flight.Count; read++)
+        int read = 0;
+        for (; read < count; read++)
         {
             Flight packet = flight[read];
             ulong number = packet.Number;
@@ -990,6 +1019,12 @@ internal sealed class QuicLossRecovery
                 rangeEnd = rangeStart + ranges[range].Length;
             }
 
+            if (ascending && range < 0)
+            {
+                // Every remaining packet is above the highest range, so none of them is acknowledged.
+                break;
+            }
+
             bool acked = range >= 0 && number >= rangeStart && number <= rangeEnd;
             if (acked)
             {
@@ -1005,9 +1040,19 @@ internal sealed class QuicLossRecovery
             write++;
         }
 
-        if (write < flight.Count)
+        if (read < count)
         {
-            flight.RemoveRange(write, flight.Count - write);
+            if (write != read)
+            {
+                CollectionsMarshal.AsSpan(flight).Slice(read, count - read).CopyTo(CollectionsMarshal.AsSpan(flight).Slice(write));
+            }
+
+            write += count - read;
+        }
+
+        if (write < count)
+        {
+            flight.RemoveRange(write, count - write);
         }
     }
 
