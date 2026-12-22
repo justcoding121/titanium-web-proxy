@@ -329,6 +329,24 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public void ShortHeaderQueueNoteDrainDatagramsPrefersReactorOnlyPastThreshold()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            queue.NoteDrainDatagrams(ManagedQuicListener.ShortHeaderQueue.ReactorDrainThreshold);
+            Assert.IsFalse(queue.PrefersReactorForTest, "a drain at the threshold stays on the thread pool");
+
+            queue.NoteDrainDatagrams(1);
+            Assert.IsTrue(queue.PrefersReactorForTest, "a drain past the threshold prefers the reactor");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
+    [TestMethod]
     public async Task ShortHeaderQueuePreferReactorStartsNextDrainOnReactor()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
@@ -340,10 +358,10 @@ public sealed class QuicSlabAndPoolTests
 
             Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
             PostRented(queue);
-            Assert.IsFalse(queue.DrainOnReactor, "a single datagram does not prefer the reactor");
+            Assert.IsFalse(queue.PrefersReactorForTest, "a single datagram does not prefer the reactor");
 
             queue.PreferReactor();
-            Assert.IsTrue(queue.DrainOnReactor, "a deferred flush marks the connection as preferring the reactor");
+            Assert.IsTrue(queue.PrefersReactorForTest, "a long drain marks the connection as preferring the reactor");
 
             running.SetValue(queue, false);
             Assert.IsTrue(await queue.ReserveAsync(CancellationToken.None));
