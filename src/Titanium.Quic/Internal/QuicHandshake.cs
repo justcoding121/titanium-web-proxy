@@ -36,6 +36,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal QuicConnectionCore(ICongestionController controller)
     {
         ArgumentNullException.ThrowIfNull(controller);
+        _flow = new QuicFlow(_buffers);
         _loss = new QuicLossRecovery(controller, _buffers);
     }
 
@@ -71,7 +72,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private readonly QuicIdentity _ids = new();
 
-    private readonly QuicFlow _flow = new();
+    private readonly QuicFlow _flow;
 
     // One scratch for the ACK ranges of every frame in a payload. A fresh array per datagram put
     // 1 KiB on the heap for each packet a bulk transfer received.
@@ -407,13 +408,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            _buffers.ReturnStream(rented);
             return 0;
         }
 
         if (length <= 0)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            _buffers.ReturnStream(rented);
             if (completeWrites)
             {
                 FinishStream(streamId);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace Titanium.Quic;
@@ -71,6 +72,14 @@ internal sealed class QuicBufferCache
     private int _largeCount;
 
     private readonly Stack<QuicPlaintextSpans> _spans = new();
+
+    /// <summary>Bytes in a stream send slot. The 64 KiB relay write is the largest single small-object-heap rent.</summary>
+    internal const int StreamBytes = 64 * 1024;
+
+    /// <summary>Stream send slots the connection keeps. A bulk body holds a few 64 KiB blocks in flight at once.</summary>
+    private const int StreamSlots = 8;
+
+    private readonly ConcurrentStack<byte[]> _stream = new();
 
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
@@ -148,6 +157,39 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>Rents a 64 KiB stream send buffer, reusing a returned one when the pool has it. Thread-safe: the send path rents outside the connection gate.</summary>
+    internal byte[] RentStream(int minimum)
+    {
+        if (minimum > StreamBytes)
+        {
+            return System.Buffers.ArrayPool<byte>.Shared.Rent(minimum);
+        }
+
+        if (_stream.TryPop(out byte[]? cached))
+        {
+            return cached;
+        }
+
+        return GC.AllocateUninitializedArray<byte>(StreamBytes);
+    }
+
+    /// <summary>Returns a stream send buffer to its pool, or to the shared pool when it is not a stream slot.</summary>
+    internal void ReturnStream(byte[]? buffer)
+    {
+        if (buffer is null)
+        {
+            return;
+        }
+
+        if (buffer.Length == StreamBytes && _stream.Count < StreamSlots)
+        {
+            _stream.Push(buffer);
+            return;
+        }
+
+        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+    }
+
     /// <summary>Rents a span list for one packet, reusing a released instance when the pool has one.</summary>
     internal QuicPlaintextSpans RentSpans()
     {
@@ -197,6 +239,10 @@ internal sealed class QuicBufferCache
         }
 
         _spans.Clear();
+        while (_stream.TryPop(out byte[]? stream))
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(stream);
+        }
     }
 
     /// <summary>Buffers the slab is holding, for a test that asserts the send path stopped allocating.</summary>
@@ -204,4 +250,7 @@ internal sealed class QuicBufferCache
 
     /// <summary>Span lists the pool is holding, for a test that asserts the send path stopped allocating.</summary>
     internal int SpanPoolCountForTest => _spans.Count;
+
+    /// <summary>Stream send buffers the pool is holding, for a test that asserts the send path stopped allocating.</summary>
+    internal int StreamPoolCountForTest => _stream.Count;
 }

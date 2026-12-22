@@ -272,4 +272,135 @@ public sealed class QuicBufferCacheTests
         QuicPlaintextSpans.FromCopy(copy, 1000, pooled).Release(cache);
         Assert.AreEqual(2, cache.CountForTest, "both slots are back in the slab, so neither reached the shared pool");
     }
-}
+
+    [TestMethod]
+    public void AStreamSendBufferIsReusedAfterItIsReturned()
+    {
+        var cache = new QuicBufferCache();
+        byte[] first = cache.RentStream(QuicBufferCache.StreamBytes);
+        Assert.AreEqual(QuicBufferCache.StreamBytes, first.Length);
+        Assert.IsTrue(first.Length < 85_000, "the stream slot stays on the small-object heap");
+        Assert.AreEqual(0, cache.StreamPoolCountForTest);
+
+        cache.ReturnStream(first);
+        Assert.AreEqual(1, cache.StreamPoolCountForTest);
+
+        byte[] second = cache.RentStream(QuicBufferCache.StreamBytes);
+        Assert.AreSame(first, second, "a returned stream slot is handed straight back");
+        Assert.AreEqual(0, cache.StreamPoolCountForTest);
+    }
+
+    [TestMethod]
+    public void AStreamRentAboveTheSlotFallsBackToTheSharedPool()
+    {
+        var cache = new QuicBufferCache();
+        byte[] oversized = cache.RentStream(QuicBufferCache.StreamBytes + 1);
+        Assert.IsTrue(oversized.Length >= QuicBufferCache.StreamBytes + 1);
+        Assert.AreNotEqual(QuicBufferCache.StreamBytes, oversized.Length);
+
+        cache.ReturnStream(oversized);
+        Assert.AreEqual(0, cache.StreamPoolCountForTest, "a non-slot buffer is not kept in the stream pool");
+    }
+
+    [TestMethod]
+    public void TheStreamPoolKeepsOnlyItsSlotCountAndTrimsOnClose()
+    {
+        var cache = new QuicBufferCache();
+        byte[][] held = new byte[16][];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = cache.RentStream(QuicBufferCache.StreamBytes);
+        }
+
+        for (int i = 0; i < held.Length; i++)
+        {
+            cache.ReturnStream(held[i]);
+        }
+
+        Assert.AreEqual(8, cache.StreamPoolCountForTest, "the stream pool keeps its bounded slot count");
+
+        cache.Trim();
+        Assert.AreEqual(0, cache.StreamPoolCountForTest, "a closed connection returns its stream slots");
+    }
+
+    [TestMethod]
+    public void ANullStreamReturnIsIgnored()
+    {
+        var cache = new QuicBufferCache();
+        cache.ReturnStream(null);
+        Assert.AreEqual(0, cache.StreamPoolCountForTest);
+    }
+
+    [TestMethod]
+    public void AnAdoptedStreamBlockReturnsToTheConnectionStreamPool()
+    {
+        var cache = new QuicBufferCache();
+        var send = new QuicSendBuffer(cache);
+        byte[] rented = cache.RentStream(QuicBufferCache.StreamBytes);
+        send.Adopt(rented, 1024);
+        Assert.AreEqual(1, send.PooledBlockCount);
+
+        send.Discard();
+        Assert.AreEqual(1, cache.StreamPoolCountForTest, "the adopted 64 KiB block went back to the stream pool");
+    }
+
+    [TestMethod]
+    public void AnAdoptedStreamBlockThatFillsTheTailIsCopiedAndReturnedToTheStreamPool()
+    {
+        var cache = new QuicBufferCache();
+        var send = new QuicSendBuffer(cache);
+        send.Write(new byte[100]);
+        byte[] rented = cache.RentStream(QuicBufferCache.StreamBytes);
+        send.Adopt(rented, 1024);
+        Assert.AreEqual(1, cache.StreamPoolCountForTest, "the tail had room, so the rented buffer was returned");
+        Assert.AreEqual(2, send.PooledBlockCount, "the 1 KiB tail plus the 1 KiB overflow block");
+    }
+
+    [TestMethod]
+    public void AFlowWithACacheReturnsItsAdoptedStreamBlockToTheStreamPool()
+    {
+        var cache = new QuicBufferCache();
+        var flow = new QuicFlow(cache);
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 1024, 1024), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 1024, 1024));
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong id));
+        byte[] rented = cache.RentStream(QuicBufferCache.StreamBytes);
+        Assert.AreEqual(1024, flow.QueueOwned(id, rented, 1024, out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.Discard();
+        Assert.AreEqual(1, cache.StreamPoolCountForTest, "the flow's send buffer returned the adopted block to the stream pool");
+    }
+
+    [TestMethod]
+    public void AFlowWithACacheReturnsAnUnusableOwnedBufferToTheStreamPool()
+    {
+        var cache = new QuicBufferCache();
+        var flow = new QuicFlow(cache);
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 1024, 1024), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 1024, 1024));
+        byte[] rented = cache.RentStream(QuicBufferCache.StreamBytes);
+        Assert.AreEqual(0, flow.QueueOwned(0, rented, 0, out _));
+        Assert.AreEqual(1, cache.StreamPoolCountForTest, "a refused owned buffer goes back to the stream pool");
+    }
+
+    [TestMethod]
+    public void AReceiveRingPreSizesItsBlockList()
+    {
+        var ring = new QuicReceiveRing();
+        ring.Write(0, new byte[100]);
+        Assert.AreEqual(16, ring.BlockListCapacityForTest, "the receive ring pre-sizes its block list like the send buffer");
+    }
+
+    private static QuicTransportParameters Parameters(
+        ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
+    {
+        return new QuicTransportParameters
+        {
+            InitialMaxData = maxData,
+            InitialMaxStreamDataBidiLocal = bidiLocal,
+            InitialMaxStreamDataBidiRemote = bidiRemote,
+            InitialMaxStreamDataUni = uni,
+            InitialMaxStreamsBidi = maxBidi,
+            InitialMaxStreamsUni = maxUni,
+        };
+    }}

@@ -1,6 +1,7 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -608,7 +609,7 @@ internal sealed class QuicConnectionSession : IDisposable
         if (state == ActorIdle && Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorIdle) == ActorIdle)
         {
             work.Inline = true;
-            ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+            ReadOnlyMemory<byte>[] slices = RentSlices();
             work.Slices = slices;
             work.Count = DrainHeld(ref work.Buffer, slices, out bool more, ref work.FlightHeld);
             work.More = more;
@@ -1439,7 +1440,7 @@ internal sealed class QuicConnectionSession : IDisposable
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1479,7 +1480,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
     }
@@ -1495,7 +1496,7 @@ internal sealed class QuicConnectionSession : IDisposable
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1537,7 +1538,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
     }
@@ -1557,7 +1558,7 @@ internal sealed class QuicConnectionSession : IDisposable
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1630,7 +1631,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
 
@@ -1976,7 +1977,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 // One acquisition takes the turn and fills it. Dropping the gate here and taking it again in Pump was
                 // the second gate this loop paid on every datagram, straight against the readers the wake just woke.
                 flush.Inline = true;
-                ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+                ReadOnlyMemory<byte>[] slices = RentSlices();
                 flush.Slices = slices;
                 flush.Count = DrainHeld(ref flush.Buffer, slices, out bool more, ref flush.FlightHeld);
                 flush.More = more;
@@ -2351,7 +2352,7 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ValueTask Pump(bool wait)
     {
-        ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        ReadOnlyMemory<byte>[] slices = RentSlices();
         byte[]? buffer = null;
         int count;
         bool more;
@@ -2884,7 +2885,7 @@ internal sealed class QuicConnectionSession : IDisposable
             TaskScheduler.Default);
     }
 
-    private static void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
+    private void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
     {
         // Datagrams are ciphertext. Only the slots this flush wrote keep a reference, so only those are cleared.
         if ((uint)count > (uint)slices.Length)
@@ -2897,7 +2898,7 @@ internal sealed class QuicConnectionSession : IDisposable
             slices.AsSpan(0, count).Clear();
         }
 
-        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+        ReturnSlices(slices);
         if (buffer is not null)
         {
             ArrayPool<byte>.Shared.Return(buffer);
@@ -3599,6 +3600,31 @@ internal sealed class QuicConnectionSession : IDisposable
     private const int DrainBufferBytes = 65536;
 
     private const int DrainSlices = 64;
+
+    private const int SlicePoolCap = 8;
+
+    private readonly ConcurrentStack<ReadOnlyMemory<byte>[]> _slicePool = new();
+
+    private ReadOnlyMemory<byte>[] RentSlices()
+    {
+        if (_slicePool.TryPop(out ReadOnlyMemory<byte>[]? cached))
+        {
+            return cached;
+        }
+
+        return ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+    }
+
+    private void ReturnSlices(ReadOnlyMemory<byte>[] slices)
+    {
+        if (slices.Length == DrainSlices && _slicePool.Count < SlicePoolCap)
+        {
+            _slicePool.Push(slices);
+            return;
+        }
+
+        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+    }
 
     // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
     // acknowledgements while the next datagrams are sealed. 32 full-MTU packets stay inside the 64 KiB flight and\n    // drain buffers, so a bulk body leaves in one batched sendmmsg/GSO call instead of several.

@@ -78,6 +78,10 @@ internal sealed class QuicFlow
 
     private readonly List<Outgoing> _readyScratch = [];
 
+    private readonly QuicBufferCache? _buffers;
+
+    internal QuicFlow(QuicBufferCache? buffers = null) => _buffers = buffers;
+
     // Streams that have become readable, read-closed, or reset since the last drain, in the order it happened. The reader wake
     // used to wake every stream the connection carried on every datagram: at concurrency 64 on one shared origin connection that
     // was 64 parked readers resumed per datagram, about 2.5 million thread-pool work items a second for 8.5 thousand requests a
@@ -312,6 +316,17 @@ internal sealed class QuicFlow
     /// and returns it to the pool when the bytes have been framed. Every path, including a rejected write, returns the array.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void ReturnOwned(byte[] rented)
+    {
+        if (_buffers is not null)
+        {
+            _buffers.ReturnStream(rented);
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(rented);
+    }
+
     internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false)
     {
         blocked = false;
@@ -324,7 +339,7 @@ internal sealed class QuicFlow
 
         if (length <= 0 || length > rented.Length || !CanSend(streamId))
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            ReturnOwned(rented);
             blocked = true;
             SendBlocked = true;
             return 0;
@@ -333,7 +348,7 @@ internal sealed class QuicFlow
         StreamFlow stream = Open(streamId);
         if (stream.LocalSendClosed)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            ReturnOwned(rented);
             blocked = false;
             SendBlocked = false;
             return 0;
@@ -1809,7 +1824,7 @@ internal sealed class QuicFlow
             return shell;
         }
 
-        return new StreamFlow(receive) { Id = streamId, SendLimit = send };
+        return new StreamFlow(receive, _buffers) { Id = streamId, SendLimit = send };
     }
 
     private bool TryRecycle(StreamFlow stream)
@@ -1892,9 +1907,10 @@ internal sealed class QuicFlow
 
     private sealed class StreamFlow
     {
-        internal StreamFlow(ulong receiveLimit)
+        internal StreamFlow(ulong receiveLimit, QuicBufferCache? buffers = null)
         {
             ReceiveLimit = receiveLimit;
+            Send = new QuicSendBuffer(buffers);
         }
 
         internal ulong Id;
@@ -2047,7 +2063,7 @@ internal sealed class QuicFlow
         /// <summary>True while this stream is on the flow's wake list, so one datagram queues it once.</summary>
         internal bool WakeQueued;
 
-        internal QuicSendBuffer Send { get; } = new();
+        internal QuicSendBuffer Send { get; }
 
         internal QuicReceiveRing Receive { get; } = new();
 
@@ -2133,6 +2149,10 @@ internal readonly struct Outgoing
 /// </summary>
 internal sealed class QuicSendBuffer
 {
+    private readonly QuicBufferCache? _buffers;
+
+    internal QuicSendBuffer(QuicBufferCache? buffers = null) => _buffers = buffers;
+
     /// <summary>Largest stream slab. Bulk transfers grow to this. Tiny writes do not start here.</summary>
     internal const int BlockSize = 16 * 1024;
 
@@ -2224,7 +2244,7 @@ internal sealed class QuicSendBuffer
             if (_end < tail.Start + tail.Capacity)
             {
                 Write(rented.AsSpan(0, length));
-                ArrayPool<byte>.Shared.Return(rented);
+                ReturnBlock(rented);
                 return;
             }
         }
@@ -2316,7 +2336,7 @@ internal sealed class QuicSendBuffer
                 break;
             }
 
-            ArrayPool<byte>.Shared.Return(_blocks[0].Data);
+            ReturnBlock(_blocks[0].Data);
             _blocks.RemoveAt(0);
         }
     }
@@ -2342,7 +2362,7 @@ internal sealed class QuicSendBuffer
         block.Refs--;
         if (block.Discarded && block.Refs == 0)
         {
-            ArrayPool<byte>.Shared.Return(block.Data);
+            ReturnBlock(block.Data);
             _blocks.RemoveAt(index);
             return;
         }
@@ -2408,6 +2428,17 @@ internal sealed class QuicSendBuffer
         return copy;
     }
 
+    private void ReturnBlock(byte[] data)
+    {
+        if (_buffers is not null && data.Length == QuicBufferCache.StreamBytes)
+        {
+            _buffers.ReturnStream(data);
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(data);
+    }
+
     internal void Discard()
     {
         for (int i = _blocks.Count - 1; i >= 0; i--)
@@ -2421,7 +2452,7 @@ internal sealed class QuicSendBuffer
                 continue;
             }
 
-            ArrayPool<byte>.Shared.Return(block.Data);
+            ReturnBlock(block.Data);
             _blocks.RemoveAt(i);
         }
     }
@@ -2494,7 +2525,7 @@ internal sealed class QuicSendBuffer
 /// </summary>
 internal sealed class QuicReceiveRing : IReceiveSink
 {
-    private readonly List<Block> _blocks = [];
+    private readonly List<Block> _blocks = new(16);
 
     private long _base;
 
@@ -2607,6 +2638,8 @@ internal sealed class QuicReceiveRing : IReceiveSink
     }
 
     internal int PooledBlockCount => _blocks.Count;
+
+    internal int BlockListCapacityForTest => _blocks.Capacity;
 
     internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
 
