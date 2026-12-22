@@ -329,15 +329,15 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
-    public void ShortHeaderQueueNoteDrainDatagramsPrefersReactorOnlyPastThreshold()
+    public void ShortHeaderQueueNoteDrainBytesPrefersReactorOnlyPastThreshold()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
         try
         {
-            queue.NoteDrainDatagrams(ManagedQuicListener.ShortHeaderQueue.ReactorDrainThreshold);
+            queue.NoteDrainBytes(ManagedQuicListener.ShortHeaderQueue.ReactorDrainBytesThreshold);
             Assert.IsFalse(queue.PrefersReactorForTest, "a drain at the threshold stays on the thread pool");
 
-            queue.NoteDrainDatagrams(1);
+            queue.NoteDrainBytes(1);
             Assert.IsTrue(queue.PrefersReactorForTest, "a drain past the threshold prefers the reactor");
         }
         finally

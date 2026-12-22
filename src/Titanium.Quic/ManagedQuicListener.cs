@@ -806,7 +806,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 continue;
             }
 
-            queue.NoteDrainDatagrams(taken);
+            int bytes = 0;
+            for (int i = 0; i < taken; i++)
+            {
+                bytes += lengths[i];
+            }
+
+            queue.NoteDrainBytes(bytes);
             if (ProcessDrainBatch(queue, batch, lengths, taken))
             {
                 return false;
@@ -1454,9 +1460,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // burst (an upload) hands off to the reactor so the long drain does not pay a pool work item per pass.
         internal const int ReactorQueueThreshold = 8;
 
-        // Datagrams processed in one drain before the connection prefers the receive reactor. A request/response drain
-        // (a request or two) stays on the thread pool; a sustained upload drain hands off once it passes this count.
-        internal const int ReactorDrainThreshold = 4;
+        // Incoming bytes processed in one drain before the connection prefers the receive reactor. A request/response
+        // drain (a small request) stays on the thread pool; a sustained upload hands off once it passes this volume.
+        internal const int ReactorDrainBytesThreshold = 65_536;
 
         private readonly Queue<Queued> _items = new();
 
@@ -1499,8 +1505,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // Sticky per connection: set once a drain proves long, so later drains start on the reactor.
         private int _preferReactor;
 
-        // Datagrams processed in the current drain, reset when a new drain starts.
-        private int _drainDatagrams;
+        // Incoming bytes processed in the current drain, reset when a new drain starts.
+        private int _drainBytes;
 
         /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
         internal IThreadPoolWorkItem Work { get; }
@@ -1606,13 +1612,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (start)
                 {
                     _running = true;
-                    // A drain that starts with a backlog, or on a connection that already proved long, runs on the reactor.
+                    // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
                     // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
-                    // queue grows past the threshold or the drain processes past the drain-length threshold.
+                    // queue grows past the threshold or the drain processes past the byte-volume threshold.
                     useReactor = Volatile.Read(ref _preferReactor) != 0 || _items.Count > ReactorQueueThreshold;
                     Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
                     Volatile.Write(ref _reactorHandoffRequested, 0);
-                    Volatile.Write(ref _drainDatagrams, 0);
+                    Volatile.Write(ref _drainBytes, 0);
                 }
                 else if (_items.Count > ReactorQueueThreshold)
                 {
@@ -1650,10 +1656,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Test hook. True once this connection has preferred the receive reactor.</summary>
         internal bool PrefersReactorForTest => Volatile.Read(ref _preferReactor) != 0;
 
-        /// <summary>Counts the datagrams of the current drain and marks the connection as preferring the reactor past the threshold.</summary>
-        internal void NoteDrainDatagrams(int taken)
+        /// <summary>Counts the incoming bytes of the current drain and marks the connection as preferring the reactor past the threshold.</summary>
+        internal void NoteDrainBytes(int bytes)
         {
-            if (Interlocked.Add(ref _drainDatagrams, taken) > ReactorDrainThreshold)
+            if (Interlocked.Add(ref _drainBytes, bytes) > ReactorDrainBytesThreshold)
             {
                 PreferReactor();
             }
@@ -1661,7 +1667,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         /// <summary>
         /// Hands a running thread-pool drain to the dedicated receive reactor once its queue has grown past
-        /// <see cref="ReactorQueueThreshold"/> or the drain has processed past <see cref="ReactorDrainThreshold"/>.
+        /// <see cref="ReactorQueueThreshold"/> or the drain has processed past <see cref="ReactorDrainBytesThreshold"/>.
         /// The drain slot stays claimed, so the reactor continues the same drain.
         /// </summary>
         internal bool TryHandoffToReactor()
