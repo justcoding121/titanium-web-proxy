@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Security;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -157,7 +159,7 @@ public sealed class QuicSlabAndPoolTests
         // Keep Post from scheduling a background drain so the test owns the queue items.
         typeof(ManagedQuicListener.ShortHeaderQueue)
             .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(queue, true);
+            .SetValue(queue, 1);
 
         const int count = 5;
         for (int i = 0; i < count; i++)
@@ -283,7 +285,7 @@ public sealed class QuicSlabAndPoolTests
         {
             typeof(ManagedQuicListener.ShortHeaderQueue)
                 .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .SetValue(queue, true);
+                .SetValue(queue, 1);
 
             for (int i = 0; i < ManagedQuicListener.ShortHeaderQueue.ReactorQueueThreshold; i++)
             {
@@ -314,7 +316,7 @@ public sealed class QuicSlabAndPoolTests
         {
             var running = typeof(ManagedQuicListener.ShortHeaderQueue)
                 .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            running.SetValue(queue, true);
+            running.SetValue(queue, 1);
 
             for (int i = 0; i <= ManagedQuicListener.ShortHeaderQueue.ReactorQueueThreshold; i++)
             {
@@ -323,7 +325,7 @@ public sealed class QuicSlabAndPoolTests
             }
 
             // Release the drain slot so the next Post starts a drain with the backlog already past the threshold.
-            running.SetValue(queue, false);
+            running.SetValue(queue, 0);
             Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
@@ -415,7 +417,7 @@ public sealed class QuicSlabAndPoolTests
         {
             typeof(ManagedQuicListener.ShortHeaderQueue)
                 .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .SetValue(queue, true);
+                .SetValue(queue, 1);
 
             Assert.IsTrue(queue.TryReserve());
             byte[] buffer = queue.Slab.Rent(2);
@@ -474,7 +476,7 @@ public sealed class QuicSlabAndPoolTests
         {
             var running = typeof(ManagedQuicListener.ShortHeaderQueue)
                 .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            running.SetValue(queue, true);
+            running.SetValue(queue, 1);
 
             Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
@@ -483,7 +485,7 @@ public sealed class QuicSlabAndPoolTests
             queue.PreferReactor();
             Assert.IsTrue(queue.PrefersReactorForTest, "a long drain marks the connection as preferring the reactor");
 
-            running.SetValue(queue, false);
+            running.SetValue(queue, 0);
             Assert.IsTrue(queue.TryReserve());
             PostRented(queue);
 
@@ -499,6 +501,159 @@ public sealed class QuicSlabAndPoolTests
         finally
         {
             queue.Close();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ShortHeaderQueueConcurrentProducerConsumerLosesNoDatagram()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            // Keep Post from scheduling a background drain so the test owns the consumer side.
+            typeof(ManagedQuicListener.ShortHeaderQueue)
+                .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(queue, 1);
+
+            const int total = 2000;
+            var received = new List<int>(total);
+            var producer = Task.Run(() =>
+            {
+                for (int i = 0; i < total; i++)
+                {
+                    while (!queue.TryReserve())
+                    {
+                        Thread.Yield();
+                    }
+
+                    byte[] buffer = queue.Slab.Rent(4);
+                    BitConverter.TryWriteBytes(buffer, i);
+                    queue.Post(buffer, 4);
+                }
+            });
+
+            var consumer = Task.Run(() =>
+            {
+                var batch = new byte[queue.Batch.Length][];
+                var lengths = new int[queue.Batch.Length];
+                while (received.Count < total)
+                {
+                    int taken = queue.TakeBatch(batch, lengths, batch.Length);
+                    if (taken == 0)
+                    {
+                        Thread.Yield();
+                        continue;
+                    }
+
+                    for (int i = 0; i < taken; i++)
+                    {
+                        received.Add(BitConverter.ToInt32(batch[i], 0));
+                        queue.Slab.Return(batch[i]);
+                    }
+
+                    queue.ReleaseBatch(taken);
+                }
+            });
+
+            await Task.WhenAll(producer, consumer).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(total, received.Count, "every posted datagram was taken exactly once");
+            for (int i = 0; i < total; i++)
+            {
+                Assert.AreEqual(i, received[i], "FIFO order at " + i);
+            }
+
+            Assert.AreEqual(0, queue._reserved, "every reserved slot was released");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ShortHeaderLookupIsConcurrentWithAddAndRemove()
+    {
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
+
+        const int ids = 64;
+        var live = new object?[ids];
+        var idsBytes = new byte[ids][];
+        for (int i = 0; i < ids; i++)
+        {
+            idsBytes[i] = new byte[] { (byte)(i + 1), (byte)(i * 7 + 3), (byte)(i * 13 + 5), (byte)(i * 29 + 11) };
+            live[i] = listener.AddConnectionForTest(idsBytes[i]);
+        }
+
+        // A short header: the fixed bit is clear, then the connection ID, then a packet number byte.
+        var datagram = new byte[1 + 4 + 1];
+        datagram[0] = 0x40;
+
+        using var stop = new CancellationTokenSource();
+        var lookups = Task.Run(() =>
+        {
+            int matched = 0;
+            while (!stop.IsCancellationRequested)
+            {
+                for (int i = 0; i < ids; i++)
+                {
+                    idsBytes[i].CopyTo(datagram, 1);
+                    if (listener.TryMatchShortForTest(datagram, out object? tracked))
+                    {
+                        Assert.IsNotNull(tracked);
+                        matched++;
+                    }
+                }
+            }
+
+            return matched;
+        });
+
+        var churn = Task.Run(() =>
+        {
+            for (int round = 0; round < 200; round++)
+            {
+                for (int i = 0; i < ids; i++)
+                {
+                    object? tracked = live[i];
+                    if (tracked is not null)
+                    {
+                        Assert.IsTrue(listener.RemoveConnectionForTest(idsBytes[i], tracked));
+                        live[i] = null;
+                    }
+                    else
+                    {
+                        live[i] = listener.AddConnectionForTest(idsBytes[i]);
+                    }
+                }
+            }
+        });
+
+        await churn.WaitAsync(TimeSpan.FromSeconds(10));
+        stop.Cancel();
+        int total = await lookups.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsTrue(total > 0, "the concurrent lookup ran while connections were added and removed");
+
+        // The test connections have no session, so remove them before the listener disposes its map.
+        for (int i = 0; i < ids; i++)
+        {
+            if (live[i] is not null)
+            {
+                Assert.IsTrue(listener.RemoveConnectionForTest(idsBytes[i], live[i]!));
+                live[i] = null;
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -48,7 +49,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly CancellationTokenSource _stop = new();
 
-    private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
@@ -669,8 +670,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
                     tracked = StartServer(id.ToArray(), remote);
-                    _connections.Add(Convert.ToHexString(id), tracked);
                     NoteIdLength(id.Length, 1);
+                    _connections[Convert.ToHexString(id)] = tracked;
                     created = true;
                 }
             }
@@ -813,16 +814,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private static bool StopEmptyDrain(ShortHeaderQueue queue)
     {
-        // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
+        // Only the drain's own end check ends it, so a datagram posted during this pass keeps it alive and a queue never
         // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
-        if (!queue.Stop())
-        {
-            return false;
-        }
-
-        FinishBulk(queue, force: true);
-        DeliverPending(queue);
-        return true;
+        return queue.TryEndDrain();
     }
 
     private static bool ProcessDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken)
@@ -851,10 +845,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         ReturnBatch(queue, batch, taken);
-        if (taken < DrainBatch && queue.Stop())
+        if (taken < DrainBatch && queue.TryEndDrain())
         {
-            FinishBulk(queue, force: true);
-            DeliverPending(queue);
             return true;
         }
 
@@ -1203,7 +1195,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
-                _connections.Remove(key);
+                _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
             }
         }
@@ -1357,7 +1349,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     // The caller does not hold _gate. A short header has no length, so each live length is looked up, longest first.
-    // One byte must remain after the identifier for the packet number, matching the previous scan.
+    // One byte must remain after the identifier for the packet number, matching the previous scan. The connection map
+    // is a concurrent dictionary, so the per-datagram lookup takes no listener-wide lock.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known)
     {
@@ -1369,29 +1362,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
-        lock (_gate)
+        var lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (int length = max; length >= 1; length--)
         {
-            Dictionary<string, Tracked>.AlternateLookup<ReadOnlySpan<char>> lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
-            for (int length = max; length >= 1; length--)
+            if (Volatile.Read(ref _idLengthCounts[length]) == 0)
             {
-                if (_idLengthCounts[length] == 0)
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
-                if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
-                {
-                    known = tracked;
-                    return true;
-                }
+            Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
+            if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+            {
+                known = tracked;
+                return true;
             }
         }
 
         return false;
     }
 
-    // The caller holds _gate.
+    // The caller holds _gate. The count is read without the gate on the short-header lookup path, so publish it with a
+    // volatile write.
     private void NoteIdLength(int length, int delta)
     {
         if ((uint)length - 1u >= (uint)QuicDatagramReader.MaxConnectionIdLength)
@@ -1400,7 +1391,43 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         int updated = _idLengthCounts[length] + delta;
-        _idLengthCounts[length] = updated < 0 ? 0 : updated;
+        Volatile.Write(ref _idLengthCounts[length], updated < 0 ? 0 : updated);
+    }
+
+    // Test hooks for the lock-free short-header lookup. They exercise the same connection map and lookup path the
+    // receive loop uses, without a live handshake.
+    internal object AddConnectionForTest(byte[] id)
+    {
+        lock (_gate)
+        {
+            var tracked = new Tracked(null!, null!, id, DateTimeOffset.MaxValue, this);
+            NoteIdLength(id.Length, 1);
+            _connections[Convert.ToHexString(id)] = tracked;
+            return tracked;
+        }
+    }
+
+    internal bool RemoveConnectionForTest(byte[] id, object tracked)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked)
+                && _connections.TryRemove(key, out _))
+            {
+                NoteIdLength(id.Length, -1);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal bool TryMatchShortForTest(byte[] datagram, out object? tracked)
+    {
+        bool matched = TryMatchShort(datagram, out Tracked? known);
+        tracked = known;
+        return matched;
     }
 
     private sealed class Tracked
@@ -1520,18 +1547,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // drain (a small request) stays on the thread pool; a sustained upload hands off once it passes this volume.
         internal const int ReactorDrainBytesThreshold = 65_536;
 
-        private readonly Queue<Queued> _items = new();
+        // Single-producer/single-consumer ring. The listener thread is the only producer and the drain is the only
+        // consumer, so the per-datagram enqueue and dequeue need no monitor. Capacity is a power of two.
+        private readonly Queued[] _ring = new Queued[Capacity];
 
-        private readonly object _gate = new();
+        private int _head;
+
+        private int _tail;
 
         internal int _reserved;
 
-        private bool _running;
+        // 1 while a drain owns the queue's scratch, 0 otherwise. The producer claims it with a compare-exchange and the
+        // consumer releases it only when the ring is empty, so a queue never runs two drains at once.
+        private int _running;
 
-        private bool _closed;
-
-        // The condition a drain parks on for the next datagram of a burst. Signalled from Post once this queue's gate is
-        // dropped, so the two gates are never nested in the opposite order.
+        // The condition a drain parks on for the next datagram of a burst. Signalled from Post after the datagram is
+        // published to the ring.
         private readonly QuicDatagramSignal _signal = new();
 
         // 1 while a shared receive reactor thread owns this queue's drain, 0 otherwise. Serializes the shared pool so
@@ -1587,16 +1618,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Bounded pool of datagram buffers for this connection's short-header queue.</summary>
         internal ShortHeaderDatagramSlab Slab { get; } = new();
 
-        internal int Count
-        {
-            get
-            {
-                lock (_gate)
-                {
-                    return _items.Count;
-                }
-            }
-        }
+        internal int Count => Volatile.Read(ref _tail) - Volatile.Read(ref _head);
 
         /// <summary>
         /// Takes one of the connection's slots without waiting. Returns false when the queue is closed or at its cap;
@@ -1604,16 +1626,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// </summary>
         internal bool TryReserve()
         {
-            lock (_gate)
+            while (true)
             {
-                if (_closed || _reserved >= Capacity)
+                if (Volatile.Read(ref _closedFlag) != 0)
                 {
                     Interlocked.Increment(ref _dropped);
                     return false;
                 }
 
-                _reserved++;
-                return true;
+                int current = Volatile.Read(ref _reserved);
+                if (current >= Capacity)
+                {
+                    Interlocked.Increment(ref _dropped);
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _reserved, current + 1, current) == current)
+                {
+                    return true;
+                }
             }
         }
 
@@ -1623,37 +1654,36 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Queues a datagram whose slot the caller already reserved, and starts a drain if none is running.</summary>
         internal void Post(byte[] datagram, int length)
         {
-            bool start;
-            bool useReactor = false;
-            lock (_gate)
+            if (Volatile.Read(ref _closedFlag) != 0)
             {
-                if (_closed)
-                {
-                    _reserved--;
-                    Slab.Return(datagram);
-                    return;
-                }
+                Interlocked.Decrement(ref _reserved);
+                Slab.Return(datagram);
+                return;
+            }
 
-                _items.Enqueue(new Queued(datagram, length));
-                // A drain is already taking items, or this starts one. Either way the datagram is recorded on the queue's
-                // signal once this gate is dropped, so a drain parked on an empty queue for the next datagram of a burst wakes
-                // at once instead of sitting out its window.
-                start = !_running;
-                if (start)
-                {
-                    _running = true;
-                    // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
-                    // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
-                    // queue grows past the threshold or the drain processes past the byte-volume threshold.
-                    useReactor = Volatile.Read(ref _preferReactor) != 0 || _items.Count > ReactorQueueThreshold;
-                    Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
-                    Volatile.Write(ref _reactorHandoffRequested, 0);
-                    Volatile.Write(ref _drainBytes, 0);
-                }
-                else if (_items.Count > ReactorQueueThreshold)
-                {
-                    Volatile.Write(ref _reactorHandoffRequested, 1);
-                }
+            int tail = _tail;
+            _ring[tail & (Capacity - 1)] = new Queued(datagram, length);
+            Volatile.Write(ref _tail, tail + 1);
+
+            int depth = (tail + 1) - Volatile.Read(ref _head);
+            // A drain is already taking items, or this starts one. Either way the datagram is recorded on the queue's
+            // signal after it is published, so a drain parked on an empty queue for the next datagram of a burst wakes
+            // at once instead of sitting out its window.
+            bool start = Interlocked.CompareExchange(ref _running, 1, 0) == 0;
+            bool useReactor = false;
+            if (start)
+            {
+                // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
+                // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
+                // queue grows past the threshold or the drain processes past the byte-volume threshold.
+                useReactor = Volatile.Read(ref _preferReactor) != 0 || depth > ReactorQueueThreshold;
+                Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
+                Volatile.Write(ref _reactorHandoffRequested, 0);
+                Volatile.Write(ref _drainBytes, 0);
+            }
+            else if (depth > ReactorQueueThreshold)
+            {
+                Volatile.Write(ref _reactorHandoffRequested, 1);
             }
 
             _signal.Set();
@@ -1812,19 +1842,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// </summary>
         internal int TakeBatch(byte[][] batch, int[] lengths, int max)
         {
-            lock (_gate)
+            int head = _head;
+            int tail = Volatile.Read(ref _tail);
+            int taken = 0;
+            while (taken < max && head != tail)
             {
-                int taken = 0;
-                while (taken < max && _items.Count > 0)
-                {
-                    Queued item = _items.Dequeue();
-                    batch[taken] = item.Buffer!;
-                    lengths[taken] = item.Length;
-                    taken++;
-                }
-
-                return taken;
+                Queued item = _ring[head & (Capacity - 1)];
+                batch[taken] = item.Buffer!;
+                lengths[taken] = item.Length;
+                head++;
+                taken++;
             }
+
+            if (taken > 0)
+            {
+                Volatile.Write(ref _head, head);
+            }
+
+            return taken;
         }
 
         /// <summary>The signal a drain parks on between two batches of a burst.</summary>
@@ -1834,16 +1869,59 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// the last pass was running keeps the drain alive, so a queue never has two drains at once.</summary>
         internal bool Stop()
         {
-            lock (_gate)
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail))
             {
-                if (_items.Count > 0)
-                {
-                    return false;
-                }
+                return false;
+            }
 
-                _running = false;
+            return ReleaseDrain();
+        }
+
+        /// <summary>
+        /// Ends the drain if the queue is empty, running the deferred-bulk and pending-delivery finish work while the
+        /// drain still owns the queue's scratch. Returns true when the drain ended; false when a datagram posted during
+        /// the release was reclaimed so the same drain continues.
+        /// </summary>
+        internal bool TryEndDrain()
+        {
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail))
+            {
+                return false;
+            }
+
+            try
+            {
+                FinishBulk(this, force: true);
+                DeliverPending(this);
+            }
+            catch
+            {
+                // A faulting finish must not leave the drain slot claimed.
+                Interlocked.Exchange(ref _running, 0);
+                throw;
+            }
+
+            return ReleaseDrain();
+        }
+
+        // Releases the drain slot. Returns true when the drain ended, false when a datagram posted during the release
+        // was reclaimed so the same drain continues.
+        private bool ReleaseDrain()
+        {
+            if (Interlocked.CompareExchange(ref _running, 0, 1) != 1)
+            {
                 return true;
             }
+
+            // A producer that enqueued and observed _running == 1 before the exchange did not start a drain. Re-check
+            // the ring and reclaim the drain if no producer has already started a new one.
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail)
+                && Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            {
+                return false;
+            }
+
+            return true;
         }
 
         /// <summary>Gives <paramref name="count"/> slots back under one gate acquisition.</summary>
@@ -1854,30 +1932,32 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 return;
             }
 
-            lock (_gate)
-            {
-                _reserved -= count;
-            }
+            Interlocked.Add(ref _reserved, -count);
         }
 
         internal void Close()
         {
-            Queued[] leftover;
-            lock (_gate)
-            {
-                _closed = true;
-                Volatile.Write(ref _closedFlag, 1);
-                leftover = _items.ToArray();
-                _items.Clear();
-                _running = false;
-            }
+            Volatile.Write(ref _closedFlag, 1);
 
             // A drain parked for the next datagram of a burst has to observe the close now, not when its budget ends.
             _signal.Close();
 
-            for (int i = 0; i < leftover.Length; i++)
+            // With no drain active, no consumer can be touching the ring, so return the queued buffers here. An active
+            // drain observes the close and returns the remaining buffers as it drains.
+            if (Volatile.Read(ref _running) == 0)
             {
-                Slab.Return(leftover[i].Buffer!);
+                int head = _head;
+                int tail = Volatile.Read(ref _tail);
+                while (head != tail)
+                {
+                    int slot = head & (Capacity - 1);
+                    Queued item = _ring[slot];
+                    _ring[slot] = default;
+                    Slab.Return(item.Buffer!);
+                    head++;
+                }
+
+                Volatile.Write(ref _head, head);
             }
         }
 
