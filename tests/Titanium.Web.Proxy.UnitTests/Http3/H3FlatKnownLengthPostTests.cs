@@ -461,6 +461,63 @@ public sealed class H3FlatKnownLengthPostTests
         }
     }
 
+    [TestMethod]
+    public async Task KnownLengthPost_ChunkedOriginResponse_IsRelayedToClient()
+    {
+        await using var origin = new Origin(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, origin.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{origin.Port}"),
+                (":path", "/chunked-response"),
+                ("content-length", "7"));
+            await request.WriteAsync(Frame(0x0, "payload"u8.ToArray()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(7, origin.ReceivedBodyBytes);
+            Assert.AreEqual(1, completions, "the streamed POST must stay on the flat path");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual("hello world", await ReadBodyAsync(response));
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private static async Task<string> ReadBodyAsync(byte[] response)
+    {
+        using var stream = new MemoryStream(response);
+        var body = new MemoryStream();
+        while (true)
+        {
+            var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, CancellationToken.None);
+            if (frame is null)
+                break;
+            try
+            {
+                if (frame.Type == Titanium.Http3.Http3FrameType.Data)
+                    body.Write(frame.Payload.Span);
+            }
+            finally
+            {
+                frame.ReturnPayload();
+            }
+        }
+
+        return Encoding.UTF8.GetString(body.ToArray());
+    }
+
     private static async Task<(byte[] Response, long Completions, long Handoffs)> DispatchAsync(
         Http3Connection connection, byte[] request, CancellationToken token)
     {
@@ -543,9 +600,16 @@ public sealed class H3FlatKnownLengthPostTests
     {
         private readonly TcpListener _listener;
         private readonly Task _task;
+        private readonly byte[] _response;
 
         public Origin()
+            : this("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         {
+        }
+
+        public Origin(string response)
+        {
+            _response = Encoding.ASCII.GetBytes(response);
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -590,8 +654,7 @@ public sealed class H3FlatKnownLengthPostTests
                 }
 
                 ReceivedBodyBytes = bodyRead;
-                await stream.WriteAsync(
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray());
+                await stream.WriteAsync(_response);
                 await stream.FlushAsync();
             }
             catch

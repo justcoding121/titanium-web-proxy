@@ -1332,8 +1332,7 @@ internal sealed class H3FlatRequestRunner
 
             if (_chunked || _contentLength < 0)
             {
-                _closeOrigin = true;
-                await WriteH3BodyAsync(ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
+                await RelayChunkedResponseAsync(token).ConfigureAwait(false);
                 return;
             }
 
@@ -1365,6 +1364,67 @@ internal sealed class H3FlatRequestRunner
             if (!_responseWritten)
                 await WriteH3StatusAsync(502).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    ///     Relays a chunked or unknown-length origin response body to the client as HTTP/3 DATA
+    ///     frames. The origin body is decoded through <see cref="LimitedStream" /> and streamed
+    ///     through the same pre-encoded response writer the complex path uses, so the client
+    ///     receives the full body instead of an empty one.
+    /// </summary>
+    private async Task RelayChunkedResponseAsync(CancellationToken token)
+    {
+        var server = _connection.ServerForRunner;
+        var origin = _origin!;
+        var chunked = _chunked;
+        var contentLength = _contentLength;
+        Func<Stream, CancellationToken, Task> copy = async (_, ct) =>
+        {
+            var trailing = new HeaderCollection();
+            using var limited = new LimitedStream(origin.Stream, server.BufferPool, chunked, contentLength, trailing);
+            var frameBytes = chunked ? Http3Frame.RelayUnitBytes : H3DataWire.MaxPayload;
+            var buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+            try
+            {
+                var filled = 0;
+                while (true)
+                {
+                    var read = await limited.ReadAsync(
+                        buffer.AsMemory(H3DataWire.HeaderReserve + filled, frameBytes - filled), ct)
+                        .ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        if (filled > 0)
+                            await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                        break;
+                    }
+
+                    filled += read;
+                    if (filled == frameBytes)
+                    {
+                        await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                        filled = 0;
+                    }
+                }
+
+                await limited.Finish().ConfigureAwait(false);
+            }
+            finally
+            {
+                server.BufferPool.ReturnBuffer(buffer);
+            }
+        };
+
+        // The response is committed once the HEADERS frame is written, so a mid-body failure must
+        // not try to write a second status block. The completion flag is published only after the
+        // whole body is on the wire so the request pump cannot FIN the stream early.
+        MarkResponseWritten(complete: false);
+        await Http3RequestStream.SendPreencodedResponseAsync(
+            _stream, _qpack!, ReadOnlyMemory<byte>.Empty, copy, token, qpackLength: _qpackLength)
+            .ConfigureAwait(false);
+        if (origin.Stream.IsClosed)
+            _closeOrigin = true;
+        Volatile.Write(ref _responseReady, 1);
     }
 
     private async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
