@@ -1079,6 +1079,9 @@ internal static class RunCommand
         internal IFleetRateStore? FleetRateStore { get; init; }
         internal IGeoIpResolver? GeoIpResolver { get; init; }
 
+        // Clusters can be added at runtime (Plus service discovery, control plane snapshot PUT, xDS, admin/dashboard
+        // edits, manager agent), but every one of those paths re-invokes RefreshReverseProxy after applying the new
+        // cluster set, so this point-in-time count is re-evaluated and the reverse-proxy options are wired then.
         internal bool IsActive =>
             Routes.Count > 0
             || ClusterManager.Snapshot.Clusters.Count > 0

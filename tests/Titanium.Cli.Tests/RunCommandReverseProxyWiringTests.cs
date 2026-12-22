@@ -3,13 +3,16 @@ using System.Net;
 using System.Reflection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.Config;
+using Titanium.Cli.Geo;
 using Titanium.Cli.Parsers;
 using Titanium.Web.Proxy;
+using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Configuration.Models;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Plugins;
 
 namespace Titanium.Cli.Tests;
 
@@ -201,6 +204,91 @@ public class RunCommandReverseProxyWiringTests
         var args = InvokeQuicAuth(proxy, ep);
         Assert.AreEqual(UpstreamHttpProtocol.Auto, args.UpstreamHttpProtocol,
             "a passthrough listener does not parse HTTP and must not pin an upstream protocol");
+    }
+
+    [TestMethod]
+    public void RealWiringHelpers_EmptyConfig_LeaveReverseProxyNull()
+    {
+        var path = Path.Combine(_tempDir, "forward-real.yaml");
+        File.WriteAllText(path, """
+            schemaVersion: "7.1"
+            listeners:
+              - host: "127.0.0.1"
+                port: 18080
+                decryptSsl: false
+                forwardHost: "127.0.0.1"
+                forwardPort: 18081
+            """);
+
+        var loaded = ConfigLoader.Load(path);
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        using var pluginHost = PluginHost.Load(loaded.Config.Plugins);
+        using var geoIpHost = new GeoIpResolverHost();
+        geoIpHost.Apply(loaded.Config.Server?.GeoIpDatabasePath, startup: true);
+
+        var wiring = new RunCommand.ReverseProxyWiring
+        {
+            Routes = loaded.Config.Routes.ToList(),
+            ClusterManager = new ClusterManager(),
+            Middleware = [],
+            Policies = loaded.Config.Policies.ToList(),
+            RoutePlugins = pluginHost.Plugins,
+            ScriptPipeline = RunCommand.BuildScriptPipeline(pluginHost, loaded.Config.ScriptPipeline?.ToList()),
+            GeoIpResolver = geoIpHost.Resolver,
+        };
+
+        Assert.IsNull(wiring.ScriptPipeline, "an empty scriptPipeline must build no script host");
+        Assert.IsNull(wiring.GeoIpResolver, "an unconfigured GeoIP database must leave the resolver null");
+        Assert.IsFalse(wiring.IsActive, "the real wiring helpers must not activate the reverse-proxy path");
+        RunCommand.ApplyReverseProxy(proxy, wiring, new LoadBalancer());
+        Assert.IsNull(proxy.ReverseProxy,
+            "a plain forwardHost config must leave ReverseProxy null through the real wiring helpers");
+    }
+
+    [TestMethod]
+    public async Task RuntimeClusterAddition_ReactivatesReverseProxy()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var clusterManager = new ClusterManager();
+        var routes = new List<RouteConfig>();
+        var loadBalancer = new LoadBalancer();
+
+        // Plain forwardHost state: no clusters yet, so the reverse-proxy path stays off.
+        RunCommand.ApplyReverseProxy(proxy, new RunCommand.ReverseProxyWiring
+        {
+            Routes = routes,
+            ClusterManager = clusterManager,
+        }, loadBalancer);
+        Assert.IsNull(proxy.ReverseProxy);
+
+        // A runtime cluster source (Plus discovery, control plane, xDS, admin edit) applies clusters and then
+        // re-invokes RefreshReverseProxy; the shared live-apply path must wire the reverse proxy at that point.
+        var config = new TwpConfig
+        {
+            Clusters =
+            [
+                new ClusterConfig
+                {
+                    Id = "backend",
+                    Destinations = [new DestinationConfig { Id = "d1", Address = "127.0.0.1", Port = 18081 }],
+                },
+            ],
+        };
+
+        await RunCommand.ApplyRoutesClustersLiveAsync(
+            config,
+            proxy,
+            clusterManager,
+            routes,
+            () => RunCommand.ApplyReverseProxy(proxy, new RunCommand.ReverseProxyWiring
+            {
+                Routes = routes,
+                ClusterManager = clusterManager,
+            }, loadBalancer),
+            CancellationToken.None);
+
+        Assert.IsNotNull(proxy.ReverseProxy, "a cluster added at runtime must activate the reverse-proxy path");
+        Assert.AreEqual(1, proxy.ReverseProxy!.Clusters!.Count);
     }
 
     private static TransparentProxyEndPoint CreateTransparentEndPoint(ListenerConfig listener)
