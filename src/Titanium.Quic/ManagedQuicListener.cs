@@ -1204,21 +1204,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan NextDelay(DateTimeOffset now)
     {
+        // The receive loop runs this every pass, so it takes no listener gate and no snapshot: the connection map is
+        // concurrent and each session publishes its next deadline without the gate. A stale deadline costs one pass
+        // that finds the timer not due; it never drops a datagram.
         TimeSpan waitFor = TimeSpan.MaxValue;
-        lock (_gate)
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
-            foreach (Tracked tracked in _connections.Values)
+            if (entry.Value.Session.NextTimeoutFast() is not DateTimeOffset due)
             {
-                if (tracked.Session.NextTimeout() is not DateTimeOffset due)
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                TimeSpan delay = due - now;
-                if (delay < waitFor)
-                {
-                    waitFor = delay;
-                }
+            TimeSpan delay = due - now;
+            if (delay < waitFor)
+            {
+                waitFor = delay;
             }
         }
 
@@ -1469,9 +1469,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         private static readonly int ThreadCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
 
-        private static readonly Queue<ShortHeaderQueue> Pending = new();
+        // Lock-free handoff: the listener thread enqueues and releases one permit, and a reactor thread waits on the
+        // permit and dequeues. The permit count matches the queued items, so a wake is never lost and the queue stays
+        // bounded by the number of connections that have a drain pending.
+        private static readonly ConcurrentQueue<ShortHeaderQueue> Pending = new();
 
-        private static readonly object Gate = new();
+        private static readonly SemaphoreSlim Signal = new(0);
 
         private static int _started;
 
@@ -1481,11 +1484,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal static void Enqueue(ShortHeaderQueue queue)
         {
             EnsureStarted();
-            lock (Gate)
-            {
-                Pending.Enqueue(queue);
-                Monitor.Pulse(Gate);
-            }
+            Pending.Enqueue(queue);
+            Signal.Release();
         }
 
         private static void EnsureStarted()
@@ -1510,18 +1510,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             while (true)
             {
-                ShortHeaderQueue queue;
-                lock (Gate)
+                Signal.Wait();
+                if (Pending.TryDequeue(out ShortHeaderQueue? queue))
                 {
-                    while (Pending.Count == 0)
-                    {
-                        Monitor.Wait(Gate);
-                    }
-
-                    queue = Pending.Dequeue();
+                    queue.RunReactorDrain();
                 }
-
-                queue.RunReactorDrain();
             }
         }
     }

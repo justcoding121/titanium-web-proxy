@@ -410,6 +410,61 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public async Task ReceiveReactorPoolEnqueueLosesNoWakeup()
+    {
+        const int queues = 64;
+        var created = new ManagedQuicListener.ShortHeaderQueue[queues];
+        try
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                created[i] = new ManagedQuicListener.ShortHeaderQueue();
+                created[i].PreferReactor();
+            }
+
+            // Enqueue from several threads at once so the lock-free handoff is exercised under contention.
+            Parallel.For(0, queues, i =>
+            {
+                Assert.IsTrue(created[i].TryReserve());
+                PostRented(created[i]);
+            });
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                bool allRan = true;
+                for (int i = 0; i < queues; i++)
+                {
+                    if (created[i].DrainRunsForTest == 0)
+                    {
+                        allRan = false;
+                        break;
+                    }
+                }
+
+                if (allRan)
+                {
+                    break;
+                }
+
+                await Task.Delay(10);
+            }
+
+            for (int i = 0; i < queues; i++)
+            {
+                Assert.IsTrue(created[i].DrainRunsForTest > 0, "queue " + i + " lost its reactor wakeup");
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < queues; i++)
+            {
+                created[i]?.Close();
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task ShortHeaderQueueDeferredFlushResumesInlineAndReturnsTheBatch()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();

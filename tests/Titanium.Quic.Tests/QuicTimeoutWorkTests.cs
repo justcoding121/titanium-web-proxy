@@ -2,6 +2,8 @@
 using System;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -123,6 +125,101 @@ public sealed class QuicTimeoutWorkTests
             before + 1,
             session.ActorInlineRunsForTest,
             "the posted flush claimed the actor without queueing a second pool item");
+    }
+
+    [TestMethod]
+    public async Task NextTimeoutFastMatchesTheArmedDeadlineWithoutTheGate()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new CountingTransport();
+        using var session = NewClientSession(core, transport);
+        await session.FlushAsync();
+
+        DateTimeOffset? slow = session.NextTimeout();
+        Assert.IsNotNull(slow, "the loss timer was armed");
+        Assert.AreEqual(
+            slow.Value.UtcTicks,
+            session.NextTimeoutFast()?.UtcTicks,
+            "the lock-free read publishes the same deadline");
+
+        // Hold the session gate on another thread: the lock-free read must still return promptly.
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            session.RunWithGate(() =>
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            });
+        })
+        {
+            IsBackground = true,
+        };
+        holder.Start();
+        Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)), "the session gate was taken");
+        try
+        {
+            Assert.AreEqual(
+                slow.Value.UtcTicks,
+                session.NextTimeoutFast()?.UtcTicks,
+                "the lock-free read does not wait on the session gate");
+        }
+        finally
+        {
+            release.Set();
+            holder.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [TestMethod]
+    public async Task NextDelayDoesNotTakeTheListenerGate()
+    {
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
+
+        object gate = typeof(ManagedQuicListener)
+            .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(listener)!;
+        MethodInfo nextDelay = typeof(ManagedQuicListener)
+            .GetMethod("NextDelay", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            lock (gate)
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        holder.Start();
+        Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)), "the listener gate was taken");
+        try
+        {
+            Task<TimeSpan> scan = Task.Run(() => (TimeSpan)nextDelay.Invoke(listener, [DateTimeOffset.UtcNow])!);
+            Assert.IsTrue(scan.Wait(TimeSpan.FromSeconds(5)), "NextDelay must not wait on the listener gate");
+            Assert.AreEqual(TimeSpan.MaxValue, scan.Result, "an empty listener has no deadline");
+        }
+        finally
+        {
+            release.Set();
+            holder.Join(TimeSpan.FromSeconds(5));
+        }
     }
 
     private static QuicConnectionSession NewClientSession(QuicConnectionCore core, IUdpPacketTransport transport, ulong idleTimeoutMs = 30_000)
