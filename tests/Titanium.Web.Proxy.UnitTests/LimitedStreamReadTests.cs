@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -6,6 +7,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
+using Titanium.Web.Proxy.StreamExtended.Network;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -80,6 +82,54 @@ public class LimitedStreamReadTests
         Assert.AreEqual(0, read);
     }
 
+    [TestMethod]
+    public async Task ReadAsync_NonArrayBackedMemory_HttpStream_CopiesThroughPool()
+    {
+        var payload = new byte[100];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(i + 1);
+
+        var proxy = new ProxyServer(false, false, false);
+        using var source = new HttpStream(proxy, new MemoryStream(payload), new DefaultBufferPool(),
+            CancellationToken.None, false);
+        var limited = new LimitedStream(source, new DefaultBufferPool(), isChunked: false, contentLength: payload.Length);
+
+        var backing = new byte[payload.Length];
+        var destination = new NonArrayMemoryManager(backing).Memory;
+        var total = 0;
+        while (total < destination.Length)
+        {
+            var read = await limited.ReadAsync(destination.Slice(total), CancellationToken.None);
+            if (read == 0) break;
+            total += read;
+        }
+
+        Assert.AreEqual(payload.Length, total);
+        CollectionAssert.AreEqual(payload, backing);
+    }
+
+    [TestMethod]
+    public async Task ReadAsync_NonArrayBackedMemory_NonHttpStreamReader_CopiesThroughPool()
+    {
+        var payload = new byte[100];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(i + 1);
+
+        var reader = new StubHttpStreamReader(payload);
+        var limited = new LimitedStream(reader, new DefaultBufferPool(), isChunked: false, contentLength: payload.Length);
+
+        var backing = new byte[payload.Length];
+        var destination = new NonArrayMemoryManager(backing).Memory;
+        var total = 0;
+        while (total < destination.Length)
+        {
+            var read = await limited.ReadAsync(destination.Slice(total), CancellationToken.None);
+            if (read == 0) break;
+            total += read;
+        }
+
+        Assert.AreEqual(payload.Length, total);
+        CollectionAssert.AreEqual(payload, backing);
+    }
+
     private sealed class FixedSizeBufferPool : IBufferPool
     {
         public FixedSizeBufferPool(int bufferSize) => BufferSize = bufferSize;
@@ -88,5 +138,48 @@ public class LimitedStreamReadTests
         public byte[] GetBuffer(int bufferSize) => new byte[bufferSize];
         public void ReturnBuffer(byte[] buffer) { }
         public void Dispose() { }
+    }
+
+    private sealed class NonArrayMemoryManager : MemoryManager<byte>
+    {
+        private readonly byte[] _backing;
+        public NonArrayMemoryManager(byte[] backing) => _backing = backing;
+        public override Span<byte> GetSpan() => _backing;
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private sealed class StubHttpStreamReader : IHttpStreamReader
+    {
+        private readonly byte[] _payload;
+        private int _offset;
+
+        public StubHttpStreamReader(byte[] payload) => _payload = payload;
+
+        public bool DataAvailable => _offset < _payload.Length;
+
+        public ValueTask<bool> FillBufferAsync(CancellationToken cancellationToken = default) =>
+            new(_offset < _payload.Length);
+
+        public byte ReadByteFromBuffer() => _payload[_offset++];
+
+        public ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken = default) =>
+            new((string?)null);
+
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            var take = Math.Min(count, _payload.Length - _offset);
+            Array.Copy(_payload, _offset, buffer, offset, take);
+            _offset += take;
+            return take;
+        }
+
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            Task.FromResult(Read(buffer, offset, count));
+
+        public ValueTask CopyBodyAsync(IHttpStreamWriter writer, bool isChunked, long contentLength,
+            bool isRequest, SessionEventArgs args, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 }

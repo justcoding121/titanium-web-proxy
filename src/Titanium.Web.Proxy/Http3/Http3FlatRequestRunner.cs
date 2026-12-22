@@ -793,29 +793,36 @@ internal sealed class H3FlatRequestRunner
 
             var chunked = _chunked;
             var contentLength = _contentLength;
-            Func<Stream, CancellationToken, Task> copy = async (dest, ct) =>
+            Func<Stream, CancellationToken, Task> copy = async (_, ct) =>
             {
                 var trailing = new HeaderCollection();
                 using var limited = new LimitedStream(origin.Stream, server.BufferPool, chunked, contentLength, trailing);
-                const int frameBytes = Http3Frame.RelayUnitBytes;
-                var buffer = server.BufferPool.GetBuffer(frameBytes);
+                // Coalesce consecutive origin reads into one DATA frame. A known-length body fills the
+                // largest SOH rent (64 KiB) before writing, matching the streamed known-length path; a
+                // chunked body keeps the 16 KiB relay unit so small chunks are not held back. The frame
+                // header is written in front of the payload in the same buffer, so each frame is one
+                // contiguous stream write with no copy and one connection-gate acquisition.
+                var frameBytes = chunked ? Http3Frame.RelayUnitBytes : H3DataWire.MaxPayload;
+                var buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
                 try
                 {
                     var filled = 0;
                     while (true)
                     {
-                        var read = await limited.ReadAsync(buffer.AsMemory(filled, frameBytes - filled), ct).ConfigureAwait(false);
+                        var read = await limited.ReadAsync(
+                            buffer.AsMemory(H3DataWire.HeaderReserve + filled, frameBytes - filled), ct)
+                            .ConfigureAwait(false);
                         if (read == 0)
                         {
                             if (filled > 0)
-                                await dest.WriteAsync(buffer.AsMemory(0, filled), ct).ConfigureAwait(false);
+                                await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
                             break;
                         }
 
                         filled += read;
                         if (filled == frameBytes)
                         {
-                            await dest.WriteAsync(buffer.AsMemory(0, filled), ct).ConfigureAwait(false);
+                            await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
                             filled = 0;
                         }
                     }
@@ -850,6 +857,13 @@ internal sealed class H3FlatRequestRunner
                     Http3OriginBridge.RememberFlatOrigin(_connection.ClientConnection, _target, origin);
             }
         }
+    }
+
+    private async ValueTask WriteRelayDataAsync(byte[] buffer, int payloadLength, CancellationToken ct)
+    {
+        var start = H3DataWire.PrefixDataHeader(buffer, payloadLength);
+        await _stream.WriteAsync(buffer.AsMemory(start, H3DataWire.HeaderReserve - start + payloadLength), ct)
+            .ConfigureAwait(false);
     }
 
     private void HandoffFrame()
