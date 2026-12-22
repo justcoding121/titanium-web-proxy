@@ -889,6 +889,13 @@ public sealed class ManagedQuicStream : Stream
     /// </summary>
     internal bool MayTakeBulkHandoff => Volatile.Read(ref _hasParkedBulk) != 0;
 
+    /// <summary>
+    /// When set, a bulk read that completes on the delivering thread publishes its continuation inline on that thread
+    /// instead of queueing a pool work item. Only the H3 relay no-hook DATA copy opts in; arbitrary user reads keep
+    /// the asynchronous publish so a blocking continuation never runs on the receive loop.
+    /// </summary>
+    internal bool InlineBulkReadContinuation { get; set; }
+
     internal bool TryMarkBulkDeferred() => Interlocked.CompareExchange(ref _bulkDeferred, 1, 0) == 0;
 
     internal void ClearBulkDeferred() => Interlocked.Exchange(ref _bulkDeferred, 0);
@@ -1102,6 +1109,101 @@ public sealed class ManagedQuicStream : Stream
                 _readAheadStart = 0;
                 _readAheadEnd = count;
                 consumed = true;
+            }
+
+            if (readClosed)
+            {
+                if (peerReset)
+                {
+                    _peerResetError = peerResetError;
+                    Volatile.Write(ref _peerReset, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref _readAheadClosed, 1);
+                }
+            }
+
+            woken = _parked;
+            _parked = null;
+            _generation++;
+            if (coreDrained)
+            {
+                _drainedGeneration = _generation;
+            }
+
+            UpdateCanPrePullLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Copies the delivered bytes for a parked or active small read and installs them under one acquisition of the read
+    /// gate. The core copy runs while the gate is held so the drain does not take the gate twice per stream per batch and
+    /// the state the copy was planned against cannot change underneath it. Caller holds the connection gate.
+    /// </summary>
+    internal bool TryPrePull(
+        QuicConnectionCore core,
+        ulong streamId,
+        ref byte[]? spare,
+        out bool consumed,
+        out ReadOp? woken,
+        out long newOffset,
+        out bool countPositive)
+    {
+        consumed = false;
+        woken = null;
+        newOffset = 0;
+        countPositive = false;
+        lock (_readGate)
+        {
+            if (!CanPrePullLocked())
+            {
+                UpdateCanPrePullLocked();
+                return false;
+            }
+
+            long offset = _offset;
+            spare ??= ArrayPool<byte>.Shared.Rent(ReadAheadBytes);
+            int count = core.CopyDelivered(streamId, offset, spare.AsSpan(0, ReadAheadBytes));
+            bool coreDrained = count < ReadAheadBytes;
+            long next = offset + count;
+            bool readClosed = core.IsStreamReadClosed(streamId, count > 0 ? next : offset);
+            // A wake that copied nothing while bytes are waiting has to notify. Swallowing it leaves the
+            // reader parked on a generation that already observed this datagram.
+            if (count == 0 && !readClosed && core.AvailableDelivered(streamId, offset) > 0)
+            {
+                return false;
+            }
+
+            // An abort or dispose can set its flag without the gate, so the plan is re-checked before anything is installed.
+            if (!CanPrePullLocked())
+            {
+                UpdateCanPrePullLocked();
+                return false;
+            }
+
+            long resetAt = count > 0 ? next : offset;
+            long peerResetError = 0;
+            bool peerReset = readClosed && core.TryGetPeerReset(streamId, resetAt, out peerResetError);
+            if (count <= 0 && !readClosed)
+            {
+                if (coreDrained)
+                {
+                    _drainedGeneration = _generation;
+                }
+
+                return true;
+            }
+
+            if (count > 0)
+            {
+                _readAhead = spare;
+                _readAheadStart = 0;
+                _readAheadEnd = count;
+                consumed = true;
+                newOffset = next;
+                countPositive = true;
             }
 
             if (readClosed)
@@ -1495,13 +1597,15 @@ public sealed class ManagedQuicStream : Stream
     // source and no state machine. It copies what has arrived; when nothing has, it parks on the stream, and the Notify that wakes it queues
     // it to the pool, where it looks again (a Notify is for every stream of the connection, so the look can come up empty and park again).
     // Its result is taken by the reader's await, on the pool thread that finished it, as the continuation of the task source it replaces was.
-    internal sealed class ReadOp : IValueTaskSource<int>, IThreadPoolWorkItem
+    internal sealed class ReadOp : IValueTaskSource<int>
     {
         private readonly ManagedQuicStream _owner;
 
         private ManualResetValueTaskSourceCore<int> _core;
 
         private Memory<byte> _buffer;
+
+        private bool _inlineContinuation;
 
         private CancellationTokenRegistration _registration;
 
@@ -1528,7 +1632,7 @@ public sealed class ManagedQuicStream : Stream
         {
             Exception? error = _deliveryError;
             _deliveryError = null;
-            Finish(count, error);
+            Finish(count, error, _inlineContinuation);
         }
 
         internal void FailFromDelivery(Exception error) => Finish(0, error);
@@ -1537,6 +1641,7 @@ public sealed class ManagedQuicStream : Stream
         {
             _buffer = buffer;
             Token = token;
+            _inlineContinuation = _owner.InlineBulkReadContinuation && buffer.Length >= ReadAheadBytes;
             short version = _core.Version;
             if (Step(out int result, out Exception? error) == StepResult.Pending)
             {
@@ -1554,9 +1659,7 @@ public sealed class ManagedQuicStream : Stream
             return error is null ? new ValueTask<int>(result) : ValueTask.FromException<int>(error);
         }
 
-        internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-
-        void IThreadPoolWorkItem.Execute()
+        internal void Wake()
         {
 #if QUIC_TRACE
             QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
@@ -1564,6 +1667,22 @@ public sealed class ManagedQuicStream : Stream
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReaderResume();
+            }
+
+            if (Step(out int result, out Exception? error) == StepResult.Done)
+            {
+                Finish(result, error);
+            }
+        }
+
+        // Completes a read whose bytes the connection already copied into its destination (a pre-pull), on the
+        // thread that delivered them, instead of queueing a separate pool item to run Step. The continuation is
+        // still published asynchronously, so the reader's code never runs on the delivering thread.
+        internal void CompletePrePulled()
+        {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderInline();
             }
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
@@ -1862,7 +1981,7 @@ public sealed class ManagedQuicStream : Stream
             }
         }
 
-        private void Finish(int result, Exception? error)
+        private void Finish(int result, Exception? error, bool inlineContinuation = false)
         {
             Unregister();
             // A direct handoff publishes on the receive thread and does not return through Step. Abort may have
@@ -1870,30 +1989,64 @@ public sealed class ManagedQuicStream : Stream
             // end is not delivered once the local read abort is visible. Cancel stays a cancellation.
             // The result is published under the same gate Abort uses to detach the read. A continuation that ran
             // inline could re-enter that gate, so it is always queued even when the caller is already on the pool.
+            if (!inlineContinuation)
+            {
+                lock (_owner._readGate)
+                {
+                    if (!TryPostLocked(ref result, ref error))
+                    {
+                        return;
+                    }
+
+                    _core.RunContinuationsAsynchronously = true;
+                    Publish(result, error);
+                }
+
+                return;
+            }
+
             lock (_owner._readGate)
             {
-                short version = _core.Version;
-                if (_postedVersion == version)
+                if (!TryPostLocked(ref result, ref error))
                 {
                     return;
                 }
 
-                if (error is not OperationCanceledException && _owner.IsReadAborted)
-                {
-                    error = _owner.ReadAbortException();
-                    result = 0;
-                }
+                _core.RunContinuationsAsynchronously = false;
+            }
 
-                _postedVersion = version;
-                _core.RunContinuationsAsynchronously = true;
-                if (error is null)
-                {
-                    _core.SetResult(result);
-                }
-                else
-                {
-                    _core.SetException(error);
-                }
+            // The hot-path copy continuation runs inline on the delivering thread. Publish outside the read gate so
+            // the continuation's next read can take the gate without re-entering it.
+            Publish(result, error);
+        }
+
+        private bool TryPostLocked(ref int result, ref Exception? error)
+        {
+            short version = _core.Version;
+            if (_postedVersion == version)
+            {
+                return false;
+            }
+
+            if (error is not OperationCanceledException && _owner.IsReadAborted)
+            {
+                error = _owner.ReadAbortException();
+                result = 0;
+            }
+
+            _postedVersion = version;
+            return true;
+        }
+
+        private void Publish(int result, Exception? error)
+        {
+            if (error is null)
+            {
+                _core.SetResult(result);
+            }
+            else
+            {
+                _core.SetException(error);
             }
         }
 

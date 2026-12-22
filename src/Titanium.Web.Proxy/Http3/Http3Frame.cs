@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Quic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Logging;
@@ -197,6 +198,12 @@ internal sealed class Http3Frame
         if (length == 0) return;
         var slice = sliceBytes > 0 ? sliceBytes : RelayUnitBytes;
         var buffer = ArrayPool<byte>.Shared.Rent(slice);
+        var quic = stream as Http3QuicStream;
+        if (quic is not null)
+        {
+            quic.InlineReadContinuation = true;
+        }
+
         try
         {
             var remaining = length;
@@ -220,6 +227,11 @@ internal sealed class Http3Frame
         }
         finally
         {
+            if (quic is not null)
+            {
+                quic.InlineReadContinuation = false;
+            }
+
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -389,6 +401,7 @@ internal sealed class Http3Frame
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask WriteLargeAsync(
         Stream stream,
         ulong frameType,
@@ -397,6 +410,18 @@ internal sealed class Http3Frame
         CancellationToken cancellationToken)
     {
         const int headerCap = 16;
+        // Coalesce the header with the payload into one stream write when the combined frame
+        // stays in the small-object heap; larger payloads keep the two-write path to avoid a copy.
+        if (payload.Length <= 65536 - headerCap)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(headerCap + payload.Length);
+            var total = FrameCodec.Write(rented, frameType, payload.Span);
+            await AwaitWriteAndReturnAsync(
+                WriteBufferAsync(stream, rented.AsMemory(0, total), completeWrites, cancellationToken),
+                rented).ConfigureAwait(false);
+            return;
+        }
+
         var headerBytes = ArrayPool<byte>.Shared.Rent(headerCap);
         try
         {

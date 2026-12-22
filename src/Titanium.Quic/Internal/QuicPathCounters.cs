@@ -22,6 +22,8 @@ internal static class QuicPathCounters
 
     private static long _readerResumes;
 
+    private static long _readerInline;
+
     private static long _sendCalls;
 
     private static long _sentDatagrams;
@@ -77,6 +79,8 @@ internal static class QuicPathCounters
     internal static void ReaderNotify() => Interlocked.Increment(ref _readerNotifies);
 
     internal static void ReaderResume() => Interlocked.Increment(ref _readerResumes);
+
+    internal static void ReaderInline() => Interlocked.Increment(ref _readerInline);
 
     internal static void Send(int datagrams)
     {
@@ -134,6 +138,7 @@ internal static class QuicPathCounters
         Interlocked.Read(ref _ackOnlyDatagrams),
         Interlocked.Read(ref _readerNotifies),
         Interlocked.Read(ref _readerResumes),
+        Interlocked.Read(ref _readerInline),
         Interlocked.Read(ref _sendCalls),
         Interlocked.Read(ref _sentDatagrams),
         Interlocked.Read(ref _aeadSeals),
@@ -156,6 +161,7 @@ internal static class QuicPathCounters
         long AckOnlyDatagrams,
         long ReaderNotifies,
         long ReaderResumes,
+        long ReaderInline,
         long SendCalls,
         long SentDatagrams,
         long AeadSeals,
@@ -178,6 +184,7 @@ internal static class QuicPathCounters
             AckOnlyDatagrams - earlier.AckOnlyDatagrams,
             ReaderNotifies - earlier.ReaderNotifies,
             ReaderResumes - earlier.ReaderResumes,
+            ReaderInline - earlier.ReaderInline,
             SendCalls - earlier.SendCalls,
             SentDatagrams - earlier.SentDatagrams,
             AeadSeals - earlier.AeadSeals,

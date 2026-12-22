@@ -5,6 +5,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -200,6 +201,139 @@ public sealed class H3ZeroRentFramingTests
             "the thread id is folded into a shard index");
     }
 
+    [TestMethod]
+    public async Task WriteH1ChunkAsync_FormatsTheHexLengthLikeToString()
+    {
+        foreach (int length in new[]
+                 {
+                     0, 1, 15, 16, 255, 256, 4095, 4096, 65523, 65524, 65525, 65535, 65536, 1_000_000
+                 })
+        {
+            byte[] payload = new byte[length];
+            for (int i = 0; i < length; i++)
+            {
+                payload[i] = (byte)(i * 31);
+            }
+
+            using var destination = new MemoryStream();
+            await H3FlatRequestRunner.WriteH1ChunkAsync(destination, payload);
+            byte[] wire = destination.ToArray();
+
+            byte[] prefix = Encoding.ASCII.GetBytes(length.ToString("x") + "\r\n");
+            byte[] expected = new byte[prefix.Length + payload.Length + 2];
+            prefix.CopyTo(expected, 0);
+            payload.CopyTo(expected, prefix.Length);
+            expected[^2] = (byte)'\r';
+            expected[^1] = (byte)'\n';
+            CollectionAssert.AreEqual(expected, wire, "chunk length " + length);
+        }
+    }
+
+    [TestMethod]
+    public void CoalescedResponseBytes_IsSohSafeAndCoversTheInlineChunkBudget()
+    {
+        // 64 KiB is the largest single SOH rent; the coalescing buffer and the inline chunk scratch
+        // (header + payload + CRLF) must both stay at or below it so neither lands on the LOH.
+        Assert.AreEqual(64 * 1024, H3FlatRequestRunner.CoalescedResponseBytes);
+        Assert.IsTrue(H3FlatRequestRunner.CoalescedResponseBytes <= 65_536);
+        Assert.AreEqual(H3FlatRequestRunner.CoalescedResponseBytes - H3FlatRequestRunner.ChunkFramingOverhead,
+            H3FlatRequestRunner.MaxInlineChunkPayload);
+        Assert.IsTrue(H3FlatRequestRunner.ChunkFramingOverhead + H3FlatRequestRunner.MaxInlineChunkPayload <= 65_536,
+            "the inline chunk scratch must stay on the SOH");
+        Assert.IsTrue(H3FlatRequestRunner.ChunkHeaderMax >= 10, "8 hex digits plus CRLF");
+    }
+
+    [TestMethod]
+    public async Task WriteCoalescedChunkAsync_FramesFromTheCoalescingBuffer()
+    {
+        foreach (int length in new[] { 1, 15, 16, 255, 256, 4095, 4096, 65523, 65524 })
+        {
+            byte[] pending = ArrayPool<byte>.Shared.Rent(H3FlatRequestRunner.CoalescedResponseBytes);
+            try
+            {
+                byte[] payload = new byte[length];
+                for (int i = 0; i < length; i++)
+                {
+                    payload[i] = (byte)(i * 31);
+                }
+
+                payload.CopyTo(pending, H3FlatRequestRunner.ChunkHeaderMax);
+                using var destination = new MemoryStream();
+                await H3FlatRequestRunner.WriteCoalescedChunkAsync(destination, pending, length);
+                byte[] wire = destination.ToArray();
+
+                byte[] prefix = Encoding.ASCII.GetBytes(length.ToString("x") + "\r\n");
+                byte[] expected = new byte[prefix.Length + length + 2];
+                prefix.CopyTo(expected, 0);
+                payload.CopyTo(expected, prefix.Length);
+                expected[^2] = (byte)'\r';
+                expected[^1] = (byte)'\n';
+                CollectionAssert.AreEqual(expected, wire, "coalesced length " + length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pending);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task WriteH1ChunkAsync_SynchronousWriteCompletesWithoutParking()
+    {
+        byte[] payload = new byte[4096];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)(i * 7);
+        }
+
+        var destination = new SyncWriteStream();
+        ValueTask write = H3FlatRequestRunner.WriteH1ChunkAsync(destination, payload);
+        Assert.IsTrue(write.IsCompletedSuccessfully,
+            "a destination write that completes synchronously must not allocate an async state machine");
+        await write;
+
+        Assert.AreEqual(1, destination.WriteCalls);
+        byte[] prefix = Encoding.ASCII.GetBytes(payload.Length.ToString("x") + "\r\n");
+        byte[] expected = new byte[prefix.Length + payload.Length + 2];
+        prefix.CopyTo(expected, 0);
+        payload.CopyTo(expected, prefix.Length);
+        expected[^2] = (byte)'\r';
+        expected[^1] = (byte)'\n';
+        CollectionAssert.AreEqual(expected, destination.ToArray());
+    }
+
+    [TestMethod]
+    public async Task WriteH1ChunkAsync_AsynchronousWriteFallsBackAndPreservesBytes()
+    {
+        byte[] payload = new byte[4096];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)(i * 13);
+        }
+
+        var destination = new DeferredWriteStream();
+        ValueTask write = H3FlatRequestRunner.WriteH1ChunkAsync(destination, payload);
+        Assert.IsFalse(write.IsCompletedSuccessfully,
+            "an incomplete destination write must take the async fallback");
+
+        // The scratch buffer must stay rented until the write completes; clobbering a same-size rent
+        // here would corrupt the bytes if the fast path returned it early.
+        byte[] clobber = ArrayPool<byte>.Shared.Rent(H3FlatRequestRunner.ChunkFramingOverhead + payload.Length);
+        Array.Fill(clobber, (byte)0xEE);
+        ArrayPool<byte>.Shared.Return(clobber);
+
+        destination.Complete();
+        await write;
+
+        byte[] prefix = Encoding.ASCII.GetBytes(payload.Length.ToString("x") + "\r\n");
+        byte[] expected = new byte[prefix.Length + payload.Length + 2];
+        prefix.CopyTo(expected, 0);
+        payload.CopyTo(expected, prefix.Length);
+        expected[^2] = (byte)'\r';
+        expected[^1] = (byte)'\n';
+        CollectionAssert.AreEqual(expected, destination.ToArray());
+    }
+
     private static int ReadStatus(byte[] block)
     {
         int status = 0;
@@ -219,5 +353,82 @@ public sealed class H3ZeroRentFramingTests
         var framed = new byte[16 + payload.Length];
         int at = Titanium.Http3.Http3FrameCodec.Write(framed, type, payload);
         return framed[..at];
+    }
+
+    private sealed class SyncWriteStream : Stream
+    {
+        private readonly MemoryStream _inner = new();
+
+        public int WriteCalls { get; private set; }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteCalls++;
+            _inner.Write(buffer.Span);
+            return default;
+        }
+
+        public byte[] ToArray() => _inner.ToArray();
+    }
+
+    private sealed class DeferredWriteStream : Stream
+    {
+        private readonly MemoryStream _inner = new();
+        private TaskCompletionSource<bool>? _pending;
+        private ReadOnlyMemory<byte> _held;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _held = buffer;
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pending = tcs;
+            return new ValueTask(tcs.Task);
+        }
+
+        public void Complete()
+        {
+            _inner.Write(_held.Span);
+            _pending?.TrySetResult(true);
+        }
+
+        public byte[] ToArray() => _inner.ToArray();
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Titanium.Quic;
 
@@ -58,6 +59,9 @@ internal sealed class QuicBufferCache
     /// <summary>Small slots a closed connection leaves behind. An idle connection keeps its slab, so a keep-alive costs nothing.</summary>
     private const int RetainedSmallSlots = 16;
 
+    /// <summary>Largest span-array capacity a pooled span list keeps. A packet with more spans is rare and its list is left to the collector.</summary>
+    private const int MaxRetainedSpanCapacity = 64;
+
     private readonly byte[]?[] _small = new byte[]?[SmallSlots];
 
     private int _smallCount;
@@ -65,6 +69,18 @@ internal sealed class QuicBufferCache
     private readonly byte[]?[] _large = new byte[]?[LargeSlots];
 
     private int _largeCount;
+
+    private readonly Stack<QuicPlaintextSpans> _spans = new();
+
+    /// <summary>Bytes in a stream send slot. The 64 KiB relay write is the largest single small-object-heap rent.</summary>
+    internal const int StreamBytes = 64 * 1024;
+
+    /// <summary>Stream send slots the connection keeps. A bulk body holds a few 64 KiB blocks in flight at once.</summary>
+    private const int StreamSlots = 8;
+
+    private readonly Stack<byte[]> _stream = new();
+
+    private readonly object _streamGate = new();
 
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
@@ -142,6 +158,70 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>Rents a 64 KiB stream send buffer, reusing a returned one when the pool has it. Thread-safe: the send path rents outside the connection gate.</summary>
+    internal byte[] RentStream(int minimum)
+    {
+        if (minimum > StreamBytes)
+        {
+            return System.Buffers.ArrayPool<byte>.Shared.Rent(minimum);
+        }
+
+        lock (_streamGate)
+        {
+            if (_stream.Count > 0)
+            {
+                return _stream.Pop();
+            }
+        }
+
+        return GC.AllocateUninitializedArray<byte>(StreamBytes);
+    }
+
+    /// <summary>Returns a stream send buffer to its pool, or to the shared pool when it is not a stream slot.</summary>
+    internal void ReturnStream(byte[]? buffer)
+    {
+        if (buffer is null)
+        {
+            return;
+        }
+
+        if (buffer.Length == StreamBytes)
+        {
+            lock (_streamGate)
+            {
+                if (_stream.Count < StreamSlots)
+                {
+                    _stream.Push(buffer);
+                    return;
+                }
+            }
+        }
+
+        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    /// <summary>Rents a span list for one packet, reusing a released instance when the pool has one.</summary>
+    internal QuicPlaintextSpans RentSpans()
+    {
+        if (_spans.Count > 0)
+        {
+            QuicPlaintextSpans spans = _spans.Pop();
+            spans.ResetForRent();
+            return spans;
+        }
+
+        return new QuicPlaintextSpans();
+    }
+
+    /// <summary>Returns a released span list to the pool unless its span array grew past the retained capacity.</summary>
+    internal void ReturnSpans(QuicPlaintextSpans spans)
+    {
+        if (spans.Capacity <= MaxRetainedSpanCapacity)
+        {
+            _spans.Push(spans);
+        }
+    }
+
     /// <summary>
     /// Returns every slot above the retained floor to the shared pool. Called when a connection closes, so its slab does not
     /// outlive it while the process keeps running.
@@ -167,8 +247,32 @@ internal sealed class QuicBufferCache
                 System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
             }
         }
+
+        _spans.Clear();
+        lock (_streamGate)
+        {
+            while (_stream.Count > 0)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(_stream.Pop());
+            }
+        }
     }
 
     /// <summary>Buffers the slab is holding, for a test that asserts the send path stopped allocating.</summary>
     internal int CountForTest => _smallCount + _largeCount;
+
+    /// <summary>Span lists the pool is holding, for a test that asserts the send path stopped allocating.</summary>
+    internal int SpanPoolCountForTest => _spans.Count;
+
+    /// <summary>Stream send buffers the pool is holding, for a test that asserts the send path stopped allocating.</summary>
+    internal int StreamPoolCountForTest
+    {
+        get
+        {
+            lock (_streamGate)
+            {
+                return _stream.Count;
+            }
+        }
+    }
 }

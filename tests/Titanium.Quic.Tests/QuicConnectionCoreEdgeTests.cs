@@ -104,10 +104,10 @@ public sealed class QuicConnectionCoreEdgeTests
 
         for (int i = 0; i < 9; i++)
         {
-            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         }
 
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200], track: true, number: 9, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200], track: true, number: 9, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         for (int i = 0; i < 10; i++)
         {
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
@@ -116,13 +116,13 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.AreEqual(11000L, core.BytesInFlight);
 
         // An exempt packet does not touch the window, so it goes out whether or not the window holds data.
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[50], track: true, exempt: true, number: 12, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[50], track: true, exempt: true, number: 12, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         long flight = core.BytesInFlight;
         Assert.AreEqual(50, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
 
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: [1]));
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, number: 11, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, number: 11, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
 
         // The congestion window is the only deadline now: a blocked data packet is retried when an acknowledgement arrives or
@@ -136,7 +136,7 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.AreEqual(Now + TimeSpan.FromMilliseconds(2997), core.NextTimeout());
 
         // A probe exists to get out while the window is closed.
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, probe: true, number: 13, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, probe: true, number: 13, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         Assert.AreEqual(100, core.PollTransmit(Now, buffer, out _));
 
         var migrated = new PathInfo([10, 0, 0, 4], 9, [10, 0, 0, 5], 10);
@@ -163,22 +163,22 @@ public sealed class QuicConnectionCoreEdgeTests
         // Fill the initial window, then queue data that cannot go out yet.
         for (int i = 0; i < 9; i++)
         {
-            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         }
 
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 9, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 9, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         for (int i = 0; i < 10; i++)
         {
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
         }
 
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         long flight = core.BytesInFlight;
 
         // The ACK-only packet carries the higher number and still leaves. Two peers that both hold
         // data behind a closed window open each other's window only through ACKs, so an ACK that
         // waited behind that data would stall both directions.
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: 11, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: 11, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         Assert.AreEqual(40, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
@@ -193,7 +193,7 @@ public sealed class QuicConnectionCoreEdgeTests
 
         for (int i = 0; i < 10; i++)
         {
-            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         }
 
         for (int i = 0; i < 10; i++)
@@ -204,17 +204,17 @@ public sealed class QuicConnectionCoreEdgeTests
         const ulong oldest = 100;
         for (int i = 0; i < QuicPacketReplayWindow.Span; i++)
         {
-            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: oldest + (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: oldest + (ulong)i, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         }
 
         ulong tooFar = oldest + (ulong)QuicPacketReplayWindow.Span;
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: tooFar, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: tooFar, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         long flight = core.BytesInFlight;
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _), "an acknowledgement a full window ahead of staged data stays queued");
         Assert.AreEqual(flight, core.BytesInFlight);
 
         ulong inside = oldest + (ulong)QuicPacketReplayWindow.Span - 1;
-        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: inside, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: inside, payload: QuicPlaintextSpans.FromCopy([1], 1, pooled: false)));
         Assert.AreEqual(40, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
     }

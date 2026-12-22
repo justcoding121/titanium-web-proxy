@@ -117,6 +117,30 @@ internal sealed class SohSpscRingBuffer : IDisposable
     }
 
     /// <summary>
+    ///     Non-blocking drain of the next ready slot. Returns <see langword="false"/> when no slot is
+    ///     currently published (empty ring, or the producer has not yet released the item permit).
+    ///     Mirrors <see cref="ReadAsync"/>'s slot ownership: the caller owns the returned buffer and
+    ///     must clear and return it to <see cref="ArrayPool{T}.Shared"/>.
+    /// </summary>
+    internal bool TryRead(out (byte[] Buffer, int Length) slot)
+    {
+        if (Volatile.Read(ref _tail) == Volatile.Read(ref _head) || !_items.Wait(0))
+        {
+            slot = default;
+            return false;
+        }
+
+        var index = Volatile.Read(ref _head) % _capacity;
+        var entry = _slots[index];
+        var buffer = entry.Buffer!;
+        _slots[index] = default;
+        Volatile.Write(ref _head, _head + 1);
+        _space.Release();
+        slot = (buffer, entry.Length);
+        return true;
+    }
+
+    /// <summary>
     ///     Marks the stream complete and unblocks a producer waiting on the space semaphore.
     ///     Idempotent; the first caller's error (if any) is the one surfaced to the consumer.
     /// </summary>

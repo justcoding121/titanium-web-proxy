@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
@@ -243,10 +244,49 @@ internal sealed class QuicKeyUpdate : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal bool TryReceive(
         ReadOnlySpan<byte> packet,
         int packetNumberOffset,
         ulong? largest,
+        Span<byte> plaintext,
+        DateTimeOffset now,
+        TimeSpan probeTimeout,
+        out ReceiveOpen opened)
+    {
+        opened = default;
+        DiscardPrevious(now);
+        if (_recv!.OpenFrom(packet, packetNumberOffset, largest, out ulong packetNumber, plaintext, out int plaintextLength, out byte firstByte))
+        {
+            NoteCurrentReceive(packetNumber, now, probeTimeout);
+            opened = new ReceiveOpen(packetNumber, plaintextLength, firstByte, 0);
+            return true;
+        }
+
+        int copy = packetNumberOffset + 4;
+        if (copy <= 128)
+        {
+            Span<byte> header = stackalloc byte[128];
+            return TryReceiveShort(packet, packetNumberOffset, largest, header[..copy], plaintext, now, probeTimeout, out opened);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(copy);
+        try
+        {
+            return TryReceiveShort(packet, packetNumberOffset, largest, rented.AsSpan(0, copy), plaintext, now, probeTimeout, out opened);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryReceiveShort(
+        ReadOnlySpan<byte> packet,
+        int packetNumberOffset,
+        ulong? largest,
+        Span<byte> header,
         Span<byte> plaintext,
         DateTimeOffset now,
         TimeSpan probeTimeout,
@@ -258,17 +298,7 @@ internal sealed class QuicKeyUpdate : IDisposable
         int plaintextLength = 0;
         byte firstByte = 0;
         ReceiveOpen Snap() => new(packetNumber, plaintextLength, firstByte, error);
-        DiscardPrevious(now);
-        if (_recv!.OpenFrom(packet, packetNumberOffset, largest, out packetNumber, plaintext, out plaintextLength, out firstByte))
-        {
-            NoteCurrentReceive(packetNumber, now, probeTimeout);
-            opened = Snap();
-            return true;
-        }
-
-        int copy = packetNumberOffset + 4;
-        Span<byte> header = copy <= 64 ? stackalloc byte[64] : new byte[copy];
-        if (!_recv.ReadShortHeader(packet, packetNumberOffset, largest, header, out int headerLength, out packetNumber, out bool phase))
+        if (!_recv!.ReadShortHeader(packet, packetNumberOffset, largest, header, out int headerLength, out packetNumber, out bool phase))
         {
             packetNumber = 0;
             opened = Snap();

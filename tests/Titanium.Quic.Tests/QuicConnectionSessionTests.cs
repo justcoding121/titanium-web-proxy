@@ -246,6 +246,96 @@ public sealed class QuicConnectionSessionTests
 
     [TestMethod]
     [Timeout(10000)]
+    public async Task RequestFlushDoesNotWakeTheReactorWhileASendIsInFlight()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new GatedTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(QuicConnectionSession.PathOf(local, remote), localId, QuicConnectionSession.NewConnectionId(), QuicConnectionSession.Parameters(client: true, localId));
+        try
+        {
+            ValueTask first = session.FlushAsync();
+            DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+            while (transport.Entered < 1 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(transport.Entered >= 1, "the flush never reached the socket");
+            int postsBefore = session.FlushPostsForTest;
+            int runsBefore = session.ReactorRunsForTest;
+
+            // A slow client acknowledgement arrives while the send is still in flight. Each one asks for a flush; the
+            // in-flight pump already owns the turn, so none of them may wake the reactor or post a new flush.
+            for (int i = 0; i < 8; i++)
+            {
+                session.RequestFlush();
+            }
+
+            await Task.Delay(50);
+            Assert.AreEqual(postsBefore, session.FlushPostsForTest, "a request while the turn is running must not post a flush");
+            Assert.AreEqual(runsBefore, session.ReactorRunsForTest, "a request while the turn is running must not wake the reactor");
+            Assert.IsFalse(first.IsCompleted);
+
+            transport.Release();
+            await first;
+            Assert.IsTrue(transport.Sends >= 1);
+        }
+        finally
+        {
+            transport.Release();
+            session.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task RequestFlushWakesTheReactorOnceTheTurnIsIdle()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new GatedTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(QuicConnectionSession.PathOf(local, remote), localId, QuicConnectionSession.NewConnectionId(), QuicConnectionSession.Parameters(client: true, localId));
+        try
+        {
+            ValueTask first = session.FlushAsync();
+            DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+            while (transport.Entered < 1 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            transport.Release();
+            await first;
+
+            int postsBefore = session.FlushPostsForTest;
+            int runsBefore = session.ReactorRunsForTest;
+            session.RequestFlush();
+            Assert.AreEqual(postsBefore + 1, session.FlushPostsForTest, "an idle actor posts a flush");
+
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            while (session.ReactorRunsForTest == runsBefore && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(session.ReactorRunsForTest > runsBefore, "the reactor woke for the idle actor");
+        }
+        finally
+        {
+            transport.Release();
+            session.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
     public async Task AFullSendBufferIsRetriedInsteadOfDroppingTheDatagram()
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);
@@ -380,10 +470,15 @@ public sealed class QuicConnectionSessionTests
             Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(5)));
         }));
         Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)));
+        Task releaser = Task.Run(async () =>
+        {
+            await Task.Delay(100);
+            release.Set();
+        });
         session.ScheduleFlush();
         Assert.IsTrue(session.QueuedFlushes > queuedWhileHeld, "a flush queues when another thread holds the gate");
-        release.Set();
         Assert.IsTrue(worker.Wait(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(releaser.Wait(TimeSpan.FromSeconds(5)));
         session.Dispose();
     }
 

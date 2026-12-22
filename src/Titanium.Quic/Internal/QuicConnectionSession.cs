@@ -16,7 +16,7 @@ using Titanium.Tls;
 namespace Titanium.Quic;
 
 /// <summary>One connection, its socket sends, and the single wait that drives loss and idle.</summary>
-internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
+internal sealed class QuicConnectionSession : IDisposable
 {
     internal const int ConnectionIdLength = 8;
 
@@ -79,6 +79,20 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     private int _actorState;
 
     private TaskCompletionSource<bool>? _flushIdle;
+
+    // The send reactor: one dedicated thread per connection runs the actor turns and posted flushes instead of
+    // re-queueing a thread-pool work item per burst. It waits on _reactorSignal and exits when the session is disposed.
+    private readonly SemaphoreSlim _reactorSignal = new(0, 1);
+
+    private Thread? _reactor;
+
+    private int _reactorStarted;
+
+    private int _reactorSignaled;
+
+    private int _reactorThreadId;
+
+    private int _reactorRuns;
 
     // Client bidirectional opens claim the next id (0, 4, 8, …) with one compare-exchange. The limit is the peer's
     // MAX_STREAMS, published under _gate whenever it rises. The flow creates the stream entry on the first write.
@@ -233,11 +247,30 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // a full socket buffer blocks until the peer's acknowledgement is read, and only this loop can read it.
     private int _flushPosted;
 
+    // Test hook: counts the pool items RequestFlush actually queued.
+    private int _flushPosts;
+
+    // Set when a large response write is queued, so the receive drain for this connection's acknowledgements runs on
+    // the shared receive reactor instead of queueing a thread-pool work item per acknowledgement burst.
+    private int _preferReceiveReactor;
+
+    // Test hook: counts actor turns a posted flush ran on its own pool item instead of queueing a second one.
+    private int _actorInlineRuns;
+
+    internal int FlushPostsForTest => Volatile.Read(ref _flushPosts);
+
+    internal bool PreferReceiveReactor => Volatile.Read(ref _preferReceiveReactor) != 0;
+
+    internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
+
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
     internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
 
     /// <summary>Test hook. Turns on multiplexed write coalescing without starting the receive loop.</summary>
     internal void EnableCoalesceForTest() => EnableCoalescedWrites();
+
+    /// <summary>Test hook. Runs the posted-flush body on the caller's thread.</summary>
+    internal void PostedFlushForTest() => PostedFlush();
 
     /// <summary>Test hook. Runs <paramref name="action"/> while this session holds the send gate.</summary>
     internal void RunWithGate(Action action)
@@ -581,7 +614,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         if (state == ActorIdle && Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorIdle) == ActorIdle)
         {
             work.Inline = true;
-            ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+            ReadOnlyMemory<byte>[] slices = RentSlices();
             work.Slices = slices;
             work.Count = DrainHeld(ref work.Buffer, slices, out bool more, ref work.FlightHeld);
             work.More = more;
@@ -608,36 +641,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private bool TryPrePullLocked(ManagedQuicStream stream, ref byte[]? spare, List<ManagedQuicStream.ReadOp> direct)
     {
-        long offset = stream.TryBeginPrePull();
-        if (offset < 0)
-        {
-            return false;
-        }
-
         ulong streamId = (ulong)stream.Id;
-        spare ??= ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
-        int count = _core.CopyDelivered(streamId, offset, spare.AsSpan(0, ManagedQuicStream.ReadAheadBytes));
-        bool coreDrained = count < ManagedQuicStream.ReadAheadBytes;
-        long newOffset = offset + count;
-        bool readClosed = _core.IsStreamReadClosed(streamId, count > 0 ? newOffset : offset);
-        // A wake that copied nothing while bytes are waiting has to notify. Swallowing it leaves the
-        // reader parked on a generation that already observed this datagram.
-        if (count == 0 && !readClosed && _core.AvailableDelivered(streamId, offset) > 0)
-        {
-            return false;
-        }
-
-        long resetAt = count > 0 ? newOffset : offset;
-        long peerResetError = 0;
-        bool peerReset = readClosed && _core.TryGetPeerReset(streamId, resetAt, out peerResetError);
-        var facts = new ManagedQuicStream.PrePullFacts
-        {
-            ReadClosed = readClosed,
-            CoreDrained = coreDrained,
-            PeerReset = peerReset,
-            PeerResetError = peerResetError,
-        };
-        if (!stream.FinishPrePull(spare, count, facts, out bool consumed, out ManagedQuicStream.ReadOp? woken))
+        if (!stream.TryPrePull(_core, streamId, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive))
         {
             return false;
         }
@@ -647,7 +652,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             spare = null;
         }
 
-        if (count > 0)
+        if (countPositive)
         {
             // Advance offset and window credit for BOTH parked and unparked pre-pulls so MAX_DATA / MAX_STREAM_DATA frames
             // stay strictly synchronized with the bytes removed from the core ring and ride out in the flush that follows.
@@ -834,8 +839,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Timeout(DateTimeOffset now)
+    internal void Timeout(DateTimeOffset now) => Timeout(now, out _, out _);
+
+    /// <summary>
+    /// Runs the connection's due timers and reports what the timeout left for the listener to do: a flush when the core
+    /// staged a packet, and a reader wake when the connection is closed. A tick with no due deadline, or one that staged
+    /// nothing and did not close, reports neither, so an idle connection does not queue a pool item or scan its streams.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void Timeout(DateTimeOffset now, out bool flush, out bool notify)
     {
+        flush = false;
+        notify = false;
         lock (_gate)
         {
             if (_disposed)
@@ -843,7 +858,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 return;
             }
 
-            if (_core.NextTimeout() is DateTimeOffset due && due <= now)
+            bool due = _core.NextTimeout() is DateTimeOffset deadline && deadline <= now;
+            if (due)
             {
                 _core.HandleTimeout(now);
                 ObserveHandshake();
@@ -855,7 +871,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
             }
 
-            PublishNextTimeoutLocked();
+            // A connection closed by the application moves the closed flag but wakes nobody; the listener's tick is where
+            // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
+            notify = _core.IsClosed;
+            flush = _core.HasPendingTransmit();
+            if (due)
+            {
+                // Nothing moved the deadline when no timer was due, so the published value is still current.
+                PublishNextTimeoutLocked();
+            }
         }
     }
 
@@ -877,6 +901,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         long ticks = Volatile.Read(ref _nextTimeoutTicks);
         return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
     }
+
+    /// <summary>The published next deadline in UTC ticks, or zero when none is armed. Read without the gate.</summary>
+    internal long NextTimeoutTicksFast() => Volatile.Read(ref _nextTimeoutTicks);
 
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
@@ -1217,7 +1244,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             QuicPathCounters.ActorSchedule();
         }
 
-        ThreadPool.UnsafeQueueUserWorkItem(new WriteSignalBatch(batch), preferLocal: false);
+        // Complete the captured writes on the thread that already holds the batch instead of queueing a pool item per burst.
+        // Each completion publishes its continuation asynchronously, so no reader code runs on this thread.
+        for (int i = 0; i < batch.Length; i++)
+        {
+            batch[i].Stream.CompleteCapturedWrite(batch[i].Error);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1406,6 +1438,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // more than a quarter of a core inside the gate on concurrent 64 KiB stream writes.
     private const int CopyOutsideLockBytes = 4096;
 
+    // A write at least this large is a streamed response body; its acknowledgements arrive in many small bursts, so
+    // the receive drain for this connection runs on the shared receive reactor instead of a thread-pool work item per burst.
+    private const int LargeResponseWriteBytes = 16 * 1024;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data)
     {
@@ -1413,7 +1449,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1453,7 +1489,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
     }
@@ -1469,7 +1505,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1511,7 +1547,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
     }
@@ -1529,9 +1565,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         WriteSignal[]? writeSignals = null;
         byte[]? owned = null;
         int ownedLength = 0;
+        if (data.Length >= LargeResponseWriteBytes)
+        {
+            Volatile.Write(ref _preferReceiveReactor, 1);
+        }
+
         if (data.Length >= CopyOutsideLockBytes)
         {
-            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
         }
@@ -1604,7 +1645,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                _core.Buffers.ReturnStream(owned);
             }
         }
 
@@ -1647,9 +1688,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// Queues a send without waiting. Bytes are already in the connection send buffer; a synchronous socket send finishes
     /// before this returns, and a send that has to wait is finished by the actor after the caller has moved on.
     /// </summary>
-    internal void ScheduleFlush()
+    internal void ScheduleFlush() => ScheduleFlush(runActorInline: false);
+
+    private void ScheduleFlush(bool runActorInline)
     {
-        ValueTask flush = StartFlush(wait: false);
+        ValueTask flush = StartFlush(wait: false, runActorInline);
         if (flush.IsCompletedSuccessfully)
         {
             flush.GetAwaiter().GetResult();
@@ -1671,12 +1714,51 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// </summary>
     internal void RequestFlush()
     {
+        // A turn that is already running or queued drains the new work on its own: the in-flight pump re-checks the
+        // actor state after its current send completes, and a queued turn runs the drain. Waking the reactor here
+        // would only park it on the gate to set a bit, which is the per-flush semaphore round-trip a slow client
+        // pays on every acknowledgement.
+        if (TryMarkActorBusy())
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _flushPosted, 1) != 0)
         {
             return;
         }
 
-        ThreadPool.UnsafeQueueUserWorkItem(static state => ((QuicConnectionSession)state!).PostedFlush(), this, preferLocal: false);
+        Interlocked.Increment(ref _flushPosts);
+        // Signal the send reactor instead of queueing a pool item per receive burst. The reactor runs the flush on its
+        // own thread, so the receive loop is never parked on a send.
+        SignalReactor();
+    }
+
+    // Marks the actor as having more work when a turn is already running or queued. Returns false when the actor is
+    // idle and a new turn must be started.
+    private bool TryMarkActorBusy()
+    {
+        int state = Volatile.Read(ref _actorState);
+        while (true)
+        {
+            if (state == ActorRunning)
+            {
+                if (Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning) == ActorRunning)
+                {
+                    return true;
+                }
+
+                state = Volatile.Read(ref _actorState);
+                continue;
+            }
+
+            if (state == ActorRunningMore || state == ActorScheduled)
+            {
+                return true;
+            }
+
+            return false;
+        }
     }
 
     private void PostedFlush()
@@ -1684,7 +1766,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         Interlocked.Exchange(ref _flushPosted, 0);
         try
         {
-            ScheduleFlush();
+            // This is already a pool item, so an actor turn it would schedule runs here instead of queueing a second
+            // item. One posted flush is one pool item, not two.
+            ScheduleFlush(runActorInline: true);
         }
         catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
         {
@@ -1694,7 +1778,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private ValueTask StartFlush(bool wait)
+    private ValueTask StartFlush(bool wait, bool runActorInline = false)
     {
         // A multiplexed client writer must not seal or send, and must not take _gate just to set a bit. The turn is one
         // pool item, and every stream that dirtied itself before that item runs is packed by the same StageReady. A flush
@@ -1708,14 +1792,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             if (Monitor.IsEntered(_gate))
             {
                 QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline: false);
                 return default;
             }
 
             if (!TrySampleGateState(out bool idle, out bool dirty))
             {
                 QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline);
                 return default;
             }
 
@@ -1725,7 +1809,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             {
                 if (!idle)
                     QueuedFlushes++;
-                ScheduleActor();
+                ScheduleActor(runActorInline);
                 return default;
             }
 
@@ -1757,7 +1841,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ScheduleActor()
+    private void ScheduleActor(bool runActorInline = false)
     {
         if (Volatile.Read(ref _disposedFlag) != 0)
         {
@@ -1767,7 +1851,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int state = Volatile.Read(ref _actorState);
         while (true)
         {
-            if (TryClaimActor(state))
+            if (TryClaimActor(state, runActorInline))
             {
                 return;
             }
@@ -1776,7 +1860,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
-    private bool TryClaimActor(int state)
+    private bool TryClaimActor(int state, bool runActorInline)
     {
         if (state == ActorIdle)
         {
@@ -1787,7 +1871,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     QuicPathCounters.ActorSchedule();
                 }
 
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                if (runActorInline)
+                {
+                    Interlocked.Increment(ref _actorInlineRuns);
+                }
+
+                // Run the turn on the reactor thread, or signal the reactor from a writer thread, instead of queueing a
+                // pool work item per burst.
+                if (ThreadFacts.ManagedThreadId == _reactorThreadId)
+                {
+                    ExecuteActor();
+                }
+                else
+                {
+                    SignalReactor();
+                }
+
                 return true;
             }
         }
@@ -1892,7 +1991,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 // One acquisition takes the turn and fills it. Dropping the gate here and taking it again in Pump was
                 // the second gate this loop paid on every datagram, straight against the readers the wake just woke.
                 flush.Inline = true;
-                ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+                ReadOnlyMemory<byte>[] slices = RentSlices();
                 flush.Slices = slices;
                 flush.Count = DrainHeld(ref flush.Buffer, slices, out bool more, ref flush.FlightHeld);
                 flush.More = more;
@@ -1923,7 +2022,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return true;
     }
 
-    void IThreadPoolWorkItem.Execute()
+    private void ExecuteActor()
     {
         if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorScheduled) != ActorScheduled)
         {
@@ -1932,40 +2031,145 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         try
         {
-            if (ShouldDeferCoalescedBurst())
+            while (true)
             {
-                // Writers are still landing in this burst. Hand the turn back rather than spin on a pool worker: the queued
-                // turn that follows sees the whole burst and packs it into one datagram. The slot stays claimed (Scheduled), so
-                // no second turn is queued behind this one.
-                Interlocked.Exchange(ref _actorState, ActorScheduled);
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-                return;
-            }
+                if (ShouldDeferCoalescedBurst())
+                {
+                    // Writers are still landing in this burst. Hand the turn back to the reactor instead of spinning on the
+                    // reactor thread: the next turn sees the whole burst and packs it into one datagram. The slot stays
+                    // claimed (Scheduled), so no second turn is queued behind this one.
+                    Interlocked.Exchange(ref _actorState, ActorScheduled);
+                    SignalReactor();
+                    return;
+                }
 
-            ValueTask flush = Pump(wait: false);
-            if (flush.IsCompletedSuccessfully)
-            {
-                flush.GetAwaiter().GetResult();
-                return;
-            }
-
-            if (flush.IsCompleted)
-            {
-                try
+                ValueTask flush = Pump(wait: false);
+                if (flush.IsCompletedSuccessfully)
                 {
                     flush.GetAwaiter().GetResult();
                 }
-                catch (Exception)
+                else if (flush.IsCompleted)
                 {
-                    // A completed flush already published its error. The actor must not throw on the pool.
+                    try
+                    {
+                        flush.GetAwaiter().GetResult();
+                    }
+                    catch (Exception)
+                    {
+                        // A completed flush already published its error. The actor must not throw on the reactor.
+                    }
+                }
+
+                // Pump leaves the state Idle when the turn is done, or Scheduled when TakeNext/FinishFlush asked for
+                // another turn. Run that turn on this thread instead of queueing a pool item.
+                if (Volatile.Read(ref _actorState) != ActorScheduled)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorScheduled) != ActorScheduled)
+                {
+                    return;
                 }
             }
         }
         catch (Exception)
         {
-            // The actor returns to the pool. The session records the failure on its own path.
+            // The session records the failure on its own path.
         }
     }
+
+    // Signals the send reactor that the actor has work. The reactor is one dedicated thread per connection, so a burst
+    // costs a semaphore wake on that thread instead of a thread-pool work item.
+    private void SignalReactor()
+    {
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return;
+        }
+
+        EnsureReactor();
+        WakeReactor();
+    }
+
+    private void WakeReactor()
+    {
+        if (Interlocked.Exchange(ref _reactorSignaled, 1) == 0)
+        {
+            _reactorSignal.Release();
+        }
+    }
+
+    private void EnsureReactor()
+    {
+        if (Volatile.Read(ref _reactorStarted) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _reactorStarted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var thread = new Thread(ReactorLoop)
+        {
+            IsBackground = true,
+            Name = "Titanium.Quic.SendReactor",
+        };
+        _reactor = thread;
+        thread.Start();
+    }
+
+    private void ReactorLoop()
+    {
+        _reactorThreadId = ThreadFacts.ManagedThreadId;
+        while (true)
+        {
+            _reactorSignal.Wait();
+            Interlocked.Exchange(ref _reactorSignaled, 0);
+            if (Volatile.Read(ref _disposedFlag) != 0)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _reactorRuns);
+            try
+            {
+                if (Interlocked.Exchange(ref _flushPosted, 0) != 0)
+                {
+                    ScheduleFlush(runActorInline: true);
+                }
+
+                if (Volatile.Read(ref _actorState) == ActorScheduled)
+                {
+                    ExecuteActor();
+                }
+            }
+            catch (Exception)
+            {
+                // The session records the failure on its own path.
+            }
+        }
+    }
+
+    // Hands a rescheduled actor back to the reactor. On the reactor thread the ExecuteActor loop already re-checks the
+    // state, so only a caller on another thread (an async send continuation or an inline flush) signals it.
+    private void RescheduleActor()
+    {
+        if (ThreadFacts.ManagedThreadId == _reactorThreadId)
+        {
+            return;
+        }
+
+        SignalReactor();
+    }
+
+    /// <summary>Test hook. How many times the send reactor woke and processed a signal.</summary>
+    internal int ReactorRunsForTest => Volatile.Read(ref _reactorRuns);
+
+    /// <summary>Test hook. The managed id of the send reactor thread, or 0 before it starts.</summary>
+    internal int ReactorThreadIdForTest => Volatile.Read(ref _reactorThreadId);
 
     internal void EnqueueDirty(ManagedQuicStream stream)
     {
@@ -2162,7 +2366,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ValueTask Pump(bool wait)
     {
-        ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        ReadOnlyMemory<byte>[] slices = RentSlices();
         byte[]? buffer = null;
         int count;
         bool more;
@@ -2339,6 +2543,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal int High { get; init; }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendPumpSlow(ValueTask<int> send, ReadOnlyMemory<byte>[] slices, byte[]? buffer, PumpCursor cursor)
     {
         var pump = new SlowPump
@@ -2507,7 +2712,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 QuicPathCounters.ActorSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            RescheduleActor();
             return false;
         }
 
@@ -2613,7 +2818,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 QuicPathCounters.ActorSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            RescheduleActor();
             return;
         }
 
@@ -2694,7 +2899,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             TaskScheduler.Default);
     }
 
-    private static void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
+    private void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
     {
         // Datagrams are ciphertext. Only the slots this flush wrote keep a reference, so only those are cleared.
         if ((uint)count > (uint)slices.Length)
@@ -2707,7 +2912,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             slices.AsSpan(0, count).Clear();
         }
 
-        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+        ReturnSlices(slices);
         if (buffer is not null)
         {
             ArrayPool<byte>.Shared.Return(buffer);
@@ -3244,9 +3449,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct)
     {
+        // A pre-pulled read already has its bytes in the destination, so it is completed on this thread instead of
+        // queueing a pool item to run Step. The continuation is still published asynchronously.
         for (int i = 0; i < direct.Count; i++)
         {
-            direct[i].Wake();
+            direct[i].CompletePrePulled();
         }
 
         if (notify.Count > 0)
@@ -3300,6 +3507,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             flushIdle = _flushIdle;
             _flushIdle = null;
             Interlocked.Exchange(ref _actorState, ActorIdle);
+        }
+
+        if (Volatile.Read(ref _reactorStarted) != 0)
+        {
+            WakeReactor();
         }
 
         flushIdle?.TrySetResult(true);
@@ -3403,9 +3615,45 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private const int DrainSlices = 64;
 
+    private const int SlicePoolCap = 8;
+
+    private readonly Stack<ReadOnlyMemory<byte>[]> _slicePool = new();
+
+    private readonly object _sliceGate = new();
+
+    private ReadOnlyMemory<byte>[] RentSlices()
+    {
+        lock (_sliceGate)
+        {
+            if (_slicePool.Count > 0)
+            {
+                return _slicePool.Pop();
+            }
+        }
+
+        return ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+    }
+
+    private void ReturnSlices(ReadOnlyMemory<byte>[] slices)
+    {
+        if (slices.Length == DrainSlices)
+        {
+            lock (_sliceGate)
+            {
+                if (_slicePool.Count < SlicePoolCap)
+                {
+                    _slicePool.Push(slices);
+                    return;
+                }
+            }
+        }
+
+        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+    }
+
     // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
-    // acknowledgements while the next datagrams are sealed. A full 64 KiB drain held the lock across every AEAD.
-    internal const int MaxPacketsPerDrain = 16;
+    // acknowledgements while the next datagrams are sealed. 32 full-MTU packets stay inside the 64 KiB flight and\n    // drain buffers, so a bulk body leaves in one batched sendmmsg/GSO call instead of several.
+    internal const int MaxPacketsPerDrain = 32;
 
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;
@@ -3802,7 +4050,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             immediate = 0;
         }
 
-        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+        if (OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread)
         {
             // The datagram is already in the buffer. Linux completed that read on the shared poll
             // thread, and decrypting it there stalls every other socket on the same thread. One pool
@@ -4184,14 +4432,4 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal Exception? Error { get; } = error;
     }
 
-    private sealed class WriteSignalBatch(WriteSignal[] items) : IThreadPoolWorkItem
-    {
-        void IThreadPoolWorkItem.Execute()
-        {
-            for (int i = 0; i < items.Length; i++)
-            {
-                items[i].Stream.CompleteCapturedWrite(items[i].Error);
-            }
-        }
-    }
 }

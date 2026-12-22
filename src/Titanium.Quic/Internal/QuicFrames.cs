@@ -576,6 +576,28 @@ internal static class QuicFrameWriter
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WriteStream(in QuicFrame frame, Span<byte> destination)
     {
+        int at = WriteStreamHeader(frame, destination);
+        if (at == 0)
+        {
+            return 0;
+        }
+
+        if (destination.Length < at + frame.Data.Length)
+        {
+            return 0;
+        }
+
+        frame.Data.CopyTo(destination[at..]);
+        return at + frame.Data.Length;
+    }
+
+    /// <summary>
+    /// Writes only the STREAM frame header (type, stream id, offset, length) and returns its length. The payload is not
+    /// copied: the send path records it as a separate span over the stream's pooled block.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static int WriteStreamHeader(in QuicFrame frame, Span<byte> destination)
+    {
         ulong type = 0x08;
         if (frame.Fin)
         {
@@ -620,13 +642,7 @@ internal static class QuicFrameWriter
             at += used;
         }
 
-        if (destination.Length < at + frame.Data.Length)
-        {
-            return 0;
-        }
-
-        frame.Data.CopyTo(destination[at..]);
-        return at + frame.Data.Length;
+        return at;
     }
 
     private static int WriteDatagram(in QuicFrame frame, Span<byte> destination)

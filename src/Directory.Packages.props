@@ -11,5 +11,6 @@
     <DnsClientVersion>1.8.0</DnsClientVersion>
     <GrpcVersion>2.67.0</GrpcVersion>
     <GoogleProtobufVersion>3.31.1</GoogleProtobufVersion>
+    <YamlDotNetVersion>18.1.2</YamlDotNetVersion>
   </PropertyGroup>
 </Project>

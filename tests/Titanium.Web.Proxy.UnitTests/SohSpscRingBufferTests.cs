@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -181,5 +182,74 @@ public class SohSpscRingBufferTests
         using var ring = new SohSpscRingBuffer(4);
         ring.Complete(null);
         await ring.WriteAsync(new byte[8], CancellationToken.None);
+    }
+
+    [TestMethod]
+    public void TryRead_EmptyRing_ReturnsFalse()
+    {
+        using var ring = new SohSpscRingBuffer(4);
+        Assert.IsFalse(ring.TryRead(out _));
+    }
+
+    [TestMethod]
+    public async Task TryRead_AfterWrite_ReturnsSlotAndAdvances()
+    {
+        using var ring = new SohSpscRingBuffer(4);
+        var payload = new byte[] { 9, 8, 7 };
+        await ring.WriteAsync(payload, CancellationToken.None);
+
+        Assert.IsTrue(ring.TryRead(out var slot));
+        try
+        {
+            Assert.AreEqual(payload.Length, slot.Length);
+            CollectionAssert.AreEqual(payload, slot.Buffer.AsSpan(0, slot.Length).ToArray());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(slot.Buffer);
+        }
+
+        Assert.IsFalse(ring.TryRead(out _));
+    }
+
+    [TestMethod]
+    public async Task TryRead_DrainsAllReadySlots_InOrder()
+    {
+        using var ring = new SohSpscRingBuffer(8);
+        var payloads = new[]
+        {
+            new byte[] { 1, 1, 1 },
+            new byte[] { 2, 2, 2, 2 },
+            new byte[] { 3 }
+        };
+        foreach (var payload in payloads)
+            await ring.WriteAsync(payload, CancellationToken.None);
+
+        var drained = new List<byte[]>();
+        while (ring.TryRead(out var slot))
+        {
+            try
+            {
+                drained.Add(slot.Buffer.AsSpan(0, slot.Length).ToArray());
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(slot.Buffer);
+            }
+        }
+
+        Assert.AreEqual(payloads.Length, drained.Count);
+        for (var i = 0; i < payloads.Length; i++)
+            CollectionAssert.AreEqual(payloads[i], drained[i]);
+        Assert.IsFalse(ring.TryRead(out _));
+    }
+
+    [TestMethod]
+    public async Task TryRead_CompletedEmptyRing_ReturnsFalse_AndReadAsyncStillCompletes()
+    {
+        using var ring = new SohSpscRingBuffer(4);
+        ring.Complete(null);
+        Assert.IsFalse(ring.TryRead(out _));
+        Assert.IsNull(await ring.ReadAsync(CancellationToken.None));
     }
 }

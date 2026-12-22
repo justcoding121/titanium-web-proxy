@@ -505,6 +505,8 @@ public class H3FastPathCommit6Tests
 
             // The helper only sends the remaining 56 KiB after the origin's response headers
             // arrive, so a half-duplex bridge deadlocks here instead of streaming.
+            var before = H3FlatRequestRunner.Completions;
+            var handoffs = H3FlatRequestRunner.Handoffs;
             QuicHttp3Response response;
             using (var early = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
             {
@@ -527,6 +529,10 @@ public class H3FastPathCommit6Tests
             Assert.AreEqual("pong", response.TextBody);
             await uploadComplete.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.AreEqual(65536, seen, "the whole upload must still reach the origin");
+            Assert.IsTrue(H3FlatRequestRunner.Completions > before,
+                "the known-length POST must stay on the flat path");
+            Assert.AreEqual(handoffs, H3FlatRequestRunner.Handoffs,
+                "the known-length POST must not hand off");
 
             var next = await client.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/next");
             Assert.AreEqual(200, next.StatusCode, next.TextBody);
@@ -552,7 +558,9 @@ public class H3FastPathCommit6Tests
             await ctx.Response.WriteAsync(buffer.Length.ToString());
         });
 
-        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        // A non-null access-log sink disables the flat runner so this test keeps exercising the
+        // small-body sessionless path in Http3RequestStream.HandleAsync.
+        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11, sink: new ListSink());
         try
         {
             await using var client = await QuicHttp3Client.ConnectAsync(

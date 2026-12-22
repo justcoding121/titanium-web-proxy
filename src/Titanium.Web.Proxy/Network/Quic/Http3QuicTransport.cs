@@ -170,6 +170,22 @@ internal sealed class Http3QuicStream : Stream
         _unreadCount == 0 && (_sink is not null ? _sinkAtEnd : _managed is not null && _managed.IsAtReadEnd());
 
     /// <summary>
+    ///     When set, a bulk read on the managed stream publishes its continuation inline on the delivering thread.
+    ///     The no-hook DATA relay opts in for its copy loop; other reads keep the asynchronous publish.
+    /// </summary>
+    internal bool InlineReadContinuation
+    {
+        get => _managed?.InlineBulkReadContinuation ?? false;
+        set
+        {
+            if (_managed is not null)
+            {
+                _managed.InlineBulkReadContinuation = value;
+            }
+        }
+    }
+
+    /// <summary>
     ///     Test hook: true once <see cref="Dispose()" /> ran. Disposing a pooled wrapper also returns it
     ///     for reuse, so the order of this flag against the origin exchange pins stream ownership.
     /// </summary>

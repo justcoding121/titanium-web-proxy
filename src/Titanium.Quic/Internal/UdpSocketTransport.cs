@@ -99,8 +99,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private const int IPv6Payload = 65527;
 
-    private const int LinuxReusePort = 15;
-
     private readonly Socket _socket;
 
     // Set before the socket is disposed so a send that races the close can see it without catching NullReferenceException.
@@ -155,7 +153,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             PreferInlineCompletions(_socket);
         }
 
-        TryReusePort(_socket);
+        SocketOptionInterop.SetReusePort(_socket);
         if (receiveBufferBytes > 0)
         {
             TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);
@@ -403,6 +401,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// <summary>True when a receive can stop on <see cref="SocketError.WouldBlock"/> without an <c>Available</c> or <c>FIONREAD</c> probe.</summary>
     internal bool ReceiveIsNonBlocking => _syncSend || !_socket.Blocking;
 
+    /// <summary>The underlying socket, for tests that inspect applied socket options.</summary>
+    internal Socket Socket => _socket;
+
     /// <summary>
     /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call. This does not probe the
     /// socket. <see cref="DatagramPending"/> on Linux also calls <c>FIONREAD</c>, and the client must not: that ioctl takes the UDP receive-queue lock
@@ -481,8 +482,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private readonly byte[] _peek = new byte[1];
 
-    // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
-    private const int CoalescedMessages = 16;
+    // A coalescing read takes up to this many messages at once, matching the batch capacity and the listener's
+    // per-wake datagram bound so one recvmmsg can pull a full batch. Each message can hold many datagrams, and
+    // what is not handed out yet stays in the batch.
+    private const int CoalescedMessages = LinuxUdp.ReceiveBatch.Capacity;
 
     public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
@@ -1733,27 +1736,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
     private static PropertyInfo? InlineCompletionsProperty;
-
-    private static void TryReusePort(Socket socket)
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return;
-        }
-
-        try
-        {
-            socket.SetSocketOption(SocketOptionLevel.Socket, (SocketOptionName)LinuxReusePort, 1);
-        }
-        catch (SocketException)
-        {
-            // SO_REUSEPORT is optional. The socket still binds.
-        }
-        catch (NotSupportedException)
-        {
-            // This platform has no SO_REUSEPORT.
-        }
-    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Write(SocketAddress address, IPEndPoint endpoint)

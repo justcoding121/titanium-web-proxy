@@ -1426,22 +1426,69 @@ internal static partial class Http3OriginBridge
                             {
                                 if (earlyChannel != null)
                                 {
-                                    while (true)
+                                    const int CoalesceBytes = 64 * 1024;
+                                    var coalesce = ArrayPool<byte>.Shared.Rent(CoalesceBytes);
+                                    try
                                     {
-                                        var chunk = await earlyChannel.ReadAsync(cancellationToken);
-                                        if (chunk is null)
-                                            break;
-                                        var (buffer, length) = chunk.Value;
-                                        try
+                                        while (true)
                                         {
-                                            if (length > 0)
-                                                await bodyWriter.WriteAsync(buffer.AsMemory(0, length), cancellationToken);
+                                            var chunk = await earlyChannel.ReadAsync(cancellationToken);
+                                            if (chunk is null)
+                                                break;
+
+                                            var batchLength = 0;
+                                            var (buffer, length) = chunk.Value;
+                                            try
+                                            {
+                                                if (length > 0)
+                                                {
+                                                    buffer.AsSpan(0, length).CopyTo(coalesce);
+                                                    batchLength = length;
+                                                }
+                                            }
+                                            finally
+                                            {
+                                                Array.Clear(buffer, 0, length);
+                                                ArrayPool<byte>.Shared.Return(buffer);
+                                            }
+
+                                            // Drain every slot already published into the same coalescing buffer so
+                                            // the origin sees one write per batch instead of one per 16 KiB slot.
+                                            while (batchLength < CoalesceBytes && earlyChannel.TryRead(out var next))
+                                            {
+                                                var (nextBuffer, nextLength) = next;
+                                                try
+                                                {
+                                                    if (nextLength > 0)
+                                                    {
+                                                        if (batchLength + nextLength > CoalesceBytes)
+                                                        {
+                                                            await bodyWriter.WriteAsync(
+                                                                coalesce.AsMemory(0, batchLength), cancellationToken);
+                                                            batchLength = 0;
+                                                        }
+
+                                                        nextBuffer.AsSpan(0, nextLength)
+                                                            .CopyTo(coalesce.AsSpan(batchLength));
+                                                        batchLength += nextLength;
+                                                    }
+                                                }
+                                                finally
+                                                {
+                                                    Array.Clear(nextBuffer, 0, nextLength);
+                                                    ArrayPool<byte>.Shared.Return(nextBuffer);
+                                                }
+                                            }
+
+                                            if (batchLength > 0)
+                                                await bodyWriter.WriteAsync(
+                                                    coalesce.AsMemory(0, batchLength), cancellationToken);
                                         }
-                                        finally
-                                        {
-                                            Array.Clear(buffer, 0, length);
-                                            ArrayPool<byte>.Shared.Return(buffer);
-                                        }
+                                    }
+                                    finally
+                                    {
+                                        Array.Clear(coalesce, 0, CoalesceBytes);
+                                        ArrayPool<byte>.Shared.Return(coalesce);
                                     }
 
                                     if (earlyPump != null)

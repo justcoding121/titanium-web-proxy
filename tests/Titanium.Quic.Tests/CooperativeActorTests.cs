@@ -135,6 +135,25 @@ public sealed class CooperativeActorTests
     }
 
     [TestMethod]
+    [Timeout(30000)]
+    public async Task ALargeSingleStreamWritePrefersTheReceiveReactor()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        await using ManagedQuicConnection client = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+
+        ManagedQuicStream stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        Assert.IsFalse(client.SessionForTest.PreferReceiveReactor, "a fresh connection does not prefer the receive reactor");
+        byte[] body = new byte[64 * 1024];
+        Task<int> reading = ReadCount(server, body.Length, cancel.Token);
+        await stream.WriteAsync(body, completeWrites: true, cancel.Token);
+        Assert.AreEqual(body.Length, await reading);
+        Assert.IsTrue(client.SessionForTest.PreferReceiveReactor, "a large response write prefers the receive reactor");
+        await stream.DisposeAsync();
+    }
+    [TestMethod]
     [Timeout(60000)]
     public async Task WriteReadAbortAndDisposeDoNotDeadlock()
     {

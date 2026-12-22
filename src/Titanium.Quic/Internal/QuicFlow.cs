@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
@@ -76,6 +77,10 @@ internal sealed class QuicFlow
     private ulong _consumedAll;
 
     private readonly List<Outgoing> _readyScratch = [];
+
+    private readonly QuicBufferCache? _buffers;
+
+    internal QuicFlow(QuicBufferCache? buffers = null) => _buffers = buffers;
 
     // Streams that have become readable, read-closed, or reset since the last drain, in the order it happened. The reader wake
     // used to wake every stream the connection carried on every datagram: at concurrency 64 on one shared origin connection that
@@ -311,6 +316,17 @@ internal sealed class QuicFlow
     /// and returns it to the pool when the bytes have been framed. Every path, including a rejected write, returns the array.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void ReturnOwned(byte[] rented)
+    {
+        if (_buffers is not null)
+        {
+            _buffers.ReturnStream(rented);
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(rented);
+    }
+
     internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false)
     {
         blocked = false;
@@ -323,7 +339,7 @@ internal sealed class QuicFlow
 
         if (length <= 0 || length > rented.Length || !CanSend(streamId))
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            ReturnOwned(rented);
             blocked = true;
             SendBlocked = true;
             return 0;
@@ -332,7 +348,7 @@ internal sealed class QuicFlow
         StreamFlow stream = Open(streamId);
         if (stream.LocalSendClosed)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            ReturnOwned(rented);
             blocked = false;
             SendBlocked = false;
             return 0;
@@ -1808,14 +1824,16 @@ internal sealed class QuicFlow
             return shell;
         }
 
-        return new StreamFlow(receive) { Id = streamId, SendLimit = send };
+        return new StreamFlow(receive, _buffers) { Id = streamId, SendLimit = send };
     }
 
     private bool TryRecycle(StreamFlow stream)
     {
         // Client-initiated bidirectional ids are 0, 4, 8, … A server request stream and a client
         // request stream are both that shape. Other kinds stay unpooled.
-        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap)
+        // A send buffer whose blocks are still referenced by in-flight span lists cannot be scrubbed
+        // and reused: the offsets would restart under the live spans. Let it retire instead.
+        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap || stream.Send.HasReferences)
         {
             return false;
         }
@@ -1889,9 +1907,10 @@ internal sealed class QuicFlow
 
     private sealed class StreamFlow
     {
-        internal StreamFlow(ulong receiveLimit)
+        internal StreamFlow(ulong receiveLimit, QuicBufferCache? buffers = null)
         {
             ReceiveLimit = receiveLimit;
+            Send = new QuicSendBuffer(buffers);
         }
 
         internal ulong Id;
@@ -2044,7 +2063,7 @@ internal sealed class QuicFlow
         /// <summary>True while this stream is on the flow's wake list, so one datagram queues it once.</summary>
         internal bool WakeQueued;
 
-        internal QuicSendBuffer Send { get; } = new();
+        internal QuicSendBuffer Send { get; }
 
         internal QuicReceiveRing Receive { get; } = new();
 
@@ -2112,6 +2131,9 @@ internal readonly struct Outgoing
 
     internal int Length => _length;
 
+    /// <summary>The send buffer this slice views, for a span list that references the block without copying.</summary>
+    internal QuicSendBuffer Buffer => _buffer;
+
     /// <summary>Bytes from <paramref name="at"/> up to the end of the block that holds it.</summary>
     internal int UntilBlockEnd(long at) => _buffer.UntilBlockEnd(at);
 
@@ -2127,6 +2149,10 @@ internal readonly struct Outgoing
 /// </summary>
 internal sealed class QuicSendBuffer
 {
+    private readonly QuicBufferCache? _buffers;
+
+    internal QuicSendBuffer(QuicBufferCache? buffers = null) => _buffers = buffers;
+
     /// <summary>Largest stream slab. Bulk transfers grow to this. Tiny writes do not start here.</summary>
     internal const int BlockSize = 16 * 1024;
 
@@ -2134,7 +2160,7 @@ internal sealed class QuicSendBuffer
 
     internal const int MidSlab = 4096;
 
-    private readonly List<Block> _blocks = [];
+    private readonly List<Block> _blocks = new(16);
 
     private long _framed;
 
@@ -2218,7 +2244,7 @@ internal sealed class QuicSendBuffer
             if (_end < tail.Start + tail.Capacity)
             {
                 Write(rented.AsSpan(0, length));
-                ArrayPool<byte>.Shared.Return(rented);
+                ReturnBlock(rented);
                 return;
             }
         }
@@ -2305,9 +2331,67 @@ internal sealed class QuicSendBuffer
     {
         while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + _blocks[0].Capacity <= _framed))
         {
-            ArrayPool<byte>.Shared.Return(_blocks[0].Data);
+            if (_blocks[0].Refs > 0)
+            {
+                break;
+            }
+
+            ReturnBlock(_blocks[0].Data);
             _blocks.RemoveAt(0);
         }
+    }
+
+    /// <summary>
+    /// Marks the block that holds <paramref name="offset"/> as referenced by a span list, so <see cref="Collect"/> keeps it
+    /// pooled until <see cref="Release"/> is called. A span never crosses a block boundary, so one block is enough;
+    /// <paramref name="length"/> is the span's length within that block.
+    /// </summary>
+    internal void Retain(long offset, int length)
+    {
+        int index = BlockOf(offset);
+        Block block = _blocks[index];
+        block.Refs++;
+        _blocks[index] = block;
+    }
+
+    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
+    internal void Release(long offset, int length)
+    {
+        int index = BlockOf(offset);
+        Block block = _blocks[index];
+        block.Refs--;
+        if (block.Discarded && block.Refs == 0)
+        {
+            ReturnBlock(block.Data);
+            _blocks.RemoveAt(index);
+            return;
+        }
+
+        _blocks[index] = block;
+    }
+
+    /// <summary>True when any block is still referenced by an in-flight span list.</summary>
+    internal bool HasReferences
+    {
+        get
+        {
+            for (int i = 0; i < _blocks.Count; i++)
+            {
+                if (_blocks[i].Refs > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>The pooled array and its offset that hold the byte at <paramref name="at"/>, for a span list that references the block without copying.</summary>
+    internal (byte[] Array, int Offset) PayloadSpan(long at)
+    {
+        Block block = _blocks[BlockOf(at)];
+        return (block.Data, (int)(at - block.Start));
     }
 
     internal int PooledBlockCount => _blocks.Count;
@@ -2344,14 +2428,33 @@ internal sealed class QuicSendBuffer
         return copy;
     }
 
-    internal void Discard()
+    private void ReturnBlock(byte[] data)
     {
-        for (int i = 0; i < _blocks.Count; i++)
+        if (_buffers is not null && data.Length == QuicBufferCache.StreamBytes)
         {
-            ArrayPool<byte>.Shared.Return(_blocks[i].Data);
+            _buffers.ReturnStream(data);
+            return;
         }
 
-        _blocks.Clear();
+        ArrayPool<byte>.Shared.Return(data);
+    }
+
+    internal void Discard()
+    {
+        for (int i = _blocks.Count - 1; i >= 0; i--)
+        {
+            Block block = _blocks[i];
+            if (block.Refs > 0)
+            {
+                // An in-flight span list still views this block. Keep it until Release drops the last reference.
+                block.Discarded = true;
+                _blocks[i] = block;
+                continue;
+            }
+
+            ReturnBlock(block.Data);
+            _blocks.RemoveAt(i);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2396,6 +2499,8 @@ internal sealed class QuicSendBuffer
             Start = start;
             Capacity = capacity;
             Length = 0;
+            Refs = 0;
+            Discarded = false;
         }
 
         internal byte[] Data;
@@ -2405,6 +2510,12 @@ internal sealed class QuicSendBuffer
         internal int Capacity;
 
         internal int Length;
+
+        /// <summary>Span lists that still reference this block. <see cref="QuicSendBuffer.Collect"/> keeps it until zero.</summary>
+        internal int Refs;
+
+        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release"/> returns it when the last reference drops.</summary>
+        internal bool Discarded;
     }
 }
 
@@ -2414,7 +2525,7 @@ internal sealed class QuicSendBuffer
 /// </summary>
 internal sealed class QuicReceiveRing : IReceiveSink
 {
-    private readonly List<Block> _blocks = [];
+    private readonly List<Block> _blocks = new(16);
 
     private long _base;
 
@@ -2527,6 +2638,8 @@ internal sealed class QuicReceiveRing : IReceiveSink
     }
 
     internal int PooledBlockCount => _blocks.Count;
+
+    internal int BlockListCapacityForTest => _blocks.Capacity;
 
     internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
 
@@ -2662,7 +2775,17 @@ internal interface IReceiveSink
 /// </summary>
 internal sealed class QuicReassembly
 {
+    // A reassembly keeps its own released piece buffers up to this many bytes, so a lossy upload reuses them
+    // instead of renting from the shared pool on every gap. The shared pool trims on a Gen2 collection, and a
+    // 4 MiB upload that keeps losing a packet was allocating a fresh array for most of its out-of-order pieces.
+    // The budget also keeps every retained buffer at or below 65,536 bytes, off the LOH.
+    private const int MaxRetainedBytes = 65536;
+
+    private const int MaxRetainedPieces = 16;
+
     private readonly List<Piece> _pieces = [];
+
+    private readonly List<byte[]> _free = [];
 
     private int _cap;
 
@@ -2670,7 +2793,15 @@ internal sealed class QuicReassembly
 
     private int _held;
 
+    private int _retainedBytes;
+
     internal QuicReassembly(int cap) => _cap = cap;
+
+    /// <summary>Test hook. Buffers the reassembly is holding for reuse.</summary>
+    internal int RetainedPieceCount => _free.Count;
+
+    /// <summary>Test hook. Bytes the reassembly is holding for reuse.</summary>
+    internal int RetainedBytes => _retainedBytes;
 
     internal ulong Cursor => _cursor;
 
@@ -2698,6 +2829,13 @@ internal sealed class QuicReassembly
         }
 
         _pieces.Clear();
+        for (int i = 0; i < _free.Count; i++)
+        {
+            ArrayPool<byte>.Shared.Return(_free[i]);
+        }
+
+        _free.Clear();
+        _retainedBytes = 0;
         _held = 0;
     }
 
@@ -2749,7 +2887,7 @@ internal sealed class QuicReassembly
             return true;
         }
 
-        _pieces.Add(new Piece(ArrayPool<byte>.Shared.Rent(data.Length), data.Length, offset));
+        _pieces.Add(new Piece(RentPiece(data.Length), data.Length, offset));
         data.CopyTo(_pieces[^1].Data);
         _held += data.Length;
         return true;
@@ -2770,7 +2908,7 @@ internal sealed class QuicReassembly
                 {
                     _held -= piece.Length;
                     _pieces.RemoveAt(i);
-                    ArrayPool<byte>.Shared.Return(piece.Data);
+                    ReleasePiece(piece.Data);
                     moved = true;
                     break;
                 }
@@ -2785,11 +2923,46 @@ internal sealed class QuicReassembly
                 _cursor = end;
                 _held -= piece.Length;
                 _pieces.RemoveAt(i);
-                ArrayPool<byte>.Shared.Return(piece.Data);
+                ReleasePiece(piece.Data);
                 moved = true;
                 break;
             }
         }
+    }
+
+    private byte[] RentPiece(int length)
+    {
+        int best = -1;
+        for (int i = 0; i < _free.Count; i++)
+        {
+            byte[] candidate = _free[i];
+            if (candidate.Length >= length && (best < 0 || candidate.Length < _free[best].Length))
+            {
+                best = i;
+            }
+        }
+
+        if (best >= 0)
+        {
+            byte[] chosen = _free[best];
+            _free.RemoveAt(best);
+            _retainedBytes -= chosen.Length;
+            return chosen;
+        }
+
+        return ArrayPool<byte>.Shared.Rent(length);
+    }
+
+    private void ReleasePiece(byte[] data)
+    {
+        if (_free.Count < MaxRetainedPieces && data.Length <= MaxRetainedBytes && _retainedBytes + data.Length <= MaxRetainedBytes)
+        {
+            _free.Add(data);
+            _retainedBytes += data.Length;
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(data);
     }
 
     private struct Piece

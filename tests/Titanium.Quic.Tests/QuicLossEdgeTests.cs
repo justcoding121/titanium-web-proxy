@@ -8,7 +8,7 @@ public sealed class QuicLossEdgeTests
 {
     private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    private static readonly byte[] Payload = [0x01];
+    private static QuicPlaintextSpans Payload => QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false);
 
     [TestMethod]
     public void ASampleIgnoresTheDelayUntilTheHandshakeIsConfirmed()
@@ -50,20 +50,20 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(6600L, controller.CongestionWindow);
 
         var pmtu = new QuicLossRecovery(new QuicNewReno());
-        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, [9], pmtu: true);
-        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, Now, [5]);
-        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, [3]);
+        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy([9], 1, pooled: false), pmtu: true);
+        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 5, 1200, Now, QuicPlaintextSpans.FromCopy([5], 1, pooled: false));
+        pmtu.OnPacketSent(QuicPacketKind.OneRtt, 3, 1200, Now, QuicPlaintextSpans.FromCopy([3], 1, pooled: false));
         Assert.AreEqual(2400L, pmtu.BytesInFlight);
         pmtu.OnTimeout(Now);
         Assert.AreEqual(1, pmtu.Pending.Count);
-        CollectionAssert.AreEqual(new byte[] { 3 }, pmtu.Pending[0].Payload);
+        CollectionAssert.AreEqual(new byte[] { 3 }, pmtu.Pending[0].Payload!.Spans[0].AsSpan().ToArray());
 
         Assert.IsTrue(pmtu.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         CollectionAssert.AreEqual(new ulong[] { 0 }, pmtu.LostPmtu.ToArray());
         Assert.AreEqual(13200L, pmtu.Controller.CongestionWindow);
 
         var acked = new QuicLossRecovery(new QuicNewReno());
-        acked.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, Now, [4], pmtu: true);
+        acked.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, Now, QuicPlaintextSpans.FromCopy([4], 1, pooled: false), pmtu: true);
         Assert.AreEqual(0L, acked.BytesInFlight);
         Assert.IsTrue(acked.OnAck(QuicPacketKind.OneRtt, 4, TimeSpan.Zero, Range(0), 1, Now));
         CollectionAssert.AreEqual(new ulong[] { 4 }, acked.AckedPmtu.ToArray());

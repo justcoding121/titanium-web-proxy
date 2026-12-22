@@ -83,7 +83,7 @@ internal sealed class H3ShardedPool<T>
     internal int PooledOnCallingShard => Volatile.Read(ref _pooled[Shard()]);
 
     /// <summary>The shard the calling thread hashes to. Test hook.</summary>
-    internal static int Shard() => Environment.CurrentManagedThreadId & ShardMask;
+    internal static int Shard() => H3ThreadId.Current & ShardMask;
 
     /// <summary>
     ///     Takes an instance from the calling thread's shard, or creates one while the pool is under capacity. Returns
@@ -197,6 +197,32 @@ internal sealed class H3ShardedPool<T>
                 Array.Clear(_shards[i]);
                 Volatile.Write(ref _pooled[i], 0);
             }
+        }
+    }
+}
+
+/// <summary>
+///     Caches the calling thread's managed id in a thread-static slot. The id is constant for the thread's lifetime,
+///     and reading it through <see cref="Environment.CurrentManagedThreadId" /> is a QCall that the shard hash paid on
+///     every rent and return.
+/// </summary>
+internal static class H3ThreadId
+{
+    [ThreadStatic]
+    private static int t_managedThreadId;
+
+    internal static int Current
+    {
+        get
+        {
+            int id = t_managedThreadId;
+            if (id == 0)
+            {
+                id = Environment.CurrentManagedThreadId;
+                t_managedThreadId = id;
+            }
+
+            return id;
         }
     }
 }

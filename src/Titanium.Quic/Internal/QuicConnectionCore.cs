@@ -394,7 +394,11 @@ internal sealed partial class QuicConnectionCore
                 {
                     foreach (QuicRetransmit probe in _loss.Pending)
                     {
-                        Retransmit(probe.Kind, probe.Payload, probe.Length);
+                        Retransmit(probe.Kind, probe.Payload!);
+                        if (probe.ReleaseAfterSeal)
+                        {
+                            probe.Payload!.Release(_buffers);
+                        }
                     }
                 }
             }
@@ -428,12 +432,12 @@ internal sealed partial class QuicConnectionCore
         internal readonly bool Track;
         internal readonly QuicPacketKind Kind;
         internal readonly ulong Number;
-        internal readonly byte[]? Payload;
+        internal readonly QuicPlaintextSpans? Payload;
         internal readonly bool Probe;
         internal readonly bool Pmtu;
         internal readonly bool Exempt;
 
-        internal TransmitTail(bool track, QuicPacketKind kind, ulong number, byte[]? payload, bool probe, bool pmtu, bool exempt)
+        internal TransmitTail(bool track, QuicPacketKind kind, ulong number, QuicPlaintextSpans? payload, bool probe, bool pmtu, bool exempt)
         {
             Track = track;
             Kind = kind;
@@ -450,7 +454,7 @@ internal sealed partial class QuicConnectionCore
         bool track = tail.Track;
         QuicPacketKind kind = tail.Kind;
         ulong number = tail.Number;
-        byte[]? payload = tail.Payload;
+        QuicPlaintextSpans? payload = tail.Payload;
         bool probe = tail.Probe;
         bool pmtu = tail.Pmtu;
         bool exempt = tail.Exempt;
@@ -470,7 +474,6 @@ internal sealed partial class QuicConnectionCore
             Kind = kind,
             Number = number,
             Payload = payload,
-            PayloadLength = payload?.Length ?? 0,
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
@@ -484,11 +487,7 @@ internal sealed partial class QuicConnectionCore
 
         internal ulong Number { get; init; }
 
-        internal byte[] Payload { get; init; }
-
-        internal int PayloadLength { get; init; }
-
-        internal bool PayloadPooled { get; init; }
+        internal QuicPlaintextSpans? Payload { get; init; }
 
         internal bool Probe { get; init; }
 
@@ -516,9 +515,7 @@ internal sealed partial class QuicConnectionCore
     {
         QuicPacketKind kind = sealedPacket.Kind;
         ulong number = sealedPacket.Number;
-        byte[] payload = sealedPacket.Payload;
-        int payloadLength = sealedPacket.PayloadLength;
-        bool payloadPooled = sealedPacket.PayloadPooled;
+        QuicPlaintextSpans? payload = sealedPacket.Payload;
         bool probe = sealedPacket.Probe;
         bool pmtu = sealedPacket.Pmtu;
         bool exempt = sealedPacket.Exempt;
@@ -540,8 +537,6 @@ internal sealed partial class QuicConnectionCore
             Kind = kind,
             Number = number,
             Payload = payload,
-            PayloadLength = payloadLength,
-            PayloadPooled = payloadPooled,
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
@@ -564,7 +559,7 @@ internal sealed partial class QuicConnectionCore
                 _buffers.Return(staged.Buffer);
             }
 
-            QuicPayloadCopies.Release(_buffers, staged.Payload, staged.PayloadLength, staged.PayloadPooled);
+            staged.Payload?.Release(_buffers);
         }
 
         _staged = new Staged[StagedRingInitial];
@@ -801,7 +796,7 @@ internal sealed partial class QuicConnectionCore
         if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.PayloadLength, staged.PayloadPooled, staged.Unreliable));
+            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;
@@ -1211,11 +1206,7 @@ internal sealed partial class QuicConnectionCore
 
         internal ulong Number;
 
-        internal byte[]? Payload;
-
-        internal int PayloadLength;
-
-        internal bool PayloadPooled;
+        internal QuicPlaintextSpans? Payload;
 
         internal bool Pmtu;
 

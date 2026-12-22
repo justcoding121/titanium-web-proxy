@@ -161,6 +161,104 @@ public sealed class QuicReceiveLoopTests
         Assert.IsFalse(shortClient.IsClosed);
     }
 
+    [TestMethod]
+    public async Task AnIdleListenerTickDoesNotPostAFlush()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var listenerLocal = new IPEndPoint(IPAddress.Loopback, 443);
+        var clientLocal = new IPEndPoint(IPAddress.Loopback, 50000);
+        PathInfo path = QuicConnectionSession.PathOf(clientLocal, listenerLocal);
+        var inbox = new Queue<byte[]>();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            Options(certificate),
+            listenerLocal,
+            (datagram, _, _) =>
+            {
+                var copy = new byte[datagram.Length];
+                datagram.Span.CopyTo(copy);
+                lock (inbox)
+                {
+                    inbox.Enqueue(copy);
+                }
+
+                return ValueTask.CompletedTask;
+            });
+
+        using var client = new QuicConnectionCore();
+        client.StartClient(path, ClientId, ServerId, Parameters(ClientId));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await PumpAsync(client, listener, inbox, clientLocal, path, cancel.Token);
+        Assert.IsTrue(client.HandshakeComplete, "client closed " + client.CloseError);
+        await using ManagedQuicConnection server = await accepted;
+
+        // Let any acknowledgement the handshake left pending leave, then let the connection sit idle.
+        for (int i = 0; i < 4; i++)
+        {
+            await listener.DriveAsync(cancel.Token);
+            await Task.Delay(100, cancel.Token);
+        }
+
+        int posts = server.SessionForTest.FlushPostsForTest;
+        await listener.DriveAsync(cancel.Token);
+        Assert.AreEqual(posts, server.SessionForTest.FlushPostsForTest, "an idle timeout tick queued a flush");
+    }
+
+    [TestMethod]
+    public async Task AClosedConnectionStillWakesAParkedReadOnTheListenerTick()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var listenerLocal = new IPEndPoint(IPAddress.Loopback, 443);
+        var clientLocal = new IPEndPoint(IPAddress.Loopback, 50000);
+        PathInfo path = QuicConnectionSession.PathOf(clientLocal, listenerLocal);
+        var inbox = new Queue<byte[]>();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            Options(certificate),
+            listenerLocal,
+            (datagram, _, _) =>
+            {
+                var copy = new byte[datagram.Length];
+                datagram.Span.CopyTo(copy);
+                lock (inbox)
+                {
+                    inbox.Enqueue(copy);
+                }
+
+                return ValueTask.CompletedTask;
+            });
+
+        using var client = new QuicConnectionCore();
+        client.StartClient(path, ClientId, ServerId, Parameters(ClientId));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await PumpAsync(client, listener, inbox, clientLocal, path, cancel.Token);
+        Assert.IsTrue(client.HandshakeComplete, "client closed " + client.CloseError);
+        await using ManagedQuicConnection server = await accepted;
+
+        client.SendStreamByte(0x33);
+        await DeliverClientAsync(client, listener, clientLocal, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        var buffer = new byte[8];
+        Assert.AreEqual(1, await inbound.ReadAsync(buffer, cancel.Token));
+
+        // The next read has nothing to copy and parks. Closing the connection moves the closed flag but wakes nobody;
+        // the listener's timeout tick is where the parked read observes the close.
+        Task<int> parked = inbound.ReadAsync(buffer, cancel.Token).AsTask();
+        await server.CloseAsync(0, cancel.Token);
+        Assert.IsFalse(parked.IsCompleted, "the close alone did not wake the parked read");
+        await listener.DriveAsync(cancel.Token);
+        Task finished = await Task.WhenAny(parked, Task.Delay(TimeSpan.FromSeconds(5), cancel.Token));
+        Assert.AreSame(parked, finished, "the listener tick did not wake the parked read");
+        try
+        {
+            Assert.AreEqual(0, await parked);
+        }
+        catch (QuicException)
+        {
+            // A closed connection may report the close instead of a clean end of stream.
+        }
+    }
+
     private static async Task PumpAsync(
         QuicConnectionCore client,
         ManagedQuicListener listener,

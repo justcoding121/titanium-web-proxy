@@ -1,8 +1,8 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -49,7 +49,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly CancellationTokenSource _stop = new();
 
-    private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
@@ -142,6 +142,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
         return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
+    }
+
+    /// <summary>Starts a listener over a caller-supplied transport. Used by tests to drive the receive loop without a socket.</summary>
+    internal static ManagedQuicListener CreateForTest(
+        IUdpPacketTransport transport,
+        ManagedQuicConnectionOptionsCallback callback,
+        TimeSpan handshakeTimeout)
+    {
+        return new ManagedQuicListener(transport, callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
     }
 
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
@@ -455,8 +464,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
         // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
         // timer check, and what the cores staged is sent before that receive is posted.
+        //
+        // The drain below is a tight non-blocking loop: every datagram the socket already holds is taken and routed without an
+        // await per datagram, so a burst costs one wake and one batch completion instead of a continuation per packet. Only a
+        // datagram whose handling genuinely waits (a certificate callback, a full connection queue, an unknown-version reply)
+        // falls back to an await, and the next socket readiness is awaited once at the top of the next pass.
         touched.Clear();
-        Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+        ValueTask<Tracked?> firstAccept = AcceptReceivedAsync(buffer, received, cancellationToken);
+        Tracked? first = firstAccept.IsCompletedSuccessfully
+            ? firstAccept.Result
+            : await firstAccept.ConfigureAwait(false);
         if (!backlog)
         {
             if (first is not null)
@@ -472,19 +489,86 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         int taken = 1;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
+        bool drainQueued = backlog;
         while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
         {
-            ListenerStep step = await PumpListenerBatchAsync(buffer, touched, backlog, taken, cancellationToken).ConfigureAwait(false);
-            taken = step.Immediate;
-            backlog = true;
-            if (step.ContinueLoop)
+            if (drainQueued)
             {
-                continue;
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
+                // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
+                // datagrams on this socket, so a short handshake flight does not take that path.
+                int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
+                if (queued > 0)
+                {
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ListenerDrained(queued);
+                    }
+
+                    try
+                    {
+                        for (int i = 0; i < queued; i++)
+                        {
+                            ValueTask<Tracked?> accept = AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken);
+                            if (accept.IsCompletedSuccessfully)
+                            {
+                                NoteTouched(touched, accept.Result);
+                            }
+                            else
+                            {
+                                NoteTouched(touched, await accept.ConfigureAwait(false));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _transport.ReleaseQueued();
+                    }
+
+                    taken += queued;
+                    continue;
+                }
             }
 
-            carried = step.Carried;
-            hasCarried = step.HasCarried;
-            break;
+            drainQueued = true;
+            await CompleteBatchAsync(touched).ConfigureAwait(false);
+            ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+            if (!more.IsCompleted)
+            {
+                carried = more;
+                hasCarried = true;
+                break;
+            }
+
+            if (YieldListenerBurst(OperatingSystem.IsLinux() && !ThreadFacts.IsThreadPoolThread, taken))
+            {
+                // A short burst stays on this thread. Only a run that has already taken the fairness cap
+                // hops to the pool, so one packet does not pay for a yield.
+                await Task.Yield();
+            }
+
+            UdpReceived again = await more.ConfigureAwait(false);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ListenerDrained(1);
+            }
+
+            ValueTask<Tracked?> next = AcceptReceivedAsync(buffer, again, cancellationToken);
+            if (next.IsCompletedSuccessfully)
+            {
+                NoteTouched(touched, next.Result);
+            }
+            else
+            {
+                NoteTouched(touched, await next.ConfigureAwait(false));
+            }
+
+            taken++;
         }
 
         await CompleteBatchAsync(touched).ConfigureAwait(false);
@@ -493,83 +577,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
         return new ListenerStep(false, 0, carried, hasCarried);
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<ListenerStep> PumpListenerBatchAsync(
-        byte[] buffer,
-        List<Tracked> touched,
-        bool backlog,
-        int taken,
-        CancellationToken cancellationToken)
-    {
-        if (backlog)
-        {
-            int drained = await DrainQueuedListenerAsync(touched, taken, cancellationToken).ConfigureAwait(false);
-            if (drained > 0)
-            {
-                return new ListenerStep(true, taken + drained, default, false);
-            }
-        }
-
-        await CompleteBatchAsync(touched).ConfigureAwait(false);
-        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
-        if (!more.IsCompleted)
-        {
-            return new ListenerStep(false, taken, more, true);
-        }
-
-        if (YieldListenerBurst(OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread, taken))
-        {
-            // A short burst stays on this thread. Only a run that has already taken the fairness cap
-            // hops to the pool, so one packet does not pay for a yield.
-            await Task.Yield();
-        }
-
-        UdpReceived again = await more.ConfigureAwait(false);
-        if (QuicPathCounters.Enabled)
-        {
-            QuicPathCounters.ListenerDrained(1);
-        }
-
-        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
-        return new ListenerStep(true, taken + 1, default, false);
-    }
-
-    private async Task<int> DrainQueuedListenerAsync(List<Tracked> touched, int taken, CancellationToken cancellationToken)
-    {
-#if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
-#endif
-        // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
-        // datagrams on this socket, so a short handshake flight does not take that path.
-        int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
-#if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
-#endif
-        if (queued <= 0)
-        {
-            return 0;
-        }
-
-        if (QuicPathCounters.Enabled)
-        {
-            QuicPathCounters.ListenerDrained(queued);
-        }
-
-        try
-        {
-            for (int i = 0; i < queued; i++)
-            {
-                NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
-            }
-        }
-        finally
-        {
-            _transport.ReleaseQueued();
-        }
-
-        return queued;
     }
 
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
@@ -603,17 +610,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private Task CompleteBatchAsync(List<Tracked> touched)
+    private ValueTask CompleteBatchAsync(List<Tracked> touched)
     {
         if (touched.Count == 0)
         {
-            return Task.CompletedTask;
+            return ValueTask.CompletedTask;
         }
 
         return CompleteBatchSlowAsync(touched);
     }
 
-    private async Task CompleteBatchSlowAsync(List<Tracked> touched)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask CompleteBatchSlowAsync(List<Tracked> touched)
     {
         for (int i = 0; i < touched.Count; i++)
         {
@@ -640,9 +648,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
-            byte[] reply = new byte[64];
+            byte[] reply = ArrayPool<byte>.Shared.Rent(64);
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
             {
+                ArrayPool<byte>.Shared.Return(reply);
                 return new ValueTask<Tracked?>((Tracked?)null);
             }
 
@@ -661,9 +670,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
-                    tracked = StartServer(id.ToArray(), remote);
-                    _connections.Add(Convert.ToHexString(id), tracked);
+                    string key = new string(hex[..hexLength]);
+                    tracked = StartServer(id.ToArray(), remote, key);
                     NoteIdLength(id.Length, 1);
+                    _connections[key] = tracked;
                     created = true;
                 }
             }
@@ -678,7 +688,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(Convert.ToHexString(tracked.LocalId), tracked);
+            Forget(tracked.Key, tracked);
             tracked.Queue?.Close();
             return new ValueTask<Tracked?>((Tracked?)null);
         }
@@ -725,35 +735,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private ValueTask<Tracked?> AcceptShortHeaderAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
     {
         ShortHeaderQueue queue = tracked.Queue ??= NewQueue(tracked);
-        ValueTask<bool> reserved = queue.ReserveAsync(cancellationToken);
-        byte[] copy = ArrayPool<byte>.Shared.Rent(datagram.Length);
-        datagram.CopyTo(copy);
-        int length = datagram.Length;
-        if (reserved.IsCompletedSuccessfully)
+        // Non-blocking backpressure: a full per-connection queue drops this datagram instead of parking the shared
+        // listener on a waiter. QUIC retransmits a lost datagram, so the connection stays correct and the listener
+        // keeps reading for every other connection.
+        if (!queue.TryReserve())
         {
-            if (!reserved.Result)
-            {
-                ArrayPool<byte>.Shared.Return(copy);
-                return new ValueTask<Tracked?>((Tracked?)null);
-            }
-
-            queue.Post(copy, length);
             return new ValueTask<Tracked?>((Tracked?)null);
         }
 
-        return ReserveThenQueueAsync(reserved, queue, copy, length);
-    }
-
-    private static async ValueTask<Tracked?> ReserveThenQueueAsync(ValueTask<bool> reserved, ShortHeaderQueue queue, byte[] copy, int length)
-    {
-        if (!await reserved.ConfigureAwait(false))
-        {
-            ArrayPool<byte>.Shared.Return(copy);
-            return null;
-        }
-
-        queue.Post(copy, length);
-        return null;
+        byte[] copy = queue.Slab.Rent(datagram.Length);
+        datagram.CopyTo(copy);
+        queue.Post(copy, datagram.Length);
+        return new ValueTask<Tracked?>((Tracked?)null);
     }
 
     private ShortHeaderQueue NewQueue(Tracked tracked)
@@ -770,50 +763,47 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // A deferred bulk read is completed at least this often, even when the queue never sits empty.
     private const int BulkHandoffDatagrams = DrainBatch * 2;
 
-    // How long an empty drain waits for the next datagram before completing a bulk read that is not yet full.
-    // A burst's next datagram is usually already queued inside this window. The acknowledgement is not held longer than that.
-    private static readonly long BulkFollowOnTicks = Math.Max(1, Stopwatch.Frequency * 30 / 1_000_000);
-
-    private static void DrainQueue(ShortHeaderQueue queue)
+    // Returns true when the drain handed itself off to the shared receive reactor pool. The drain slot stays
+    // claimed across the handoff, so the reactor continues the same drain and no second drain can start.
+    private static bool DrainQueue(ShortHeaderQueue queue)
     {
         byte[][] batch = queue.Batch;
         int[] lengths = queue.Lengths;
         while (true)
         {
+            if (queue.TryHandoffToReactor())
+            {
+                return true;
+            }
+
             int taken = FillDrainBatch(queue, batch, lengths);
             if (taken == 0)
             {
                 if (StopEmptyDrain(queue))
                 {
-                    return;
+                    return false;
                 }
 
                 continue;
             }
 
+            int bytes = 0;
+            for (int i = 0; i < taken; i++)
+            {
+                bytes += lengths[i];
+            }
+
+            queue.NoteDrainBytes(bytes);
             if (ProcessDrainBatch(queue, batch, lengths, taken))
             {
-                return;
+                return false;
             }
         }
     }
 
     private static int FillDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths)
     {
-        int taken = 0;
-        while (taken < DrainBatch)
-        {
-            ShortHeaderQueue.Queued datagram = queue.Take();
-            if (datagram.Buffer is null)
-            {
-                break;
-            }
-
-            batch[taken] = datagram.Buffer;
-            lengths[taken] = datagram.Length;
-            taken++;
-        }
-
+        int taken = queue.TakeBatch(batch, lengths, DrainBatch);
         if (taken > 0)
         {
             // These datagrams are the posts the signal recorded. Clearing here, before the drain can park, is what keeps the
@@ -826,16 +816,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private static bool StopEmptyDrain(ShortHeaderQueue queue)
     {
-        // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
+        // Only the drain's own end check ends it, so a datagram posted during this pass keeps it alive and a queue never
         // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
-        if (!queue.Stop())
-        {
-            return false;
-        }
-
-        FinishBulk(queue, force: true);
-        DeliverPending(queue);
-        return true;
+        return queue.TryEndDrain();
     }
 
     private static bool ProcessDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken)
@@ -864,10 +847,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         ReturnBatch(queue, batch, taken);
-        if (taken < DrainBatch && queue.Stop())
+        if (taken < DrainBatch && queue.TryEndDrain())
         {
-            FinishBulk(queue, force: true);
-            DeliverPending(queue);
             return true;
         }
 
@@ -954,15 +935,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         queue.DatagramsSinceBulk += taken;
+        // Complete a parked bulk read as soon as the queue is empty or the datagram cap is reached. Parking the drain
+        // for a follow-on datagram burned CPU on every batch of an upload; the next batch re-parks the read instead.
         bool queueEmpty = queue.Count == 0;
-        if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
-        {
-            // The next datagram of this burst is usually already on its way, so the parked bulk read is left parked for one
-            // short window rather than completed and re-parked.
-            queue.WaitForQueuedDatagram(BulkFollowOnTicks);
-            queueEmpty = queue.Count == 0;
-        }
-
         bool cap = queue.DatagramsSinceBulk >= BulkHandoffDatagrams;
         if (queue.Session.FinishDeferredBulk(queue.DeferredBulk, cap || queueEmpty, queue.PendingNotify, queue.PendingDirect))
         {
@@ -1004,9 +979,54 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        queue.Session.PublishInbound(queue.PendingNotify, queue.PendingDirect);
-        queue.PendingNotify.Clear();
-        queue.PendingDirect.Clear();
+        try
+        {
+            queue.Session.PublishInbound(queue.PendingNotify, queue.PendingDirect);
+        }
+        finally
+        {
+            // Clear even when a completion faults so a second delivery cannot publish the same wake twice.
+            queue.PendingNotify.Clear();
+            queue.PendingDirect.Clear();
+        }
+    }
+
+    // A drain that ends because the session stopped (a cancelled flush or a fault) must still finish its deferred bulk
+    // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it. StopDrain is safe to
+    // call more than once and never throws: the deferred and pending lists are taken out before the work runs, so a
+    // second call sees empty lists, and a fault in one finish cannot escape the stop.
+    private static void StopDrain(ShortHeaderQueue queue)
+    {
+        try
+        {
+            try
+            {
+                List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
+                if (deferred.Count > 0)
+                {
+                    queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
+                }
+
+                queue.DatagramsSinceBulk = 0;
+            }
+            catch (Exception)
+            {
+                // A fault while finishing a deferred bulk read must not escape the drain stop.
+            }
+
+            try
+            {
+                DeliverPending(queue);
+            }
+            catch (Exception)
+            {
+                // A fault while publishing pending wakes must not escape the drain stop.
+            }
+        }
+        finally
+        {
+            queue.Stop();
+        }
     }
 
     private static void TryRelease(ShortHeaderQueue queue)
@@ -1025,35 +1045,77 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         for (int i = 0; i < taken; i++)
         {
-            ArrayPool<byte>.Shared.Return(batch[i]);
+            queue.Slab.Return(batch[i]);
             batch[i] = null!;
-            queue.Release();
+        }
+
+        queue.ReleaseBatch(taken);
+    }
+
+    // A flush that had to wait finishes its own pass inline on the thread that completes the flush, instead of bouncing
+    // through a thread-pool continuation. A cancelled flush is a closing connection, and it ends the drain: nothing more
+    // is handled for a session whose socket is gone.
+    private static void DrainAfterFlush(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
+    {
+        // The continuation is driven by the flush completion and the method observes its own failures, so the pooled
+        // ValueTask is consumed only when it already finished; a pending one is left to complete on the flush thread.
+        ValueTask pending = DrainAfterFlushAsync(queue, batch, taken, flush);
+        if (pending.IsCompleted)
+        {
+            pending.GetAwaiter().GetResult();
         }
     }
 
-    // A flush that had to wait finishes its own pass off the pool. A cancelled flush is a closing connection, and it ends the
-    // drain: nothing more is handled for a session whose socket is gone.
-    private static void DrainAfterFlush(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask DrainAfterFlushAsync(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
     {
-        _ = flush.AsTask().ContinueWith(
-            static (task, state) =>
+        try
+        {
+            await flush.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            ReturnBatch(queue, batch, taken);
+            StopDrain(queue);
+            return;
+        }
+        catch (Exception)
+        {
+            // A failed flush is observed here; the connection's own close path reports it to its reader.
+        }
+
+        try
+        {
+            ReturnBatch(queue, batch, taken);
+            DeliverPending(queue);
+            if (queue.DrainOnReactor)
             {
-                var (owner, buffers, count) = ((ShortHeaderQueue, byte[][], int))state!;
-                _ = task.Exception;
-                ReturnBatch(owner, buffers, count);
-                DeliverPending(owner);
-                if (task.Exception?.InnerException is OperationCanceledException)
+                if (!queue.ResumeDrain())
                 {
-                    owner.Stop();
-                    return;
+                    StopDrain(queue);
                 }
 
-                DrainQueue(owner);
-            },
-            (queue, batch, taken),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+                return;
+            }
+
+            if (DrainQueue(queue))
+            {
+                if (!queue.WakeDrainThread())
+                {
+                    StopDrain(queue);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The session stopped while this drain was flushing. The drain ends; the process does not.
+            StopDrain(queue);
+        }
+        catch (Exception)
+        {
+            // A connection that faults on its own thread must not take the drain down.
+            StopDrain(queue);
+        }
     }
 
     private async ValueTask<Tracked?> AcceptHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -1080,7 +1142,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    private Tracked StartServer(byte[] localId, IPEndPoint remote)
+    private Tracked StartServer(byte[] localId, IPEndPoint remote, string key)
     {
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
@@ -1092,7 +1154,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
-        return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
+        return new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -1149,31 +1211,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
-        Tracked[] tracked;
-        lock (_gate)
+        // The connection map is concurrent, so the tick walks it without copying a snapshot array or taking the gate.
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
-            tracked = new Tracked[_connections.Count];
-            _connections.Values.CopyTo(tracked, 0);
-        }
-
-        for (int i = 0; i < tracked.Length; i++)
-        {
-            if (tracked[i].Session.IsDisposed)
+            Tracked tracked = entry.Value;
+            if (tracked.Session.IsDisposed)
             {
-                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                Forget(entry.Key, tracked);
                 continue;
             }
 
-            tracked[i].Session.Timeout(now);
-            tracked[i].Session.RequestFlush();
-            tracked[i].Session.NotifyStreams();
-            if (Expire(tracked[i]))
+            tracked.Session.Timeout(now, out bool flush, out bool notify);
+            if (flush)
             {
-                tracked[i].Session.RequestFlush();
+                tracked.Session.RequestFlush();
+            }
+
+            if (notify)
+            {
+                tracked.Session.NotifyStreams();
+            }
+
+            if (Expire(tracked))
+            {
+                tracked.Session.RequestFlush();
             }
             else
             {
-                Publish(tracked[i]);
+                Publish(tracked);
             }
         }
 
@@ -1187,7 +1252,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
-                _connections.Remove(key);
+                _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
             }
         }
@@ -1196,25 +1261,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan NextDelay(DateTimeOffset now)
     {
-        TimeSpan waitFor = TimeSpan.MaxValue;
-        lock (_gate)
+        // The receive loop runs this every pass, so it takes no listener gate and no snapshot: the connection map is
+        // concurrent and each session publishes its next deadline without the gate. A stale deadline costs one pass
+        // that finds the timer not due; it never drops a datagram.
+        long nowTicks = now.UtcTicks;
+        long waitTicks = long.MaxValue;
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
-            foreach (Tracked tracked in _connections.Values)
+            long dueTicks = entry.Value.Session.NextTimeoutTicksFast();
+            if (dueTicks == 0)
             {
-                if (tracked.Session.NextTimeout() is not DateTimeOffset due)
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                TimeSpan delay = due - now;
-                if (delay < waitFor)
-                {
-                    waitFor = delay;
-                }
+            long delayTicks = dueTicks - nowTicks;
+            if (delayTicks < waitTicks)
+            {
+                waitTicks = delayTicks;
             }
         }
 
-        return waitFor;
+        return waitTicks == long.MaxValue ? TimeSpan.MaxValue : TimeSpan.FromTicks(waitTicks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1302,6 +1369,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The listener is closing. The reply is dropped.
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(reply);
+        }
 
         return null;
     }
@@ -1341,7 +1412,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     // The caller does not hold _gate. A short header has no length, so each live length is looked up, longest first.
-    // One byte must remain after the identifier for the packet number, matching the previous scan.
+    // One byte must remain after the identifier for the packet number, matching the previous scan. The connection map
+    // is a concurrent dictionary, so the per-datagram lookup takes no listener-wide lock.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known)
     {
@@ -1353,29 +1425,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
-        lock (_gate)
+        var lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (int length = max; length >= 1; length--)
         {
-            Dictionary<string, Tracked>.AlternateLookup<ReadOnlySpan<char>> lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
-            for (int length = max; length >= 1; length--)
+            if (Volatile.Read(ref _idLengthCounts[length]) == 0)
             {
-                if (_idLengthCounts[length] == 0)
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
-                if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
-                {
-                    known = tracked;
-                    return true;
-                }
+            Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
+            if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+            {
+                known = tracked;
+                return true;
             }
         }
 
         return false;
     }
 
-    // The caller holds _gate.
+    // The caller holds _gate. The count is read without the gate on the short-header lookup path, so publish it with a
+    // volatile write.
     private void NoteIdLength(int length, int delta)
     {
         if ((uint)length - 1u >= (uint)QuicDatagramReader.MaxConnectionIdLength)
@@ -1384,16 +1454,54 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         int updated = _idLengthCounts[length] + delta;
-        _idLengthCounts[length] = updated < 0 ? 0 : updated;
+        Volatile.Write(ref _idLengthCounts[length], updated < 0 ? 0 : updated);
+    }
+
+    // Test hooks for the lock-free short-header lookup. They exercise the same connection map and lookup path the
+    // receive loop uses, without a live handshake.
+    internal object AddConnectionForTest(byte[] id)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            var tracked = new Tracked(null!, null!, id, key, DateTimeOffset.MaxValue, this);
+            NoteIdLength(id.Length, 1);
+            _connections[key] = tracked;
+            return tracked;
+        }
+    }
+
+    internal bool RemoveConnectionForTest(byte[] id, object tracked)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked)
+                && _connections.TryRemove(key, out _))
+            {
+                NoteIdLength(id.Length, -1);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal bool TryMatchShortForTest(byte[] datagram, out object? tracked)
+    {
+        bool matched = TryMatchShort(datagram, out Tracked? known);
+        tracked = known;
+        return matched;
     }
 
     private sealed class Tracked
     {
-        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, DateTimeOffset deadline, ManagedQuicListener owner)
+        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner)
         {
             Session = session;
             Connection = connection;
             LocalId = localId;
+            Key = key;
             Deadline = deadline;
             Owner = owner;
         }
@@ -1401,6 +1509,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ManagedQuicListener Owner { get; }
 
         internal byte[] LocalId { get; }
+
+        internal string Key { get; }
 
         internal DateTimeOffset Deadline { get; }
 
@@ -1418,31 +1528,130 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     /// <summary>
+    /// A small fixed pool of receive reactor threads shared by every connection's short-header queue. A sustained
+    /// upload hands its drain to this pool instead of starting a dedicated thread per connection, so the thread count
+    /// stays bounded no matter how many connections are uploading at once.
+    /// </summary>
+    internal static class ReceiveReactorPool
+    {
+        private static readonly int ThreadCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+
+        // Lock-free handoff: the listener thread enqueues and releases one permit, and a reactor thread waits on the
+        // permit and dequeues. The permit count matches the queued items, so a wake is never lost and the queue stays
+        // bounded by the number of connections that have a drain pending.
+        private static readonly ConcurrentQueue<ShortHeaderQueue> Pending = new();
+
+        private static readonly SemaphoreSlim Signal = new(0);
+
+        private static int _started;
+
+        /// <summary>Test hook. The fixed number of reactor threads in the shared pool.</summary>
+        internal static int ThreadCountForTest => ThreadCount;
+
+        internal static void Enqueue(ShortHeaderQueue queue)
+        {
+            EnsureStarted();
+            Pending.Enqueue(queue);
+            Signal.Release();
+        }
+
+        private static void EnsureStarted()
+        {
+            if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < ThreadCount; i++)
+            {
+                var thread = new Thread(Loop)
+                {
+                    IsBackground = true,
+                    Name = "Titanium.Quic.ReceiveReactor",
+                };
+                thread.Start();
+            }
+        }
+
+        private static void Loop()
+        {
+            while (true)
+            {
+                Signal.Wait();
+                if (Pending.TryDequeue(out ShortHeaderQueue? queue))
+                {
+                    queue.RunReactorDrain();
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// An ordered, bounded queue of established short-header datagrams for one connection, drained on the thread pool.
     /// A connection that stalls while it decrypts or sends cannot hold up the listener, which is what a single receive loop with
     /// every connection on it did: one slow worker stopped the next datagram from being read for every other connection.
     /// </summary>
-    private sealed class ShortHeaderQueue
+    internal sealed class ShortHeaderQueue
     {
-        // Datagrams in flight for one connection: queued plus the batch being handled. Past this the listener waits for a slot,
-        // which is backpressure on the socket, not a drop and not a reorder.
-        internal const int Capacity = 128;
+        // Datagrams in flight for one connection: queued plus the batch being handled. Past this the listener drops the
+        // datagram instead of parking on a waiter, so a slow connection never head-of-line blocks the shared listener.
+        // QUIC retransmits a lost datagram, so the connection stays correct and memory stays bounded.
+        internal const int Capacity = 512;
 
-        private readonly Queue<Queued> _items = new();
+        // Queue depth at which a drain is long enough to move to the shared receive reactor pool. A short
+        // drain (a request or two) stays on the thread pool so it keeps the posting thread's local-queue locality; a sustained
+        // burst (an upload) hands off to the reactor so the long drain does not pay a pool work item per pass.
+        internal const int ReactorQueueThreshold = 8;
 
-        private readonly List<TaskCompletionSource<bool>> _waiters = [];
+        // Incoming bytes processed in one drain before the connection prefers the receive reactor. A request/response
+        // drain (a small request) stays on the thread pool; a sustained upload hands off once it passes this volume.
+        internal const int ReactorDrainBytesThreshold = 65_536;
 
-        private readonly object _gate = new();
+        // Single-producer/single-consumer ring. The listener thread is the only producer and the drain is the only
+        // consumer, so the per-datagram enqueue and dequeue need no monitor. Capacity is a power of two.
+        private readonly Queued[] _ring = new Queued[Capacity];
+
+        private int _head;
+
+        private int _tail;
 
         internal int _reserved;
 
-        private bool _running;
+        // 1 while a drain owns the queue's scratch, 0 otherwise. The producer claims it with a compare-exchange and the
+        // consumer releases it only when the ring is empty, so a queue never runs two drains at once.
+        private int _running;
 
-        private bool _closed;
-
-        // The condition a drain parks on for the next datagram of a burst. Signalled from Post once this queue's gate is
-        // dropped, so the two gates are never nested in the opposite order.
+        // The condition a drain parks on for the next datagram of a burst. Signalled from Post after the datagram is
+        // published to the ring.
         private readonly QuicDatagramSignal _signal = new();
+
+        // 1 while a shared receive reactor thread owns this queue's drain, 0 otherwise. Serializes the shared pool so
+        // two reactor threads never drain the same queue at once.
+        private int _reactorClaimed;
+
+        // Set when a wake is pending for the shared receive reactor pool, so repeated posts coalesce into one enqueue.
+        private int _drainWakeSignaled;
+
+        private int _drainThreadId;
+
+        private int _drainRuns;
+
+        private int _closedFlag;
+
+        // 1 while the current drain runs on a shared reactor thread, 0 while it runs on the thread pool.
+        private int _drainOnReactor;
+
+        // Set by Post when a running thread-pool drain's queue grows past ReactorQueueThreshold, so the drain hands off.
+        private int _reactorHandoffRequested;
+
+        // Sticky per connection: set once a drain proves long, so later drains start on the reactor.
+        private int _preferReactor;
+
+        // Incoming bytes processed in the current drain, reset when a new drain starts.
+        private int _drainBytes;
+
+        // Datagrams dropped because the queue was at Capacity. Test hook.
+        private int _dropped;
 
         /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
         internal IThreadPoolWorkItem Work { get; }
@@ -1458,6 +1667,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // Bulk reads deferred across consecutive batches of this drain. One drain owns the queue, so these lists are not shared.
         internal List<ManagedQuicStream> DeferredBulk { get; } = new(2);
 
+        /// <summary>
+        /// Moves the deferred bulk reads out of the queue so a second stop sees an empty list. The drain slot
+        /// serializes access to the list, so no lock is needed.
+        /// </summary>
+        internal List<ManagedQuicStream> TakeDeferredBulk()
+        {
+            if (DeferredBulk.Count == 0)
+            {
+                return DeferredBulk;
+            }
+
+            var taken = new List<ManagedQuicStream>(DeferredBulk);
+            DeferredBulk.Clear();
+            return taken;
+        }
+
         internal List<ManagedQuicStream> PendingNotify { get; } = new(4);
 
         internal List<ManagedQuicStream.ReadOp> PendingDirect { get; } = new(2);
@@ -1466,85 +1691,77 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal ShortHeaderQueue() => Work = new DrainItem(this);
 
-        internal int Count
+        /// <summary>Bounded pool of datagram buffers for this connection's short-header queue.</summary>
+        internal ShortHeaderDatagramSlab Slab { get; } = new();
+
+        internal int Count => Volatile.Read(ref _tail) - Volatile.Read(ref _head);
+
+        /// <summary>
+        /// Takes one of the connection's slots without waiting. Returns false when the queue is closed or at its cap;
+        /// the caller drops the datagram rather than parking the shared listener on a waiter.
+        /// </summary>
+        internal bool TryReserve()
         {
-            get
+            while (true)
             {
-                lock (_gate)
+                if (Volatile.Read(ref _closedFlag) != 0)
                 {
-                    return _items.Count;
+                    Interlocked.Increment(ref _dropped);
+                    return false;
+                }
+
+                int current = Volatile.Read(ref _reserved);
+                if (current >= Capacity)
+                {
+                    Interlocked.Increment(ref _dropped);
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _reserved, current + 1, current) == current)
+                {
+                    return true;
                 }
             }
         }
 
-        /// <summary>Takes one of the connection's slots, waiting when the connection is at its cap.</summary>
-        internal ValueTask<bool> ReserveAsync(CancellationToken cancellationToken)
-        {
-            TaskCompletionSource<bool> waiter;
-            lock (_gate)
-            {
-                if (_closed)
-                {
-                    return new ValueTask<bool>(false);
-                }
-
-                if (_reserved < Capacity)
-                {
-                    _reserved++;
-                    return new ValueTask<bool>(true);
-                }
-
-                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _waiters.Add(waiter);
-            }
-
-            return WaitForSlotAsync(waiter, cancellationToken);
-        }
-
-        private async ValueTask<bool> WaitForSlotAsync(TaskCompletionSource<bool> waiter, CancellationToken cancellationToken)
-        {
-            if (!cancellationToken.CanBeCanceled)
-            {
-                return await waiter.Task.ConfigureAwait(false);
-            }
-
-            try
-            {
-                return await waiter.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                lock (_gate)
-                {
-                    _waiters.Remove(waiter);
-                }
-
-                return false;
-            }
-        }
+        /// <summary>Test hook. Datagrams dropped because the queue was at capacity.</summary>
+        internal int DroppedForTest => Volatile.Read(ref _dropped);
 
         /// <summary>Queues a datagram whose slot the caller already reserved, and starts a drain if none is running.</summary>
         internal void Post(byte[] datagram, int length)
         {
-            bool start;
-            lock (_gate)
+            if (Volatile.Read(ref _closedFlag) != 0)
             {
-                if (_closed)
-                {
-                    _reserved--;
-                    ArrayPool<byte>.Shared.Return(datagram);
-                    return;
-                }
+                Interlocked.Decrement(ref _reserved);
+                Slab.Return(datagram);
+                return;
+            }
 
-                _items.Enqueue(new Queued(datagram, length));
-                // A drain is already taking items, or this starts one. Either way the datagram is recorded on the queue's
-                // signal once this gate is dropped, so a drain parked on an empty queue for the next datagram of a burst wakes
-                // at once instead of sitting out its window.
-                start = !_running;
-                if (start)
-                {
-                    _running = true;
-                }
+            int tail = _tail;
+            _ring[tail & (Capacity - 1)] = new Queued(datagram, length);
+            Volatile.Write(ref _tail, tail + 1);
+
+            int depth = (tail + 1) - Volatile.Read(ref _head);
+            // A drain is already taking items, or this starts one. Either way the datagram is recorded on the queue's
+            // signal after it is published, so a drain parked on an empty queue for the next datagram of a burst wakes
+            // at once instead of sitting out its window.
+            bool start = Interlocked.CompareExchange(ref _running, 1, 0) == 0;
+            bool useReactor = false;
+            if (start)
+            {
+                // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
+                // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
+                // queue grows past the threshold or the drain processes past the byte-volume threshold.
+                useReactor = Volatile.Read(ref _preferReactor) != 0
+                    || depth > ReactorQueueThreshold
+                    || Session?.PreferReceiveReactor == true;
+                Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
+                Volatile.Write(ref _reactorHandoffRequested, 0);
+                Volatile.Write(ref _drainBytes, 0);
+            }
+            else if (depth > ReactorQueueThreshold)
+            {
+                Volatile.Write(ref _reactorHandoffRequested, 1);
             }
 
             _signal.Set();
@@ -1558,40 +1775,166 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 QuicPathCounters.QueueSchedule();
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
+            if (useReactor)
+            {
+                WakeDrainThread();
+            }
+            else
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: true);
+            }
         }
 
-        /// <summary>Takes the next datagram. An empty queue does not end the drain: <see cref="Stop"/> does, under the same gate.</summary>
-        internal Queued Take()
+        /// <summary>True while the current drain runs on the dedicated receive reactor thread.</summary>
+        internal bool DrainOnReactor => Volatile.Read(ref _drainOnReactor) != 0;
+
+        /// <summary>Marks this connection as preferring the receive reactor for its drains.</summary>
+        internal void PreferReactor() => Volatile.Write(ref _preferReactor, 1);
+
+        /// <summary>Test hook. True once this connection has preferred the receive reactor.</summary>
+        internal bool PrefersReactorForTest => Volatile.Read(ref _preferReactor) != 0;
+
+        /// <summary>Counts the incoming bytes of the current drain and marks the connection as preferring the reactor past the threshold.</summary>
+        internal void NoteDrainBytes(int bytes)
         {
-            lock (_gate)
+            if (Interlocked.Add(ref _drainBytes, bytes) > ReactorDrainBytesThreshold)
             {
-                return _items.Count == 0 ? default : _items.Dequeue();
+                PreferReactor();
             }
         }
 
         /// <summary>
-        /// Waits on this queue's own signal for a datagram to be posted, for at most <paramref name="budgetTicks"/>.
-        /// <para>
-        /// A drain that has just emptied the queue parks here instead of spinning. <see cref="Post"/> records the datagram when
-        /// a drain is running, so the wait ends the moment the next one of the burst is queued and not when the budget runs out;
-        /// an idle socket costs one parked thread for the budget and no CPU at all.
-        /// </para>
+        /// Hands a running thread-pool drain to the dedicated receive reactor once its queue has grown past
+        /// <see cref="ReactorQueueThreshold"/> or the drain has processed past <see cref="ReactorDrainBytesThreshold"/>.
+        /// The drain slot stays claimed, so the reactor continues the same drain.
         /// </summary>
-        /// <param name="budgetTicks">The longest to wait, in <see cref="Stopwatch"/> ticks.</param>
-        internal void WaitForQueuedDatagram(long budgetTicks)
+        internal bool TryHandoffToReactor()
         {
-            long start = Stopwatch.GetTimestamp();
-            while (Count == 0)
+            if (Volatile.Read(ref _drainOnReactor) != 0)
             {
-                long remaining = budgetTicks - (Stopwatch.GetTimestamp() - start);
-                if (remaining <= 0 || !_signal.WaitOne(remaining))
-                {
-                    return;
-                }
-
-                _signal.Take();
+                return false;
             }
+
+            if (Volatile.Read(ref _reactorHandoffRequested) == 0 && Volatile.Read(ref _preferReactor) == 0)
+            {
+                return false;
+            }
+
+            Volatile.Write(ref _reactorHandoffRequested, 0);
+            Volatile.Write(ref _drainOnReactor, 1);
+            return true;
+        }
+
+        // Signals the shared receive reactor pool that this queue has a drain to run. The pool is a small fixed set of
+        // threads shared by every connection, so a sustained upload does not start a dedicated thread per connection.
+        internal bool WakeDrainThread()
+        {
+            if (Volatile.Read(ref _closedFlag) != 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
+            {
+                ReceiveReactorPool.Enqueue(this);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Runs this queue's drain on a shared receive reactor thread. Only one reactor thread owns the queue at a time;
+        /// a wake that arrives while the drain runs is observed before the claim is released.
+        /// </summary>
+        internal void RunReactorDrain()
+        {
+            if (Interlocked.CompareExchange(ref _reactorClaimed, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                while (true)
+                {
+                    if (Interlocked.Exchange(ref _drainWakeSignaled, 0) == 0)
+                    {
+                        return;
+                    }
+
+                    if (Volatile.Read(ref _closedFlag) != 0)
+                    {
+                        StopDrain(this);
+                        return;
+                    }
+
+                    Volatile.Write(ref _drainThreadId, ThreadFacts.ManagedThreadId);
+                    Interlocked.Increment(ref _drainRuns);
+                    try
+                    {
+                        if (DrainQueue(this))
+                        {
+                            // The drain handed itself back to the reactor; run it again.
+                            Interlocked.Exchange(ref _drainWakeSignaled, 1);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // The session stopped while this drain was flushing. The drain ends; the process does not.
+                        StopDrain(this);
+                        return;
+                    }
+                    catch (Exception)
+                    {
+                        // A connection that faults on its own thread must not take the drain down.
+                        StopDrain(this);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _reactorClaimed, 0);
+                if (Volatile.Read(ref _drainWakeSignaled) != 0 && Volatile.Read(ref _closedFlag) == 0)
+                {
+                    ReceiveReactorPool.Enqueue(this);
+                }
+            }
+        }
+
+        /// <summary>Test hook. How many times the receive reactor woke and ran a drain.</summary>
+        internal int DrainRunsForTest => Volatile.Read(ref _drainRuns);
+
+        /// <summary>Test hook. The managed id of the receive reactor thread, or 0 before it starts.</summary>
+        internal int DrainThreadIdForTest => Volatile.Read(ref _drainThreadId);
+
+        /// <summary>Signals the receive reactor to continue a drain that was deferred behind a flush.</summary>
+        internal bool ResumeDrain() => WakeDrainThread();
+
+        /// <summary>
+        /// Takes up to <paramref name="max"/> datagrams under one gate acquisition, in FIFO order. An empty queue does not end
+        /// the drain: <see cref="Stop"/> does, under the same gate.
+        /// </summary>
+        internal int TakeBatch(byte[][] batch, int[] lengths, int max)
+        {
+            int head = _head;
+            int tail = Volatile.Read(ref _tail);
+            int taken = 0;
+            while (taken < max && head != tail)
+            {
+                Queued item = _ring[head & (Capacity - 1)];
+                batch[taken] = item.Buffer!;
+                lengths[taken] = item.Length;
+                head++;
+                taken++;
+            }
+
+            if (taken > 0)
+            {
+                Volatile.Write(ref _head, head);
+            }
+
+            return taken;
         }
 
         /// <summary>The signal a drain parks on between two batches of a burst.</summary>
@@ -1601,61 +1944,95 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// the last pass was running keeps the drain alive, so a queue never has two drains at once.</summary>
         internal bool Stop()
         {
-            lock (_gate)
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail))
             {
-                if (_items.Count > 0)
-                {
-                    return false;
-                }
-
-                _running = false;
-                return true;
+                return false;
             }
+
+            return ReleaseDrain();
         }
 
-        /// <summary>Gives a slot back once its datagram has been handled.</summary>
-        internal void Release()
+        /// <summary>
+        /// Ends the drain if the queue is empty, running the deferred-bulk and pending-delivery finish work while the
+        /// drain still owns the queue's scratch. Returns true when the drain ended; false when a datagram posted during
+        /// the release was reclaimed so the same drain continues.
+        /// </summary>
+        internal bool TryEndDrain()
         {
-            TaskCompletionSource<bool>? waiter = null;
-            lock (_gate)
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail))
             {
-                _reserved--;
-                if (_waiters.Count > 0 && _reserved < Capacity)
-                {
-                    _reserved++;
-                    waiter = _waiters[0];
-                    _waiters.RemoveAt(0);
-                }
+                return false;
             }
 
-            waiter?.TrySetResult(true);
+            try
+            {
+                FinishBulk(this, force: true);
+                DeliverPending(this);
+            }
+            catch
+            {
+                // A faulting finish must not leave the drain slot claimed.
+                Interlocked.Exchange(ref _running, 0);
+                throw;
+            }
+
+            return ReleaseDrain();
+        }
+
+        // Releases the drain slot. Returns true when the drain ended, false when a datagram posted during the release
+        // was reclaimed so the same drain continues.
+        private bool ReleaseDrain()
+        {
+            if (Interlocked.CompareExchange(ref _running, 0, 1) != 1)
+            {
+                return true;
+            }
+
+            // A producer that enqueued and observed _running == 1 before the exchange did not start a drain. Re-check
+            // the ring and reclaim the drain if no producer has already started a new one.
+            if (Volatile.Read(ref _head) != Volatile.Read(ref _tail)
+                && Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>Gives <paramref name="count"/> slots back under one gate acquisition.</summary>
+        internal void ReleaseBatch(int count)
+        {
+            if (count <= 0)
+            {
+                return;
+            }
+
+            Interlocked.Add(ref _reserved, -count);
         }
 
         internal void Close()
         {
-            Queued[] leftover;
-            TaskCompletionSource<bool>[] waiters;
-            lock (_gate)
-            {
-                _closed = true;
-                leftover = _items.ToArray();
-                _items.Clear();
-                waiters = _waiters.ToArray();
-                _waiters.Clear();
-                _running = false;
-            }
+            Volatile.Write(ref _closedFlag, 1);
 
             // A drain parked for the next datagram of a burst has to observe the close now, not when its budget ends.
             _signal.Close();
 
-            for (int i = 0; i < leftover.Length; i++)
+            // With no drain active, no consumer can be touching the ring, so return the queued buffers here. An active
+            // drain observes the close and returns the remaining buffers as it drains.
+            if (Volatile.Read(ref _running) == 0)
             {
-                ArrayPool<byte>.Shared.Return(leftover[i].Buffer!);
-            }
+                int head = _head;
+                int tail = Volatile.Read(ref _tail);
+                while (head != tail)
+                {
+                    int slot = head & (Capacity - 1);
+                    Queued item = _ring[slot];
+                    _ring[slot] = default;
+                    Slab.Return(item.Buffer!);
+                    head++;
+                }
 
-            for (int i = 0; i < waiters.Length; i++)
-            {
-                waiters[i].TrySetResult(false);
+                Volatile.Write(ref _head, head);
             }
         }
 
@@ -1673,11 +2050,23 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 try
                 {
-                    DrainQueue(queue);
+                    if (DrainQueue(queue))
+                    {
+                        if (!queue.WakeDrainThread())
+                        {
+                            StopDrain(queue);
+                        }
+                    }
                 }
                 catch (OperationCanceledException)
                 {
                     // The session stopped while this drain was flushing. The drain ends; the process does not.
+                    StopDrain(queue);
+                }
+                catch (Exception)
+                {
+                    // A connection that faults on its own thread must not take the drain down.
+                    StopDrain(queue);
                 }
             }
         }
@@ -1732,5 +2121,131 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         public void Dispose()
         {
         }
+    }
+}
+
+/// <summary>
+/// A bounded, thread-safe pool of short-header datagram buffers owned by one connection's queue.
+/// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
+/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Each class keeps at most
+/// <see cref="MaxPerClass"/> buffers (256 total across all classes), and every buffer is SOH
+/// (at most 65,536 B, no LOH). A rent from an empty class falls back to <see cref="ArrayPool{T}.Shared"/>;
+/// a return to a full class falls back to <see cref="ArrayPool{T}.Shared"/>.
+/// </summary>
+internal sealed class ShortHeaderDatagramSlab
+{
+    // Per-class cap. Four classes * 64 = 256 buffers maximum, so the slab cannot grow unboundedly.
+    internal const int MaxPerClass = 64;
+
+    internal const int MaxBuffers = MaxPerClass * 4;
+
+    // Power-of-two class sizes, all <= 65,536 B (SOH). ArrayPool<byte>.Shared returns the smallest
+    // power-of-two bucket >= the request, so a buffer's Length maps back to its class unambiguously.
+    private static readonly int[] ClassSizes = [2048, 4096, 16384, 65536];
+
+    private readonly object _gate = new();
+
+    private readonly byte[][][] _stacks = new byte[ClassSizes.Length][][];
+
+    private readonly int[] _counts = new int[ClassSizes.Length];
+
+    internal ShortHeaderDatagramSlab()
+    {
+        for (int i = 0; i < _stacks.Length; i++)
+        {
+            _stacks[i] = new byte[MaxPerClass][];
+        }
+    }
+
+    /// <summary>Total buffers currently held by the slab across all classes.</summary>
+    internal int PooledCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int total = 0;
+                for (int i = 0; i < _counts.Length; i++)
+                {
+                    total += _counts[i];
+                }
+
+                return total;
+            }
+        }
+    }
+
+    /// <summary>Returns a buffer of at least <paramref name="length"/> bytes, reusing a pooled slot when one is free.</summary>
+    internal byte[] Rent(int length)
+    {
+        int cls = ClassOf(length);
+        if (cls < 0)
+        {
+            return ArrayPool<byte>.Shared.Rent(length);
+        }
+
+        lock (_gate)
+        {
+            int count = _counts[cls];
+            if (count > 0)
+            {
+                count--;
+                byte[] buffer = _stacks[cls][count];
+                _stacks[cls][count] = null!;
+                _counts[cls] = count;
+                return buffer;
+            }
+        }
+
+        return ArrayPool<byte>.Shared.Rent(ClassSizes[cls]);
+    }
+
+    /// <summary>Returns a buffer to the slab, or to <see cref="ArrayPool{T}.Shared"/> when its class is full.</summary>
+    internal void Return(byte[] buffer)
+    {
+        int cls = ClassOf(buffer.Length);
+        if (cls < 0 || buffer.Length < ClassSizes[cls])
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            return;
+        }
+
+        lock (_gate)
+        {
+            int count = _counts[cls];
+            if (count < MaxPerClass)
+            {
+                _stacks[cls][count] = buffer;
+                _counts[cls] = count + 1;
+                return;
+            }
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    private static int ClassOf(int length)
+    {
+        if (length <= ClassSizes[0])
+        {
+            return 0;
+        }
+
+        if (length <= ClassSizes[1])
+        {
+            return 1;
+        }
+
+        if (length <= ClassSizes[2])
+        {
+            return 2;
+        }
+
+        if (length <= ClassSizes[3])
+        {
+            return 3;
+        }
+
+        return -1;
     }
 }
