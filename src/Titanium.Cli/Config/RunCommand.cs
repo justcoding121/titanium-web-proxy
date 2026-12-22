@@ -312,10 +312,22 @@ internal static class RunCommand
         PlusActivationContext? plusContext = null;
         void RefreshReverseProxy()
         {
-            proxy.ReverseProxy = BuildReverseProxyOptions(
-                routes, clusterManager, loadBalancer, middleware, grpcJsonTranscoder, policies, policyHandlers,
-                pluginHost.Plugins, BuildScriptPipeline(pluginHost, scriptPipeline), plusContext?.FleetRateStore,
-                geoIpHost.Resolver);
+            ApplyReverseProxy(
+                proxy,
+                new ReverseProxyWiring
+                {
+                    Routes = routes,
+                    ClusterManager = clusterManager,
+                    Middleware = middleware,
+                    GrpcJsonTranscoder = grpcJsonTranscoder,
+                    Policies = policies,
+                    PolicyHandlers = policyHandlers,
+                    RoutePlugins = pluginHost.Plugins,
+                    ScriptPipeline = BuildScriptPipeline(pluginHost, scriptPipeline),
+                    FleetRateStore = plusContext?.FleetRateStore,
+                    GeoIpResolver = geoIpHost.Resolver,
+                },
+                loadBalancer);
         }
 
         AdminServer? adminServer = null;
@@ -1047,6 +1059,51 @@ internal static class RunCommand
     {
         var drainSeconds = server?.DrainTimeoutSeconds ?? 10;
         return drainSeconds < 0 ? 0 : drainSeconds;
+    }
+
+    /// <summary>
+    ///     Runtime state that decides whether reverse-proxy features are active. A plain <c>forwardHost</c>
+    ///     listener has none of these, so <see cref="ProxyServer.ReverseProxy" /> stays null and the H3 flat
+    ///     runner and terminate-lite fast paths stay eligible.
+    /// </summary>
+    internal sealed class ReverseProxyWiring
+    {
+        internal IReadOnlyCollection<RouteConfig> Routes { get; init; } = [];
+        internal IClusterManager ClusterManager { get; init; } = new ClusterManager();
+        internal IReadOnlyCollection<IProxyMiddleware> Middleware { get; init; } = [];
+        internal IGrpcJsonTranscoder? GrpcJsonTranscoder { get; init; }
+        internal IReadOnlyCollection<RoutePolicyConfig>? Policies { get; init; }
+        internal IReadOnlyCollection<IRoutePolicyHandler>? PolicyHandlers { get; init; }
+        internal IReadOnlyDictionary<string, IProxyMiddleware>? RoutePlugins { get; init; }
+        internal IScriptPhaseHost? ScriptPipeline { get; init; }
+        internal IFleetRateStore? FleetRateStore { get; init; }
+        internal IGeoIpResolver? GeoIpResolver { get; init; }
+
+        internal bool IsActive =>
+            Routes.Count > 0
+            || ClusterManager.Snapshot.Clusters.Count > 0
+            || Middleware.Count > 0
+            || GrpcJsonTranscoder is not null
+            || Policies is { Count: > 0 }
+            || PolicyHandlers is { Count: > 0 }
+            || RoutePlugins is { Count: > 0 }
+            || ScriptPipeline is not null
+            || FleetRateStore is not null
+            || GeoIpResolver is not null;
+    }
+
+    /// <summary>
+    ///     Assigns <see cref="ProxyServer.ReverseProxy" /> only when reverse-proxy features are active. A plain
+    ///     <c>forwardHost</c> listener leaves it null so the H3 flat runner and terminate-lite fast paths stay eligible.
+    /// </summary>
+    internal static void ApplyReverseProxy(ProxyServer proxy, ReverseProxyWiring wiring, LoadBalancer loadBalancer)
+    {
+        proxy.ReverseProxy = wiring.IsActive
+            ? BuildReverseProxyOptions(
+                wiring.Routes, wiring.ClusterManager, loadBalancer, wiring.Middleware, wiring.GrpcJsonTranscoder,
+                wiring.Policies, wiring.PolicyHandlers, wiring.RoutePlugins, wiring.ScriptPipeline,
+                wiring.FleetRateStore, wiring.GeoIpResolver)
+            : null;
     }
 
     internal static ReverseProxyOptions BuildReverseProxyOptions( // NOSONAR S107 -- Reverse-proxy wiring keeps dependencies explicit without an options bag.
@@ -2033,6 +2090,18 @@ internal static class RunCommand
             ep.ForwardHost = listener.ForwardHost;
             ep.ForwardPort = listener.ForwardPort ?? (forwardCleartext ? 80 : 443);
             ep.ForwardCleartext = forwardCleartext;
+            if (forwardCleartext && !listener.Passthrough && ep.EnableHttp3)
+            {
+                // A cleartext forwardHost origin speaks HTTP/1.1. Pin the QUIC auth policy to Http11 so the
+                // H3 flat request runner (which requires an explicit Http11 upstream) stays eligible, matching
+                // the library host. The TCP side keeps Auto: a BeforeSslAuthenticate handler would set
+                // HasBeforeSslAuthenticateHandlers and block the inline H1 relay.
+                ep.BeforeQuicAuthenticate += (_, args) =>
+                {
+                    args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+                    return Task.CompletedTask;
+                };
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(listener.GenericCertificateName))
