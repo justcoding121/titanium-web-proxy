@@ -229,6 +229,7 @@ public sealed class ManagedQuicStream : Stream
         Volatile.Write(ref _writeAborted, 0);
         _abortError = 0;
         _disposed = false;
+        InlineBulkReadContinuation = false;
         ActorNext = null;
         SessionListIndex = -1;
         Volatile.Write(ref _actorQueued, 0);
@@ -560,7 +561,7 @@ public sealed class ManagedQuicStream : Stream
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Notify()
+    internal void Notify(ref List<ReadOp>? deferredInline)
     {
         ReadOp? first;
         List<ReadOp>? more;
@@ -577,13 +578,15 @@ public sealed class ManagedQuicStream : Stream
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.Notify, _session.LocalEndPoint.Port, 0);
 #endif
-        // Each read resumes on the pool, so the reader's code never runs on the thread that called Notify.
-        first?.Wake();
+        // A read that did not opt in resumes on the pool, so its code never runs on the thread that called
+        // Notify. An opted-in bulk read publishes its continuation inline, but the caller defers that publish
+        // until after the dispatch lock is released so the origin write never runs under it.
+        first?.WakeDeferred(ref deferredInline);
         if (more is not null)
         {
             for (int i = 0; i < more.Count; i++)
             {
-                more[i].Wake();
+                more[i].WakeDeferred(ref deferredInline);
             }
         }
 
@@ -1626,6 +1629,11 @@ public sealed class ManagedQuicStream : Stream
         // same read (abort versus a handoff) must not call SetResult after SetException.
         private short _postedVersion = -1;
 
+        // Result held between posting under the read gate and publishing after the caller's lock is released.
+        private int _deferredResult;
+
+        private Exception? _deferredError;
+
         internal void ArmPeerReset(Exception error) => _deliveryError = error;
 
         internal void CompleteFromDelivery(int count)
@@ -1641,7 +1649,10 @@ public sealed class ManagedQuicStream : Stream
         {
             _buffer = buffer;
             Token = token;
-            _inlineContinuation = _owner.InlineBulkReadContinuation && buffer.Length >= ReadAheadBytes;
+            // An opted-in stream (the H3 relay body pump) runs its continuation inline regardless of the
+            // destination size: the chunked pump's read destination can be smaller than a read-ahead slab.
+            // The pump itself yields to the pool as soon as an origin write does not complete synchronously.
+            _inlineContinuation = _owner.InlineBulkReadContinuation;
             short version = _core.Version;
             if (Step(out int result, out Exception? error) == StepResult.Pending)
             {
@@ -1671,13 +1682,40 @@ public sealed class ManagedQuicStream : Stream
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
             {
-                Finish(result, error);
+                Finish(result, error, _inlineContinuation);
+            }
+        }
+
+        // Wakes a read from Notify, which runs under the connection's dispatch lock. An opted-in inline
+        // continuation is collected here and published by the caller after that lock is released, so the
+        // origin write never runs under the dispatch lock.
+        internal void WakeDeferred(ref List<ReadOp>? deferredInline)
+        {
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
+#endif
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderResume();
+            }
+
+            if (Step(out int result, out Exception? error) == StepResult.Done)
+            {
+                if (_inlineContinuation)
+                {
+                    deferredInline ??= new List<ReadOp>(1);
+                    Finish(result, error, inlineContinuation: true, deferredInline);
+                }
+                else
+                {
+                    Finish(result, error);
+                }
             }
         }
 
         // Completes a read whose bytes the connection already copied into its destination (a pre-pull), on the
-        // thread that delivered them, instead of queueing a separate pool item to run Step. The continuation is
-        // still published asynchronously, so the reader's code never runs on the delivering thread.
+        // thread that delivered them, instead of queueing a separate pool item to run Step. An opted-in bulk
+        // read publishes its continuation inline on this thread; every other read keeps the asynchronous publish.
         internal void CompletePrePulled()
         {
             if (QuicPathCounters.Enabled)
@@ -1687,7 +1725,7 @@ public sealed class ManagedQuicStream : Stream
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
             {
-                Finish(result, error);
+                Finish(result, error, _inlineContinuation);
             }
         }
 
@@ -1981,7 +2019,7 @@ public sealed class ManagedQuicStream : Stream
             }
         }
 
-        private void Finish(int result, Exception? error, bool inlineContinuation = false)
+        private void Finish(int result, Exception? error, bool inlineContinuation = false, List<ReadOp>? deferredInline = null)
         {
             Unregister();
             // A direct handoff publishes on the receive thread and does not return through Step. Abort may have
@@ -2016,10 +2054,23 @@ public sealed class ManagedQuicStream : Stream
                 _core.RunContinuationsAsynchronously = false;
             }
 
+            if (deferredInline is not null)
+            {
+                // The caller holds a lock that must not span the continuation (the connection dispatch lock).
+                // The result is already posted under the read gate, so a later Abort cannot publish a second
+                // result; the caller publishes this one after releasing its lock.
+                _deferredResult = result;
+                _deferredError = error;
+                deferredInline.Add(this);
+                return;
+            }
+
             // The hot-path copy continuation runs inline on the delivering thread. Publish outside the read gate so
             // the continuation's next read can take the gate without re-entering it.
             Publish(result, error);
         }
+
+        internal void PublishDeferred() => Publish(_deferredResult, _deferredError);
 
         private bool TryPostLocked(ref int result, ref Exception? error)
         {

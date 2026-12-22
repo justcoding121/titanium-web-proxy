@@ -907,12 +907,12 @@ internal sealed class H3FlatRequestRunner
         // Headers are already on the origin. One task copies the request body. The other relays
         // the response. Each stream has one reader and one writer.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_token);
-        // The known-length body copy is the only reader of this stream while the pump runs. Let its bulk
-        // reads publish their continuation inline on the QUIC drain thread, so the origin write runs there
-        // instead of after a ThreadPool hop. The copy loop only continues inline while each origin write
-        // completes synchronously; the first incomplete write yields back to the pool.
-        if (_requestContentLength >= 0)
-            _stream.InlineReadContinuation = true;
+        // The body copy is the only reader of this stream while the pump runs. Let its bulk reads publish
+        // their continuation inline on the QUIC drain thread, so the origin write runs there instead of
+        // after a ThreadPool hop. This applies to both the known-length and the chunked (unknown-length)
+        // pump. The copy loop only continues inline while each origin write completes synchronously; the
+        // first incomplete write yields back to the pool.
+        _stream.InlineReadContinuation = true;
         var pump = _requestContentLength >= 0
             ? CopyH3BodyKnownLengthAsync(_requestContentLength, linked.Token)
             : CopyH3BodyAsChunksAsync(linked.Token);
