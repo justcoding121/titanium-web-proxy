@@ -3,6 +3,7 @@ using System;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -159,6 +160,65 @@ public sealed class QuicBulkHandoffTests
         Assert.AreEqual(2, await parked);
         session.RetireStream(stream);
     }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ACancelledFlushFinishesTheDeferredBulkRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        core.StartServer(ServerId, certificate, Parameters(1 << 20));
+        byte[] payload = new byte[600];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)(i + 1);
+        }
+
+        Inject(core, 0, payload);
+        using var session = Session(core);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        byte[] buffer = new byte[2048];
+        ValueTask<int> read = stream.ReadAsync(buffer);
+        Assert.IsFalse(read.IsCompleted, "a bulk read with nothing notified yet parks");
+        Assert.IsTrue(stream.MayTakeBulkHandoff);
+
+        var queue = new ManagedQuicListener.ShortHeaderQueue { Session = session };
+        try
+        {
+            // The drain defers the parked bulk read instead of copying it in this pass.
+            session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
+            Assert.AreEqual(1, queue.DeferredBulk.Count, "the parked bulk read is deferred to the end of the drain");
+            Assert.AreEqual(1, BulkDeferred(stream), "the stream is marked as deferred");
+
+            // Claim the drain slot as a running drain would, then end it through the cancelled-flush path.
+            typeof(ManagedQuicListener.ShortHeaderQueue)
+                .GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(queue, 1);
+
+            MethodInfo drainAfterFlush = typeof(ManagedQuicListener)
+                .GetMethod("DrainAfterFlush", BindingFlags.NonPublic | BindingFlags.Static)!;
+            drainAfterFlush.Invoke(null, [queue, new byte[queue.Batch.Length][], 0, ValueTask.FromCanceled(new CancellationToken(canceled: true))]);
+
+            Assert.AreEqual(0, queue.DeferredBulk.Count, "the cancelled drain finished its deferred bulk list");
+            Assert.AreEqual(0, BulkDeferred(stream), "the deferred flag is cleared");
+
+            int count = await read.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.AreEqual(payload.Length, count);
+            CollectionAssert.AreEqual(payload, buffer[..payload.Length]);
+        }
+        finally
+        {
+            queue.Close();
+            session.RetireStream(stream);
+        }
+    }
+
+    private static int BulkDeferred(ManagedQuicStream stream) =>
+        (int)typeof(ManagedQuicStream)
+            .GetField("_bulkDeferred", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(stream)!;
 
     [TestMethod]
     [Timeout(20000)]

@@ -984,6 +984,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         queue.PendingDirect.Clear();
     }
 
+    // A drain that ends because the session stopped (a cancelled flush or a fault) must still finish its deferred bulk
+    // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it.
+    private static void StopDrain(ShortHeaderQueue queue)
+    {
+        try
+        {
+            FinishBulk(queue, force: true);
+            DeliverPending(queue);
+        }
+        finally
+        {
+            queue.Stop();
+        }
+    }
+
     private static void TryRelease(ShortHeaderQueue queue)
     {
         try
@@ -1031,8 +1046,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (OperationCanceledException)
         {
             ReturnBatch(queue, batch, taken);
-            DeliverPending(queue);
-            queue.Stop();
+            StopDrain(queue);
             return;
         }
         catch (Exception)
@@ -1046,22 +1060,31 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             DeliverPending(queue);
             if (queue.DrainOnReactor)
             {
-                queue.ResumeDrain();
+                if (!queue.ResumeDrain())
+                {
+                    StopDrain(queue);
+                }
+
                 return;
             }
 
             if (DrainQueue(queue))
             {
-                queue.WakeDrainThread();
+                if (!queue.WakeDrainThread())
+                {
+                    StopDrain(queue);
+                }
             }
         }
         catch (OperationCanceledException)
         {
             // The session stopped while this drain was flushing. The drain ends; the process does not.
+            StopDrain(queue);
         }
         catch (Exception)
         {
             // A connection that faults on its own thread must not take the drain down.
+            StopDrain(queue);
         }
     }
 
@@ -1758,17 +1781,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         // Signals the shared receive reactor pool that this queue has a drain to run. The pool is a small fixed set of
         // threads shared by every connection, so a sustained upload does not start a dedicated thread per connection.
-        internal void WakeDrainThread()
+        internal bool WakeDrainThread()
         {
             if (Volatile.Read(ref _closedFlag) != 0)
             {
-                return;
+                return false;
             }
 
             if (Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
             {
                 ReceiveReactorPool.Enqueue(this);
             }
+
+            return true;
         }
 
         /// <summary>
@@ -1793,6 +1818,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     if (Volatile.Read(ref _closedFlag) != 0)
                     {
+                        StopDrain(this);
                         return;
                     }
 
@@ -1809,11 +1835,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     catch (OperationCanceledException)
                     {
                         // The session stopped while this drain was flushing. The drain ends; the process does not.
+                        StopDrain(this);
                         return;
                     }
                     catch (Exception)
                     {
                         // A connection that faults on its own thread must not take the drain down.
+                        StopDrain(this);
                         return;
                     }
                 }
@@ -1835,15 +1863,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal int DrainThreadIdForTest => Volatile.Read(ref _drainThreadId);
 
         /// <summary>Signals the receive reactor to continue a drain that was deferred behind a flush.</summary>
-        internal void ResumeDrain()
-        {
-            if (Volatile.Read(ref _closedFlag) != 0)
-            {
-                return;
-            }
-
-            WakeDrainThread();
-        }
+        internal bool ResumeDrain() => WakeDrainThread();
 
         /// <summary>
         /// Takes up to <paramref name="max"/> datagrams under one gate acquisition, in FIFO order. An empty queue does not end
@@ -1986,12 +2006,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     if (DrainQueue(queue))
                     {
-                        queue.WakeDrainThread();
+                        if (!queue.WakeDrainThread())
+                        {
+                            StopDrain(queue);
+                        }
                     }
                 }
                 catch (OperationCanceledException)
                 {
                     // The session stopped while this drain was flushing. The drain ends; the process does not.
+                    StopDrain(queue);
+                }
+                catch (Exception)
+                {
+                    // A connection that faults on its own thread must not take the drain down.
+                    StopDrain(queue);
                 }
             }
         }
