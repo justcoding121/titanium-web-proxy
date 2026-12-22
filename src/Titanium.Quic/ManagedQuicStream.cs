@@ -1988,7 +1988,8 @@ public sealed class ManagedQuicStream : Stream
             // already won, or may win while this result is still unpublished. A successful byte count or a clean
             // end is not delivered once the local read abort is visible. Cancel stays a cancellation.
             // The result is published under the same gate Abort uses to detach the read. A continuation that ran
-            // inline could re-enter that gate, so it is always queued even when the caller is already on the pool.
+            // inline could re-enter that gate, so the default path queues it even when the caller is already on
+            // the pool. The opted-in bulk path below publishes outside the gate instead.
             if (!inlineContinuation)
             {
                 lock (_owner._readGate)
