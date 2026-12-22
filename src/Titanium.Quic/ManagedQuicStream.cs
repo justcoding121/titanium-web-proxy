@@ -1137,6 +1137,101 @@ public sealed class ManagedQuicStream : Stream
         }
     }
 
+    /// <summary>
+    /// Copies the delivered bytes for a parked or active small read and installs them under one acquisition of the read
+    /// gate. The core copy runs while the gate is held so the drain does not take the gate twice per stream per batch and
+    /// the state the copy was planned against cannot change underneath it. Caller holds the connection gate.
+    /// </summary>
+    internal bool TryPrePull(
+        QuicConnectionCore core,
+        ulong streamId,
+        ref byte[]? spare,
+        out bool consumed,
+        out ReadOp? woken,
+        out long newOffset,
+        out bool countPositive)
+    {
+        consumed = false;
+        woken = null;
+        newOffset = 0;
+        countPositive = false;
+        lock (_readGate)
+        {
+            if (!CanPrePullLocked())
+            {
+                UpdateCanPrePullLocked();
+                return false;
+            }
+
+            long offset = _offset;
+            spare ??= ArrayPool<byte>.Shared.Rent(ReadAheadBytes);
+            int count = core.CopyDelivered(streamId, offset, spare.AsSpan(0, ReadAheadBytes));
+            bool coreDrained = count < ReadAheadBytes;
+            long next = offset + count;
+            bool readClosed = core.IsStreamReadClosed(streamId, count > 0 ? next : offset);
+            // A wake that copied nothing while bytes are waiting has to notify. Swallowing it leaves the
+            // reader parked on a generation that already observed this datagram.
+            if (count == 0 && !readClosed && core.AvailableDelivered(streamId, offset) > 0)
+            {
+                return false;
+            }
+
+            // An abort or dispose can set its flag without the gate, so the plan is re-checked before anything is installed.
+            if (!CanPrePullLocked())
+            {
+                UpdateCanPrePullLocked();
+                return false;
+            }
+
+            long resetAt = count > 0 ? next : offset;
+            long peerResetError = 0;
+            bool peerReset = readClosed && core.TryGetPeerReset(streamId, resetAt, out peerResetError);
+            if (count <= 0 && !readClosed)
+            {
+                if (coreDrained)
+                {
+                    _drainedGeneration = _generation;
+                }
+
+                return true;
+            }
+
+            if (count > 0)
+            {
+                _readAhead = spare;
+                _readAheadStart = 0;
+                _readAheadEnd = count;
+                consumed = true;
+                newOffset = next;
+                countPositive = true;
+            }
+
+            if (readClosed)
+            {
+                if (peerReset)
+                {
+                    _peerResetError = peerResetError;
+                    Volatile.Write(ref _peerReset, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref _readAheadClosed, 1);
+                }
+            }
+
+            woken = _parked;
+            _parked = null;
+            _generation++;
+            if (coreDrained)
+            {
+                _drainedGeneration = _generation;
+            }
+
+            UpdateCanPrePullLocked();
+            return true;
+        }
+    }
+
     internal bool StreamCreditTight(long offset)
     {
         long limit = Volatile.Read(ref _knownReceiveLimit);

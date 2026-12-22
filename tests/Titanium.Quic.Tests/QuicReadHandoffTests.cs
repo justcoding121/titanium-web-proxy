@@ -632,6 +632,116 @@ public sealed class QuicReadHandoffTests
             ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancellationToken).AsTask();
 
+    [TestMethod]
+    public void PrePullRefusesAStreamWithNoParkedRead()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new NullTransport();
+        using var session = new QuicConnectionSession(
+            core,
+            transport,
+            new IPEndPoint(IPAddress.Loopback, 5000),
+            new IPEndPoint(IPAddress.Loopback, 5001),
+            ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        byte[]? spare = null;
+        Assert.IsFalse(stream.TryPrePull(core, 0, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive));
+        Assert.IsFalse(consumed);
+        Assert.IsNull(woken);
+        Assert.AreEqual(0, newOffset);
+        Assert.IsFalse(countPositive);
+        Assert.IsNull(spare, "a refused pre-pull must not rent a slab");
+        session.RetireStream(stream);
+    }
+
+    [TestMethod]
+    public async Task PrePullOnAnEmptyOpenStreamRecordsTheDrainedGeneration()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new NullTransport();
+        using var session = new QuicConnectionSession(
+            core,
+            transport,
+            new IPEndPoint(IPAddress.Loopback, 5000),
+            new IPEndPoint(IPAddress.Loopback, 5001),
+            ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        byte[] buffer = new byte[16];
+        ValueTask<int> read = stream.ReadAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted);
+        Assert.IsTrue(stream.MayTakePrePulledRead);
+
+        byte[]? spare = null;
+        Assert.IsTrue(stream.TryPrePull(core, 0, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive));
+        Assert.IsFalse(consumed);
+        Assert.IsNull(woken, "nothing was delivered, so the parked read stays parked");
+        Assert.AreEqual(0, newOffset);
+        Assert.IsFalse(countPositive);
+        Assert.IsNotNull(spare, "the rented slab is kept for the next pre-pull");
+
+        stream.Abort(QuicAbortDirection.Read, 0);
+        await Assert.ThrowsExceptionAsync<QuicException>(async () => await read);
+        session.RetireStream(stream);
+    }
+
+    [TestMethod]
+    public async Task PrePullInstallsAPeerResetForAParkedRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        byte[] serverId = [0x51, 0x51, 0x51, 0x51];
+        core.StartServer(serverId, certificate, ServerParameters(serverId));
+        var transport = new NullTransport();
+        using var session = new QuicConnectionSession(
+            core,
+            transport,
+            new IPEndPoint(IPAddress.Loopback, 5000),
+            new IPEndPoint(IPAddress.Loopback, 5001),
+            ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        Span<byte> frame = stackalloc byte[24];
+        var reset = new QuicFrame { Kind = QuicFrameKind.ResetStream, StreamId = 0, ErrorCode = 7, Limit = 0 };
+        int written = QuicFrameWriter.Write(in reset, default, frame);
+        core.InjectApplicationPayload(frame[..written]);
+
+        byte[] buffer = new byte[16];
+        ValueTask<int> read = stream.ReadAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted);
+
+        byte[]? spare = null;
+        Assert.IsTrue(stream.TryPrePull(core, 0, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive));
+        Assert.IsFalse(consumed);
+        Assert.IsNotNull(woken, "the parked read is woken to observe the reset");
+        Assert.AreEqual(0, newOffset);
+        Assert.IsFalse(countPositive);
+        woken.Wake();
+        await Assert.ThrowsExceptionAsync<QuicException>(async () => await read);
+        session.RetireStream(stream);
+    }
+
+    private static byte[] ServerParameters(byte[] serverId)
+    {
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = serverId,
+            OriginalDestinationConnectionId = serverId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = 4,
+            InitialMaxStreamsUni = 4,
+        };
+        byte[] buffer = new byte[512];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
+    }
     private static X509Certificate2 Certificate()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);

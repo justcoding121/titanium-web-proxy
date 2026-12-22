@@ -635,36 +635,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool TryPrePullLocked(ManagedQuicStream stream, ref byte[]? spare, List<ManagedQuicStream.ReadOp> direct)
     {
-        long offset = stream.TryBeginPrePull();
-        if (offset < 0)
-        {
-            return false;
-        }
-
         ulong streamId = (ulong)stream.Id;
-        spare ??= ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
-        int count = _core.CopyDelivered(streamId, offset, spare.AsSpan(0, ManagedQuicStream.ReadAheadBytes));
-        bool coreDrained = count < ManagedQuicStream.ReadAheadBytes;
-        long newOffset = offset + count;
-        bool readClosed = _core.IsStreamReadClosed(streamId, count > 0 ? newOffset : offset);
-        // A wake that copied nothing while bytes are waiting has to notify. Swallowing it leaves the
-        // reader parked on a generation that already observed this datagram.
-        if (count == 0 && !readClosed && _core.AvailableDelivered(streamId, offset) > 0)
-        {
-            return false;
-        }
-
-        long resetAt = count > 0 ? newOffset : offset;
-        long peerResetError = 0;
-        bool peerReset = readClosed && _core.TryGetPeerReset(streamId, resetAt, out peerResetError);
-        var facts = new ManagedQuicStream.PrePullFacts
-        {
-            ReadClosed = readClosed,
-            CoreDrained = coreDrained,
-            PeerReset = peerReset,
-            PeerResetError = peerResetError,
-        };
-        if (!stream.FinishPrePull(spare, count, facts, out bool consumed, out ManagedQuicStream.ReadOp? woken))
+        if (!stream.TryPrePull(_core, streamId, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive))
         {
             return false;
         }
@@ -674,7 +646,7 @@ internal sealed class QuicConnectionSession : IDisposable
             spare = null;
         }
 
-        if (count > 0)
+        if (countPositive)
         {
             // Advance offset and window credit for BOTH parked and unparked pre-pulls so MAX_DATA / MAX_STREAM_DATA frames
             // stay strictly synchronized with the bytes removed from the core ring and ride out in the flush that follows.
@@ -880,7 +852,8 @@ internal sealed class QuicConnectionSession : IDisposable
                 return;
             }
 
-            if (_core.NextTimeout() is DateTimeOffset due && due <= now)
+            bool due = _core.NextTimeout() is DateTimeOffset deadline && deadline <= now;
+            if (due)
             {
                 _core.HandleTimeout(now);
                 ObserveHandshake();
@@ -896,7 +869,11 @@ internal sealed class QuicConnectionSession : IDisposable
             // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
             notify = _core.IsClosed;
             flush = _core.HasPendingTransmit();
-            PublishNextTimeoutLocked();
+            if (due)
+            {
+                // Nothing moved the deadline when no timer was due, so the published value is still current.
+                PublishNextTimeoutLocked();
+            }
         }
     }
 
@@ -918,6 +895,9 @@ internal sealed class QuicConnectionSession : IDisposable
         long ticks = Volatile.Read(ref _nextTimeoutTicks);
         return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
     }
+
+    /// <summary>The published next deadline in UTC ticks, or zero when none is armed. Read without the gate.</summary>
+    internal long NextTimeoutTicksFast() => Volatile.Read(ref _nextTimeoutTicks);
 
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()

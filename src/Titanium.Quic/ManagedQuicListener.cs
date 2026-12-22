@@ -648,9 +648,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
-            byte[] reply = new byte[64];
+            byte[] reply = ArrayPool<byte>.Shared.Rent(64);
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
             {
+                ArrayPool<byte>.Shared.Return(reply);
                 return new ValueTask<Tracked?>((Tracked?)null);
             }
 
@@ -669,9 +670,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
-                    tracked = StartServer(id.ToArray(), remote);
+                    string key = new string(hex[..hexLength]);
+                    tracked = StartServer(id.ToArray(), remote, key);
                     NoteIdLength(id.Length, 1);
-                    _connections[Convert.ToHexString(id)] = tracked;
+                    _connections[key] = tracked;
                     created = true;
                 }
             }
@@ -686,7 +688,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(Convert.ToHexString(tracked.LocalId), tracked);
+            Forget(tracked.Key, tracked);
             tracked.Queue?.Close();
             return new ValueTask<Tracked?>((Tracked?)null);
         }
@@ -1010,10 +1012,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // is handled for a session whose socket is gone.
     private static void DrainAfterFlush(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
     {
-        _ = DrainAfterFlushAsync(queue, batch, taken, flush);
+        // The continuation is driven by the flush completion and the method observes its own failures, so the pooled
+        // ValueTask is consumed only when it already finished; a pending one is left to complete on the flush thread.
+        ValueTask pending = DrainAfterFlushAsync(queue, batch, taken, flush);
+        if (pending.IsCompleted)
+        {
+            pending.GetAwaiter().GetResult();
+        }
     }
 
-    private static async Task DrainAfterFlushAsync(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask DrainAfterFlushAsync(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
     {
         try
         {
@@ -1080,7 +1089,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    private Tracked StartServer(byte[] localId, IPEndPoint remote)
+    private Tracked StartServer(byte[] localId, IPEndPoint remote, string key)
     {
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
@@ -1092,7 +1101,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
-        return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
+        return new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -1149,39 +1158,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
-        Tracked[] tracked;
-        lock (_gate)
+        // The connection map is concurrent, so the tick walks it without copying a snapshot array or taking the gate.
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
-            tracked = new Tracked[_connections.Count];
-            _connections.Values.CopyTo(tracked, 0);
-        }
-
-        for (int i = 0; i < tracked.Length; i++)
-        {
-            if (tracked[i].Session.IsDisposed)
+            Tracked tracked = entry.Value;
+            if (tracked.Session.IsDisposed)
             {
-                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                Forget(entry.Key, tracked);
                 continue;
             }
 
-            tracked[i].Session.Timeout(now, out bool flush, out bool notify);
+            tracked.Session.Timeout(now, out bool flush, out bool notify);
             if (flush)
             {
-                tracked[i].Session.RequestFlush();
+                tracked.Session.RequestFlush();
             }
 
             if (notify)
             {
-                tracked[i].Session.NotifyStreams();
+                tracked.Session.NotifyStreams();
             }
 
-            if (Expire(tracked[i]))
+            if (Expire(tracked))
             {
-                tracked[i].Session.RequestFlush();
+                tracked.Session.RequestFlush();
             }
             else
             {
-                Publish(tracked[i]);
+                Publish(tracked);
             }
         }
 
@@ -1207,22 +1211,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // The receive loop runs this every pass, so it takes no listener gate and no snapshot: the connection map is
         // concurrent and each session publishes its next deadline without the gate. A stale deadline costs one pass
         // that finds the timer not due; it never drops a datagram.
-        TimeSpan waitFor = TimeSpan.MaxValue;
+        long nowTicks = now.UtcTicks;
+        long waitTicks = long.MaxValue;
         foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
-            if (entry.Value.Session.NextTimeoutFast() is not DateTimeOffset due)
+            long dueTicks = entry.Value.Session.NextTimeoutTicksFast();
+            if (dueTicks == 0)
             {
                 continue;
             }
 
-            TimeSpan delay = due - now;
-            if (delay < waitFor)
+            long delayTicks = dueTicks - nowTicks;
+            if (delayTicks < waitTicks)
             {
-                waitFor = delay;
+                waitTicks = delayTicks;
             }
         }
 
-        return waitFor;
+        return waitTicks == long.MaxValue ? TimeSpan.MaxValue : TimeSpan.FromTicks(waitTicks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1309,6 +1315,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (ObjectDisposedException)
         {
             // The listener is closing. The reply is dropped.
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(reply);
         }
 
         return null;
@@ -1400,9 +1410,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         lock (_gate)
         {
-            var tracked = new Tracked(null!, null!, id, DateTimeOffset.MaxValue, this);
+            string key = Convert.ToHexString(id);
+            var tracked = new Tracked(null!, null!, id, key, DateTimeOffset.MaxValue, this);
             NoteIdLength(id.Length, 1);
-            _connections[Convert.ToHexString(id)] = tracked;
+            _connections[key] = tracked;
             return tracked;
         }
     }
@@ -1432,11 +1443,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private sealed class Tracked
     {
-        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, DateTimeOffset deadline, ManagedQuicListener owner)
+        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner)
         {
             Session = session;
             Connection = connection;
             LocalId = localId;
+            Key = key;
             Deadline = deadline;
             Owner = owner;
         }
@@ -1444,6 +1456,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ManagedQuicListener Owner { get; }
 
         internal byte[] LocalId { get; }
+
+        internal string Key { get; }
 
         internal DateTimeOffset Deadline { get; }
 
