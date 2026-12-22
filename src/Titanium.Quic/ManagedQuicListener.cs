@@ -1683,7 +1683,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 // A drain that starts with a backlog, or on a connection that already proved heavy, runs on the reactor.
                 // A drain that starts on a single datagram stays on the thread pool and hands off later only if the
                 // queue grows past the threshold or the drain processes past the byte-volume threshold.
-                useReactor = Volatile.Read(ref _preferReactor) != 0 || depth > ReactorQueueThreshold;
+                useReactor = Volatile.Read(ref _preferReactor) != 0
+                    || depth > ReactorQueueThreshold
+                    || Session?.PreferReceiveReactor == true;
                 Volatile.Write(ref _drainOnReactor, useReactor ? 1 : 0);
                 Volatile.Write(ref _reactorHandoffRequested, 0);
                 Volatile.Write(ref _drainBytes, 0);

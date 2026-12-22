@@ -278,6 +278,43 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public async Task ShortHeaderQueuePrefersReactorWhenSessionStreamsALargeResponse()
+    {
+        var core = new QuicConnectionCore();
+        var transport = new NullTransport();
+        var session = new QuicConnectionSession(
+            core,
+            transport,
+            new IPEndPoint(IPAddress.Loopback, 9),
+            new IPEndPoint(IPAddress.Loopback, 10),
+            ownsTransport: false);
+        var queue = new ManagedQuicListener.ShortHeaderQueue { Session = session };
+        try
+        {
+            typeof(QuicConnectionSession)
+                .GetField("_preferReceiveReactor", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(session, 1);
+            Assert.IsTrue(session.PreferReceiveReactor, "the session reports the receive reactor preference");
+
+            Assert.IsTrue(queue.TryReserve());
+            PostRented(queue);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue.DrainRunsForTest == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the receive reactor ran the drain for a streaming response connection");
+        }
+        finally
+        {
+            queue.Close();
+            session.Dispose();
+            core.Dispose();
+        }
+    }
+    [TestMethod]
     public void ShortHeaderQueueRequestsReactorHandoffOnlyPastThreshold()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
@@ -712,8 +749,41 @@ public sealed class QuicSlabAndPoolTests
         }
     }
 
-    private static QuicTransportParameters Parameters(
-        ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
+    private sealed class NullTransport : IUdpPacketTransport
+    {
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 1200;
+
+        public int PathProbeLimit => 0;
+
+        public int ReceiveBufferBytes => 0;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken) =>
+            new(datagram.Length);
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint remote, CancellationToken cancellationToken) =>
+            new(datagrams.Length);
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            new(new UdpReceived(0, LocalEndpoint));
+
+        public int ReceiveQueued(int maximum) => 0;
+
+        public ReadOnlySpan<byte> QueuedDatagram(int index) => default;
+
+        public void ReleaseQueued()
+        {
+        }
+
+        public bool DatagramPending => false;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private static QuicTransportParameters Parameters(        ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {
         return new QuicTransportParameters
         {

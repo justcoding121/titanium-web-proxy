@@ -250,10 +250,16 @@ internal sealed class QuicConnectionSession : IDisposable
     // Test hook: counts the pool items RequestFlush actually queued.
     private int _flushPosts;
 
+    // Set when a large response write is queued, so the receive drain for this connection's acknowledgements runs on
+    // the shared receive reactor instead of queueing a thread-pool work item per acknowledgement burst.
+    private int _preferReceiveReactor;
+
     // Test hook: counts actor turns a posted flush ran on its own pool item instead of queueing a second one.
     private int _actorInlineRuns;
 
     internal int FlushPostsForTest => Volatile.Read(ref _flushPosts);
+
+    internal bool PreferReceiveReactor => Volatile.Read(ref _preferReceiveReactor) != 0;
 
     internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
 
@@ -1432,6 +1438,10 @@ internal sealed class QuicConnectionSession : IDisposable
     // more than a quarter of a core inside the gate on concurrent 64 KiB stream writes.
     private const int CopyOutsideLockBytes = 4096;
 
+    // A write at least this large is a streamed response body; its acknowledgements arrive in many small bursts, so
+    // the receive drain for this connection runs on the shared receive reactor instead of a thread-pool work item per burst.
+    private const int LargeResponseWriteBytes = 16 * 1024;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data)
     {
@@ -1555,6 +1565,11 @@ internal sealed class QuicConnectionSession : IDisposable
         WriteSignal[]? writeSignals = null;
         byte[]? owned = null;
         int ownedLength = 0;
+        if (data.Length >= LargeResponseWriteBytes)
+        {
+            Volatile.Write(ref _preferReceiveReactor, 1);
+        }
+
         if (data.Length >= CopyOutsideLockBytes)
         {
             owned = _core.Buffers.RentStream(data.Length);
