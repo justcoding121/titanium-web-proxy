@@ -192,7 +192,24 @@ public sealed class QuicReceiveLoopTests
         Assert.IsTrue(client.HandshakeComplete, "client closed " + client.CloseError);
         await using ManagedQuicConnection server = await accepted;
 
-        // Let any acknowledgement the handshake left pending leave, then let the connection sit idle.
+        // The client acknowledges the server's HANDSHAKE_DONE on its delayed-ack timer. Deliver any reply still
+        // in the inbox, let that timer fire, and drive the acknowledgement into the listener so no server PTO
+        // remains armed before the idle-tick loop begins.
+        byte[][] pending;
+        lock (inbox)
+        {
+            pending = inbox.ToArray();
+            inbox.Clear();
+        }
+
+        foreach (byte[] datagram in pending)
+        {
+            client.HandleDatagram(DateTimeOffset.UtcNow, datagram, path);
+        }
+
+        await Task.Delay(50, cancel.Token);
+        client.HandleTimeout(DateTimeOffset.UtcNow);
+        await DeliverClientAsync(client, listener, clientLocal, cancel.Token);
         for (int i = 0; i < 4; i++)
         {
             await listener.DriveAsync(cancel.Token);
