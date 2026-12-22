@@ -161,32 +161,34 @@ public class ForwardOriginSchemeTests
 
     private static int FreePort()
     {
-        // The listener opens both a TCP socket and a QUIC (UDP) endpoint on the same port. A TCP-only
-        // probe can hand back a port inside a Windows excluded/reserved range (Hyper-V / WinNAT), where
-        // the UDP bind then fails with WSAEACCES. Probe UDP first and confirm TCP is free on the same
-        // port while the UDP socket is still held, so the chosen port is bindable for both transports.
+        // The listener opens both a TCP socket and a QUIC (UDP) endpoint on the same port.
+        // Windows TCP and UDP excluded-port ranges are separate: a port that is UDP-legal can
+        // still be TCP-excluded and fail with WSAEACCES (10013). Allocate the port from a TCP
+        // bind(0) first so it is guaranteed TCP-legal, then confirm UDP is bindable on that
+        // exact port while the TCP socket is still held. A fresh TCP bind(0) each attempt also
+        // advances past any contiguous excluded block instead of walking +1 sequential ports.
+        SocketException? last = null;
         for (var attempt = 0; attempt < 20; attempt++)
         {
-            using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-            var port = ((IPEndPoint)udp.LocalEndPoint!).Port;
+            using var tcp = new TcpListener(IPAddress.Loopback, 0);
+            tcp.Start();
+            var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
 
-            var tcp = new TcpListener(IPAddress.Loopback, port);
             try
             {
-                tcp.Start();
+                using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                udp.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                return port;
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
-                tcp.Stop();
-                continue;
+                last = ex;
             }
-
-            tcp.Stop();
-            return port;
         }
 
-        Assert.Fail("Could not find a loopback port that is bindable for both TCP and UDP.");
+        Assert.Fail(
+            "Could not find a loopback port that is bindable for both TCP and UDP."
+            + (last is null ? string.Empty : " Last error: " + last.Message));
         return 0;
     }
 
