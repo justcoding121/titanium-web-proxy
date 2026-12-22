@@ -2232,6 +2232,8 @@ internal sealed class QuicSendBuffer
     /// <summary>
     /// Takes ownership of a buffer that was filled outside the connection gate, so the memcpy is not inside the lock.
     /// <paramref name="length"/> is the readable prefix; the rented array may be longer and is returned as a whole later.
+    /// The block is sealed at <paramref name="length"/>, not the rent size, so a frame that nearly fills a 64 KiB rent
+    /// leaves no phantom tail and the next adopt can take the same fast path instead of copying.
     /// A tail slab that still has unused capacity is filled by copying instead. A new block at
     /// <see cref="End"/> would overlap that capacity, and the packer would send the unfilled tail as stream bytes.
     /// </summary>
@@ -2250,7 +2252,7 @@ internal sealed class QuicSendBuffer
         }
 
         long at = _end;
-        var block = new Block(rented, at, rented.Length);
+        var block = new Block(rented, at, length);
         block.Length = length;
         _blocks.Add(block);
         _end = at + length;
@@ -2265,6 +2267,12 @@ internal sealed class QuicSendBuffer
         if (needed < 1)
         {
             needed = 1;
+        }
+
+        if (previousCapacity > BlockSize)
+        {
+            // An adopted block is sealed at its frame length, which can exceed the largest slab.
+            previousCapacity = BlockSize;
         }
 
         if (previousCapacity <= 0)
