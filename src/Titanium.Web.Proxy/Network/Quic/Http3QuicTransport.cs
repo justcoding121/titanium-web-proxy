@@ -113,6 +113,23 @@ internal sealed class Http3QuicStream : Stream
         direct.Dispose();
     }
 
+    /// <summary>Test hook: the H3 relay sets InlineReadContinuation on the wrapper; the state machine reads the managed flag.</summary>
+    internal static bool InlineContinuationForwardingProbe()
+    {
+        using var transport = new UdpSocketTransport();
+        var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var managed = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        var wrapped = new Http3QuicStream(managed);
+        wrapped.InlineReadContinuation = true;
+        bool set = managed.InlineBulkReadContinuation;
+        wrapped.InlineReadContinuation = false;
+        bool cleared = managed.InlineBulkReadContinuation == false;
+        wrapped.Dispose();
+        return set && cleared;
+    }
+
     private void Arm(ManagedQuicStream stream)
     {
         ReleaseUnread();

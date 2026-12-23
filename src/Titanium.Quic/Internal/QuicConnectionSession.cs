@@ -3668,15 +3668,20 @@ internal sealed class QuicConnectionSession : IDisposable
     private void DispatchInbound(List<ManagedQuicStream> streams)
     {
         List<ManagedQuicStream.ReadOp>? deferred = null;
-        lock (_dispatchLock)
+        try
         {
-            for (int i = 0; i < streams.Count; i++)
+            lock (_dispatchLock)
             {
-                streams[i].Notify(ref deferred);
+                for (int i = 0; i < streams.Count; i++)
+                {
+                    streams[i].Notify(ref deferred);
+                }
             }
         }
-
-        PublishDeferredInline(deferred);
+        finally
+        {
+            PublishDeferredInline(deferred);
+        }
     }
 
     // Publishes inline continuations collected under _dispatchLock after the lock is released, so an opted-in

@@ -37,6 +37,13 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public void InlineReadContinuationForwardsToTheManagedStateMachineFlag()
+    {
+        Assert.IsTrue(Http3QuicStream.InlineContinuationForwardingProbe(),
+            "the H3 relay InlineReadContinuation must reach the managed stream InlineBulkReadContinuation");
+    }
+
+    [TestMethod]
     public async Task FlatGetsReuseTheRunnerAndAStreamingPostCompletes()
     {
         using var listener = StartOrigin(out int port, chunked: false);
