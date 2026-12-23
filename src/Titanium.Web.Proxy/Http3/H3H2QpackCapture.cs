@@ -1,6 +1,5 @@
 using System;
 using System.Buffers.Text;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -35,56 +34,6 @@ internal sealed class H3H2QpackCapture : IHeaderListener
     private bool _sawContentLength;
     private List<(string Name, string Value)>? _loose;
     private Titanium.Http3.QpackEncoder.ResponseBlockBuilder? _builder;
-
-    /// <summary>Bounded shared pool of captures; the H3→H2 fast path rents one per request.</summary>
-    private const int PoolCap = 64;
-    private static readonly ConcurrentStack<H3H2QpackCapture> Pool = new();
-    private static int _poolCount;
-
-    /// <summary>Test hook: captures currently parked in the shared pool.</summary>
-    internal static int PooledCount => Volatile.Read(ref _poolCount);
-
-    internal static H3H2QpackCapture Rent()
-    {
-        if (Pool.TryPop(out var capture))
-        {
-            Interlocked.Decrement(ref _poolCount);
-            return capture;
-        }
-
-        return new H3H2QpackCapture();
-    }
-
-    /// <summary>Resets every per-request field and returns the capture to the bounded pool.</summary>
-    internal void Return()
-    {
-        Reset();
-        if (Interlocked.Increment(ref _poolCount) <= PoolCap)
-        {
-            Pool.Push(this);
-        }
-        else
-        {
-            Interlocked.Decrement(ref _poolCount);
-        }
-    }
-
-    private void Reset()
-    {
-        _builder?.Dispose();
-        _builder = null;
-        _patch = default;
-        _used = null;
-        _sawStatus = false;
-        _sawContentLength = false;
-        _loose = null;
-        StatusCode = 0;
-        ContentLength = -1;
-        IsInterim = false;
-        IsTrailer = false;
-        Block = null;
-        Interims = null;
-    }
 
     public void Begin(HeaderWirePatch patch)
     {

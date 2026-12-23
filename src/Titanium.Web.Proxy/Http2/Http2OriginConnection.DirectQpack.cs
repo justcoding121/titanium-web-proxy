@@ -48,7 +48,7 @@ internal sealed partial class Http2OriginConnection
 
             var pending = new PendingStream(createInterimChannel: false)
             {
-                QpackCapture = H3H2QpackCapture.Rent(),
+                QpackCapture = new H3H2QpackCapture(),
                 DirectResponsePatch = responsePatch,
                 DirectNoBody = request.Method == "HEAD",
             };

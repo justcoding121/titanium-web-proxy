@@ -701,67 +701,6 @@ public class H3FastPathCommit6Tests
         return (proxy, endPoint);
     }
 
-    [TestMethod]
-    public void DirectCapture_ReturnResetsEveryPerRequestFieldBeforeReuse()
-    {
-        var capture = H3H2QpackCapture.Rent();
-        capture.Begin(default);
-        Add(capture, ":status", "200");
-        Add(capture, "content-length", "42");
-        Add(capture, "x-a", "1");
-        capture.Finish();
-        Assert.AreEqual(200, capture.StatusCode);
-        Assert.AreEqual(42, capture.ContentLength);
-        Assert.IsNotNull(capture.Block);
-
-        capture.Return();
-
-        Assert.AreEqual(0, capture.StatusCode, "status must reset");
-        Assert.AreEqual(-1, capture.ContentLength, "content-length must reset");
-        Assert.IsNull(capture.Block, "block must reset");
-        Assert.IsNull(capture.Interims, "interims must reset");
-        Assert.IsFalse(capture.IsInterim);
-        Assert.IsFalse(capture.IsTrailer);
-    }
-
-    [TestMethod]
-    public void DirectCapture_ReturnClearsInterimsSoTheyDoNotLeakAcrossRequests()
-    {
-        var capture = H3H2QpackCapture.Rent();
-        capture.Begin(default);
-        Add(capture, ":status", "103");
-        Add(capture, "link", "</a>; rel=preload");
-        capture.Finish();
-        Assert.IsNotNull(capture.Interims);
-        Assert.AreEqual(1, capture.Interims!.Count);
-
-        capture.Return();
-
-        Assert.IsNull(capture.Interims, "interims must not leak into the next request");
-    }
-
-    [TestMethod]
-    public void DirectCapture_PoolIsBoundedAndRentReturnsCleanInstances()
-    {
-        var rented = new List<H3H2QpackCapture>();
-        for (int i = 0; i < 100; i++)
-            rented.Add(H3H2QpackCapture.Rent());
-        foreach (var capture in rented)
-            capture.Return();
-
-        Assert.IsTrue(H3H2QpackCapture.PooledCount <= 64,
-            $"pool grew past its cap: {H3H2QpackCapture.PooledCount}");
-
-        var reused = H3H2QpackCapture.Rent();
-        Assert.AreEqual(0, reused.StatusCode);
-        Assert.IsNull(reused.Block);
-        Assert.IsNull(reused.Interims);
-
-        // Drain the pool so other tests start from a clean slate.
-        while (H3H2QpackCapture.PooledCount > 0)
-            H3H2QpackCapture.Rent();
-    }
-
     private static void Add(H3H2QpackCapture capture, string name, string value) =>
         capture.AddHeader(
             new ByteString(Encoding.ASCII.GetBytes(name)),
