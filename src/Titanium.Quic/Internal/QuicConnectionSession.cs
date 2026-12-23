@@ -1,6 +1,7 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -80,15 +81,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private TaskCompletionSource<bool>? _flushIdle;
 
-    // The send reactor: one dedicated thread per connection runs the actor turns and posted flushes instead of
-    // re-queueing a thread-pool work item per burst. It waits on _reactorSignal and exits when the session is disposed.
-    private readonly SemaphoreSlim _reactorSignal = new(0, 1);
+    // The send reactor: a small fixed pool of threads shared by every connection runs the actor turns and posted
+    // flushes instead of one dedicated thread per connection. _sendWakeSignaled coalesces repeated wakes into one
+    // pool enqueue; _sendClaimed serializes the pool so two threads never drain the same session at once.
+    private int _sendWakeSignaled;
 
-    private Thread? _reactor;
-
-    private int _reactorStarted;
-
-    private int _reactorSignaled;
+    private int _sendClaimed;
 
     private int _reactorThreadId;
 
@@ -2079,8 +2077,8 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    // Signals the send reactor that the actor has work. The reactor is one dedicated thread per connection, so a burst
-    // costs a semaphore wake on that thread instead of a thread-pool work item.
+    // Signals the send reactor that the actor has work. The reactor is a small fixed pool shared by every connection,
+    // so a burst costs one coalesced pool enqueue instead of a dedicated thread per connection.
     private void SignalReactor()
     {
         if (Volatile.Read(ref _disposedFlag) != 0)
@@ -2088,80 +2086,71 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        EnsureReactor();
-        WakeReactor();
+        WakeSendReactor();
     }
 
-    private void WakeReactor()
+    private void WakeSendReactor()
     {
-        if (Interlocked.Exchange(ref _reactorSignaled, 1) == 0)
+        if (Interlocked.Exchange(ref _sendWakeSignaled, 1) == 0)
         {
-            _reactorSignal.Release();
+            SendReactorPool.Enqueue(this);
         }
     }
 
-    private void EnsureReactor()
+    /// <summary>
+    /// Runs this session's send reactor work on a shared send reactor thread. Only one pool thread owns the session at
+    /// a time; a wake that arrives while the drain runs is observed before the claim is released.
+    /// </summary>
+    internal void RunSendReactorDrain()
     {
-        if (Volatile.Read(ref _reactorStarted) != 0)
+        if (Interlocked.CompareExchange(ref _sendClaimed, 1, 0) != 0)
         {
             return;
         }
 
-        if (Interlocked.CompareExchange(ref _reactorStarted, 1, 0) != 0)
+        try
         {
-            return;
+            while (Interlocked.Exchange(ref _sendWakeSignaled, 0) != 0)
+            {
+                if (Volatile.Read(ref _disposedFlag) != 0)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref _reactorThreadId, ThreadFacts.ManagedThreadId);
+                Interlocked.Increment(ref _reactorRuns);
+                try
+                {
+                    if (Interlocked.Exchange(ref _flushPosted, 0) != 0)
+                    {
+                        ScheduleFlush(runActorInline: true);
+                    }
+
+                    if (Volatile.Read(ref _actorState) == ActorScheduled)
+                    {
+                        ExecuteActor();
+                    }
+                }
+                catch (Exception)
+                {
+                    // The session records the failure on its own path.
+                }
+            }
         }
-
-        var thread = new Thread(ReactorLoop)
+        finally
         {
-            IsBackground = true,
-            Name = "Titanium.Quic.SendReactor",
-        };
-        _reactor = thread;
-        thread.Start();
-    }
-
-    private void ReactorLoop()
-    {
-        _reactorThreadId = ThreadFacts.ManagedThreadId;
-        while (true)
-        {
-            _reactorSignal.Wait(CancellationToken.None);
-            Interlocked.Exchange(ref _reactorSignaled, 0);
-            if (Volatile.Read(ref _disposedFlag) != 0)
+            Volatile.Write(ref _sendClaimed, 0);
+            if (Volatile.Read(ref _sendWakeSignaled) != 0 && Volatile.Read(ref _disposedFlag) == 0)
             {
-                return;
-            }
-
-            Interlocked.Increment(ref _reactorRuns);
-            try
-            {
-                if (Interlocked.Exchange(ref _flushPosted, 0) != 0)
-                {
-                    ScheduleFlush(runActorInline: true);
-                }
-
-                if (Volatile.Read(ref _actorState) == ActorScheduled)
-                {
-                    ExecuteActor();
-                }
-            }
-            catch (Exception)
-            {
-                // The session records the failure on its own path.
+                SendReactorPool.Enqueue(this);
             }
         }
     }
 
-    // Hands a rescheduled actor back to the reactor. On the reactor thread the ExecuteActor loop already re-checks the
-    // state, so only a caller on another thread (an async send continuation or an inline flush) signals it.
+    // Hands a rescheduled actor back to the send reactor pool. The pool coalesces repeated wakes, so a caller on any
+    // thread (including a pool thread that is already draining) can signal without a thread-id fast path.
     private void RescheduleActor()
     {
-        if (ThreadFacts.ManagedThreadId == _reactorThreadId)
-        {
-            return;
-        }
-
         SignalReactor();
     }
 
@@ -2170,6 +2159,15 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>Test hook. The managed id of the send reactor thread, or 0 before it starts.</summary>
     internal int ReactorThreadIdForTest => Volatile.Read(ref _reactorThreadId);
+
+    /// <summary>Test hook. Whether a pool thread currently owns this session's send drain.</summary>
+    internal bool SendClaimedForTest => Volatile.Read(ref _sendClaimed) != 0;
+
+    /// <summary>Test hook. Whether a send reactor wake is pending for this session.</summary>
+    internal bool SendWakeSignaledForTest => Volatile.Read(ref _sendWakeSignaled) != 0;
+
+    /// <summary>Test hook. Enqueues this session on the shared send reactor pool.</summary>
+    internal void WakeSendReactorForTest() => WakeSendReactor();
 
     internal void EnqueueDirty(ManagedQuicStream stream)
     {
@@ -3512,11 +3510,6 @@ internal sealed class QuicConnectionSession : IDisposable
             Interlocked.Exchange(ref _actorState, ActorIdle);
         }
 
-        if (Volatile.Read(ref _reactorStarted) != 0)
-        {
-            WakeReactor();
-        }
-
         flushIdle?.TrySetResult(true);
 
         for (int i = 0; i < wakes.Count; i++)
@@ -4458,4 +4451,109 @@ internal sealed class QuicConnectionSession : IDisposable
         internal Exception? Error { get; } = error;
     }
 
+}
+
+/// <summary>
+/// A small fixed pool of send reactor threads shared by every connection. A sustained send hands its actor turns and
+/// posted flushes to this pool instead of starting a dedicated thread per connection, so the thread count stays
+/// bounded no matter how many connections are sending at once.
+/// </summary>
+internal static class SendReactorPool
+{
+    private static readonly int ThreadCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+
+    // Lock-free handoff: a connection enqueues and a reactor thread dequeues. The queue stays bounded by the number
+    // of connections that have a drain pending.
+    private static readonly ConcurrentQueue<QuicConnectionSession> Pending = new();
+
+    // The reactor parks on this monitor instead of spinning on a SemaphoreSlim. A SemaphoreSlim.Wait spins before it
+    // blocks, which showed up as sched_yield on the send path; Monitor.Wait blocks without spinning.
+    private static readonly object Gate = new();
+
+    // Items in Pending not yet dequeued, threads parked in Monitor.Wait, and threads already pulsed for an item.
+    // A wake is only issued when a parked thread has no token yet, so a burst of enqueues coalesces into at most one
+    // pulse per parked reactor instead of one per item.
+    private static int _pendingCount;
+
+    private static int _waiters;
+
+    private static int _wakeTokens;
+
+    private static int _started;
+
+    /// <summary>Test hook. The fixed number of reactor threads in the shared pool.</summary>
+    internal static int ThreadCountForTest => ThreadCount;
+
+    /// <summary>Test hook. Reactor threads currently parked waiting for work.</summary>
+    internal static int ParkedForTest => Volatile.Read(ref _waiters);
+
+    internal static void Enqueue(QuicConnectionSession session)
+    {
+        EnsureStarted();
+        lock (Gate)
+        {
+            Pending.Enqueue(session);
+            _pendingCount++;
+            if (_waiters > _wakeTokens)
+            {
+                _wakeTokens++;
+                Monitor.Pulse(Gate);
+            }
+        }
+    }
+
+    private static void EnsureStarted()
+    {
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < ThreadCount; i++)
+        {
+            var thread = new Thread(Loop)
+            {
+                IsBackground = true,
+                Name = "Titanium.Quic.SendReactor",
+            };
+            thread.Start();
+        }
+    }
+
+    private static void Loop()
+    {
+        while (true)
+        {
+            QuicConnectionSession? session = null;
+            lock (Gate)
+            {
+                while (_pendingCount == 0)
+                {
+                    _waiters++;
+                    try
+                    {
+                        Monitor.Wait(Gate);
+                    }
+                    finally
+                    {
+                        _waiters--;
+                    }
+                }
+
+                if (Pending.TryDequeue(out session))
+                {
+                    _pendingCount--;
+                    if (_wakeTokens > 0)
+                    {
+                        _wakeTokens--;
+                    }
+                }
+            }
+
+            if (session != null)
+            {
+                session.RunSendReactorDrain();
+            }
+        }
+    }
 }
