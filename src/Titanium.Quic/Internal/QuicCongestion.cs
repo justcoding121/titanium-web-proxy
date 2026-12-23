@@ -326,8 +326,12 @@ internal sealed class QuicCubic : ICongestionController
         }
 
         double wMaxSeg = _wMax / smss;
-        double cubicNow = (CubicC * Math.Pow(elapsed - k, 3)) + wMaxSeg;
-        double cubicNext = (CubicC * Math.Pow(elapsed + _srttSeconds - k, 3)) + wMaxSeg;
+        // A cube is two multiplies; Math.Pow(x, 3) routes through the libm pow path and was a measurable share of
+        // the congestion-control cost on the bulk body arm. The product is the same value (and slightly more accurate).
+        double nowDelta = elapsed - k;
+        double nextDelta = elapsed + _srttSeconds - k;
+        double cubicNow = (CubicC * nowDelta * nowDelta * nowDelta) + wMaxSeg;
+        double cubicNext = (CubicC * nextDelta * nextDelta * nextDelta) + wMaxSeg;
         if (cubicNow < _wEst / smss)
         {
             _cwnd = _wEst;
