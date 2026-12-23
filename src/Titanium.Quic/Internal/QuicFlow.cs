@@ -2073,7 +2073,7 @@ internal sealed class QuicFlow
         internal void Retire()
         {
             Send.Discard();
-            Receive.Discard();
+            Receive.ReturnArray();
             Incoming?.Discard();
             Incoming = null;
         }
@@ -2533,7 +2533,9 @@ internal sealed class QuicSendBuffer
 /// </summary>
 internal sealed class QuicReceiveRing : IReceiveSink
 {
-    private readonly List<Block> _blocks = new(16);
+    private Block[] _blocks = ArrayPool<Block>.Shared.Rent(16);
+
+    private int _blockCount;
 
     private long _base;
 
@@ -2559,22 +2561,22 @@ internal sealed class QuicReceiveRing : IReceiveSink
         while (!data.IsEmpty)
         {
             int index = -1;
-            if (_blocks.Count > 0)
+            if (_blockCount > 0)
             {
-                Block tail = _blocks[^1];
+                Block tail = _blocks[_blockCount - 1];
                 if (offset < tail.Start + tail.Capacity)
                 {
-                    index = _blocks.Count - 1;
+                    index = _blockCount - 1;
                 }
             }
 
             if (index < 0)
             {
-                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
-                long buffered = _blocks.Count == 0 ? 0 : offset - _blocks[0].Start;
+                int previous = _blockCount == 0 ? 0 : _blocks[_blockCount - 1].Capacity;
+                long buffered = _blockCount == 0 ? 0 : offset - _blocks[0].Start;
                 int slab = QuicSendBuffer.SlabSize(data.Length, previous, buffered);
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
-                index = _blocks.Count - 1;
+                AddBlock(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
+                index = _blockCount - 1;
             }
 
             Block block = _blocks[index];
@@ -2638,20 +2640,20 @@ internal sealed class QuicReceiveRing : IReceiveSink
         }
 
         _base = below;
-        while (_blocks.Count > 0 && (_base >= _end || _blocks[0].Start + _blocks[0].Capacity <= _base))
+        while (_blockCount > 0 && (_base >= _end || _blocks[0].Start + _blocks[0].Capacity <= _base))
         {
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
-            _blocks.RemoveAt(0);
+            RemoveFirstBlock();
         }
     }
 
-    internal int PooledBlockCount => _blocks.Count;
+    internal int PooledBlockCount => _blockCount;
 
-    internal int BlockListCapacityForTest => _blocks.Capacity;
+    internal int BlockListCapacityForTest => _blocks.Length;
 
-    internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+    internal int TailCapacity => _blockCount == 0 ? 0 : _blocks[_blockCount - 1].Capacity;
 
-    internal int FirstCapacity => _blocks.Count == 0 ? 0 : _blocks[0].Capacity;
+    internal int FirstCapacity => _blockCount == 0 ? 0 : _blocks[0].Capacity;
 
     internal void ResetState()
     {
@@ -2663,18 +2665,62 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
     internal void Discard()
     {
-        for (int i = 0; i < _blocks.Count; i++)
+        for (int i = 0; i < _blockCount; i++)
         {
             ArrayPool<byte>.Shared.Return(_blocks[i].Data);
+            _blocks[i] = default;
         }
 
-        _blocks.Clear();
+        _blockCount = 0;
+    }
+
+    /// <summary>
+    ///     Returns the pooled block array to <see cref="ArrayPool{T}.Shared" />. Called once when the owning
+    ///     stream retires for good; a recycled shell keeps its array so the next request reuses it.
+    /// </summary>
+    internal void ReturnArray()
+    {
+        Discard();
+        if (_blocks.Length > 0)
+        {
+            ArrayPool<Block>.Shared.Return(_blocks, clearArray: true);
+            _blocks = Array.Empty<Block>();
+        }
+    }
+
+    private void AddBlock(Block block)
+    {
+        if (_blockCount == _blocks.Length)
+        {
+            int nextLength = _blocks.Length == 0 ? 16 : _blocks.Length * 2;
+            Block[] next = ArrayPool<Block>.Shared.Rent(nextLength);
+            Array.Copy(_blocks, next, _blockCount);
+            if (_blocks.Length > 0)
+            {
+                ArrayPool<Block>.Shared.Return(_blocks, clearArray: true);
+            }
+
+            _blocks = next;
+        }
+
+        _blocks[_blockCount++] = block;
+    }
+
+    private void RemoveFirstBlock()
+    {
+        _blockCount--;
+        if (_blockCount > 0)
+        {
+            Array.Copy(_blocks, 1, _blocks, 0, _blockCount);
+        }
+
+        _blocks[_blockCount] = default;
     }
 
     private int BlockOf(long at)
     {
         int lo = 0;
-        int hi = _blocks.Count - 1;
+        int hi = _blockCount - 1;
         while (lo < hi)
         {
             int mid = (lo + hi) >> 1;

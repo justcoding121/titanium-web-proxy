@@ -2279,6 +2279,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
             TunnelDataChannel?.Writer.TryComplete();
             HeadersReceived.TrySetCanceled();
             SignalInboundEnd();
+            // Idempotent: Dispose can run twice on the failure path, so take the capture once.
+            Interlocked.Exchange(ref QpackCapture, null)?.Return();
         }
     }
 
