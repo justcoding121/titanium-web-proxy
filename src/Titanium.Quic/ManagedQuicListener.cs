@@ -1532,104 +1532,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// upload hands its drain to this pool instead of starting a dedicated thread per connection, so the thread count
     /// stays bounded no matter how many connections are uploading at once.
     /// </summary>
-    internal static class ReceiveReactorPool
+    internal sealed class ReceiveReactorPool : ReactorPoolBase<ShortHeaderQueue>
     {
-        private static readonly int ThreadCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+        private static readonly ReceiveReactorPool Instance = new();
 
-        // Lock-free handoff: the listener thread enqueues and a reactor thread dequeues. The queue stays bounded by the
-        // number of connections that have a drain pending.
-        private static readonly ConcurrentQueue<ShortHeaderQueue> Pending = new();
-
-        // The reactor parks on this monitor instead of spinning on a SemaphoreSlim. A SemaphoreSlim.Wait spins before it
-        // blocks, which showed up as sched_yield on the upload path; Monitor.Wait blocks without spinning.
-        private static readonly object Gate = new();
-
-        // Items in Pending not yet dequeued, threads parked in Monitor.Wait, and threads already pulsed for an item.
-        // A wake is only issued when a parked thread has no token yet, so a burst of enqueues coalesces into at most one
-        // pulse per parked reactor instead of one per item.
-        private static int _pendingCount;
-
-        private static int _waiters;
-
-        private static int _wakeTokens;
-
-        private static int _started;
+        private ReceiveReactorPool()
+            : base("Titanium.Quic.ReceiveReactor")
+        {
+        }
 
         /// <summary>Test hook. The fixed number of reactor threads in the shared pool.</summary>
-        internal static int ThreadCountForTest => ThreadCount;
+        internal static int ThreadCountForTest => Instance.ThreadCount;
 
         /// <summary>Test hook. Reactor threads currently parked waiting for work.</summary>
-        internal static int ParkedForTest => Volatile.Read(ref _waiters);
+        internal static int ParkedForTest => Instance.ParkedCount;
 
-        internal static void Enqueue(ShortHeaderQueue queue)
-        {
-            EnsureStarted();
-            lock (Gate)
-            {
-                Pending.Enqueue(queue);
-                _pendingCount++;
-                if (_waiters > _wakeTokens)
-                {
-                    _wakeTokens++;
-                    Monitor.Pulse(Gate);
-                }
-            }
-        }
+        internal static void Enqueue(ShortHeaderQueue queue) => Instance.EnqueueItem(queue);
 
-        private static void EnsureStarted()
-        {
-            if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
-            {
-                return;
-            }
-
-            for (int i = 0; i < ThreadCount; i++)
-            {
-                var thread = new Thread(Loop)
-                {
-                    IsBackground = true,
-                    Name = "Titanium.Quic.ReceiveReactor",
-                };
-                thread.Start();
-            }
-        }
-
-        private static void Loop()
-        {
-            while (true)
-            {
-                ShortHeaderQueue? queue = null;
-                lock (Gate)
-                {
-                    while (_pendingCount == 0)
-                    {
-                        _waiters++;
-                        try
-                        {
-                            Monitor.Wait(Gate);
-                        }
-                        finally
-                        {
-                            _waiters--;
-                        }
-                    }
-
-                    if (Pending.TryDequeue(out queue))
-                    {
-                        _pendingCount--;
-                        if (_wakeTokens > 0)
-                        {
-                            _wakeTokens--;
-                        }
-                    }
-                }
-
-                if (queue != null)
-                {
-                    queue.RunReactorDrain();
-                }
-            }
-        }
+        protected override void Process(ShortHeaderQueue item) => item.RunReactorDrain();
     }
 
     /// <summary>
