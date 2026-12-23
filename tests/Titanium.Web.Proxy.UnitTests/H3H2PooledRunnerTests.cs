@@ -70,6 +70,69 @@ public sealed class H3H2PooledRunnerTests
     }
 
     [TestMethod]
+    public async Task H3ToH2_SmallPostBody_ReachesOriginOnFlatPath()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var body = "h3-md5"u8.ToArray();
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/md5"),
+                ("content-length", body.Length.ToString()));
+            await request.WriteAsync(Frame(0x0, body));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(1, completions, "the small POST must stay on the flat pooled path");
+            Assert.AreEqual(0, handoffs, "the small POST must not hand off to the full path");
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual(1, peer.Bodies.Count, "the origin must receive the request body");
+            CollectionAssert.AreEqual(body, peer.Bodies[0], "the origin must receive the exact POST body");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_LargePostBody_IsHandedOffNotDropped()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var body = new byte[H3SessionlessDispatch.MaxSmallBodyBytes + 1];
+            for (var i = 0; i < body.Length; i++)
+                body[i] = (byte)(i & 0xff);
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/large"),
+                ("content-length", body.Length.ToString()));
+            await request.WriteAsync(Frame(0x0, body));
+
+            var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions, "a body over the small-body cap must not be claimed by the flat path");
+            Assert.AreEqual(1, handoffs, "a body over the small-body cap must be handed off to the session path");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task H3ToH2_GoAway_FailsCorrectInFlightStreams()
     {
         await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayAfterHeaders);
@@ -473,6 +536,7 @@ public sealed class H3H2PooledRunnerTests
         private readonly CancellationTokenSource _cts = new();
         private readonly ConcurrentQueue<Mode> _modes = new();
         private readonly ConcurrentQueue<List<(string Name, string Value)>> _requests = new();
+        private readonly ConcurrentQueue<byte[]> _bodies = new();
         private Task? _loop;
 
         internal int Port { get; private set; }
@@ -480,6 +544,8 @@ public sealed class H3H2PooledRunnerTests
         internal int RequestCount => _requests.Count;
 
         internal IReadOnlyList<List<(string Name, string Value)>> Requests => _requests.ToArray();
+
+        internal IReadOnlyList<byte[]> Bodies => _bodies.ToArray();
 
         internal static async Task<H2Peer> Start(params Mode[] modes)
         {
@@ -545,6 +611,7 @@ public sealed class H3H2PooledRunnerTests
                 var filled = 0;
                 var skipPreface = true;
                 var pending = new HashSet<int>();
+                var bodies = new Dictionary<int, MemoryStream>();
                 while (!_cts.IsCancellationRequested)
                 {
                     var read = await stream.ReadAsync(buffer.AsMemory(filled), _cts.Token);
@@ -599,9 +666,20 @@ public sealed class H3H2PooledRunnerTests
                                 await WriteFrame(stream, 8, 0, id, Increment(65535));
                             }
                         }
-                        else if (type == 0 && (flags & EndStream) != 0 && pending.Remove(id))
+                        else if (type == 0)
                         {
-                            await WriteResponse(stream, id);
+                            if (!bodies.TryGetValue(id, out var bodyStream))
+                            {
+                                bodyStream = new MemoryStream();
+                                bodies[id] = bodyStream;
+                            }
+
+                            bodyStream.Write(payload);
+                            if ((flags & EndStream) != 0 && pending.Remove(id))
+                            {
+                                _bodies.Enqueue(bodyStream.ToArray());
+                                await WriteResponse(stream, id);
+                            }
                         }
                     }
 
