@@ -87,10 +87,16 @@ public sealed class H3H2PooledRunnerTests
                 ("content-length", body.Length.ToString()));
             await request.WriteAsync(Frame(0x0, body));
 
+            var exchangesBefore = H3SessionlessDispatch.Exchanges;
+            var smallBodiesBefore = H3SessionlessDispatch.SmallBodies;
             var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
 
             Assert.AreEqual(1, completions, "the small POST must stay on the flat pooled path");
             Assert.AreEqual(0, handoffs, "the small POST must not hand off to the full path");
+            Assert.AreEqual(exchangesBefore + 1, H3SessionlessDispatch.Exchanges,
+                "the small POST must count as one sessionless exchange");
+            Assert.AreEqual(smallBodiesBefore + 1, H3SessionlessDispatch.SmallBodies,
+                "the small POST must count as one small body");
             Assert.AreEqual(200, await ReadStatusAsync(response));
             Assert.AreEqual(1, peer.Bodies.Count, "the origin must receive the request body");
             CollectionAssert.AreEqual(body, peer.Bodies[0], "the origin must receive the exact POST body");
@@ -217,38 +223,36 @@ public sealed class H3H2PooledRunnerTests
         var connection = Connection(proxy, peer.Port, out var cts);
         try
         {
-            var first = new MemoryStream();
-            await WriteHeadersFrame(first, true,
-                (":method", "GET"),
-                (":scheme", "http"),
-                (":authority", $"127.0.0.1:{peer.Port}"),
-                (":path", "/first"),
-                ("x-stale", "must-not-leak"));
-            var (firstResponse, firstCompletions, _) = await DispatchAsync(connection, first.ToArray(), cts.Token);
-            Assert.AreEqual(1, firstCompletions);
-            Assert.AreEqual(200, await ReadStatusAsync(firstResponse));
-            var firstRunner = H3FlatRequestRunner.LastStartedForTest;
-            Assert.IsNotNull(firstRunner, "the first request must run on a pooled runner");
+            var reusesBefore = H3FlatRequestRunner.RequestReuses;
+            var count = H3FlatRequestRunner.PoolCapacity + 1;
+            for (var i = 0; i < count; i++)
+            {
+                var request = new MemoryStream();
+                await WriteHeadersFrame(request, true,
+                    (":method", "GET"),
+                    (":scheme", "http"),
+                    (":authority", $"127.0.0.1:{peer.Port}"),
+                    (":path", $"/pooled-{i}"),
+                    ($"x-only-{i}", "own"));
+                var (response, completions, _) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+                Assert.AreEqual(1, completions);
+                Assert.AreEqual(200, await ReadStatusAsync(response));
+            }
 
-            var second = new MemoryStream();
-            await WriteHeadersFrame(second, true,
-                (":method", "GET"),
-                (":scheme", "http"),
-                (":authority", $"127.0.0.1:{peer.Port}"),
-                (":path", "/second"));
-            var (secondResponse, secondCompletions, _) = await DispatchAsync(connection, second.ToArray(), cts.Token);
-            Assert.AreEqual(1, secondCompletions);
-            Assert.AreEqual(200, await ReadStatusAsync(secondResponse));
-            Assert.AreSame(firstRunner, H3FlatRequestRunner.LastStartedForTest,
-                "the pooled runner instance must be reused between requests");
+            Assert.IsTrue(H3FlatRequestRunner.RequestReuses > reusesBefore,
+                "pooled runners must reuse their Request instance across requests");
 
             var requests = peer.Requests;
-            Assert.IsTrue(requests.Count >= 2, "both requests must reach the origin");
-            var secondHeaders = requests[requests.Count - 1];
-            Assert.IsFalse(secondHeaders.Exists(h => h.Name == "x-stale"),
-                "a pooled Request must not carry a header from the previous request");
-            Assert.IsTrue(secondHeaders.Exists(h => h.Name == ":path" && h.Value == "/second"),
-                "the second request must carry its own :path");
+            Assert.AreEqual(count, requests.Count, "every request must reach the origin");
+            for (var i = 0; i < count; i++)
+            {
+                var headers = requests[i];
+                var own = headers.FindAll(h => h.Name.StartsWith("x-only-", StringComparison.Ordinal));
+                Assert.AreEqual(1, own.Count,
+                    $"request {i} must carry exactly one x-only-* header");
+                Assert.AreEqual($"x-only-{i}", own[0].Name,
+                    $"request {i} must carry its own x-only-* header");
+            }
         }
         finally
         {
@@ -371,6 +375,50 @@ public sealed class H3H2PooledRunnerTests
             Assert.IsNotNull(rentedBody);
             Assert.AreEqual(1, pool.ReturnCountFor(rentedBody!),
                 "the rented body must be returned to the buffer pool exactly once");
+        }
+        finally
+        {
+            H3FlatRequestRunner.AfterForwardForTest = null;
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_ForwardFailure_ReleasesOriginStream()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        H3H2FastForward? captured = null;
+        var lateTrailerCalls = 0;
+        H3FlatRequestRunner.AfterForwardForTest = fwd =>
+        {
+            captured = fwd;
+            fwd.TrailersAfterBody = _ =>
+            {
+                Interlocked.Increment(ref lateTrailerCalls);
+                return Task.FromResult<byte[]?>(null);
+            };
+            throw new InvalidOperationException("simulated forward failure");
+        };
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/forward-fail-trailers"));
+
+            var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(1, lateTrailerCalls,
+                "the late-trailers callback must run exactly once on forward failure");
+            Assert.IsNull(captured!.TrailersAfterBody,
+                "the late-trailers callback must be cleared after it runs");
         }
         finally
         {

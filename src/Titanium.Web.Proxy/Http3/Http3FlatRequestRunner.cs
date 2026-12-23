@@ -1859,7 +1859,16 @@ internal sealed class H3FlatRequestRunner
                 else if (task.IsCanceled)
                     runner.Fail(new OperationCanceledException());
                 else
-                    runner.StartH2WithBody(task.GetAwaiter().GetResult());
+                {
+                    try
+                    {
+                        runner.StartH2WithBody(task.GetAwaiter().GetResult());
+                    }
+                    catch (Exception ex)
+                    {
+                        runner.Fail(ex);
+                    }
+                }
             },
             this,
             CancellationToken.None,
@@ -1925,6 +1934,9 @@ internal sealed class H3FlatRequestRunner
         fwd.MaxBufferedBodyBytes = server.MaxBufferedBodyBytes;
         fwd.OriginAuthorityHost = originAuthorityHost;
         fwd.SmallBody = body;
+        Interlocked.Increment(ref H3SessionlessDispatch.Exchanges);
+        if (body != null)
+            Interlocked.Increment(ref H3SessionlessDispatch.SmallBodies);
 
         var cts = server.RentSessionCancellation();
         _h2Cts = cts;
@@ -1949,6 +1961,7 @@ internal sealed class H3FlatRequestRunner
         if (pending.IsCompletedSuccessfully)
         {
             pending.GetAwaiter().GetResult();
+            Succeed();
             return;
         }
 
@@ -1958,6 +1971,8 @@ internal sealed class H3FlatRequestRunner
                 var runner = (H3FlatRequestRunner)self!;
                 if (task.IsFaulted)
                     runner.Fail(task.Exception!.GetBaseException());
+                else if (task.IsCanceled)
+                    runner.Fail(new OperationCanceledException());
                 else
                     runner.Succeed();
             },
@@ -2014,6 +2029,13 @@ internal sealed class H3FlatRequestRunner
             }
 
             Http3RequestStream.ReturnRentedQpack(fwd);
+            var lateTrailers = fwd.TrailersAfterBody;
+            fwd.TrailersAfterBody = null;
+            if (lateTrailers != null)
+            {
+                try { await lateTrailers(CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception) { /* The copy already failed; still release the origin stream. */ }
+            }
             fwd.ActiveRequest?.Dispose();
             fwd.ActiveRequest = null;
         }
