@@ -901,7 +901,7 @@ public sealed class QuicSlabAndPoolTests
     public void ShardCountIsBoundedAndSingleOffLinux()
     {
         int count = ManagedQuicListener.ShardCountForTest;
-        Assert.IsTrue(count is >= 1 and <= 8, "the shard count is bounded to the reactor cap");
+        Assert.IsTrue(count is >= 1 and <= 4, "the shard count is capped at four to bound the per-shard reactor threads");
         if (!OperatingSystem.IsLinux())
         {
             Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
@@ -910,6 +910,26 @@ public sealed class QuicSlabAndPoolTests
         {
             Assert.IsTrue(count > 1, "a multi-core Linux host opens more than one receive shard");
         }
+    }
+
+    [TestMethod]
+    public void ShardCountIsCappedAtFourOnManyCores()
+    {
+        int count = ManagedQuicListener.ShardCountForProcessorCount(64);
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.AreEqual(4, count, "a many-core Linux host caps the receive shards at four");
+        }
+        else
+        {
+            Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
+        }
+    }
+
+    [TestMethod]
+    public void ShardCountIsAtLeastOne()
+    {
+        Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one receive shard");
     }
 
     [TestMethod]
