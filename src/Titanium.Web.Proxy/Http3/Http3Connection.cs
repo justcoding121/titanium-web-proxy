@@ -581,6 +581,8 @@ internal sealed class Http3Connection
 
     internal void DispatchForTest(Http3QuicStream stream, CancellationToken ct) => DispatchBidirectional(stream, ct);
 
+    internal Task FinalizeAllStreamsForTest() => FinalizeAllStreamsAsync();
+
     private void NoteHighestStream(long streamId)
     {
         // Atomically track the highest stream ID seen (used for GOAWAY payload).
@@ -672,14 +674,10 @@ internal sealed class Http3Connection
                     // Stream path already returned/disposed the CTS.
                 }
 
-                try
-                {
-                    state.Cancellation.Dispose();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Already returned to the session CTS pool by the stream fast path.
-                }
+                // Return the session CTS to the pool (which disposes it when it cannot be reset)
+                // instead of disposing it here, so the connection-teardown path and the stream's
+                // own finalizer both go through the same exactly-once return.
+                _server.ReturnSessionCancellation(state.Cancellation);
             }
         }
         _activeStreams.Clear();

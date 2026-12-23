@@ -93,6 +93,9 @@ public partial class ProxyServer : IDisposable
     private readonly ConcurrentDictionary<CancellationTokenSource, byte> activeSessionCancellations = new();
     private readonly ConcurrentBag<CancellationTokenSource> sessionCtsPool = new();
     private const int SessionCtsPoolCap = 256;
+    private int sessionCtsReturnCount;
+
+    internal int SessionCtsReturnCountForTest => Volatile.Read(ref sessionCtsReturnCount);
 
     private const string SystemProxyNotSupportedMessage =
         "Setting system proxy settings are not supported on this platform. Please manually configure your operating system to use this proxy's port and address.";
@@ -2176,6 +2179,7 @@ public partial class ProxyServer : IDisposable
     /// </summary>
     internal void ReturnSessionCancellation(CancellationTokenSource cancellationTokenSource)
     {
+        Interlocked.Increment(ref sessionCtsReturnCount);
         UnregisterSessionCancellation(cancellationTokenSource);
 
         if (!cancellationTokenSource.TryReset())

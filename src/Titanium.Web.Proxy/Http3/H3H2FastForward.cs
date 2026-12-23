@@ -18,7 +18,7 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class H3H2FastForward
 {
-    public required Request Request { get; init; }
+    public Request Request { get; set; } = null!;
     public Response? Response { get; set; }
 
     /// <summary>
@@ -50,13 +50,13 @@ internal sealed class H3H2FastForward
     /// </summary>
     public Func<Stream, CancellationToken, Task>? PreencodedStreamBodyWriter { get; set; }
 
-    public required ProxyEndPoint ProxyEndPoint { get; init; }
-    public IExternalProxy? CustomUpStreamProxy { get; init; }
-    public IPEndPoint? UpStreamEndPoint { get; init; }
-    public int MaxBufferedBodyBytes { get; init; }
+    public ProxyEndPoint ProxyEndPoint { get; set; } = null!;
+    public IExternalProxy? CustomUpStreamProxy { get; set; }
+    public IPEndPoint? UpStreamEndPoint { get; set; }
+    public int MaxBufferedBodyBytes { get; set; }
 
     /// <summary>Origin SNI / :authority host when ForwardHost rewrites the connect target.</summary>
-    public string? OriginAuthorityHost { get; init; }
+    public string? OriginAuthorityHost { get; set; }
 
     /// <summary>Exact small POST/PUT body. Null when the request is bodiless.</summary>
     public byte[]? SmallBody { get; set; }
@@ -86,4 +86,35 @@ internal sealed class H3H2FastForward
     public Func<CancellationToken, Task<byte[]?>>? TrailersAfterBody { get; set; }
 
     public IDisposable? ActiveRequest { get; set; }
+
+    public void Reset()
+    {
+        Request = null!;
+        Response = null;
+        PreencodedQpackHeaders = null;
+        PreencodedQpackLength = 0;
+        PreencodedQpackRented = false;
+        PreencodedBody = null;
+        PreencodedBodyLength = 0;
+        PreencodedBodyRented = false;
+        PreencodedStreamBodyWriter = null;
+        ProxyEndPoint = null!;
+        CustomUpStreamProxy = null;
+        UpStreamEndPoint = null;
+        MaxBufferedBodyBytes = 0;
+        OriginAuthorityHost = null;
+        SmallBody = null;
+        FlatConnectHost = null;
+        FlatConnectPort = 0;
+        RouteId = null;
+        ClusterId = null;
+        DestinationId = null;
+        ResponsePatch = default;
+        OriginStatus = 0;
+        CaptureOriginStatus = false;
+        InterimQpack = null;
+        TrailerQpack = null;
+        TrailersAfterBody = null;
+        ActiveRequest = null;
+    }
 }
