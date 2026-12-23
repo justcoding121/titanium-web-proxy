@@ -2126,7 +2126,7 @@ internal sealed class QuicConnectionSession : IDisposable
         _reactorThreadId = ThreadFacts.ManagedThreadId;
         while (true)
         {
-            _reactorSignal.Wait();
+            _reactorSignal.Wait(CancellationToken.None);
             Interlocked.Exchange(ref _reactorSignaled, 0);
             if (Volatile.Read(ref _disposedFlag) != 0)
             {
@@ -2936,10 +2936,13 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Copies bytes that arrived before the stream object existed. The connection gate is not held with the stream list.</summary>
     internal void PullExistingInbound(ManagedQuicStream stream)
     {
+        List<ManagedQuicStream.ReadOp>? deferred = null;
         lock (_dispatchLock)
         {
-            stream.Notify();
+            stream.Notify(ref deferred);
         }
+
+        PublishDeferredInline(deferred);
     }
 
     // A stream that is disposed, or whose connection is gone, has no reader left to wake. Leaving it in the list made
@@ -3664,12 +3667,35 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void DispatchInbound(List<ManagedQuicStream> streams)
     {
-        lock (_dispatchLock)
+        List<ManagedQuicStream.ReadOp>? deferred = null;
+        try
         {
-            for (int i = 0; i < streams.Count; i++)
+            lock (_dispatchLock)
             {
-                streams[i].Notify();
+                for (int i = 0; i < streams.Count; i++)
+                {
+                    streams[i].Notify(ref deferred);
+                }
             }
+        }
+        finally
+        {
+            PublishDeferredInline(deferred);
+        }
+    }
+
+    // Publishes inline continuations collected under _dispatchLock after the lock is released, so an opted-in
+    // reader's origin write never runs under the dispatch lock.
+    private static void PublishDeferredInline(List<ManagedQuicStream.ReadOp>? deferred)
+    {
+        if (deferred is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < deferred.Count; i++)
+        {
+            deferred[i].PublishDeferred();
         }
     }
 

@@ -318,6 +318,23 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(0, multi.Pending.Count, "duplicate ACK must not leave stale Pending retransmits to replay");
     }
 
+    [TestMethod]
+    public void AnAckOfTheLowestPacketCompactsTheAscendingSurvivorTail()
+    {
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 0; number < 5; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 100, Now, Payload);
+        }
+
+        // Ack only packet 0. The ascending scan stops at packet 1 (above the highest range) and bulk-copies the
+        // survivor tail [1..4] down over the acknowledged slot instead of walking every remaining packet.
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 0, TimeSpan.Zero, Range(0), 1, Now));
+        Assert.AreEqual(4, loss.InFlight, "the four unacknowledged packets survive the tail compaction");
+        Assert.AreEqual(0, loss.DeclaredLost);
+        Assert.AreEqual(0, loss.Pending.Count);
+    }
+
     private static QuicAckRange[] Range(ulong length)
     {
         return [new QuicAckRange { Length = length }];
