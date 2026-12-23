@@ -11,14 +11,20 @@ public sealed class QuicCommit9QTests
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
         Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
+        Assert.AreEqual(16UL << 20, QuicFlow.ReceiveWindowBytes);
+        Assert.AreEqual(8UL << 20, QuicFlow.StreamReceiveWindowBytes);
         Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
-        Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
-        Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt > QuicFlow.ReceiveWindowHalfBytes);
+        Assert.IsTrue(QuicFlow.StreamReceiveWindowBytes >= 4UL << 20);
+        Assert.IsTrue(QuicFlow.ReceiveWindowBytes >= QuicFlow.StreamReceiveWindowBytes);
+        Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt <= QuicFlow.ReceiveWindowHalfBytes);
+        Assert.IsTrue(QuicFlow.StreamReceiveCreditRefreshAt <= (long)(QuicFlow.StreamReceiveWindowBytes / 2));
 
         byte[] encoded = QuicConnectionSession.Parameters(client: false, new byte[8]);
         Assert.IsTrue(QuicTransportParametersCodec.TryRead(encoded, fromServer: true, retryReceived: false, out QuicTransportParameters read, out _));
         Assert.AreEqual(QuicFlow.ReceiveWindowBytes, read.InitialMaxData);
+        Assert.AreEqual(QuicFlow.StreamReceiveWindowBytes, read.InitialMaxStreamDataBidiLocal);
+        Assert.AreEqual(QuicFlow.StreamReceiveWindowBytes, read.InitialMaxStreamDataBidiRemote);
+        Assert.AreEqual(QuicFlow.StreamReceiveWindowBytes, read.InitialMaxStreamDataUni);
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: true));
         Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: false));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, uploadFlowActive: true));
@@ -71,11 +77,11 @@ public sealed class QuicCommit9QTests
         credit.SetLocal(Wide(), client: false);
         credit.SetPeer(Wide());
         Assert.IsTrue(credit.TryAllocateRemote(unidirectional: false, out ulong remote));
-        long consumed = (long)(QuicFlow.ReceiveWindowBytes / 4) + 1;
+        long consumed = (long)(QuicFlow.ReceiveWindowBytes / 2) + 1;
         ulong ahead = QuicFlow.ReceiveWindowBytes - (ulong)(consumed - 1);
         credit.FastForwardReceiveForTest(remote, consumed - 1, ahead);
         Assert.IsTrue(credit.TryExtendReadWindow(remote, consumed, out ulong streamLimit, out ulong connectionLimit));
-        Assert.IsTrue(streamLimit >= (ulong)consumed + QuicFlow.ReceiveWindowBytes - 1);
+        Assert.IsTrue(streamLimit >= (ulong)consumed + QuicFlow.StreamReceiveWindowBytes - 1);
         Assert.IsTrue(connectionLimit > (ulong)consumed);
     }
 
@@ -135,7 +141,8 @@ public sealed class QuicCommit9QTests
     public void EightConcurrent64KiBStreamsStayInsideTheSocketBuffer()
     {
         Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 4 * 1024 * 1024);
-        Assert.IsTrue((long)QuicFlow.ReceiveWindowBytes <= 4L * 1024 * 1024);
+        Assert.IsTrue((long)QuicFlow.ReceiveWindowBytes <= 16L * 1024 * 1024);
+        Assert.IsTrue((long)QuicFlow.StreamReceiveWindowBytes <= (long)QuicFlow.ReceiveWindowBytes);
         var flow = new QuicFlow();
         flow.SetLocal(Wide(), client: true);
         flow.SetPeer(Wide());
@@ -160,9 +167,9 @@ public sealed class QuicCommit9QTests
     private static QuicTransportParameters Wide() => new()
     {
         InitialMaxData = QuicFlow.ReceiveWindowBytes,
-        InitialMaxStreamDataBidiLocal = QuicFlow.ReceiveWindowBytes,
-        InitialMaxStreamDataBidiRemote = QuicFlow.ReceiveWindowBytes,
-        InitialMaxStreamDataUni = QuicFlow.ReceiveWindowBytes,
+        InitialMaxStreamDataBidiLocal = QuicFlow.StreamReceiveWindowBytes,
+        InitialMaxStreamDataBidiRemote = QuicFlow.StreamReceiveWindowBytes,
+        InitialMaxStreamDataUni = QuicFlow.StreamReceiveWindowBytes,
         InitialMaxStreamsBidi = 16,
         InitialMaxStreamsUni = 16,
     };

@@ -24,12 +24,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // Receive buffer for the shared listener socket. The host may clamp the request.
     //
-    // This stays at 4 MiB because the flow-control window depends on it: QuicFlow.ReceiveWindowBytes advertises a 2 MiB
-    // receive window, so the peer may have 2 MiB of flow-controlled data on the wire before it needs more credit. The socket
-    // buffer has to hold that data until this loop reads it, and a datagram the kernel drops for want of room is a datagram
-    // the connection retransmits. A 1 MiB buffer was measured and rejected on that ground, not on cost: it is one socket, so
-    // the whole saving was 3 MiB, and it would have put the advertised window above the buffer that backstops it.
-    private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
+    // This is sized to backstop QuicFlow.ReceiveWindowBytes: the connection-level receive window advertises how much
+    // flow-controlled data the peer may have on the wire before it needs more credit, and the socket buffer has to hold
+    // that data until this loop reads it. A datagram the kernel drops for want of room is a datagram the connection
+    // retransmits, so the buffer is kept at least as large as the advertised connection window.
+    private const int ListenerReceiveBufferBytes = 16 * 1024 * 1024;
 
     /// <summary>
     ///     Send buffer for the shared listener socket. Every client connection sends through this one socket, so its send

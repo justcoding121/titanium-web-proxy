@@ -35,17 +35,33 @@ internal sealed class QuicFlow
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
 
-    /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
-    internal const ulong ReceiveWindowBytes = 2UL << 20;
+    /// <summary>
+    /// Connection-level receive window advertised in transport parameters and again by each <c>MAX_DATA</c>.
+    /// Shared across every stream on the connection, so it is sized to keep several concurrent uploads in flight
+    /// without waiting for credit. Kept inside the socket receive buffer in <c>ManagedQuicListener</c>.
+    /// </summary>
+    internal const ulong ReceiveWindowBytes = 16UL << 20;
+
+    /// <summary>
+    /// Per-stream receive window advertised in transport parameters and again by each <c>MAX_STREAM_DATA</c>.
+    /// A single 4 MiB upload needs at least 4 MiB here so it is not serialized into window-sized rounds.
+    /// </summary>
+    internal const ulong StreamReceiveWindowBytes = 8UL << 20;
 
     /// <summary>Half of <see cref="ReceiveWindowBytes"/>. Kept for callers that still name the midpoint.</summary>
     internal const long ReceiveWindowHalfBytes = (long)(ReceiveWindowBytes / 2);
 
     /// <summary>
-    /// Credit is staged once the unread remainder drops below three quarters of the window, so
-    /// <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c> leave before the peer has drained half of what was advertised.
+    /// Connection credit is staged once the unread remainder drops below half of the connection window, so
+    /// <c>MAX_DATA</c> leaves well before the peer has drained what was advertised.
     /// </summary>
-    internal const long ReceiveCreditRefreshAt = (long)(ReceiveWindowBytes / 4 * 3);
+    internal const long ReceiveCreditRefreshAt = (long)(ReceiveWindowBytes / 2);
+
+    /// <summary>
+    /// Per-stream credit is staged once the unread remainder drops below half of the stream window, so
+    /// <c>MAX_STREAM_DATA</c> leaves well before the peer has drained what was advertised.
+    /// </summary>
+    internal const long StreamReceiveCreditRefreshAt = (long)(StreamReceiveWindowBytes / 2);
 
     private readonly CryptoLevel _initialCrypto = new();
 
@@ -392,12 +408,14 @@ internal sealed class QuicFlow
         // the window rather than every byte the stream has ever received.
         stream.Receive.Release((long)end);
 
-        const ulong window = ReceiveWindowBytes;
-        ulong refresh = (ulong)ReceiveCreditRefreshAt;
-        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < refresh;
+        const ulong streamWindow = StreamReceiveWindowBytes;
+        const ulong connectionWindow = ReceiveWindowBytes;
+        ulong streamRefresh = (ulong)StreamReceiveCreditRefreshAt;
+        ulong connectionRefresh = (ulong)ReceiveCreditRefreshAt;
+        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < streamRefresh;
         ulong consumedAll = _consumedAll;
 
-        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < refresh;
+        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < connectionRefresh;
         if (!streamTight && !connectionTight)
         {
             // The window is not tight, so no credit is staged. A stream that is finished still retires here.
@@ -405,13 +423,13 @@ internal sealed class QuicFlow
             return false;
         }
 
-        streamLimit = end + window;
+        streamLimit = end + streamWindow;
         if (streamLimit < stream.ReceiveLimit)
         {
             streamLimit = stream.ReceiveLimit;
         }
 
-        connectionLimit = consumedAll + window;
+        connectionLimit = consumedAll + connectionWindow;
         if (connectionLimit < _localMaxData)
         {
             connectionLimit = _localMaxData;

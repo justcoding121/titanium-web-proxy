@@ -252,7 +252,7 @@ public sealed class QuicCommit9HTests
         live.Send(0, new byte[] { 1, 2, 3 }, completeWrites: false);
         live.Send(0, payload, completeWrites: false);
         var outbound = live.RentStream(0, QuicStreamType.Bidirectional);
-        Assert.IsTrue(outbound.StreamCreditTight((long)(QuicFlow.ReceiveWindowBytes / 2)));
+        Assert.IsTrue(outbound.StreamCreditTight((long)(QuicFlow.StreamReceiveWindowBytes / 2) + 1));
         live.Close(0);
         Assert.ThrowsException<QuicException>(() => live.Send(0, payload));
         Assert.ThrowsException<QuicException>(() => live.Send(0, payload, completeWrites: true));

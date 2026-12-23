@@ -89,7 +89,7 @@ public sealed class ManagedQuicStream : Stream
     private long _notedOffset;
 
     // The peer's window this stream last heard about, so a test hook can publish one without a datagram.
-    private long _knownReceiveLimit = (long)QuicFlow.ReceiveWindowBytes;
+    private long _knownReceiveLimit = (long)QuicFlow.StreamReceiveWindowBytes;
 
     private ulong _written;
 
@@ -221,7 +221,7 @@ public sealed class ManagedQuicStream : Stream
         _sawSmallRead = false;
         Volatile.Write(ref _pulling, 0);
         _notedOffset = 0;
-        _knownReceiveLimit = (long)QuicFlow.ReceiveWindowBytes;
+        _knownReceiveLimit = (long)QuicFlow.StreamReceiveWindowBytes;
         _written = 0;
         _writesCompleted = false;
         Volatile.Write(ref _sendClosed, 0);
@@ -1238,7 +1238,7 @@ public sealed class ManagedQuicStream : Stream
     internal bool StreamCreditTight(long offset)
     {
         long limit = Volatile.Read(ref _knownReceiveLimit);
-        return limit <= offset || limit - offset < QuicFlow.ReceiveCreditRefreshAt;
+        return limit <= offset || limit - offset < QuicFlow.StreamReceiveCreditRefreshAt;
     }
 
     internal void PublishReceiveLimit(long limit)
