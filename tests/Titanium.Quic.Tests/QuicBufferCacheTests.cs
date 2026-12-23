@@ -384,6 +384,55 @@ public sealed class QuicBufferCacheTests
     }
 
     [TestMethod]
+    public void ADrainBufferIsReusedAfterItIsReturned()
+    {
+        var cache = new QuicBufferCache();
+        byte[] first = cache.RentDrain();
+        Assert.AreEqual(QuicBufferCache.DrainBytes, first.Length);
+        Assert.IsTrue(first.Length < 85_000, "the drain slot stays on the small-object heap");
+        Assert.AreEqual(0, cache.DrainPoolCountForTest);
+
+        cache.ReturnDrain(first);
+        Assert.AreEqual(1, cache.DrainPoolCountForTest);
+
+        byte[] second = cache.RentDrain();
+        Assert.AreSame(first, second, "a returned drain slot is handed straight back");
+        Assert.AreEqual(0, cache.DrainPoolCountForTest);
+    }
+
+    [TestMethod]
+    public void TheDrainPoolKeepsOnlyItsSlotCountAndTrimsOnClose()
+    {
+        var cache = new QuicBufferCache();
+        byte[][] held = new byte[8][];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = cache.RentDrain();
+        }
+
+        for (int i = 0; i < held.Length; i++)
+        {
+            cache.ReturnDrain(held[i]);
+        }
+
+        Assert.AreEqual(4, cache.DrainPoolCountForTest, "the drain pool keeps its bounded slot count");
+
+        cache.Trim();
+        Assert.AreEqual(0, cache.DrainPoolCountForTest, "a closed connection returns its drain slots");
+    }
+
+    [TestMethod]
+    public void ANonSlotDrainReturnIsNotKeptInTheDrainPool()
+    {
+        var cache = new QuicBufferCache();
+        byte[] oversized = System.Buffers.ArrayPool<byte>.Shared.Rent(QuicBufferCache.DrainBytes + 1);
+        cache.ReturnDrain(oversized);
+        Assert.AreEqual(0, cache.DrainPoolCountForTest, "a non-slot buffer is not kept in the drain pool");
+        cache.ReturnDrain(null);
+        Assert.AreEqual(0, cache.DrainPoolCountForTest);
+    }
+
+    [TestMethod]
     public void AReceiveRingPreSizesItsBlockList()
     {
         var ring = new QuicReceiveRing();

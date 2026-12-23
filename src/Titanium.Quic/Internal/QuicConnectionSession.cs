@@ -2917,22 +2917,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
     {
-        // Datagrams are ciphertext. Only the slots this flush wrote keep a reference, so only those are cleared.
-        if ((uint)count > (uint)slices.Length)
-        {
-            count = slices.Length;
-        }
-
-        if (count > 0)
-        {
-            slices.AsSpan(0, count).Clear();
-        }
-
+        // The slots this flush wrote are overwritten before the next flush reads them, and the array is only ever read
+        // up to the count a flush wrote, so stale entries beyond that count are never observed. The drain buffer is
+        // pooled per connection, so the references it held are already kept alive by the connection.
+        _ = count;
         ReturnSlices(slices);
-        if (buffer is not null)
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+        _core.Buffers.ReturnDrain(buffer);
     }
 
     internal void AddStream(ManagedQuicStream stream)
@@ -3773,7 +3763,7 @@ internal sealed class QuicConnectionSession : IDisposable
         Span<byte> copyDest = Span<byte>.Empty;
         if (!shared)
         {
-            buffer ??= ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
+            buffer ??= _core.Buffers.RentDrain();
             copyDest = buffer.AsSpan(copyAt);
         }
 

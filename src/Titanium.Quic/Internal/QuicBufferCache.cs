@@ -82,6 +82,16 @@ internal sealed class QuicBufferCache
 
     private readonly object _streamGate = new();
 
+    /// <summary>Bytes in a drain buffer. Matches the 64 KiB stream slot; the drain path rents one per flush.</summary>
+    internal const int DrainBytes = 64 * 1024;
+
+    /// <summary>Drain buffers the connection keeps. The actor serializes drains, so one is normally live.</summary>
+    private const int DrainSlots = 4;
+
+    private readonly Stack<byte[]> _drain = new();
+
+    private readonly object _drainGate = new();
+
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
     {
@@ -200,6 +210,43 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>Rents a 64 KiB drain buffer, reusing a returned one when the pool has it.</summary>
+    internal byte[] RentDrain()
+    {
+        lock (_drainGate)
+        {
+            if (_drain.Count > 0)
+            {
+                return _drain.Pop();
+            }
+        }
+
+        return GC.AllocateUninitializedArray<byte>(DrainBytes);
+    }
+
+    /// <summary>Returns a drain buffer to its pool, or to the shared pool when it is not a drain slot.</summary>
+    internal void ReturnDrain(byte[]? buffer)
+    {
+        if (buffer is null)
+        {
+            return;
+        }
+
+        if (buffer.Length == DrainBytes)
+        {
+            lock (_drainGate)
+            {
+                if (_drain.Count < DrainSlots)
+                {
+                    _drain.Push(buffer);
+                    return;
+                }
+            }
+        }
+
+        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+    }
+
     /// <summary>Rents a span list for one packet, reusing a released instance when the pool has one.</summary>
     internal QuicPlaintextSpans RentSpans()
     {
@@ -256,6 +303,14 @@ internal sealed class QuicBufferCache
                 System.Buffers.ArrayPool<byte>.Shared.Return(_stream.Pop());
             }
         }
+
+        lock (_drainGate)
+        {
+            while (_drain.Count > 0)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(_drain.Pop());
+            }
+        }
     }
 
     /// <summary>Buffers the slab is holding, for a test that asserts the send path stopped allocating.</summary>
@@ -272,6 +327,18 @@ internal sealed class QuicBufferCache
             lock (_streamGate)
             {
                 return _stream.Count;
+            }
+        }
+    }
+
+    /// <summary>Drain buffers the pool is holding, for a test that asserts the drain path stopped allocating.</summary>
+    internal int DrainPoolCountForTest
+    {
+        get
+        {
+            lock (_drainGate)
+            {
+                return _drain.Count;
             }
         }
     }
