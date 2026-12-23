@@ -2126,7 +2126,7 @@ internal sealed class QuicConnectionSession : IDisposable
         _reactorThreadId = ThreadFacts.ManagedThreadId;
         while (true)
         {
-            _reactorSignal.Wait();
+            _reactorSignal.Wait(CancellationToken.None);
             Interlocked.Exchange(ref _reactorSignaled, 0);
             if (Volatile.Read(ref _disposedFlag) != 0)
             {

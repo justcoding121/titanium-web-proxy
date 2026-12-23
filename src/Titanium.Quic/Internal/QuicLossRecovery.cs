@@ -498,25 +498,8 @@ internal sealed class QuicLossRecovery
             write++;
         }
 
-        if (read < count)
-        {
-            if (write != read)
-            {
-                CollectionsMarshal.AsSpan(flight).Slice(read, count - read).CopyTo(CollectionsMarshal.AsSpan(flight).Slice(write));
-            }
-
-            write += count - read;
-        }
-
-        if (write < count)
-        {
-            flight.RemoveRange(write, count - write);
-        }
-
-        if (flight.Count == 0)
-        {
-            _flightAscending[space] = true;
-        }
+        CompactSurvivorTail(flight, read, write, count);
+        MarkAscendingIfEmpty(space, flight);
 
         return next;
     }
@@ -944,25 +927,8 @@ internal sealed class QuicLossRecovery
                 write++;
             }
 
-            if (read < count)
-            {
-                if (write != read)
-                {
-                    CollectionsMarshal.AsSpan(flight).Slice(read, count - read).CopyTo(CollectionsMarshal.AsSpan(flight).Slice(write));
-                }
-
-                write += count - read;
-            }
-
-            if (write < count)
-            {
-                flight.RemoveRange(write, count - write);
-            }
-
-            if (flight.Count == 0)
-            {
-                _flightAscending[space] = true;
-            }
+            CompactSurvivorTail(flight, read, write, count);
+            MarkAscendingIfEmpty(space, flight);
 
             return;
         }
@@ -975,10 +941,7 @@ internal sealed class QuicLossRecovery
         }
 
         CompactAcked(flight, smallest, ranges, rangeCount, newly, ascending);
-        if (flight.Count == 0)
-        {
-            _flightAscending[space] = true;
-        }
+        MarkAscendingIfEmpty(space, flight);
     }
 
     // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
@@ -1040,6 +1003,13 @@ internal sealed class QuicLossRecovery
             write++;
         }
 
+        CompactSurvivorTail(flight, read, write, count);
+    }
+
+    // Moves the untouched ascending survivor tail down over the holes the scan left and trims the list. The tail is
+    // already in packet-number order, so one span copy replaces a per-packet move.
+    private static void CompactSurvivorTail(List<Flight> flight, int read, int write, int count)
+    {
         if (read < count)
         {
             if (write != read)
@@ -1053,6 +1023,15 @@ internal sealed class QuicLossRecovery
         if (write < count)
         {
             flight.RemoveRange(write, count - write);
+        }
+    }
+
+    // An empty flight is trivially ascending again, so the next packet sent re-arms the early-exit scan.
+    private void MarkAscendingIfEmpty(int space, List<Flight> flight)
+    {
+        if (flight.Count == 0)
+        {
+            _flightAscending[space] = true;
         }
     }
 
