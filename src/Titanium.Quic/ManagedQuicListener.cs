@@ -460,9 +460,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         DateTimeOffset now = TimeProvider.System.GetUtcNow();
-        // OnTimeoutAsync walks the whole connection map, so only the first shard runs the timer scan. Every other
-        // shard just waits on its socket; the first shard's scan covers connections owned by all shards.
-        TimeSpan waitFor = ReferenceEquals(shard, _shards[0]) ? NextDelay(now) : TimeSpan.MaxValue;
+        TimeSpan waitFor = NextDelay(now);
         TimeSpan? race = null;
         bool ready = receiveRace.Watching ? receiveRace.Ready : carried.IsCompleted;
         if (ready)
