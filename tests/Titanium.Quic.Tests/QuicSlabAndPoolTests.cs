@@ -817,6 +817,52 @@ public sealed class QuicSlabAndPoolTests
         }
     }
 
+    [TestMethod]
+    public async Task PublishClaimIsAtomicAcrossConcurrentShards()
+    {
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
+
+        byte[] id = { 0x11, 0x22, 0x33, 0x44 };
+        object tracked = listener.AddConnectionForTest(id);
+        try
+        {
+            const int racers = 32;
+            int winners = 0;
+            using var start = new ManualResetEventSlim(false);
+            var tasks = new Task[racers];
+            for (int i = 0; i < racers; i++)
+            {
+                tasks[i] = Task.Run(() =>
+                {
+                    start.Wait();
+                    if (ManagedQuicListener.TryMarkPublishedForTest(tracked))
+                    {
+                        Interlocked.Increment(ref winners);
+                    }
+                });
+            }
+
+            start.Set();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(1, winners, "exactly one shard may claim the publish/fail transition");
+        }
+        finally
+        {
+            Assert.IsTrue(listener.RemoveConnectionForTest(id, tracked));
+        }
+    }
+
     private sealed class NullTransport : IUdpPacketTransport
     {
         public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
@@ -848,6 +894,70 @@ public sealed class QuicSlabAndPoolTests
 
         public void Dispose()
         {
+        }
+    }
+
+    [TestMethod]
+    public void ShardCountIsBoundedAndSingleOffLinux()
+    {
+        int count = ManagedQuicListener.ShardCountForTest;
+        Assert.IsTrue(count is >= 1 and <= 8, "the shard count is bounded to the reactor cap");
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
+        }
+        else if (Environment.ProcessorCount > 1)
+        {
+            Assert.IsTrue(count > 1, "a multi-core Linux host opens more than one receive shard");
+        }
+    }
+
+    [TestMethod]
+    public async Task ShortHeaderQueueUsesItsConfiguredReactor()
+    {
+        var pool = new ManagedQuicListener.ReceiveReactorPool("Titanium.Quic.ReceiveReactor.TestShard", 1);
+        var queue = new ManagedQuicListener.ShortHeaderQueue { Reactor = pool };
+        try
+        {
+            queue.PreferReactor();
+            Assert.IsTrue(queue.TryReserve());
+            PostRented(queue);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue.DrainRunsForTest == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the configured per-shard reactor ran the drain");
+            var parkDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (pool.ParkedCount == 0 && DateTime.UtcNow < parkDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(pool.ParkedCount > 0, "the per-shard reactor parked after draining");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
+    [TestMethod]
+    public void ShortHeaderQueueDefaultsToTheSharedReactor()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            Assert.AreSame(
+                ManagedQuicListener.ReceiveReactorPool.Shared,
+                queue.Reactor,
+                "a queue without a shard uses the shared receive reactor");
+        }
+        finally
+        {
+            queue.Close();
         }
     }
 

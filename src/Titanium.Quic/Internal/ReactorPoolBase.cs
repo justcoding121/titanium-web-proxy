@@ -38,12 +38,18 @@ internal abstract class ReactorPoolBase<TItem>
     private volatile bool _stopped;
 
     protected ReactorPoolBase(string threadName)
+        : this(threadName, Math.Clamp(Environment.ProcessorCount, 2, 8))
+    {
+    }
+
+    protected ReactorPoolBase(string threadName, int threadCount)
     {
         _threadName = threadName;
+        ThreadCount = Math.Max(1, threadCount);
     }
 
     /// <summary>The fixed number of reactor threads in the shared pool.</summary>
-    internal int ThreadCount { get; } = Math.Clamp(Environment.ProcessorCount, 2, 8);
+    internal int ThreadCount { get; }
 
     /// <summary>Reactor threads currently parked waiting for work.</summary>
     internal int ParkedCount => Volatile.Read(ref _waiters);
