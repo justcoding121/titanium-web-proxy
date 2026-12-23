@@ -23,6 +23,7 @@ using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using HpackEncoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
 using HpackDecoder = Titanium.Web.Proxy.Http2.Hpack.Decoder;
 
@@ -105,32 +106,44 @@ public sealed class H3H2PooledRunnerTests
     {
         await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
         using var proxy = new ProxyServer(false, false, false);
-        var connection = Connection(proxy, peer.Port, out var cts);
-        try
+        const int workers = 8;
+        const int perWorker = 25;
+        var tasks = new Task[workers];
+        for (var w = 0; w < workers; w++)
         {
-            for (var i = 0; i < 200; i++)
+            var worker = w;
+            tasks[worker] = Task.Run(async () =>
             {
-                var request = new MemoryStream();
-                await WriteHeadersFrame(request, true,
-                    (":method", "GET"),
-                    (":scheme", "http"),
-                    (":authority", $"127.0.0.1:{peer.Port}"),
-                    (":path", $"/load/{i}"));
+                var connection = Connection(proxy, peer.Port, out var cts);
+                try
+                {
+                    for (var i = 0; i < perWorker; i++)
+                    {
+                        var request = new MemoryStream();
+                        await WriteHeadersFrame(request, true,
+                            (":method", "GET"),
+                            (":scheme", "http"),
+                            (":authority", $"127.0.0.1:{peer.Port}"),
+                            (":path", $"/load/{worker}/{i}"));
 
-                var (response, completions, _) = await DispatchAsync(connection, request.ToArray(), cts.Token);
-                Assert.AreEqual(1, completions);
-                Assert.AreEqual(200, await ReadStatusAsync(response));
-            }
+                        var (response, completions, _) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+                        Assert.IsTrue(completions >= 1, "each request must complete on the flat pooled path");
+                        Assert.AreEqual(200, await ReadStatusAsync(response));
+                    }
+                }
+                finally
+                {
+                    cts.Dispose();
+                }
+            });
+        }
 
-            Assert.IsTrue(H3FlatRequestRunner.Pooled <= H3FlatRequestRunner.PoolCapacity,
-                $"pooled runners {H3FlatRequestRunner.Pooled} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
-            Assert.IsTrue(H3FlatRequestRunner.Created <= H3FlatRequestRunner.PoolCapacity,
-                $"created runners {H3FlatRequestRunner.Created} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
-        }
-        finally
-        {
-            cts.Dispose();
-        }
+        await Task.WhenAll(tasks);
+
+        Assert.IsTrue(H3FlatRequestRunner.Pooled <= H3FlatRequestRunner.PoolCapacity,
+            $"pooled runners {H3FlatRequestRunner.Pooled} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
+        Assert.IsTrue(H3FlatRequestRunner.Created <= H3FlatRequestRunner.PoolCapacity,
+            $"created runners {H3FlatRequestRunner.Created} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
     }
 
     [TestMethod]
@@ -151,6 +164,8 @@ public sealed class H3H2PooledRunnerTests
             var (firstResponse, firstCompletions, _) = await DispatchAsync(connection, first.ToArray(), cts.Token);
             Assert.AreEqual(1, firstCompletions);
             Assert.AreEqual(200, await ReadStatusAsync(firstResponse));
+            var firstRunner = H3FlatRequestRunner.LastStartedForTest;
+            Assert.IsNotNull(firstRunner, "the first request must run on a pooled runner");
 
             var second = new MemoryStream();
             await WriteHeadersFrame(second, true,
@@ -161,6 +176,8 @@ public sealed class H3H2PooledRunnerTests
             var (secondResponse, secondCompletions, _) = await DispatchAsync(connection, second.ToArray(), cts.Token);
             Assert.AreEqual(1, secondCompletions);
             Assert.AreEqual(200, await ReadStatusAsync(secondResponse));
+            Assert.AreSame(firstRunner, H3FlatRequestRunner.LastStartedForTest,
+                "the pooled runner instance must be reused between requests");
 
             var requests = peer.Requests;
             Assert.IsTrue(requests.Count >= 2, "both requests must reach the origin");
@@ -172,6 +189,87 @@ public sealed class H3H2PooledRunnerTests
         }
         finally
         {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_GoAway_ReturnsSessionCtsExactlyOnce()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayAfterHeaders);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/goaway-cts"),
+                ("content-length", "4"));
+            await request.WriteAsync(Frame(0x0, "body"u8.ToArray()));
+
+            var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(1, proxy.SessionCtsReturnCountForTest,
+                "the GOAWAY-failed stream must return its session CTS exactly once");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_ForwardFailure_ReturnsRentedBodyAndQpack()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var pool = new CountingBufferPool();
+        proxy.BufferPool = pool;
+        var connection = Connection(proxy, peer.Port, out var cts);
+        H3H2FastForward? captured = null;
+        byte[]? rentedBody = null;
+        H3FlatRequestRunner.AfterForwardForTest = fwd =>
+        {
+            captured = fwd;
+            rentedBody = pool.GetBuffer();
+            fwd.PreencodedBody = rentedBody;
+            fwd.PreencodedBodyLength = 4;
+            fwd.PreencodedBodyRented = true;
+            fwd.PreencodedQpackHeaders = System.Buffers.ArrayPool<byte>.Shared.Rent(16);
+            fwd.PreencodedQpackLength = 4;
+            fwd.PreencodedQpackRented = true;
+            throw new InvalidOperationException("simulated forward failure");
+        };
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/forward-fail"));
+
+            var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.IsNotNull(captured);
+            Assert.IsFalse(captured!.PreencodedBodyRented, "the rented body must be returned on forward failure");
+            Assert.IsNull(captured.PreencodedBody);
+            Assert.IsFalse(captured.PreencodedQpackRented, "the rented QPACK block must be returned on forward failure");
+            Assert.IsNull(captured.PreencodedQpackHeaders);
+            Assert.IsNotNull(rentedBody);
+            Assert.AreEqual(1, pool.ReturnCountFor(rentedBody!),
+                "the rented body must be returned to the buffer pool exactly once");
+        }
+        finally
+        {
+            H3FlatRequestRunner.AfterForwardForTest = null;
             cts.Dispose();
         }
     }
@@ -268,6 +366,26 @@ public sealed class H3H2PooledRunnerTests
             proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
         return Http3Connection.CreateForTest(
             new LoopbackConnection(), ep, auth, proxy, NullLogger.Instance, cts.Token, client);
+    }
+
+    private sealed class CountingBufferPool : IBufferPool
+    {
+        private readonly ConcurrentDictionary<byte[], int> _returns = new();
+
+        public int BufferSize => 8192;
+
+        public byte[] GetBuffer() => new byte[BufferSize];
+
+        public byte[] GetBuffer(int bufferSize) => new byte[bufferSize];
+
+        public void ReturnBuffer(byte[] buffer) =>
+            _returns.AddOrUpdate(buffer, 1, static (_, count) => count + 1);
+
+        public int ReturnCountFor(byte[] buffer) => _returns.TryGetValue(buffer, out var count) ? count : 0;
+
+        public void Dispose()
+        {
+        }
     }
 
     private sealed class LoopbackConnection : IHttp3QuicConnection

@@ -108,6 +108,15 @@ internal sealed class H3FlatRequestRunner
 
     internal static long Handoffs;
 
+    /// <summary>Number of times a pooled runner reused its <see cref="Request" /> instance.</summary>
+    internal static long RequestReuses;
+
+    /// <summary>Test seam invoked after the H3->H2 forward returns, before the client write.</summary>
+    internal static Action<H3H2FastForward>? AfterForwardForTest;
+
+    /// <summary>Last runner that started a request. Test hook for pooling reuse assertions.</summary>
+    internal static H3FlatRequestRunner? LastStartedForTest;
+
     internal static bool CanAttempt(ProxyServer server, ProxyEndPoint endPoint, BeforeQuicAuthenticateEventArgs auth) =>
         !server.NeedsHttpInterception(endPoint)
         && !server.ProxyAuthenticationRequired
@@ -139,6 +148,7 @@ internal sealed class H3FlatRequestRunner
 
     internal void Begin(Http3Connection connection, Http3QuicStream stream, CancellationToken cancellationToken)
     {
+        LastStartedForTest = this;
         _connection = connection;
         _stream = stream;
         _token = cancellationToken;
@@ -1753,7 +1763,16 @@ internal sealed class H3FlatRequestRunner
         var server = _connection.ServerForRunner;
         var endPoint = _connection.EndPointForRunner;
         var auth = _connection.AuthForRunner;
-        var request = _h2Request ??= new Request();
+        var request = _h2Request;
+        if (request == null)
+        {
+            request = _h2Request = new Request();
+        }
+        else
+        {
+            Interlocked.Increment(ref RequestReuses);
+        }
+
         request.ResetForKeepAlive();
         request.Method = _method;
         request.Authority = (ByteString)_authority!;
@@ -1767,14 +1786,18 @@ internal sealed class H3FlatRequestRunner
             request.Headers.AddHeader(new HttpHeader(name, value));
 
         var originAuthorityHost = _authority!;
-        var colon = originAuthorityHost.LastIndexOf(':');
-        if (colon > 0 && int.TryParse(originAuthorityHost.AsSpan(colon + 1), out _))
-            originAuthorityHost = originAuthorityHost[..colon];
-        else if (originAuthorityHost.Length > 0 && originAuthorityHost[0] == '[')
+        if (originAuthorityHost.Length > 0 && originAuthorityHost[0] == '[')
         {
+            // Bracketed IPv6 authority, with or without a port: [::1] or [::1]:8080.
             var closing = originAuthorityHost.IndexOf(']');
             if (closing > 0)
                 originAuthorityHost = originAuthorityHost[1..closing];
+        }
+        else
+        {
+            var colon = originAuthorityHost.LastIndexOf(':');
+            if (colon > 0 && int.TryParse(originAuthorityHost.AsSpan(colon + 1), out _))
+                originAuthorityHost = originAuthorityHost[..colon];
         }
 
         var fwd = _h2Fwd ??= new H3H2FastForward();
@@ -1791,8 +1814,11 @@ internal sealed class H3FlatRequestRunner
         _h2Cts = cts;
         var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _token);
         _h2LinkedCts = linked;
-        var state = _h2State ??= new Http3StreamState(_stream.Id, null, cts);
-        state.Reset(_stream.Id, cts);
+        // A fresh state per request: the connection's GOAWAY/teardown sweep holds a reference to
+        // the state it enumerated, so reusing one object across pooled requests would let a stale
+        // sweep finalize the next request's CTS.
+        var state = new Http3StreamState(_stream.Id, null, cts);
+        _h2State = state;
         _connection.RegisterActiveStream(_stream.Id, state);
 
         var clientIp = _connection.ClientConnection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
@@ -1836,39 +1862,42 @@ internal sealed class H3FlatRequestRunner
                     fwd, server, _connection.LoggerForRunner, token, ColdOpenSessionFactory).ConfigureAwait(false);
             }
 
+            AfterForwardForTest?.Invoke(fwd);
+
             var body = fwd.PreencodedBody;
             var bodyLen = fwd.PreencodedBodyLength > 0 ? fwd.PreencodedBodyLength : body?.Length ?? 0;
             ReadOnlyMemory<byte> bodyMem = body is { Length: > 0 }
                 ? body.AsMemory(0, Math.Min(bodyLen, body.Length))
                 : ReadOnlyMemory<byte>.Empty;
-            try
+            if (fwd.InterimQpack != null)
             {
-                if (fwd.InterimQpack != null)
+                foreach (var interim in fwd.InterimQpack)
                 {
-                    foreach (var interim in fwd.InterimQpack)
-                    {
-                        await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
-                        await _stream.FlushAsync(token).ConfigureAwait(false);
-                    }
+                    await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
+                    await _stream.FlushAsync(token).ConfigureAwait(false);
                 }
+            }
 
-                await Http3RequestStream.SendPreencodedResponseAsync(
-                    _stream, fwd.PreencodedQpackHeaders!, bodyMem, fwd.PreencodedStreamBodyWriter, token,
-                    fwd.TrailerQpack, fwd.TrailersAfterBody, fwd.PreencodedQpackLength).ConfigureAwait(false);
-                fwd.TrailersAfterBody = null;
-            }
-            finally
-            {
-                if (fwd.PreencodedBodyRented && body != null)
-                    server.BufferPool.ReturnBuffer(body);
-                Http3RequestStream.ReturnRentedQpack(fwd);
-            }
+            await Http3RequestStream.SendPreencodedResponseAsync(
+                _stream, fwd.PreencodedQpackHeaders!, bodyMem, fwd.PreencodedStreamBodyWriter, token,
+                fwd.TrailerQpack, fwd.TrailersAfterBody, fwd.PreencodedQpackLength).ConfigureAwait(false);
+            fwd.TrailersAfterBody = null;
 
             if (_stream.CanWrite)
                 _stream.CompleteWrites();
         }
         finally
         {
+            // Return the rented body/QPACK on every path, including a throw from
+            // ForwardOverHttp2FastAsync after it populated the forward bag.
+            if (fwd.PreencodedBodyRented && fwd.PreencodedBody != null)
+            {
+                server.BufferPool.ReturnBuffer(fwd.PreencodedBody);
+                fwd.PreencodedBodyRented = false;
+                fwd.PreencodedBody = null;
+            }
+
+            Http3RequestStream.ReturnRentedQpack(fwd);
             fwd.ActiveRequest?.Dispose();
             fwd.ActiveRequest = null;
         }
@@ -1880,6 +1909,8 @@ internal sealed class H3FlatRequestRunner
         var nullStream = new HttpClientStream(
             server, _connection.ClientConnection, System.IO.Stream.Null,
             server.BufferPool, CancellationToken.None, rentReadBuffer: false);
+        // LeaseHttp2OriginFastAsync disposes SessionEventArgs.CancellationTokenSource and the
+        // SessionEventArgs in its finally, so this stub CTS is owned and disposed by the caller.
         var stubCts = new CancellationTokenSource();
         var stub = new SessionEventArgs(server, _connection.EndPointForRunner, nullStream, null, stubCts);
         stub.IsFastPath = true;
@@ -1902,27 +1933,34 @@ internal sealed class H3FlatRequestRunner
 
         var state = _h2State;
         var cts = _h2Cts;
-        if (state != null && cts != null)
-        {
-            _connection?.UnregisterActiveStream(state.StreamId);
-            if (Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) == 0)
-            {
-                try
-                {
-                    if (!cts.IsCancellationRequested)
-                        cts.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-
-                _connection?.ServerForRunner.ReturnSessionCancellation(cts);
-            }
-        }
-
+        _h2State = null;
         _h2Cts = null;
+
         _h2LinkedCts?.Dispose();
         _h2LinkedCts = null;
+
+        if (state != null)
+            _connection?.UnregisterActiveStream(state.StreamId);
+
+        if (cts == null)
+            return;
+
+        // FinalizedFlag is the single exactly-once gate shared with the connection's
+        // GOAWAY/teardown sweep (FinalizeAllStreamsAsync). Whichever path wins returns the
+        // session CTS; the loser must not touch it.
+        if (state != null && Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) != 0)
+            return;
+
+        try
+        {
+            if (!cts.IsCancellationRequested)
+                cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _connection?.ServerForRunner.ReturnSessionCancellation(cts);
     }
 
     private void Succeed()
@@ -2034,6 +2072,25 @@ internal sealed class H3FlatRequestRunner
     {
         if (Interlocked.Exchange(ref _returned, 1) != 0)
             return;
+
+        // Defensive: every completion path calls ReleaseH2 before ReturnToPool, but a path that
+        // skipped it must still unregister the active stream and return the session CTS.
+        ReleaseH2();
+        if (_h2State != null)
+        {
+            _connection?.UnregisterActiveStream(_h2State.StreamId);
+            _h2State = null;
+        }
+
+        if (_h2Cts != null)
+        {
+            _connection?.ServerForRunner.ReturnSessionCancellation(_h2Cts);
+            _h2Cts = null;
+        }
+
+        _h2LinkedCts?.Dispose();
+        _h2LinkedCts = null;
+
         _connection = null!;
         _stream = null!;
         _headers = null;
@@ -2050,8 +2107,6 @@ internal sealed class H3FlatRequestRunner
         _h2 = false;
         _authority = null;
         _isHttps = false;
-        _h2Cts = null;
-        _h2LinkedCts = null;
         RunnerPool.Return(this);
     }
 }
