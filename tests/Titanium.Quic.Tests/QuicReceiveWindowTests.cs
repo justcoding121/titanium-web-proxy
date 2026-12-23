@@ -81,11 +81,13 @@ public sealed class QuicReceiveWindowTests
         }
 
         Assert.AreEqual(total, consumed);
-        Assert.IsFalse(flow.TryExtendReadWindow(id, consumed, out _, out _));
+        Assert.IsTrue(flow.TryExtendReadWindow(id, consumed, out ulong streamLimit, out ulong connectionLimit));
+        Assert.AreEqual((ulong)consumed + QuicFlow.StreamReceiveWindowBytes, streamLimit);
+        Assert.IsTrue(connectionLimit >= (ulong)consumed);
     }
 
     [TestMethod]
-    public void FourConcurrent4MiBStreamsFitTheConnectionWindow()
+    public void Concurrent4MiBStreamsFitTheConnectionWindow()
     {
         var flow = new QuicFlow();
         QuicTransportParameters parameters = Wide();
@@ -93,8 +95,10 @@ public sealed class QuicReceiveWindowTests
         flow.SetPeer(parameters);
 
         const int total = 4 * 1024 * 1024;
+        int streams = (int)(QuicFlow.ReceiveWindowBytes / (ulong)total);
+        Assert.IsTrue(streams >= 2);
         byte[] chunk = new byte[Chunk];
-        for (int stream = 0; stream < 4; stream++)
+        for (int stream = 0; stream < streams; stream++)
         {
             Assert.IsTrue(flow.TryAllocateRemote(unidirectional: false, out ulong id));
             for (int offset = 0; offset < total; offset += Chunk)

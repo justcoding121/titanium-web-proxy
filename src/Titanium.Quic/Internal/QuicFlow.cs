@@ -40,13 +40,13 @@ internal sealed class QuicFlow
     /// Shared across every stream on the connection, so it is sized to keep several concurrent uploads in flight
     /// without waiting for credit. Kept inside the socket receive buffer in <c>ManagedQuicListener</c>.
     /// </summary>
-    internal const ulong ReceiveWindowBytes = 16UL << 20;
+    internal const ulong ReceiveWindowBytes = 8UL << 20;
 
     /// <summary>
     /// Per-stream receive window advertised in transport parameters and again by each <c>MAX_STREAM_DATA</c>.
     /// A single 4 MiB upload needs at least 4 MiB here so it is not serialized into window-sized rounds.
     /// </summary>
-    internal const ulong StreamReceiveWindowBytes = 8UL << 20;
+    internal const ulong StreamReceiveWindowBytes = 4UL << 20;
 
     /// <summary>Half of <see cref="ReceiveWindowBytes"/>. Kept for callers that still name the midpoint.</summary>
     internal const long ReceiveWindowHalfBytes = (long)(ReceiveWindowBytes / 2);

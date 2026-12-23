@@ -28,7 +28,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // flow-controlled data the peer may have on the wire before it needs more credit, and the socket buffer has to hold
     // that data until this loop reads it. A datagram the kernel drops for want of room is a datagram the connection
     // retransmits, so the buffer is kept at least as large as the advertised connection window.
-    private const int ListenerReceiveBufferBytes = 16 * 1024 * 1024;
+    private const int ListenerReceiveBufferBytes = 8 * 1024 * 1024;
 
     /// <summary>
     ///     Send buffer for the shared listener socket. Every client connection sends through this one socket, so its send
