@@ -191,14 +191,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private static int ShardCount()
+    // Each shard owns a socket, a receive loop, and a single-thread receive reactor. Capping the shard count keeps the
+    // SO_REUSEPORT receive parallelism that fixed the upload path while bounding the dedicated reactor threads and the
+    // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
+    private const int MaxShardCount = 4;
+
+    private static int ShardCount() => ShardCountForProcessorCount(Environment.ProcessorCount);
+
+    internal static int ShardCountForProcessorCount(int processorCount)
     {
         if (!OperatingSystem.IsLinux())
         {
             return 1;
         }
 
-        return Math.Clamp(Environment.ProcessorCount, 1, 8);
+        return Math.Clamp(processorCount, 1, MaxShardCount);
     }
 
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
