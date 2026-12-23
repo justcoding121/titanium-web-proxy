@@ -1,0 +1,355 @@
+#pragma warning disable TWP001
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Http2;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+/// <summary>
+///     Bounds and correctness of the origin HTTP/2 stream tables: sized by active streams (not the
+///     stream id), full-id matching, wrap/collision safety, resize-race freedom, and GOAWAY targeting.
+/// </summary>
+[TestClass]
+public class Http2OriginStreamTableBoundsTests
+{
+    private static readonly BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // StreamSlotTable<T> direct tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    [TestMethod]
+    public void StreamSlotTable_StaysBoundedAfterFarMoreStreamIdsThanCapacity()
+    {
+        var table = new StreamSlotTable<object>();
+        var initialCapacity = table.Capacity;
+        var value = new object();
+
+        // Sequential ids far beyond the initial capacity must never grow the table.
+        for (var i = 0; i < 200_000; i++)
+        {
+            var id = (i * 2) + 1;
+            if (!table.TryAdd(id, value))
+                Assert.Fail($"add {id} failed");
+            if (!table.TryRemove(id, out var removed) || !ReferenceEquals(removed, value))
+                Assert.Fail($"remove {id} failed");
+        }
+
+        Assert.AreEqual(0, table.Count);
+        Assert.AreEqual(initialCapacity, table.Capacity, "sequential ids must not grow the table");
+
+        // A burst of concurrent streams grows the table, and draining it shrinks it back.
+        var burst = new StreamSlotTable<object>();
+        for (var i = 0; i < 1000; i++)
+            Assert.IsTrue(burst.TryAdd((i * 2) + 1, new object()));
+        Assert.IsTrue(burst.Capacity >= 1000, "table must grow to hold the active burst");
+        Assert.IsTrue(burst.Capacity <= 4096, "table must stay proportional to the active burst");
+
+        for (var i = 0; i < 1000; i++)
+            Assert.IsTrue(burst.TryRemove((i * 2) + 1, out _));
+        Assert.AreEqual(0, burst.Count);
+        Assert.AreEqual(initialCapacity, burst.Capacity, "table must shrink back after the burst drains");
+    }
+
+    [TestMethod]
+    public void StreamSlotTable_LongLivedStreamSurvivesWrapCollisions()
+    {
+        var table = new StreamSlotTable<object>();
+        var longLived = new object();
+        Assert.IsTrue(table.TryAdd(1, longLived));
+
+        // Find ids that hash to the same initial slot as id 1. Keep the table at its initial
+        // capacity so every one of them collides with the long-lived stream's slot.
+        var colliding = new List<int>();
+        for (var id = 3; id < 100_000 && colliding.Count < 6; id += 2)
+        {
+            if ((Hash(id) & 15) == (Hash(1) & 15))
+                colliding.Add(id);
+        }
+
+        Assert.AreEqual(6, colliding.Count, "expected colliding ids for the initial capacity");
+        foreach (var id in colliding)
+            Assert.IsTrue(table.TryAdd(id, new object()));
+
+        // The long-lived stream must still resolve to its own value, not a colliding one.
+        Assert.IsTrue(table.TryGet(1, out var found));
+        Assert.AreSame(longLived, found);
+        foreach (var id in colliding)
+            Assert.IsTrue(table.TryGet(id, out _));
+
+        // A duplicate add must not overwrite the long-lived stream.
+        Assert.IsFalse(table.TryAdd(1, new object()));
+        Assert.IsTrue(table.TryGet(1, out found));
+        Assert.AreSame(longLived, found);
+
+        // Removing the colliding streams must leave the long-lived stream intact.
+        foreach (var id in colliding)
+            Assert.IsTrue(table.TryRemove(id, out _));
+        Assert.IsTrue(table.TryGet(1, out found));
+        Assert.AreSame(longLived, found);
+        Assert.AreEqual(1, table.Count);
+    }
+
+    [TestMethod]
+    public async Task StreamSlotTable_ConcurrentOpenCloseDuringResize()
+    {
+        var table = new StreamSlotTable<object>();
+        var longLived = new object();
+        Assert.IsTrue(table.TryAdd(1, longLived));
+
+        const int workers = 8;
+        const int perWorker = 2000;
+        var tasks = new Task[workers];
+        for (var w = 0; w < workers; w++)
+        {
+            var worker = w;
+            tasks[w] = Task.Run(() =>
+            {
+                var ids = new int[perWorker];
+                for (var i = 0; i < perWorker; i++)
+                {
+                    var id = 3 + 2 * (worker * perWorker + i);
+                    ids[i] = id;
+                    if (!table.TryAdd(id, new object()))
+                        throw new InvalidOperationException($"duplicate add {id}");
+                }
+
+                for (var i = 0; i < perWorker; i++)
+                {
+                    if (!table.TryRemove(ids[i], out _))
+                        throw new InvalidOperationException($"missing remove {ids[i]}");
+                }
+            });
+        }
+
+        await Task.WhenAll(tasks);
+
+        Assert.AreEqual(1, table.Count);
+        Assert.IsTrue(table.TryGet(1, out var found));
+        Assert.AreSame(longLived, found);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Http2OriginConnection integration tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    [TestMethod]
+    public async Task OriginConnection_StreamTableStaysBoundedAcrossManyStreamIds()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        for (var i = 0; i < 20_000; i++)
+        {
+            var id = (i * 2) + 1;
+            Register(connection, id, CreatePending());
+            Assert.IsTrue(TryGet(connection, id, out _));
+            Assert.IsTrue(Unregister(connection, id));
+        }
+
+        Assert.AreEqual(0, connection.ActiveStreamCount);
+        Assert.IsTrue(GetTableCapacity(connection, "streamTable") <= 64,
+            "the stream table must stay bounded by active streams, not by the stream id");
+    }
+
+    [TestMethod]
+    public async Task OriginConnection_LongLivedStreamSurvivesIdWrap()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        var longLived = CreatePending();
+        Register(connection, 1, longLived);
+
+        // Advance many stream ids past the long-lived stream, opening and closing each.
+        for (var i = 1; i < 10_000; i++)
+        {
+            var id = (i * 2) + 1;
+            Register(connection, id, CreatePending());
+            Assert.IsTrue(Unregister(connection, id));
+        }
+
+        Assert.IsTrue(TryGet(connection, 1, out var found));
+        Assert.AreSame(longLived, found);
+        Assert.AreEqual(1, connection.ActiveStreamCount);
+        Assert.IsTrue(GetTableCapacity(connection, "streamTable") <= 64);
+    }
+
+    [TestMethod]
+    public async Task OriginConnection_ConcurrentOpenCloseDuringResize()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        var longLived = CreatePending();
+        Register(connection, 1, longLived);
+
+        const int workers = 8;
+        const int perWorker = 500;
+        var tasks = new Task[workers];
+        for (var w = 0; w < workers; w++)
+        {
+            var worker = w;
+            tasks[w] = Task.Run(() =>
+            {
+                var ids = new int[perWorker];
+                for (var i = 0; i < perWorker; i++)
+                {
+                    var id = 3 + 2 * (worker * perWorker + i);
+                    ids[i] = id;
+                    Register(connection, id, CreatePending());
+                }
+
+                for (var i = 0; i < perWorker; i++)
+                    Assert.IsTrue(Unregister(connection, ids[i]));
+            });
+        }
+
+        await Task.WhenAll(tasks);
+
+        Assert.AreEqual(1, connection.ActiveStreamCount);
+        Assert.IsTrue(TryGet(connection, 1, out var found));
+        Assert.AreSame(longLived, found);
+    }
+
+    [TestMethod]
+    public async Task OriginConnection_GoAwayFailsCorrectStreams()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        var pending = new Dictionary<int, object>();
+        foreach (var id in new[] { 1, 3, 5, 7, 9 })
+        {
+            var p = CreatePending();
+            pending[id] = p;
+            Register(connection, id, p);
+        }
+
+        var failAbove = typeof(Http2OriginConnection).GetMethod("FailStreamsAbove", PrivateInstance)!;
+        failAbove.Invoke(connection, [5, Http2ErrorCode.NoError]);
+
+        foreach (var id in new[] { 1, 3, 5 })
+        {
+            Assert.IsFalse(GetHeadersReceived(pending[id]).Task.IsFaulted, $"stream {id} must not be failed");
+            Assert.IsTrue(TryGet(connection, id, out _), $"stream {id} must remain tracked");
+        }
+
+        foreach (var id in new[] { 7, 9 })
+        {
+            var task = GetHeadersReceived(pending[id]).Task;
+            Assert.IsTrue(task.IsFaulted, $"stream {id} must be failed by GOAWAY");
+            Assert.IsInstanceOfType<Http2OriginGoAwayException>(task.Exception!.InnerException);
+        }
+    }
+
+    [TestMethod]
+    public async Task OriginConnection_DirectGoAwayFailsCorrectStreams()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        var pending = new Dictionary<int, DirectH1PendingStream>();
+        foreach (var id in new[] { 1, 3, 5, 7, 9 })
+        {
+            var p = DirectH1PendingStream.Rent();
+            p.Prepare(noBody: true);
+            pending[id] = p;
+            RegisterDirect(connection, id, p);
+        }
+
+        var failAbove = typeof(Http2OriginConnection).GetMethod("FailDirectAbove", PrivateInstance)!;
+        failAbove.Invoke(connection, [5, Http2ErrorCode.NoError]);
+
+        foreach (var id in new[] { 1, 3, 5 })
+        {
+            Assert.IsTrue(TryGetDirect(connection, id, out _), $"direct stream {id} must remain tracked");
+            Assert.IsFalse(pending[id].WaitAsync().IsCompleted, $"direct stream {id} must not be failed");
+        }
+
+        foreach (var id in new[] { 7, 9 })
+        {
+            Assert.IsFalse(TryGetDirect(connection, id, out _), $"direct stream {id} must be removed");
+            await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(async () =>
+                await pending[id].WaitAsync());
+        }
+    }
+
+    [TestMethod]
+    public async Task OriginConnection_DirectTableAllocatedLazily()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var connection = await Wave42FatGapTestSupport.CreateShellAsync(proxy);
+
+        var field = typeof(Http2OriginConnection).GetField("directTable", PrivateInstance)!;
+        Assert.IsNull(field.GetValue(connection), "the direct table must not be allocated until used");
+
+        var pending = DirectH1PendingStream.Rent();
+        pending.Prepare(noBody: true);
+        RegisterDirect(connection, 1, pending);
+
+        Assert.IsNotNull(field.GetValue(connection), "the direct table must be allocated on first use");
+        Assert.IsTrue(TryGetDirect(connection, 1, out _));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private static int Hash(int streamId) => (int)((uint)streamId * 2654435761u) & 0x7fffffff;
+
+    private static object CreatePending()
+    {
+        var pendingType = typeof(Http2OriginConnection).GetNestedType("PendingStream", BindingFlags.NonPublic)!;
+        return Activator.CreateInstance(pendingType, PrivateInstance, binder: null, args: [], culture: null)!;
+    }
+
+    private static TaskCompletionSource<bool> GetHeadersReceived(object pending)
+    {
+        var field = pending.GetType().GetField("HeadersReceived", PrivateInstance)!;
+        return (TaskCompletionSource<bool>)field.GetValue(pending)!;
+    }
+
+    private static void Register(Http2OriginConnection connection, int streamId, object pending) =>
+        typeof(Http2OriginConnection).GetMethod("RegisterOpenedStream", PrivateInstance)!
+            .Invoke(connection, [streamId, pending]);
+
+    private static bool TryGet(Http2OriginConnection connection, int streamId, out object? pending)
+    {
+        var args = new object?[] { streamId, null };
+        var found = (bool)typeof(Http2OriginConnection).GetMethod("TryGetStream", PrivateInstance)!
+            .Invoke(connection, args)!;
+        pending = args[1];
+        return found;
+    }
+
+    private static bool Unregister(Http2OriginConnection connection, int streamId) =>
+        (bool)typeof(Http2OriginConnection).GetMethod("TryUnregisterStream", PrivateInstance)!
+            .Invoke(connection, [streamId, null])!;
+
+    private static void RegisterDirect(Http2OriginConnection connection, int streamId, DirectH1PendingStream pending) =>
+        typeof(Http2OriginConnection).GetMethod("RegisterDirect", PrivateInstance)!
+            .Invoke(connection, [streamId, pending]);
+
+    private static bool TryGetDirect(Http2OriginConnection connection, int streamId, out DirectH1PendingStream? pending)
+    {
+        var args = new object?[] { streamId, null };
+        var found = (bool)typeof(Http2OriginConnection).GetMethod("TryGetDirect", PrivateInstance)!
+            .Invoke(connection, args)!;
+        pending = (DirectH1PendingStream?)args[1];
+        return found;
+    }
+
+    private static int GetTableCapacity(Http2OriginConnection connection, string fieldName)
+    {
+        var field = typeof(Http2OriginConnection).GetField(fieldName, PrivateInstance)!;
+        var table = field.GetValue(connection);
+        if (table == null)
+            return 0;
+        return (int)table.GetType().GetProperty("Capacity", PrivateInstance)!.GetValue(table)!;
+    }
+}
+#pragma warning restore TWP001
