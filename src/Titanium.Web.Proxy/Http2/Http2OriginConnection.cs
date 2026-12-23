@@ -76,10 +76,11 @@ internal sealed partial class Http2OriginConnection : IDisposable
     private readonly SemaphoreSlim writeLock = new(1, 1);
     private readonly Http2FlowController sendFlow;
     private readonly Http2Settings originSettings = new();
-    // Client-initiated stream ids are odd (1,3,5,…). Index = streamId >> 1.
-    // Volatile slot publishes replace ConcurrentDictionary on the origin ReadLoop / SendAsync path.
-    private PendingStream?[] streamTable = new PendingStream?[64];
-    private DirectH1PendingStream?[] directTable = new DirectH1PendingStream?[64];
+    // Bounded, open-addressed tables keyed by the full stream id. Sized by active streams, not by
+    // the stream id, so a long-lived connection does not grow to the stream-id range. The direct
+    // H1→H2 table is allocated lazily only when that path is actually used.
+    private readonly StreamSlotTable<PendingStream> streamTable = new();
+    private StreamSlotTable<DirectH1PendingStream>? directTable;
     private readonly CancellationTokenSource connectionCts = new();
     private readonly TaskCompletionSource<bool> initialSettingsReceived =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -210,83 +211,25 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     private void RegisterOpenedStream(int streamId, PendingStream pending)
     {
-        var idx = streamId >> 1;
-        EnsureStreamTable(idx);
-        // Odd client stream ids; one slot per id. CompareExchange publishes to the ReadLoop.
-        if (Interlocked.CompareExchange(ref streamTable[idx], pending, null) != null)
+        if (!streamTable.TryAdd(streamId, pending))
             throw new InvalidOperationException($"HTTP/2 stream {streamId} is already registered on this origin connection.");
         Interlocked.Increment(ref activeStreamCount);
     }
 
     private bool TryUnregisterStream(int streamId, out PendingStream? pending)
     {
-        var idx = streamId >> 1;
-        var table = streamTable;
-        if ((uint)idx >= (uint)table.Length)
-        {
-            pending = null;
-            return false;
-        }
-
-        pending = Interlocked.Exchange(ref table[idx], null);
-        if (pending == null)
+        if (!streamTable.TryRemove(streamId, out pending))
             return false;
         Interlocked.Decrement(ref activeStreamCount);
         return true;
     }
 
-    private bool TryGetStream(int streamId, [NotNullWhen(true)] out PendingStream? pending)
-    {
-        var idx = streamId >> 1;
-        var table = streamTable;
-        if ((uint)idx >= (uint)table.Length)
-        {
-            pending = null;
-            return false;
-        }
+    private bool TryGetStream(int streamId, [NotNullWhen(true)] out PendingStream? pending) =>
+        streamTable.TryGet(streamId, out pending);
 
-        pending = Volatile.Read(ref table[idx]);
-        return pending != null;
-    }
+    private bool StreamTableContains(int streamId) => streamTable.Contains(streamId);
 
-    private bool StreamTableContains(int streamId)
-    {
-        var idx = streamId >> 1;
-        var table = streamTable;
-        return (uint)idx < (uint)table.Length && Volatile.Read(ref table[idx]) != null;
-    }
-
-    private void EnsureStreamTable(int idx)
-    {
-        var table = streamTable;
-        if ((uint)idx < (uint)table.Length)
-            return;
-
-        // Resize under writeLock (RegisterOpenedStream only); ReadLoop may still see the old
-        // array until the new one is published — copy keeps live slots.
-        var newLen = Math.Max(table.Length * 2, idx + 1);
-        var next = new PendingStream?[newLen];
-        Array.Copy(table, next, table.Length);
-        Volatile.Write(ref streamTable, next);
-        var direct = directTable;
-        if ((uint)idx >= (uint)direct.Length)
-        {
-            var grown = new DirectH1PendingStream?[newLen];
-            Array.Copy(direct, grown, direct.Length);
-            Volatile.Write(ref directTable, grown);
-        }
-    }
-
-    private IEnumerable<PendingStream> EnumerateLiveStreams()
-    {
-        var table = streamTable;
-        for (var i = 0; i < table.Length; i++)
-        {
-            var pending = Volatile.Read(ref table[i]);
-            if (pending != null)
-                yield return pending;
-        }
-    }
+    private IEnumerable<PendingStream> EnumerateLiveStreams() => streamTable.SnapshotValues();
 
     /// <summary>
     ///     Stops handing this connection out. Does not fail in-flight streams. Dispose runs when the
@@ -1448,20 +1391,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                             intake.Advance(length);
                             goAwayLastStreamId = lastId;
                             goingAway = true;
-                            var table = streamTable;
-                            for (var i = 0; i < table.Length; i++)
-                            {
-                                var pendingGoAway = Volatile.Read(ref table[i]);
-                                if (pendingGoAway == null) continue;
-                                var sid = (i << 1) | 1;
-                                if (sid > lastId)
-                                {
-                                    var goAwayEx = new Http2OriginGoAwayException(
-                                        $"The origin sent GOAWAY ({errorCode}) before stream {sid} was processed; it is safe to retry.");
-                                    FailPending(pendingGoAway, goAwayEx);
-                                }
-                            }
-
+                            FailStreamsAbove(lastId, errorCode);
                             FailDirectAbove(lastId, errorCode);
                         }
                         else
@@ -1853,6 +1783,22 @@ internal sealed partial class Http2OriginConnection : IDisposable
         // Use TryRemove so subsequent DATA frames for this stream are ignored in the read loop.
         if (TryUnregisterStream(streamId, out var pending) && pending != null)
             FailPending(pending, ex);
+    }
+
+    /// <summary>
+    ///     Fails every tracked stream whose id is above the GOAWAY last-stream-id. The origin guarantees
+    ///     (RFC 7540 §6.8) it took no action for those streams, so callers may safely retry them.
+    /// </summary>
+    private void FailStreamsAbove(int lastId, Http2ErrorCode errorCode)
+    {
+        foreach (var (sid, pendingGoAway) in streamTable.SnapshotEntries())
+        {
+            if (sid <= lastId)
+                continue;
+            var goAwayEx = new Http2OriginGoAwayException(
+                $"The origin sent GOAWAY ({errorCode}) before stream {sid} was processed; it is safe to retry.");
+            FailPending(pendingGoAway, goAwayEx);
+        }
     }
 
     private static void FailPending(PendingStream pending, Exception ex)

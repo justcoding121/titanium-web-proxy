@@ -146,46 +146,43 @@ internal sealed partial class Http2OriginConnection
 
     private void RegisterDirect(int streamId, DirectH1PendingStream pending)
     {
-        var idx = streamId >> 1;
-        EnsureStreamTable(idx);
-        if (Interlocked.CompareExchange(ref directTable[idx], pending, null) != null)
+        // Allocated lazily: the H1→H2 direct path is the only user, so connections that never take
+        // it pay nothing for this table.
+        var table = directTable;
+        if (table == null)
+        {
+            var created = new StreamSlotTable<DirectH1PendingStream>();
+            table = Interlocked.CompareExchange(ref directTable, created, null) ?? created;
+        }
+
+        if (!table.TryAdd(streamId, pending))
             throw new InvalidOperationException($"HTTP/2 stream {streamId} is already registered on this origin connection.");
         Interlocked.Increment(ref activeStreamCount);
     }
 
     private bool TryGetDirect(int streamId, out DirectH1PendingStream pending)
     {
-        var idx = streamId >> 1;
         var table = directTable;
-        if ((uint)idx >= (uint)table.Length)
+        if (table != null && table.TryGet(streamId, out var found))
         {
-            pending = null!;
-            return false;
+            pending = found;
+            return true;
         }
 
-        var found = Volatile.Read(ref table[idx]);
-        if (found == null)
-        {
-            pending = null!;
-            return false;
-        }
-
-        pending = found;
-        return true;
+        pending = null!;
+        return false;
     }
 
     private bool TryUnregisterDirect(int streamId, out DirectH1PendingStream? pending)
     {
-        var idx = streamId >> 1;
         var table = directTable;
-        if ((uint)idx >= (uint)table.Length)
+        if (table == null)
         {
             pending = null;
             return false;
         }
 
-        pending = Interlocked.Exchange(ref table[idx], null);
-        if (pending == null)
+        if (!table.TryRemove(streamId, out pending))
             return false;
         Interlocked.Decrement(ref activeStreamCount);
         return true;
@@ -225,12 +222,10 @@ internal sealed partial class Http2OriginConnection
     private void FailDirectAbove(int lastId, Http2ErrorCode errorCode)
     {
         var table = directTable;
-        for (var i = 0; i < table.Length; i++)
+        if (table == null)
+            return;
+        foreach (var (sid, _) in table.SnapshotEntries())
         {
-            var pending = Volatile.Read(ref table[i]);
-            if (pending == null)
-                continue;
-            var sid = (i << 1) | 1;
             if (sid <= lastId)
                 continue;
             if (TryUnregisterDirect(sid, out var removed) && removed != null)
@@ -244,14 +239,14 @@ internal sealed partial class Http2OriginConnection
     private void FailAllDirect(Exception ex)
     {
         var table = directTable;
-        for (var i = 0; i < table.Length; i++)
-        {
-            var pending = Interlocked.Exchange(ref table[i], null);
-            if (pending == null)
-                continue;
-            Interlocked.Decrement(ref activeStreamCount);
+        if (table == null)
+            return;
+        var drained = table.DrainAll();
+        if (drained.Count == 0)
+            return;
+        Interlocked.Add(ref activeStreamCount, -drained.Count);
+        foreach (var pending in drained)
             pending.Fail(ex);
-        }
     }
 
     internal static byte[] AuthorityBytes(string host, int port, bool https)

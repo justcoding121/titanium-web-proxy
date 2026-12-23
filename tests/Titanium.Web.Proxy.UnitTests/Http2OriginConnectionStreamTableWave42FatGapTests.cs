@@ -51,10 +51,8 @@ public class Http2OriginConnectionStreamTableWave42FatGapTests
         var contains = typeof(Http2OriginConnection).GetMethod("StreamTableContains", Wave42FatGapTestSupport.PrivateInstance)!;
         var unregister = typeof(Http2OriginConnection).GetMethod("TryUnregisterStream", Wave42FatGapTestSupport.PrivateInstance)!;
         var enumerate = typeof(Http2OriginConnection).GetMethod("EnumerateLiveStreams", Wave42FatGapTestSupport.PrivateInstance)!;
-        var ensure = typeof(Http2OriginConnection).GetMethod("EnsureStreamTable", Wave42FatGapTestSupport.PrivateInstance)!;
 
-        // Force growth past the default 64-slot table (idx = streamId >> 1).
-        ensure.Invoke(connection, [200]);
+        // A high stream id must not grow the table to the stream-id range; it is keyed by full id.
         register.Invoke(connection, [401, Pending()]);
         Assert.AreEqual(1, connection.ActiveStreamCount);
         Assert.IsTrue((bool)contains.Invoke(connection, [401])!);
