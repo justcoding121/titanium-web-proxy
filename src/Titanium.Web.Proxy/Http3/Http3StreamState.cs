@@ -29,12 +29,12 @@ internal sealed class Http3StreamState
     }
 
     /// <summary>QUIC stream ID for this HTTP/3 request/response stream.</summary>
-    public long StreamId { get; }
+    public long StreamId { get; private set; }
 
     /// <summary>
     ///     Per-request event arguments, or <see langword="null" /> on the session-less H3→H2 fast path.
     /// </summary>
-    public SessionEventArgs? SessionArgs { get; }
+    public SessionEventArgs? SessionArgs { get; private set; }
 
     /// <summary>
     ///     Cancelled when this stream is individually reset (QUIC STOP_SENDING / RESET_STREAM) or when
@@ -42,7 +42,7 @@ internal sealed class Http3StreamState
     ///     before-handler task blocked only on this stream can unblock without waiting for every other
     ///     concurrent stream on the QUIC connection.
     /// </summary>
-    public CancellationTokenSource Cancellation { get; }
+    public CancellationTokenSource Cancellation { get; private set; }
 
     /// <summary><see langword="true" /> once the request half-stream (client → proxy) has been fully read (END_STREAM).</summary>
     public bool RequestClosed { get; set; }
@@ -61,4 +61,14 @@ internal sealed class Http3StreamState
     ///     <see cref="System.Threading.Interlocked.CompareExchange(ref int, int, int)" />.
     /// </summary>
     public int FinalizedFlag;
+
+    public void Reset(long streamId, CancellationTokenSource cancellation)
+    {
+        StreamId = streamId;
+        SessionArgs = null;
+        Cancellation = cancellation;
+        RequestClosed = false;
+        ResponseClosed = false;
+        FinalizedFlag = 0;
+    }
 }

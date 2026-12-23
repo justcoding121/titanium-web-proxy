@@ -5,6 +5,7 @@ using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -88,6 +89,14 @@ internal sealed class H3FlatRequestRunner
     private ValueTaskAwaiter _writeAwaiter;
     private ValueTaskAwaiter<int> _readAwaiter;
     private TaskAwaiter<TcpServerConnection?> _dialAwaiter;
+    private bool _h2;
+    private string? _authority;
+    private bool _isHttps;
+    private Request? _h2Request;
+    private H3H2FastForward? _h2Fwd;
+    private Http3StreamState? _h2State;
+    private CancellationTokenSource? _h2Cts;
+    private CancellationTokenSource? _h2LinkedCts;
 
     private H3FlatRequestRunner() => _continue = Step;
 
@@ -107,7 +116,7 @@ internal sealed class H3FlatRequestRunner
         && server.ReverseProxy == null
         && server.LiteAccessLogSink == null
         && H3SessionlessDispatch.AllowsSessionless(server, endPoint)
-        && auth.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
+        && auth.UpstreamHttpProtocol is UpstreamHttpProtocol.Http11 or UpstreamHttpProtocol.Http2
         && !Http3OriginBridge.FlatOriginTimeoutActive(
             server.RequestTimeoutSeconds, server.IdleReadTimeoutSeconds, server.ResponseHeaderTimeoutSeconds);
 
@@ -162,6 +171,11 @@ internal sealed class H3FlatRequestRunner
         _writeAwaiter = default;
         _readAwaiter = default;
         _dialAwaiter = default;
+        _h2 = false;
+        _authority = null;
+        _isHttps = false;
+        _h2Cts = null;
+        _h2LinkedCts = null;
         try
         {
             ReadFrame();
@@ -387,8 +401,15 @@ internal sealed class H3FlatRequestRunner
             : -1;
         _method = method;
         _path = path.StartsWith('/') ? path : "/" + path;
+        _authority = authority;
+        _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
+        if (_connection.AuthForRunner.UpstreamHttpProtocol == UpstreamHttpProtocol.Http2)
+        {
+            StartH2();
+            return;
+        }
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
-            _connection.EndPointForRunner, authority, string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase), _connection.AuthorityCache);
+            _connection.EndPointForRunner, authority, _isHttps, _connection.AuthorityCache);
         OpenOrigin();
     }
 
@@ -1726,6 +1747,184 @@ internal sealed class H3FlatRequestRunner
         await write.ConfigureAwait(false);
     }
 
+    private void StartH2()
+    {
+        _h2 = true;
+        var server = _connection.ServerForRunner;
+        var endPoint = _connection.EndPointForRunner;
+        var auth = _connection.AuthForRunner;
+        var request = _h2Request ??= new Request();
+        request.ResetForKeepAlive();
+        request.Method = _method;
+        request.Authority = (ByteString)_authority!;
+        request.RequestUriString8 = (ByteString)_path;
+        request.HttpVersion = HttpHeader.Version30;
+        request.IsHttps = _isHttps;
+        request.IsBodyReceived = true;
+        request.Locked = true;
+        request.HeaderNamesAreHttp2Normalized = true;
+        foreach (var (name, value) in _headers!)
+            request.Headers.AddHeader(new HttpHeader(name, value));
+
+        var originAuthorityHost = _authority!;
+        var colon = originAuthorityHost.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(originAuthorityHost.AsSpan(colon + 1), out _))
+            originAuthorityHost = originAuthorityHost[..colon];
+        else if (originAuthorityHost.Length > 0 && originAuthorityHost[0] == '[')
+        {
+            var closing = originAuthorityHost.IndexOf(']');
+            if (closing > 0)
+                originAuthorityHost = originAuthorityHost[1..closing];
+        }
+
+        var fwd = _h2Fwd ??= new H3H2FastForward();
+        fwd.Reset();
+        fwd.Request = request;
+        fwd.ProxyEndPoint = endPoint;
+        fwd.CustomUpStreamProxy = auth.CustomUpStreamProxy;
+        fwd.UpStreamEndPoint = server.UpStreamEndPoint;
+        fwd.MaxBufferedBodyBytes = server.MaxBufferedBodyBytes;
+        fwd.OriginAuthorityHost = originAuthorityHost;
+        fwd.SmallBody = null;
+
+        var cts = server.RentSessionCancellation();
+        _h2Cts = cts;
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _token);
+        _h2LinkedCts = linked;
+        var state = _h2State ??= new Http3StreamState(_stream.Id, null, cts);
+        state.Reset(_stream.Id, cts);
+        _connection.RegisterActiveStream(_stream.Id, state);
+
+        var clientIp = _connection.ClientConnection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+        var prepared = H3SessionlessDispatch.TryPrepare(server, endPoint, request, clientIp, fwd);
+        if (!prepared)
+        {
+            fwd.PreencodedQpackHeaders = H3SessionlessDispatch.StatusBlock(503);
+            fwd.OriginStatus = 503;
+        }
+
+        var pending = RunH2Async(fwd, linked.Token, !prepared);
+        if (pending.IsCompletedSuccessfully)
+        {
+            pending.GetAwaiter().GetResult();
+            return;
+        }
+
+        _ = pending.ContinueWith(
+            static (task, self) =>
+            {
+                var runner = (H3FlatRequestRunner)self!;
+                if (task.IsFaulted)
+                    runner.Fail(task.Exception!.GetBaseException());
+                else
+                    runner.Succeed();
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private async Task RunH2Async(H3H2FastForward fwd, CancellationToken token, bool skipForward)
+    {
+        var server = _connection.ServerForRunner;
+        try
+        {
+            if (!skipForward)
+            {
+                await Http3OriginBridge.ForwardOverHttp2FastAsync(
+                    fwd, server, _connection.LoggerForRunner, token, ColdOpenSessionFactory).ConfigureAwait(false);
+            }
+
+            var body = fwd.PreencodedBody;
+            var bodyLen = fwd.PreencodedBodyLength > 0 ? fwd.PreencodedBodyLength : body?.Length ?? 0;
+            ReadOnlyMemory<byte> bodyMem = body is { Length: > 0 }
+                ? body.AsMemory(0, Math.Min(bodyLen, body.Length))
+                : ReadOnlyMemory<byte>.Empty;
+            try
+            {
+                if (fwd.InterimQpack != null)
+                {
+                    foreach (var interim in fwd.InterimQpack)
+                    {
+                        await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
+                        await _stream.FlushAsync(token).ConfigureAwait(false);
+                    }
+                }
+
+                await Http3RequestStream.SendPreencodedResponseAsync(
+                    _stream, fwd.PreencodedQpackHeaders!, bodyMem, fwd.PreencodedStreamBodyWriter, token,
+                    fwd.TrailerQpack, fwd.TrailersAfterBody, fwd.PreencodedQpackLength).ConfigureAwait(false);
+                fwd.TrailersAfterBody = null;
+            }
+            finally
+            {
+                if (fwd.PreencodedBodyRented && body != null)
+                    server.BufferPool.ReturnBuffer(body);
+                Http3RequestStream.ReturnRentedQpack(fwd);
+            }
+
+            if (_stream.CanWrite)
+                _stream.CompleteWrites();
+        }
+        finally
+        {
+            fwd.ActiveRequest?.Dispose();
+            fwd.ActiveRequest = null;
+        }
+    }
+
+    private SessionEventArgs ColdOpenSessionFactory()
+    {
+        var server = _connection.ServerForRunner;
+        var nullStream = new HttpClientStream(
+            server, _connection.ClientConnection, System.IO.Stream.Null,
+            server.BufferPool, CancellationToken.None, rentReadBuffer: false);
+        var stubCts = new CancellationTokenSource();
+        var stub = new SessionEventArgs(server, _connection.EndPointForRunner, nullStream, null, stubCts);
+        stub.IsFastPath = true;
+        stub.CustomUpStreamProxy = _connection.AuthForRunner.CustomUpStreamProxy;
+        stub.UpstreamHttpProtocol = _connection.AuthForRunner.UpstreamHttpProtocol;
+        return stub;
+    }
+
+    private void ReleaseH2()
+    {
+        if (!_h2)
+            return;
+        _h2 = false;
+        var fwd = _h2Fwd;
+        if (fwd != null)
+        {
+            fwd.ActiveRequest?.Dispose();
+            fwd.ActiveRequest = null;
+        }
+
+        var state = _h2State;
+        var cts = _h2Cts;
+        if (state != null && cts != null)
+        {
+            _connection?.UnregisterActiveStream(state.StreamId);
+            if (Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) == 0)
+            {
+                try
+                {
+                    if (!cts.IsCancellationRequested)
+                        cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                _connection?.ServerForRunner.ReturnSessionCancellation(cts);
+            }
+        }
+
+        _h2Cts = null;
+        _h2LinkedCts?.Dispose();
+        _h2LinkedCts = null;
+    }
+
     private void Succeed()
     {
         if (Interlocked.Exchange(ref _settled, 1) != 0)
@@ -1736,6 +1935,7 @@ internal sealed class H3FlatRequestRunner
         if (Volatile.Read(ref _clientSettled) == 0)
             PublishClientCompletion();
         var connection = _connection;
+        ReleaseH2();
         ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
@@ -1779,6 +1979,7 @@ internal sealed class H3FlatRequestRunner
         }
 
         var connection = _connection;
+        ReleaseH2();
         ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
@@ -1846,6 +2047,11 @@ internal sealed class H3FlatRequestRunner
         _writeAwaiter = default;
         _readAwaiter = default;
         _dialAwaiter = default;
+        _h2 = false;
+        _authority = null;
+        _isHttps = false;
+        _h2Cts = null;
+        _h2LinkedCts = null;
         RunnerPool.Return(this);
     }
 }

@@ -1,0 +1,503 @@
+#pragma warning disable CA1416
+#pragma warning disable TWP001
+using System;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Quic;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Http3;
+using Titanium.Web.Proxy;
+using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Http3;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Quic;
+using Titanium.Web.Proxy.Network.Tcp;
+using HpackEncoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
+using HpackDecoder = Titanium.Web.Proxy.Http2.Hpack.Decoder;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+/// <summary>
+///     H3→H2 on the flat pooled runner: the request must route through the pooled
+///     <see cref="H3FlatRequestRunner" /> path, return the origin response, fail in-flight
+///     streams on GOAWAY, keep the runner pool bounded, and reset pooled objects between requests.
+/// </summary>
+[TestClass]
+[DoNotParallelize]
+public sealed class H3H2PooledRunnerTests
+{
+    private const byte EndStream = 0x1;
+    private const byte EndHeaders = 0x4;
+
+    [TestMethod]
+    public async Task H3ToH2_RoutesThroughFlatPooledPath_AndReturnsCorrectResponse()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/hello"));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(1, completions, "the H3→H2 request must stay on the flat pooled path");
+            Assert.AreEqual(0, handoffs, "the H3→H2 request must not hand off to the full path");
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual("pong", await ReadBodyAsync(response));
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_GoAway_FailsCorrectInFlightStreams()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayAfterHeaders);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            // A POST is not replayable after the request was written, so a GOAWAY that arrives
+            // after the request HEADERS must fail the in-flight stream rather than retry.
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/goaway"),
+                ("content-length", "4"));
+            await request.WriteAsync(Frame(0x0, "body"u8.ToArray()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions, "a GOAWAY must not complete the in-flight stream");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(0, await ReadStatusAsync(response), "no 200 response may be written after GOAWAY");
+            Assert.IsTrue(peer.RequestCount >= 1, "the origin must have received the in-flight request");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task Pool_IsBounded_UnderSustainedLoad()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                var request = new MemoryStream();
+                await WriteHeadersFrame(request, true,
+                    (":method", "GET"),
+                    (":scheme", "http"),
+                    (":authority", $"127.0.0.1:{peer.Port}"),
+                    (":path", $"/load/{i}"));
+
+                var (response, completions, _) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+                Assert.AreEqual(1, completions);
+                Assert.AreEqual(200, await ReadStatusAsync(response));
+            }
+
+            Assert.IsTrue(H3FlatRequestRunner.Pooled <= H3FlatRequestRunner.PoolCapacity,
+                $"pooled runners {H3FlatRequestRunner.Pooled} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
+            Assert.IsTrue(H3FlatRequestRunner.Created <= H3FlatRequestRunner.PoolCapacity,
+                $"created runners {H3FlatRequestRunner.Created} must not exceed the cap {H3FlatRequestRunner.PoolCapacity}");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task PooledObjects_AreReset_BetweenRequests()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var first = new MemoryStream();
+            await WriteHeadersFrame(first, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/first"),
+                ("x-stale", "must-not-leak"));
+            var (firstResponse, firstCompletions, _) = await DispatchAsync(connection, first.ToArray(), cts.Token);
+            Assert.AreEqual(1, firstCompletions);
+            Assert.AreEqual(200, await ReadStatusAsync(firstResponse));
+
+            var second = new MemoryStream();
+            await WriteHeadersFrame(second, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/second"));
+            var (secondResponse, secondCompletions, _) = await DispatchAsync(connection, second.ToArray(), cts.Token);
+            Assert.AreEqual(1, secondCompletions);
+            Assert.AreEqual(200, await ReadStatusAsync(secondResponse));
+
+            var requests = peer.Requests;
+            Assert.IsTrue(requests.Count >= 2, "both requests must reach the origin");
+            var secondHeaders = requests[requests.Count - 1];
+            Assert.IsFalse(secondHeaders.Exists(h => h.Name == "x-stale"),
+                "a pooled Request must not carry a header from the previous request");
+            Assert.IsTrue(secondHeaders.Exists(h => h.Name == ":path" && h.Value == "/second"),
+                "the second request must carry its own :path");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private static async Task<string> ReadBodyAsync(byte[] response)
+    {
+        using var stream = new MemoryStream(response);
+        var body = new MemoryStream();
+        while (true)
+        {
+            var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, CancellationToken.None);
+            if (frame is null)
+                break;
+            try
+            {
+                if (frame.Type == Titanium.Http3.Http3FrameType.Data)
+                    body.Write(frame.Payload.Span);
+            }
+            finally
+            {
+                frame.ReturnPayload();
+            }
+        }
+
+        return Encoding.UTF8.GetString(body.ToArray());
+    }
+
+    private static async Task<(byte[] Response, long Completions, long Handoffs)> DispatchAsync(
+        Http3Connection connection, byte[] request, CancellationToken token)
+    {
+        var sink = new MemoryStream();
+        await sink.WriteAsync(request);
+        sink.Position = 0;
+        var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
+        var completions = H3FlatRequestRunner.Completions;
+        var handoffs = H3FlatRequestRunner.Handoffs;
+        connection.DispatchForTest(stream, token);
+        await connection.DrainBackgroundForTest();
+        var all = sink.ToArray();
+        var response = all.Length > request.Length ? all.AsSpan(request.Length).ToArray() : Array.Empty<byte>();
+        return (response, H3FlatRequestRunner.Completions - completions, H3FlatRequestRunner.Handoffs - handoffs);
+    }
+
+    private static async Task<int> ReadStatusAsync(byte[] response)
+    {
+        using var stream = new MemoryStream(response);
+        var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, CancellationToken.None);
+        if (frame is null || frame.Type != Titanium.Http3.Http3FrameType.Headers)
+            return 0;
+        var decoded = QpackDecoder.Decode(frame.Payload.Span);
+        frame.ReturnPayload();
+        foreach (var (name, value) in decoded)
+        {
+            if (name == ":status" && int.TryParse(value, out var status))
+                return status;
+        }
+
+        return 0;
+    }
+
+    private static async Task WriteHeadersFrame(Stream stream, bool endStream,
+        params (string Name, string Value)[] fields)
+    {
+        var block = QpackEncoder.Encode(new List<(string, string)>(fields));
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, block, CancellationToken.None,
+            completeWrites: endStream);
+    }
+
+    private static byte[] Frame(ulong type, byte[] payload)
+    {
+        var prefix = new byte[16];
+        var n = Http3VarInt.Write(prefix, type);
+        n += Http3VarInt.Write(prefix.AsSpan(n), (ulong)payload.Length);
+        var framed = new byte[n + payload.Length];
+        prefix.AsSpan(0, n).CopyTo(framed);
+        payload.CopyTo(framed.AsSpan(n));
+        return framed;
+    }
+
+    private static Http3Connection Connection(ProxyServer proxy, int port, out CancellationTokenSource cts)
+    {
+        cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardCleartext = true,
+            ForwardHost = "127.0.0.1",
+            ForwardPort = port,
+        };
+        var auth = new BeforeQuicAuthenticateEventArgs(
+            proxy, new CancellationTokenSource(), "origin.example", "127.0.0.1", port,
+            new IPEndPoint(IPAddress.Loopback, port), new IPEndPoint(IPAddress.Loopback, 9));
+        auth.UpstreamHttpProtocol = UpstreamHttpProtocol.Http2;
+        var client = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        return Http3Connection.CreateForTest(
+            new LoopbackConnection(), ep, auth, proxy, NullLogger.Instance, cts.Token, client);
+    }
+
+    private sealed class LoopbackConnection : IHttp3QuicConnection
+    {
+        public IPEndPoint LocalEndPoint { get; } = new(IPAddress.Loopback, 443);
+
+        public IPEndPoint RemoteEndPoint { get; } = new(IPAddress.Loopback, 9);
+
+        public bool SupportsDatagrams => false;
+
+        public long PeerMaxDatagramFrameSize => 0;
+
+        public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) => default;
+    }
+
+    /// <summary>
+    ///     Minimal prior-knowledge h2c origin peer. Sends SETTINGS, decodes each request HEADERS
+    ///     block (recording the headers), and answers with a 200 + "pong" response. In
+    ///     <see cref="Mode.GoAwayAfterHeaders" /> it sends GOAWAY right after the request HEADERS.
+    /// </summary>
+    private sealed class H2Peer : IAsyncDisposable
+    {
+        internal enum Mode
+        {
+            Ok,
+            GoAwayAfterHeaders,
+        }
+
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _cts = new();
+        private readonly ConcurrentQueue<Mode> _modes = new();
+        private readonly ConcurrentQueue<List<(string Name, string Value)>> _requests = new();
+        private Task? _loop;
+
+        internal int Port { get; private set; }
+
+        internal int RequestCount => _requests.Count;
+
+        internal IReadOnlyList<List<(string Name, string Value)>> Requests => _requests.ToArray();
+
+        internal static async Task<H2Peer> Start(params Mode[] modes)
+        {
+            var peer = new H2Peer();
+            foreach (var mode in modes)
+                peer._modes.Enqueue(mode);
+            if (modes.Length == 0)
+                peer._modes.Enqueue(Mode.Ok);
+            peer._listener.Start();
+            peer.Port = ((IPEndPoint)peer._listener.LocalEndpoint).Port;
+            peer._loop = peer.AcceptAsync();
+            await Task.Yield();
+            return peer;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync();
+            _listener.Stop();
+            if (_loop != null)
+            {
+                try
+                {
+                    await _loop;
+                }
+                catch (Exception)
+                {
+                    // Best effort.
+                }
+            }
+
+            _cts.Dispose();
+        }
+
+        private async Task AcceptAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                Socket socket;
+                try
+                {
+                    socket = await _listener.AcceptSocketAsync(_cts.Token);
+                }
+                catch (Exception) when (_cts.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (!_modes.TryDequeue(out var mode))
+                    mode = Mode.Ok;
+                _ = ServeAsync(socket, mode);
+            }
+        }
+
+        private async Task ServeAsync(Socket socket, Mode mode)
+        {
+            using var stream = new NetworkStream(socket, ownsSocket: true);
+            try
+            {
+                await WriteFrame(stream, 4, 0, 0, ReadOnlyMemory<byte>.Empty);
+                var decoder = new HpackDecoder(8192, 4096);
+                var buffer = new byte[64 * 1024];
+                var filled = 0;
+                var skipPreface = true;
+                var pending = new HashSet<int>();
+                while (!_cts.IsCancellationRequested)
+                {
+                    var read = await stream.ReadAsync(buffer.AsMemory(filled), _cts.Token);
+                    if (read <= 0)
+                        return;
+                    filled += read;
+                    var offset = 0;
+                    if (skipPreface)
+                    {
+                        if (filled < 24)
+                            continue;
+                        offset = 24;
+                        skipPreface = false;
+                    }
+
+                    while (filled - offset >= 9)
+                    {
+                        var length = (buffer[offset] << 16) | (buffer[offset + 1] << 8) | buffer[offset + 2];
+                        if (filled - offset < 9 + length)
+                            break;
+                        var type = buffer[offset + 3];
+                        var flags = buffer[offset + 4];
+                        var id = BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(offset + 5, 4)) & 0x7fffffff;
+                        var payload = buffer.AsSpan(offset + 9, length).ToArray();
+                        offset += 9 + length;
+                        if (id == 0)
+                            continue;
+
+                        if (type == 1)
+                        {
+                            var recorder = new HeaderRecorder();
+                            decoder.Decode(payload, recorder);
+                            decoder.EndHeaderBlock();
+                            _requests.Enqueue(recorder.Headers);
+                            if (mode == Mode.GoAwayAfterHeaders)
+                            {
+                                await WriteFrame(stream, 7, 0, 0, new byte[8]);
+                                return;
+                            }
+
+                            if ((flags & EndStream) != 0)
+                            {
+                                await WriteResponse(stream, id);
+                            }
+                            else
+                            {
+                                pending.Add(id);
+                                await WriteFrame(stream, 8, 0, 0, Increment(65535));
+                                await WriteFrame(stream, 8, 0, id, Increment(65535));
+                            }
+                        }
+                        else if (type == 0 && (flags & EndStream) != 0 && pending.Remove(id))
+                        {
+                            await WriteResponse(stream, id);
+                        }
+                    }
+
+                    if (offset > 0 && offset < filled)
+                        Buffer.BlockCopy(buffer, offset, buffer, 0, filled - offset);
+                    filled -= offset;
+                }
+            }
+            catch (Exception) when (_cts.IsCancellationRequested)
+            {
+            }
+        }
+
+        private static async Task WriteResponse(Stream stream, int streamId)
+        {
+            var encoder = new HpackEncoder(4096);
+            using var encoded = new MemoryStream();
+            using (var writer = new BinaryWriter(encoded, Encoding.ASCII, leaveOpen: true))
+            {
+                encoder.EncodeHeader(writer, StaticTable.KnownHeaderStatus, (ByteString)"200", false,
+                    HpackUtil.IndexType.None);
+                encoder.EncodeHeader(writer, (ByteString)"content-length", (ByteString)"4", false,
+                    HpackUtil.IndexType.None);
+                writer.Flush();
+            }
+
+            await WriteFrame(stream, 1, EndHeaders, streamId, encoded.ToArray());
+            await WriteFrame(stream, 0, EndStream, streamId, "pong"u8.ToArray());
+        }
+
+        private static byte[] Increment(int value)
+        {
+            var bytes = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(bytes, value);
+            return bytes;
+        }
+
+        private static async Task WriteFrame(Stream stream, byte type, byte flags, int streamId,
+            ReadOnlyMemory<byte> payload)
+        {
+            var header = new byte[9];
+            header[0] = (byte)(payload.Length >> 16);
+            header[1] = (byte)(payload.Length >> 8);
+            header[2] = (byte)payload.Length;
+            header[3] = type;
+            header[4] = flags;
+            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(5), streamId);
+            await stream.WriteAsync(header);
+            if (!payload.IsEmpty)
+                await stream.WriteAsync(payload);
+        }
+
+        private sealed class HeaderRecorder : IHeaderListener
+        {
+            internal List<(string Name, string Value)> Headers { get; } = new();
+
+            public void AddHeader(ByteString name, ByteString value, bool sensitive)
+                => Headers.Add((name.ToString(), value.ToString()));
+        }
+    }
+}
+#pragma warning restore CA1416
+#pragma warning restore TWP001
