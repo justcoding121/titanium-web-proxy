@@ -23,6 +23,11 @@ namespace Titanium.Web.Proxy.Http2;
 ///         is occupied by a <em>different</em> live stream falls through to a small locked overflow
 ///         table, which is only consulted when its count is non-zero.
 ///     </para>
+///     <para>
+///         Each stream id is added at most once per connection: the caller never adds the same id
+///         twice and never uses an id before its add returns, so a slot or overflow entry is never
+///         overwritten or observed before publication.
+///     </para>
 /// </summary>
 internal sealed class StreamSlotTable<T> where T : class
 {
@@ -49,13 +54,6 @@ internal sealed class StreamSlotTable<T> where T : class
     private int count;
 
     internal int Count => Volatile.Read(ref count);
-
-    /// <summary>
-    ///     Number of live entries (ring + overflow). The ring itself is a fixed
-    ///     <see cref="RingSize" /> slots and never resizes; reporting the live count keeps the
-    ///     historical "bounded by active streams, not by the stream id" contract.
-    /// </summary>
-    internal int Capacity => Volatile.Read(ref count);
 
     private static int SlotIndex(int streamId) => (streamId >> 1) & RingMask;
 
@@ -101,8 +99,10 @@ internal sealed class StreamSlotTable<T> where T : class
             if (overflow.ContainsKey(streamId))
                 return false;
 
-            overflow[streamId] = value;
+            // Publish the non-zero overflow count before the dictionary write so a reader that
+            // observes overflowCount > 0 is guaranteed to see the entry once it takes the lock.
             Interlocked.Increment(ref overflowCount);
+            overflow[streamId] = value;
             Interlocked.Increment(ref count);
             return true;
         }
@@ -169,7 +169,7 @@ internal sealed class StreamSlotTable<T> where T : class
     /// <summary>Returns a snapshot of the live values; safe to iterate outside the table.</summary>
     internal T[] SnapshotValues()
     {
-        var result = new List<T>(Count);
+        var result = new List<T>(Math.Max(0, Count));
         for (var i = 0; i < RingSize; i++)
         {
             var entry = Volatile.Read(ref slots[i]);
@@ -192,7 +192,7 @@ internal sealed class StreamSlotTable<T> where T : class
     /// <summary>Returns a snapshot of the live (stream id, value) pairs; safe to iterate outside the table.</summary>
     internal List<(int StreamId, T Value)> SnapshotEntries()
     {
-        var result = new List<(int, T)>(Count);
+        var result = new List<(int, T)>(Math.Max(0, Count));
         for (var i = 0; i < RingSize; i++)
         {
             var entry = Volatile.Read(ref slots[i]);
@@ -215,12 +215,16 @@ internal sealed class StreamSlotTable<T> where T : class
     /// <summary>Removes and returns every live value, leaving the table empty.</summary>
     internal List<T> DrainAll()
     {
-        var result = new List<T>(Count);
+        var result = new List<T>(Math.Max(0, Count));
+        var removed = 0;
         for (var i = 0; i < RingSize; i++)
         {
             var entry = Interlocked.Exchange(ref slots[i], null);
             if (entry is not null)
+            {
                 result.Add(entry.Value);
+                removed++;
+            }
         }
 
         lock (overflowGate)
@@ -228,13 +232,19 @@ internal sealed class StreamSlotTable<T> where T : class
             if (overflow.Count > 0)
             {
                 foreach (var v in overflow.Values)
+                {
                     result.Add(v);
+                    removed++;
+                }
                 overflow.Clear();
                 Volatile.Write(ref overflowCount, 0);
             }
         }
 
-        Volatile.Write(ref count, 0);
+        // Subtract exactly what this drain removed. A concurrent TryRemove that cleared its slot
+        // just before the drain decrements after this point, so writing 0 here would leave the
+        // counter negative and break the next List<T>(Count) allocation.
+        Interlocked.Add(ref count, -removed);
         return result;
     }
 }
