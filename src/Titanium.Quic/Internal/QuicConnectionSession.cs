@@ -108,6 +108,10 @@ internal sealed class QuicConnectionSession : IDisposable
     // finishes a batch, so a deadline armed by a send is visible before the loop waits again.
     private long _nextTimeoutTicks;
 
+    // Optional observer told the published next-timeout deadline (UTC ticks, 0 for none) whenever it changes. The
+    // listener uses it to keep an O(1) lower bound on the earliest deadline across its connections.
+    private Action<long>? _nextTimeoutObserver;
+
     // Reads detached by the client wake that is running, woken after the gate drops. Only the client receive loop uses this
     // one, and it is the only thread that runs a wake, so no second caller can be inside it.
     private readonly List<ManagedQuicStream.ReadOp> _directWakes = new(8);
@@ -906,8 +910,23 @@ internal sealed class QuicConnectionSession : IDisposable
     private void PublishNextTimeoutLocked()
     {
         DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
-        Volatile.Write(ref _nextTimeoutTicks, due is DateTimeOffset value ? value.UtcTicks : 0);
+        long ticks = due is DateTimeOffset value ? value.UtcTicks : 0;
+        if (ticks == Volatile.Read(ref _nextTimeoutTicks))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _nextTimeoutTicks, ticks);
+        Volatile.Read(ref _nextTimeoutObserver)?.Invoke(ticks);
     }
+
+    // The listener attaches an observer so it can keep an O(1) lower bound on the earliest deadline across its
+    // connections. Set once before the session is shared, so the read in PublishNextTimeoutLocked sees it.
+    internal void SetNextTimeoutObserver(Action<long>? observer) => Volatile.Write(ref _nextTimeoutObserver, observer);
+
+    // Test hook. Sets the published deadline directly so a listener test can drive the cached-minimum logic without a
+    // live handshake.
+    internal void SetNextTimeoutTicksForTest(long ticks) => Volatile.Write(ref _nextTimeoutTicks, ticks);
 
     internal void Close(long errorCode)
     {
