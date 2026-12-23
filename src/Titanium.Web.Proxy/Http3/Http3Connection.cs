@@ -581,6 +581,8 @@ internal sealed class Http3Connection
 
     internal void DispatchForTest(Http3QuicStream stream, CancellationToken ct) => DispatchBidirectional(stream, ct);
 
+    internal Task FinalizeAllStreamsForTest() => FinalizeAllStreamsAsync();
+
     private void NoteHighestStream(long streamId)
     {
         // Atomically track the highest stream ID seen (used for GOAWAY payload).

@@ -224,6 +224,48 @@ public sealed class H3H2PooledRunnerTests
     }
 
     [TestMethod]
+    public async Task H3ToH2_ConnectionTeardown_ReturnsSessionCtsExactlyOnce()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.HoldOpen);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/teardown-cts"));
+
+            var sink = new MemoryStream();
+            await sink.WriteAsync(request.ToArray());
+            sink.Position = 0;
+            var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
+            connection.DispatchForTest(stream, cts.Token);
+
+            // Wait until the in-flight stream has registered its session CTS on the connection.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (connection.ActiveStreamCountForTest == 0 && DateTime.UtcNow < deadline)
+                await Task.Delay(10);
+            Assert.AreEqual(1, connection.ActiveStreamCountForTest,
+                "the in-flight stream must be registered before the teardown sweep runs");
+
+            // Connection teardown sweep: FinalizeAllStreamsAsync must win the FinalizedFlag CAS
+            // and return the session CTS exactly once.
+            await connection.FinalizeAllStreamsForTest();
+            await connection.DrainBackgroundForTest();
+
+            Assert.AreEqual(1, proxy.SessionCtsReturnCountForTest,
+                "the connection-teardown sweep must return the in-flight stream's session CTS exactly once");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task H3ToH2_ForwardFailure_ReturnsRentedBodyAndQpack()
     {
         await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
@@ -424,6 +466,7 @@ public sealed class H3H2PooledRunnerTests
         {
             Ok,
             GoAwayAfterHeaders,
+            HoldOpen,
         }
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -541,6 +584,9 @@ public sealed class H3H2PooledRunnerTests
                                 await WriteFrame(stream, 7, 0, 0, new byte[8]);
                                 return;
                             }
+
+                            if (mode == Mode.HoldOpen)
+                                continue;
 
                             if ((flags & EndStream) != 0)
                             {
