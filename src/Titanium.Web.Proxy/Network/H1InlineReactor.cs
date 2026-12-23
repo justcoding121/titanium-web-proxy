@@ -572,7 +572,7 @@ internal sealed class H1InlineReactor
             {
                 while (Volatile.Read(ref _reactor._stop) == 0)
                 {
-                    var timeout = H1InlineCounters.TunnelDrains > 0
+                    var timeout = H1InlineCounters.TunnelDrains > 0 || H1InlineCounters.StallWatches > 0
                         ? TunnelDrainPollMilliseconds
                         : -1;
                     var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, timeout);
@@ -583,6 +583,7 @@ internal sealed class H1InlineReactor
                         if (count == 0)
                         {
                             SweepTunnelDrains();
+                            SweepStallWatches();
                         }
 
                         continue;
@@ -590,6 +591,7 @@ internal sealed class H1InlineReactor
 
                     DispatchAll(count);
                     SweepTunnelDrains();
+                    SweepStallWatches();
                 }
             }
             catch (Exception)
@@ -623,6 +625,19 @@ internal sealed class H1InlineReactor
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
                 connection.CheckTunnelDrainDeadline();
+            }
+        }
+
+        private void SweepStallWatches()
+        {
+            if (H1InlineCounters.StallWatches == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckStallDeadline();
             }
         }
 

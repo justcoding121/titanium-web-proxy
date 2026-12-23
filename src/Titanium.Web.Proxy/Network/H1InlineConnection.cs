@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Web.Proxy.Network;
@@ -199,9 +200,18 @@ internal sealed class H1InlineConnection
     private bool _originCloseNotifySent;
     private long _tunnelDrainDeadline;
     private int _tunnelDrainCounted;
+    private long _stallDeadline;
+    private int _stallCounted;
 
     /// <summary>How long the surviving direction may run after its peer half-closed.</summary>
     private const int TunnelDrainTimeoutMilliseconds = 5000;
+
+    /// <summary>
+    ///     How long a connection may hold a complete head it should already have consumed before the shard treats the
+    ///     lack of progress as a lost wake-up. A connection in that state needs no socket readiness to advance, so a
+    ///     stall this long is a defect; the state is dumped before the pair is dropped so a future hang is diagnosable.
+    /// </summary>
+    internal const int StallTimeoutMilliseconds = 10_000;
 
     private int _released;
 
@@ -404,6 +414,11 @@ internal sealed class H1InlineConnection
             H1InlineCounters.DecrementTunnelDrains();
         }
 
+        if (Interlocked.Exchange(ref _stallCounted, 0) != 0)
+        {
+            H1InlineCounters.DecrementStallWatches();
+        }
+
         var originTls = _originTlsRead is not null;
         CancelOriginDial();
         DisposeOriginTls();
@@ -532,6 +547,13 @@ internal sealed class H1InlineConnection
 
     internal void OnEvent(int descriptor, H1InlineReady ready)
     {
+        // Any dispatched event means the shard is still servicing this connection, so a pending stall watch is
+        // re-armed rather than left to fire on a connection that is making progress.
+        if (_stallDeadline != 0)
+        {
+            _stallDeadline = Environment.TickCount64 + StallTimeoutMilliseconds;
+        }
+
         if ((ready & H1InlineReady.Closed) != 0 && (ready & H1InlineReady.Read) == 0)
         {
             Drop();
@@ -834,6 +856,86 @@ internal sealed class H1InlineConnection
         {
             Drop();
         }
+    }
+
+    /// <summary>
+    ///     True when the relay holds a complete head it should already have consumed, with no socket readiness needed
+    ///     to make progress. A partial head waiting for more bytes is a legitimate network wait and is not counted.
+    /// </summary>
+    private bool HasStalledBufferedWork()
+    {
+        if (_client < 0 || _tunnel || _originHandshakePending || _requestPending || _requestBodyStreaming
+            || HasPendingClientWrite)
+        {
+            return false;
+        }
+
+        if (_plainLength > 0
+            && H1FlatWireRelay.TryScanRequestHead(_clientRead.AsSpan(0, _plainLength)).Kind == H1FlatHeadKind.Ready)
+        {
+            return true;
+        }
+
+        return _originPlainLength > 0
+               && H1FlatWireRelay.TryScanResponseHead(_originRead.AsSpan(0, _originPlainLength)).Kind
+                   == H1FlatHeadKind.Ready;
+    }
+
+    /// <summary>
+    ///     Arms the stall watch when buffered work is waiting to be consumed, and disarms it once the work is gone.
+    ///     The shard's periodic sweep calls <see cref="CheckStallDeadline" /> while any watch is armed.
+    /// </summary>
+    private void UpdateStallWatch()
+    {
+        if (!HasStalledBufferedWork())
+        {
+            DisarmStallWatch();
+            return;
+        }
+
+        if (_stallDeadline == 0)
+        {
+            _stallDeadline = Environment.TickCount64 + StallTimeoutMilliseconds;
+            if (Interlocked.Exchange(ref _stallCounted, 1) == 0)
+            {
+                H1InlineCounters.IncrementStallWatches();
+            }
+        }
+    }
+
+    private void DisarmStallWatch()
+    {
+        _stallDeadline = 0;
+        if (Interlocked.Exchange(ref _stallCounted, 0) != 0)
+        {
+            H1InlineCounters.DecrementStallWatches();
+        }
+    }
+
+    /// <summary>
+    ///     Called by the shard's periodic sweep while a connection holds buffered work that should have advanced. A
+    ///     stall this long means a wake-up was lost, so the full connection state is dumped before the pair is dropped.
+    /// </summary>
+    internal void CheckStallDeadline()
+    {
+        if (_stallDeadline == 0 || Environment.TickCount64 < _stallDeadline)
+        {
+            return;
+        }
+
+        ProxyDiagnostics.ReportWarning(_server.Logger,
+            $"Inline H1 connection stalled with buffered work for {StallTimeoutMilliseconds} ms; dropping. " +
+            DescribeStallState());
+        Drop();
+    }
+
+    /// <summary>
+    ///     Renders the connection's relay state as one line, so a stall reported by <see cref="CheckStallDeadline" />
+    ///     names the exact pending reads, writes, flags, and framing progress at the moment it was stuck.
+    /// </summary>
+    internal string DescribeStallState()
+    {
+        return FormattableString.Invariant($"client={_client} origin={_origin} clientInterest={_clientInterest} originInterest={_originInterest} clientReadParked={_clientReadParked} requestPending={_requestPending} requestBodyStreaming={_requestBodyStreaming} requestBodyRemaining={_requestBodyRemaining} requestHeadSent={_requestHeadSent} requestBodyAborted={_requestBodyAborted} plainLength={_plainLength} cipherLength={_cipherLength} cipherOffset={_cipherOffset} decryptGuardStalled={_decryptGuardStalled} toClientLength={_toClientLength} toClientOffset={_toClientOffset} tlsPendingCipherLength={_tlsPendingCipherLength} tlsPendingCipherOffset={_tlsPendingCipherOffset} tlsPlainOffset={_tlsPlainOffset} tlsPlainEnd={_tlsPlainEnd} toOriginLength={_toOriginLength} toOriginOffset={_toOriginOffset} originTlsPendingCipherLength={_originTlsPendingCipherLength} originTlsPendingCipherOffset={_originTlsPendingCipherOffset} originPlainLength={_originPlainLength} originCipherLength={_originCipherLength} originCipherOffset={_originCipherOffset} pendingOriginStart={_pendingOriginStart} bodyMode={_bodyMode} bodyRemaining={_bodyRemaining} chunkPhase={_chunkPhase} chunkRemaining={_chunkRemaining} trailerIndex={_trailerIndex} awaitingInterimHead={_awaitingInterimHead} clientCloseAfter={_clientCloseAfter} tunnel={_tunnel} originHandshakePending={_originHandshakePending} originResponseStarted={_originResponseStarted} retriedOrigin={_retriedOrigin}");
     }
 
     private void UpdateTunnelInterest()
@@ -1563,6 +1665,7 @@ internal sealed class H1InlineConnection
     {
         if (_client < 0)
         {
+            DisarmStallWatch();
             return;
         }
 
@@ -1578,6 +1681,8 @@ internal sealed class H1InlineConnection
         {
             return;
         }
+
+        UpdateStallWatch();
 
         // No origin descriptor means the origin idle-closed its end and a replacement is dialed on the next request;
         // there is nothing to arm until then.

@@ -58,6 +58,7 @@ public class H1InlineConnectionTunnelTests
     {
         Interlocked.Exchange(ref H1InlineCounters.InFlightExchanges, 0);
         H1InlineCounters.ResetTunnelDrains();
+        H1InlineCounters.ResetStallWatches();
     }
 
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget()
@@ -143,6 +144,105 @@ public class H1InlineConnectionTunnelTests
         typeof(H1InlineConnection)
             .GetField("_tunnelDrainDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(connection, Environment.TickCount64 - 1);
+    }
+
+    /// <summary>
+    ///     Moves the stall deadline into the past so the expiry branch runs without a ten-second sleep.
+    /// </summary>
+    private static void ExpireStallWatch(H1InlineConnection connection)
+    {
+        typeof(H1InlineConnection)
+            .GetField("_stallDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, Environment.TickCount64 - 1);
+    }
+
+    private static void SetBufferedClientPlaintext(H1InlineConnection connection, string text)
+    {
+        byte[] bytes = Encoding.ASCII.GetBytes(text);
+        var read = (byte[])typeof(H1InlineConnection)
+            .GetField("_clientRead", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(connection)!;
+        bytes.CopyTo(read, 0);
+        typeof(H1InlineConnection)
+            .GetField("_plainLength", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, bytes.Length);
+    }
+
+    private static void ArmStallWatch(H1InlineConnection connection)
+    {
+        typeof(H1InlineConnection)
+            .GetMethod("UpdateInterest", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(connection, null);
+    }
+
+    [TestMethod]
+    public void BufferedCompleteRequest_StallWatch_ArmsAndDropsOnTimeout()
+    {
+        H1InlineCounters.ResetStallWatches();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            // A complete request sitting in the plaintext buffer with no exchange pending is the lost-wake-up shape:
+            // the relay should have consumed it, and no socket readiness is needed to make progress.
+            const string request = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            SetBufferedClientPlaintext(connection, request);
+            ArmStallWatch(connection);
+            Assert.AreEqual(1, H1InlineCounters.StallWatches, "a complete buffered request arms the stall watch");
+
+            string state = connection.DescribeStallState();
+            StringAssert.Contains(state, "plainLength=" + Encoding.ASCII.GetByteCount(request),
+                "the dump names the buffered plaintext length");
+            StringAssert.Contains(state, "requestPending=False", "the dump names the pending-request flag");
+            StringAssert.Contains(state, "clientReadParked=", "the dump names the parked-read flag");
+
+            connection.CheckStallDeadline();
+            Assert.AreEqual(0, kernel.DetachCount, "a watch that has not expired keeps the pair alive");
+
+            ExpireStallWatch(connection);
+            connection.CheckStallDeadline();
+            Assert.AreEqual(1, kernel.DetachCount, "an expired stall watch drops the pair");
+            Assert.AreEqual(1, kernel.CloseCount, "the client descriptor is closed");
+            Assert.AreEqual(0, H1InlineCounters.StallWatches, "dropping the pair releases its stall count");
+        }
+    }
+
+    [TestMethod]
+    public void PartialRequestHead_DoesNotArmStallWatch()
+    {
+        H1InlineCounters.ResetStallWatches();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            // A partial head is a legitimate wait for more client bytes, not a lost wake-up.
+            SetBufferedClientPlaintext(connection, "GET /pi");
+            ArmStallWatch(connection);
+            Assert.AreEqual(0, H1InlineCounters.StallWatches, "a partial head must not arm the stall watch");
+        }
+    }
+
+    [TestMethod]
+    public void StallWatch_DisarmsWhenConnectionCloses()
+    {
+        H1InlineCounters.ResetStallWatches();
+        var (proxy, target) = CreateTarget();
+        using (proxy)
+        {
+            var kernel = new TunnelKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+
+            SetBufferedClientPlaintext(connection, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            ArmStallWatch(connection);
+            Assert.AreEqual(1, H1InlineCounters.StallWatches);
+
+            connection.Close();
+            Assert.AreEqual(0, H1InlineCounters.StallWatches, "closing the connection releases its stall count");
+        }
     }
 
     [TestMethod]

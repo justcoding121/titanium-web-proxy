@@ -191,6 +191,20 @@ internal static class H1InlineCounters
 
     internal static void ResetTunnelDrains() => Interlocked.Exchange(ref _tunnelDrains, 0);
 
+    private static int _stallWatches;
+
+    /// <summary>
+    ///     Live count of connections holding buffered work that should have advanced. While it is non-zero the shard
+    ///     bounds its wait so a lost wake-up is detected even when no socket event arrives.
+    /// </summary>
+    internal static int StallWatches => Volatile.Read(ref _stallWatches);
+
+    internal static void IncrementStallWatches() => Interlocked.Increment(ref _stallWatches);
+
+    internal static void DecrementStallWatches() => Interlocked.Decrement(ref _stallWatches);
+
+    internal static void ResetStallWatches() => Interlocked.Exchange(ref _stallWatches, 0);
+
     internal static void Reset()
     {
         Interlocked.Exchange(ref Exchanges, 0);
