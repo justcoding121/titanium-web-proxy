@@ -132,6 +132,59 @@ public class Http2OriginStreamTableBoundsTests
         Assert.AreSame(longLived, found);
     }
 
+    [TestMethod]
+    public void StreamSlotTable_OverflowTable_HandlesRingCollisions()
+    {
+        var table = new StreamSlotTable<object>();
+        var longLived = new object();
+        Assert.IsTrue(table.TryAdd(1, longLived));
+
+        // 513, 1025 and 1537 all map to the same fixed ring slot as id 1:
+        // (id >> 1) & 255 == 0. They must fall through to the overflow table.
+        var collidingIds = new[] { 513, 1025, 1537 };
+        var collidingValues = new object[collidingIds.Length];
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            collidingValues[i] = new object();
+            Assert.IsTrue(table.TryAdd(collidingIds[i], collidingValues[i]),
+                $"overflow add {collidingIds[i]} failed");
+        }
+
+        // The long-lived ring stream and every overflow stream must resolve to their own value
+        // (no overwrite, no misroute).
+        Assert.IsTrue(table.TryGet(1, out var found));
+        Assert.AreSame(longLived, found);
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            Assert.IsTrue(table.TryGet(collidingIds[i], out found), $"overflow get {collidingIds[i]} failed");
+            Assert.AreSame(collidingValues[i], found);
+        }
+
+        Assert.AreEqual(1 + collidingIds.Length, table.Count);
+
+        // A duplicate add of an overflow id must not overwrite it.
+        Assert.IsFalse(table.TryAdd(513, new object()));
+        Assert.IsTrue(table.TryGet(513, out found));
+        Assert.AreSame(collidingValues[0], found);
+
+        // Removing the overflow ids must leave the long-lived ring stream intact.
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            Assert.IsTrue(table.TryRemove(collidingIds[i], out var removed), $"overflow remove {collidingIds[i]} failed");
+            Assert.AreSame(collidingValues[i], removed);
+            Assert.IsFalse(table.TryGet(collidingIds[i], out _));
+        }
+
+        Assert.IsTrue(table.TryGet(1, out found));
+        Assert.AreSame(longLived, found);
+        Assert.AreEqual(1, table.Count);
+
+        // Removing the ring id must leave the table empty.
+        Assert.IsTrue(table.TryRemove(1, out var removedRing));
+        Assert.AreSame(longLived, removedRing);
+        Assert.AreEqual(0, table.Count);
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Http2OriginConnection integration tests
     // ─────────────────────────────────────────────────────────────────────────
