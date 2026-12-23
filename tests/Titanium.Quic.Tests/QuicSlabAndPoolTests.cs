@@ -817,6 +817,52 @@ public sealed class QuicSlabAndPoolTests
         }
     }
 
+    [TestMethod]
+    public async Task PublishClaimIsAtomicAcrossConcurrentShards()
+    {
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
+
+        byte[] id = { 0x11, 0x22, 0x33, 0x44 };
+        object tracked = listener.AddConnectionForTest(id);
+        try
+        {
+            const int racers = 32;
+            int winners = 0;
+            using var start = new ManualResetEventSlim(false);
+            var tasks = new Task[racers];
+            for (int i = 0; i < racers; i++)
+            {
+                tasks[i] = Task.Run(() =>
+                {
+                    start.Wait();
+                    if (ManagedQuicListener.TryMarkPublishedForTest(tracked))
+                    {
+                        Interlocked.Increment(ref winners);
+                    }
+                });
+            }
+
+            start.Set();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(1, winners, "exactly one shard may claim the publish/fail transition");
+        }
+        finally
+        {
+            Assert.IsTrue(listener.RemoveConnectionForTest(id, tracked));
+        }
+    }
+
     private sealed class NullTransport : IUdpPacketTransport
     {
         public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);

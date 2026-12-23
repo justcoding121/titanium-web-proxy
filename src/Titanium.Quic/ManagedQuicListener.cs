@@ -460,7 +460,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         DateTimeOffset now = TimeProvider.System.GetUtcNow();
-        TimeSpan waitFor = NextDelay(now);
+        // OnTimeoutAsync walks the whole connection map, so only the first shard runs the timer scan. Every other
+        // shard just waits on its socket; the first shard's scan covers connections owned by all shards.
+        TimeSpan waitFor = ReferenceEquals(shard, _shards[0]) ? NextDelay(now) : TimeSpan.MaxValue;
         TimeSpan? race = null;
         bool ready = receiveRace.Watching ? receiveRace.Ready : carried.IsCompleted;
         if (ready)
@@ -833,7 +835,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private ShortHeaderQueue NewQueue(Tracked tracked)
     {
-        var queue = new ShortHeaderQueue { Owner = this, Session = tracked.Session, Reactor = tracked.Shard.Reactor };
+        // A real connection always carries its owning shard; the shared pool is a safe fallback for a shard-less
+        // placeholder so this path can never NRE.
+        ReceiveReactorPool reactor = tracked.Shard?.Reactor ?? ReceiveReactorPool.Shared;
+        var queue = new ShortHeaderQueue { Owner = this, Session = tracked.Session, Reactor = reactor };
         return queue;
     }
 
@@ -1369,24 +1374,30 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Expire(Tracked tracked)
     {
-        if (tracked.Published || tracked.Connection.HandshakeCompleted || TimeProvider.System.GetUtcNow() <= tracked.Deadline)
+        if (tracked.Connection.HandshakeCompleted || TimeProvider.System.GetUtcNow() <= tracked.Deadline)
+        {
+            return false;
+        }
+
+        // Claim the single publish/fail transition atomically. A shard timer and the owning shard's handshake
+        // completion can both reach here, and only the first may close and fail the connection.
+        if (!tracked.TryMarkPublished())
         {
             return false;
         }
 
         tracked.Session.Close(0);
-        Fail(tracked, new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
+        FailClaimed(new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Publish(Tracked tracked)
     {
-        if (!tracked.Connection.HandshakeCompleted || tracked.Published)
+        if (!tracked.Connection.HandshakeCompleted)
         {
-            if (tracked.Session.Handshake.IsFaulted && !tracked.Published)
+            if (tracked.Session.Handshake.IsFaulted)
             {
-                tracked.Published = true;
                 Exception error = tracked.Session.Handshake.Exception?.InnerException
                     ?? new QuicException(QuicError.ConnectionAborted, null, "The handshake failed.");
                 Fail(tracked, error);
@@ -1395,7 +1406,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        tracked.Published = true;
+        // The check-and-set is one atomic claim: two shard loops can both see a completed handshake, and only the
+        // first may enqueue the connection or hand it to a waiter.
+        if (!tracked.TryMarkPublished())
+        {
+            return;
+        }
+
         TaskCompletionSource<ManagedQuicConnection>? waiter = null;
         lock (_gate)
         {
@@ -1414,7 +1431,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private void Fail(Tracked tracked, Exception error)
     {
-        tracked.Published = true;
+        if (!tracked.TryMarkPublished())
+        {
+            return;
+        }
+
+        FailClaimed(error);
+    }
+
+    private void FailClaimed(Exception error)
+    {
         TaskCompletionSource<ManagedQuicConnection>? waiter;
         lock (_gate)
         {
@@ -1553,6 +1579,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    // Test hook for the atomic publish/fail claim. Returns true only for the first caller on a connection.
+    internal static bool TryMarkPublishedForTest(object tracked) => ((Tracked)tracked).TryMarkPublished();
+
     internal bool RemoveConnectionForTest(byte[] id, object tracked)
     {
         lock (_gate)
@@ -1602,12 +1631,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             Key = key;
             Deadline = deadline;
             Owner = owner;
-            Shard = shard!;
+            Shard = shard;
         }
 
         internal ManagedQuicListener Owner { get; }
 
-        internal UdpShard Shard { get; }
+        /// <summary>The shard that owns this connection's socket, or null for a test-only placeholder.</summary>
+        internal UdpShard? Shard { get; }
 
         internal byte[] LocalId { get; }
 
@@ -1619,7 +1649,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal ManagedQuicConnection Connection { get; }
 
-        internal bool Published { get; set; }
+        private int _published;
+
+        /// <summary>
+        /// Atomically claims the single publish/fail transition for this connection. Returns true only for the first
+        /// caller, so concurrent shard timer and handshake-completion paths cannot both accept or fail it.
+        /// </summary>
+        internal bool TryMarkPublished() => Interlocked.CompareExchange(ref _published, 1, 0) == 0;
 
         /// <summary>
         /// Established short-header datagrams for this connection, handled off the listener thread. Created the first time one
@@ -1656,7 +1692,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Test hook. Reactor threads currently parked waiting for work.</summary>
         internal static int ParkedForTest => Instance.ParkedCount;
 
-        internal static void Enqueue(ShortHeaderQueue queue) => Instance.EnqueueItem(queue);
 
         protected override void Process(ShortHeaderQueue item) => item.RunReactorDrain();
     }
