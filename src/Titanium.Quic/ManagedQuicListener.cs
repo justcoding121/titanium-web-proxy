@@ -1544,11 +1544,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // blocks, which showed up as sched_yield on the upload path; Monitor.Wait blocks without spinning.
         private static readonly object Gate = new();
 
-        // Items in Pending not yet dequeued, threads parked in Monitor.Wait, and threads already pulsed for an item.
-        // A wake is only issued when a parked thread has no token yet, so a burst of enqueues coalesces into at most one
-        // pulse per parked reactor instead of one per item.
-        private static int _pendingCount;
-
+        // Reactor threads parked in Monitor.Wait, and pulses issued that have not yet been matched by a dequeue. Enqueue
+        // only takes Gate and pulses when a parked reactor has no token yet, so the common path is a lock-free enqueue
+        // plus two volatile reads.
         private static int _waiters;
 
         private static int _wakeTokens;
@@ -1561,16 +1559,30 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// <summary>Test hook. Reactor threads currently parked waiting for work.</summary>
         internal static int ParkedForTest => Volatile.Read(ref _waiters);
 
+        /// <summary>
+        /// Test seam invoked on a reactor thread after it has observed the queue empty and before it publishes its
+        /// waiter count. Null in production.
+        /// </summary>
+        internal static Action? BeforeParkForTest;
+
         internal static void Enqueue(ShortHeaderQueue queue)
         {
             EnsureStarted();
+            Pending.Enqueue(queue);
+
+            // Fast path: no parked reactor, or every parked reactor already has a wake token. Only take Gate when a
+            // parked reactor still needs a pulse.
+            int waiters = Volatile.Read(ref _waiters);
+            if (waiters == 0 || waiters <= Volatile.Read(ref _wakeTokens))
+            {
+                return;
+            }
+
             lock (Gate)
             {
-                Pending.Enqueue(queue);
-                _pendingCount++;
                 if (_waiters > _wakeTokens)
                 {
-                    _wakeTokens++;
+                    Volatile.Write(ref _wakeTokens, _wakeTokens + 1);
                     Monitor.Pulse(Gate);
                 }
             }
@@ -1578,6 +1590,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         private static void EnsureStarted()
         {
+            if (Volatile.Read(ref _started) != 0)
+            {
+                return;
+            }
+
             if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
             {
                 return;
@@ -1601,26 +1618,37 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 ShortHeaderQueue? queue = null;
                 lock (Gate)
                 {
-                    while (_pendingCount == 0)
+                    while (true)
                     {
-                        _waiters++;
+                        if (Pending.TryDequeue(out queue))
+                        {
+                            break;
+                        }
+
+                        BeforeParkForTest?.Invoke();
+
+                        Interlocked.Increment(ref _waiters);
                         try
                         {
+                            // Re-check after publishing the waiter count. An enqueue that raced with the empty check
+                            // either lands before this dequeue (and is taken here) or observes _waiters > 0 and pulses
+                            // under Gate, which cannot be missed because this thread still holds Gate until Wait.
+                            if (Pending.TryDequeue(out queue))
+                            {
+                                break;
+                            }
+
                             Monitor.Wait(Gate);
                         }
                         finally
                         {
-                            _waiters--;
+                            Interlocked.Decrement(ref _waiters);
                         }
                     }
 
-                    if (Pending.TryDequeue(out queue))
+                    if (queue != null && _wakeTokens > 0)
                     {
-                        _pendingCount--;
-                        if (_wakeTokens > 0)
-                        {
-                            _wakeTokens--;
-                        }
+                        Volatile.Write(ref _wakeTokens, _wakeTokens - 1);
                     }
                 }
 

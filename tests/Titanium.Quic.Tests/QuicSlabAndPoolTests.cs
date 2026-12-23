@@ -570,6 +570,99 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    public async Task ReceiveReactorPoolEnqueueAtParkBoundaryLosesNoWakeup()
+    {
+        var starter = new ManagedQuicListener.ShortHeaderQueue();
+        var wake = new ManagedQuicListener.ShortHeaderQueue();
+        var target = new ManagedQuicListener.ShortHeaderQueue();
+        using var enteredBoundary = new ManualResetEventSlim(false);
+        using var releaseBoundary = new ManualResetEventSlim(false);
+        using var enqueueStarted = new ManualResetEventSlim(false);
+        int hookFired = 0;
+
+        try
+        {
+            // Start the pool and let every reactor park so the next wake is a single reactor returning to the boundary.
+            starter.PreferReactor();
+            Assert.IsTrue(starter.TryReserve());
+            PostRented(starter);
+            var startDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (starter._reserved != 0 && DateTime.UtcNow < startDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(0, starter._reserved, "the starter drain completed on the receive reactor");
+
+            var parkDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (ManagedQuicListener.ReceiveReactorPool.ParkedForTest < ManagedQuicListener.ReceiveReactorPool.ThreadCountForTest
+                && DateTime.UtcNow < parkDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(
+                ManagedQuicListener.ReceiveReactorPool.ThreadCountForTest,
+                ManagedQuicListener.ReceiveReactorPool.ParkedForTest,
+                "every receive reactor parked before the boundary test");
+
+            // Pause the first reactor that reaches the park boundary: after it has observed the queue empty and before
+            // it publishes its waiter count.
+            ManagedQuicListener.ReceiveReactorPool.BeforeParkForTest = () =>
+            {
+                if (Interlocked.Exchange(ref hookFired, 1) == 0)
+                {
+                    enteredBoundary.Set();
+                    releaseBoundary.Wait(TimeSpan.FromSeconds(10));
+                }
+            };
+
+            // Wake exactly one reactor with a throwaway queue. It drains that queue and then returns to the park
+            // boundary, where the seam pauses it.
+            wake.PreferReactor();
+            Assert.IsTrue(wake.TryReserve());
+            PostRented(wake);
+
+            Assert.IsTrue(enteredBoundary.Wait(TimeSpan.FromSeconds(10)), "a reactor reached the park boundary");
+
+            // Enqueue the target while the reactor is paused at the boundary. The enqueue either takes the lock-free
+            // fast path (no parked waiter) or blocks on Gate behind the paused reactor; either way the item is in
+            // Pending before the reactor re-checks the queue.
+            target.PreferReactor();
+            var enqueueTask = Task.Run(() =>
+            {
+                Assert.IsTrue(target.TryReserve());
+                enqueueStarted.Set();
+                PostRented(target);
+            });
+
+            Assert.IsTrue(enqueueStarted.Wait(TimeSpan.FromSeconds(10)), "the target enqueue started");
+            await Task.Delay(50);
+
+            releaseBoundary.Set();
+
+            var drainDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (target._reserved != 0 && DateTime.UtcNow < drainDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(0, target._reserved, "the reactor re-checked the queue and drained the item enqueued at the park boundary");
+            Assert.IsTrue(target.DrainRunsForTest > 0, "the drain ran on the receive reactor");
+            await enqueueTask;
+        }
+        finally
+        {
+            ManagedQuicListener.ReceiveReactorPool.BeforeParkForTest = null;
+            releaseBoundary.Set();
+            starter.Close();
+            wake.Close();
+            target.Close();
+        }
+    }
+
+    [TestMethod]
     public async Task ShortHeaderQueueDeferredFlushResumesInlineAndReturnsTheBatch()
     {
         var queue = new ManagedQuicListener.ShortHeaderQueue();
