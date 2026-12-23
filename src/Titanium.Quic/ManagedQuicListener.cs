@@ -41,7 +41,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly object _gate = new();
 
-    private readonly IUdpPacketTransport _transport;
+    private readonly UdpShard[] _shards;
 
     private readonly ManagedQuicConnectionOptionsCallback _callback;
 
@@ -59,8 +59,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
 
-    private readonly Task _loop;
-
     private readonly bool _injected;
 
     private readonly bool _enableEarlyData;
@@ -71,25 +69,31 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // many request streams can be open together.
     internal ulong AdvertisedBidirectionalStreams { get; set; } = 16;
 
-    private ManagedQuicListener(IUdpPacketTransport transport, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected, bool enableEarlyData, QuicEarlyDataSession? earlySession)
+    private ManagedQuicListener(UdpShard[] shards, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected, bool enableEarlyData, QuicEarlyDataSession? earlySession)
     {
-        _transport = transport;
+        _shards = shards;
         _callback = callback;
         _handshakeTimeout = handshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : handshakeTimeout;
         _injected = injected;
         _enableEarlyData = enableEarlyData;
         _earlySession = earlySession;
-        LocalEndPoint = transport.LocalEndpoint;
-        _loop = injected ? Task.CompletedTask : RunAsync(_stop.Token);
+        LocalEndPoint = shards[0].Transport.LocalEndpoint;
+        if (!injected)
+        {
+            for (int i = 0; i < shards.Length; i++)
+            {
+                shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
+            }
+        }
     }
 
     /// <summary>Gets the bound local endpoint.</summary>
     public IPEndPoint LocalEndPoint { get; }
 
     /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
-    internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
+    internal int ReceiveBufferBytes => _shards[0].Transport.ReceiveBufferBytes;
 
-    internal int SendBufferBytes => _transport.SendBufferBytes;
+    internal int SendBufferBytes => _shards[0].Transport.SendBufferBytes;
 
     /// <summary>Binds a UDP socket and starts accepting.</summary>
     /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
@@ -102,22 +106,91 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
         cancellationToken.ThrowIfCancellationRequested();
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        IUdpPacketTransport transport = UdpTransports.Open(options.ListenEndPoint, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+        UdpShard[] shards = OpenShards(options);
         try
         {
-            // The listener loop is the only reader of this socket.
-            if (transport is UdpSocketTransport socketTransport)
-            {
-                socketTransport.EnableReceiveOffload();
-            }
-            return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false, options.EnableEarlyData, options.EarlyDataSession));
+            return ValueTask.FromResult(new ManagedQuicListener(shards, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false, options.EnableEarlyData, options.EarlyDataSession));
         }
         catch
         {
-            transport.Dispose();
+            for (int i = 0; i < shards.Length; i++)
+            {
+                shards[i].Transport.Dispose();
+            }
+
             throw;
         }
     }
+
+    // One UDP socket per core, all bound to the same port with SO_REUSEPORT. The kernel hashes the four-tuple to pick
+    // a socket, so every datagram of a connection lands on the same shard and the receive loop is no longer serialized
+    // on one thread. Only Linux applies SO_REUSEPORT here; other platforms keep a single socket.
+    private static UdpShard[] OpenShards(ManagedQuicListenerOptions options)
+    {
+        int count = ShardCount();
+        var shards = new List<UdpShard>(count);
+        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+        try
+        {
+            if (first is UdpSocketTransport socketTransport)
+            {
+                socketTransport.EnableReceiveOffload();
+            }
+
+            shards.Add(new UdpShard(first, new ReceiveReactorPool("Titanium.Quic.ReceiveReactor.Shard0", 1)));
+            IPEndPoint bound = first.LocalEndpoint;
+            IPEndPoint shared = new(bound.Address, bound.Port);
+            for (int i = 1; i < count; i++)
+            {
+                IUdpPacketTransport next;
+                try
+                {
+                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+                }
+                catch (SocketException)
+                {
+                    // SO_REUSEPORT is unavailable or the kernel refused another socket; keep the shards already bound.
+                    break;
+                }
+
+                if (next is UdpSocketTransport nextSocket)
+                {
+                    nextSocket.EnableReceiveOffload();
+                }
+
+                shards.Add(new UdpShard(next, new ReceiveReactorPool("Titanium.Quic.ReceiveReactor.Shard" + i, 1)));
+            }
+
+            return shards.ToArray();
+        }
+        catch
+        {
+            for (int i = 0; i < shards.Count; i++)
+            {
+                shards[i].Transport.Dispose();
+            }
+
+            if (shards.Count == 0)
+            {
+                first.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    private static int ShardCount()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return 1;
+        }
+
+        return Math.Clamp(Environment.ProcessorCount, 1, 8);
+    }
+
+    /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
+    internal static int ShardCountForTest => ShardCount();
 
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
@@ -141,7 +214,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumDatagramSize, 1200);
 
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
+        return new ManagedQuicListener([new UdpShard(new CallbackTransport(local, send, maximumDatagramSize), ReceiveReactorPool.Shared)], options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
     }
 
     /// <summary>Starts a listener over a caller-supplied transport. Used by tests to drive the receive loop without a socket.</summary>
@@ -150,7 +223,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ManagedQuicConnectionOptionsCallback callback,
         TimeSpan handshakeTimeout)
     {
-        return new ManagedQuicListener(transport, callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
+        return new ManagedQuicListener([new UdpShard(transport, ReceiveReactorPool.Shared)], callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
     }
 
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
@@ -237,18 +310,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
-        _transport.Dispose();
-        try
+        for (int i = 0; i < _shards.Length; i++)
         {
-            await QuicConnectionSession.AwaitLoopShutdownAsync(_loop, LoopShutdownTimeout).ConfigureAwait(false);
+            _shards[i].Transport.Dispose();
         }
-        catch (OperationCanceledException)
+
+        for (int i = 0; i < _shards.Length; i++)
         {
-            // Dispose already cancelled the accept loop.
-        }
-        catch (ObjectDisposedException)
-        {
-            // The transport is closed before the loop finishes.
+            try
+            {
+                await QuicConnectionSession.AwaitLoopShutdownAsync(_shards[i].Loop, LoopShutdownTimeout).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Dispose already cancelled the accept loop.
+            }
+            catch (ObjectDisposedException)
+            {
+                // The transport is closed before the loop finishes.
+            }
         }
 
         Tracked[] tracked;
@@ -301,7 +381,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private static void MarkReceiveConsumed(ref bool hasCarried) => hasCarried = false;
 
-    private async Task RunAsync(CancellationToken cancellationToken)
+    private async Task RunShardAsync(UdpShard shard, CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var receiveRace = new QuicReceiveRace(cancellationToken);
@@ -318,11 +398,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
                     // read drops a datagram the socket already queued, and that datagram is often the
                     // acknowledgement that would open the congestion window.
-                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+                    carried = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
                     hasCarried = true;
                 }
 
-                ListenerStep wait = await WaitListenerAsync(receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
+                ListenerStep wait = await WaitListenerAsync(shard, receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
                 immediate = wait.Immediate;
                 if (wait.ContinueLoop)
                 {
@@ -333,7 +413,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     ValueTask<UdpReceived> pending = carried;
                     MarkReceiveConsumed(ref hasCarried);
-                    ListenerStep pass = await ReceiveListenerPassAsync(buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
+                    ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
                     immediate = pass.Immediate;
                     carried = pass.Carried;
                     hasCarried = pass.HasCarried;
@@ -373,6 +453,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ListenerStep> WaitListenerAsync(
+        UdpShard shard,
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> carried,
         int immediate,
@@ -422,7 +503,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (race is TimeSpan delay
             && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
             && !receiveRace.Ready
-            && !_transport.DatagramPending)
+            && !shard.Transport.DatagramPending)
         {
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
             return new ListenerStep(true, immediate, carried, true);
@@ -433,6 +514,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ListenerStep> ReceiveListenerPassAsync(
+        UdpShard shard,
         byte[] buffer,
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> pending,
@@ -470,7 +552,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // datagram whose handling genuinely waits (a certificate callback, a full connection queue, an unknown-version reply)
         // falls back to an await, and the next socket readiness is awaited once at the top of the next pass.
         touched.Clear();
-        ValueTask<Tracked?> firstAccept = AcceptReceivedAsync(buffer, received, cancellationToken);
+        ValueTask<Tracked?> firstAccept = AcceptReceivedAsync(shard, buffer, received, cancellationToken);
         Tracked? first = firstAccept.IsCompletedSuccessfully
             ? firstAccept.Result
             : await firstAccept.ConfigureAwait(false);
@@ -499,7 +581,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 #endif
                 // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
                 // datagrams on this socket, so a short handshake flight does not take that path.
-                int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
+                int queued = ShouldDrainQueued(shard) ? shard.Transport.ReceiveQueued(MaxBatch - taken) : 0;
 #if QUIC_TRACE
                 QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
 #endif
@@ -514,7 +596,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     {
                         for (int i = 0; i < queued; i++)
                         {
-                            ValueTask<Tracked?> accept = AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken);
+                            ValueTask<Tracked?> accept = AcceptDatagramAsync(shard, shard.Transport.QueuedDatagram(i), shard.Transport.QueuedRemote(i), cancellationToken);
                             if (accept.IsCompletedSuccessfully)
                             {
                                 NoteTouched(touched, accept.Result);
@@ -527,7 +609,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     }
                     finally
                     {
-                        _transport.ReleaseQueued();
+                        shard.Transport.ReleaseQueued();
                     }
 
                     taken += queued;
@@ -537,7 +619,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             drainQueued = true;
             await CompleteBatchAsync(touched).ConfigureAwait(false);
-            ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+            ValueTask<UdpReceived> more = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
             if (!more.IsCompleted)
             {
                 carried = more;
@@ -558,7 +640,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 QuicPathCounters.ListenerDrained(1);
             }
 
-            ValueTask<Tracked?> next = AcceptReceivedAsync(buffer, again, cancellationToken);
+            ValueTask<Tracked?> next = AcceptReceivedAsync(shard, buffer, again, cancellationToken);
             if (next.IsCompletedSuccessfully)
             {
                 NoteTouched(touched, next.Result);
@@ -579,17 +661,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(false, 0, carried, hasCarried);
     }
 
-    private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
+    private ValueTask<Tracked?> AcceptReceivedAsync(UdpShard shard, byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
-        return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
+        return AcceptDatagramAsync(shard, buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
     }
 
     // A fake transport has no socket history. Linux decides inside ReceiveQueued. Windows and macOS drain only once
     // the socket has taken a run of datagrams, so a handshake does not take that path.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool ShouldDrainQueued()
+    private static bool ShouldDrainQueued(UdpShard shard)
     {
-        if (_transport is not UdpSocketTransport udp)
+        if (shard.Transport is not UdpSocketTransport udp)
         {
             return true;
         }
@@ -633,7 +715,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
-        Tracked? tracked = await AcceptDatagramAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
+        Tracked? tracked = await AcceptDatagramAsync(_shards[0], datagram, remote, cancellationToken).ConfigureAwait(false);
         if (tracked is not null)
         {
             await CompleteAsync(tracked).ConfigureAwait(false);
@@ -644,7 +726,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // socket reported for this datagram. Nothing is sent and no reader is woken here, so a batch of datagrams can share one flush.
     // The datagram span is used only before this method returns. The one step that waits (the unknown-version reply, or the certificate
     // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
-    private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    private ValueTask<Tracked?> AcceptDatagramAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
@@ -655,7 +737,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 return new ValueTask<Tracked?>((Tracked?)null);
             }
 
-            return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
+            return ReplyToUnknownVersionAsync(shard, reply, written, remote, cancellationToken);
         }
 
         // A short-header datagram was matched to its connection by the lookup in TryDestination, so it needs no key. A long-header
@@ -671,7 +753,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
                     string key = new string(hex[..hexLength]);
-                    tracked = StartServer(id.ToArray(), remote, key);
+                    tracked = StartServer(shard, id.ToArray(), remote, key);
                     NoteIdLength(id.Length, 1);
                     _connections[key] = tracked;
                     created = true;
@@ -751,7 +833,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private ShortHeaderQueue NewQueue(Tracked tracked)
     {
-        var queue = new ShortHeaderQueue { Owner = this, Session = tracked.Session };
+        var queue = new ShortHeaderQueue { Owner = this, Session = tracked.Session, Reactor = tracked.Shard.Reactor };
         return queue;
     }
 
@@ -1142,7 +1224,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    private Tracked StartServer(byte[] localId, IPEndPoint remote, string key)
+    private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
     {
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
@@ -1151,10 +1233,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
-        var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
+        var session = new QuicConnectionSession(core, shard.Transport, LocalEndPoint, remote, ownsTransport: false);
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
-        return new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
+        return new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
     }
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -1355,11 +1437,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return concrete;
     }
 
-    private async ValueTask<Tracked?> ReplyToUnknownVersionAsync(byte[] reply, int written, IPEndPoint remote, CancellationToken cancellationToken)
+    private static async ValueTask<Tracked?> ReplyToUnknownVersionAsync(UdpShard shard, byte[] reply, int written, IPEndPoint remote, CancellationToken cancellationToken)
     {
         try
         {
-            await _transport.SendAsync(reply.AsMemory(0, written), remote, cancellationToken).ConfigureAwait(false);
+            await shard.Transport.SendAsync(reply.AsMemory(0, written), remote, cancellationToken).ConfigureAwait(false);
         }
         catch (SocketException)
         {
@@ -1494,9 +1576,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return matched;
     }
 
+    /// <summary>One UDP receive shard: its own socket, its own receive loop, and its own receive reactor.</summary>
+    private sealed class UdpShard
+    {
+        internal UdpShard(IUdpPacketTransport transport, ReceiveReactorPool reactor)
+        {
+            Transport = transport;
+            Reactor = reactor;
+        }
+
+        internal IUdpPacketTransport Transport { get; }
+
+        internal ReceiveReactorPool Reactor { get; }
+
+        internal Task Loop { get; set; } = Task.CompletedTask;
+    }
+
     private sealed class Tracked
     {
-        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner)
+        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner, UdpShard? shard = null)
         {
             Session = session;
             Connection = connection;
@@ -1504,9 +1602,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             Key = key;
             Deadline = deadline;
             Owner = owner;
+            Shard = shard!;
         }
 
         internal ManagedQuicListener Owner { get; }
+
+        internal UdpShard Shard { get; }
 
         internal byte[] LocalId { get; }
 
@@ -1540,6 +1641,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             : base("Titanium.Quic.ReceiveReactor")
         {
         }
+
+        internal ReceiveReactorPool(string threadName, int threadCount)
+            : base(threadName, threadCount)
+        {
+        }
+
+        /// <summary>The shared pool used by a single-socket listener and by tests.</summary>
+        internal static ReceiveReactorPool Shared => Instance;
 
         /// <summary>Test hook. The fixed number of reactor threads in the shared pool.</summary>
         internal static int ThreadCountForTest => Instance.ThreadCount;
@@ -1802,7 +1911,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             if (Interlocked.Exchange(ref _drainWakeSignaled, 1) == 0)
             {
-                ReceiveReactorPool.Enqueue(this);
+                Reactor.EnqueueItem(this);
             }
 
             return true;
@@ -1863,7 +1972,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 Volatile.Write(ref _reactorClaimed, 0);
                 if (Volatile.Read(ref _drainWakeSignaled) != 0 && Volatile.Read(ref _closedFlag) == 0)
                 {
-                    ReceiveReactorPool.Enqueue(this);
+                    Reactor.EnqueueItem(this);
                 }
             }
         }
@@ -2040,6 +2149,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ManagedQuicListener Owner { get; set; } = null!;
 
         internal QuicConnectionSession Session { get; set; } = null!;
+
+        /// <summary>The reactor that drains this queue. A sharded listener gives each connection its shard's reactor.</summary>
+        internal ReactorPoolBase<ShortHeaderQueue> Reactor { get; set; } = ReceiveReactorPool.Shared;
     }
 
     private sealed class CallbackTransport : IUdpPacketTransport

@@ -851,6 +851,70 @@ public sealed class QuicSlabAndPoolTests
         }
     }
 
+    [TestMethod]
+    public void ShardCountIsBoundedAndSingleOffLinux()
+    {
+        int count = ManagedQuicListener.ShardCountForTest;
+        Assert.IsTrue(count is >= 1 and <= 8, "the shard count is bounded to the reactor cap");
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
+        }
+        else if (Environment.ProcessorCount > 1)
+        {
+            Assert.IsTrue(count > 1, "a multi-core Linux host opens more than one receive shard");
+        }
+    }
+
+    [TestMethod]
+    public async Task ShortHeaderQueueUsesItsConfiguredReactor()
+    {
+        var pool = new ManagedQuicListener.ReceiveReactorPool("Titanium.Quic.ReceiveReactor.TestShard", 1);
+        var queue = new ManagedQuicListener.ShortHeaderQueue { Reactor = pool };
+        try
+        {
+            queue.PreferReactor();
+            Assert.IsTrue(queue.TryReserve());
+            PostRented(queue);
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (queue.DrainRunsForTest == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(queue.DrainRunsForTest > 0, "the configured per-shard reactor ran the drain");
+            var parkDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (pool.ParkedCount == 0 && DateTime.UtcNow < parkDeadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(pool.ParkedCount > 0, "the per-shard reactor parked after draining");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
+    [TestMethod]
+    public void ShortHeaderQueueDefaultsToTheSharedReactor()
+    {
+        var queue = new ManagedQuicListener.ShortHeaderQueue();
+        try
+        {
+            Assert.AreSame(
+                ManagedQuicListener.ReceiveReactorPool.Shared,
+                queue.Reactor,
+                "a queue without a shard uses the shared receive reactor");
+        }
+        finally
+        {
+            queue.Close();
+        }
+    }
+
     private static QuicTransportParameters Parameters(        ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {
         return new QuicTransportParameters
