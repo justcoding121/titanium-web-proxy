@@ -1,5 +1,6 @@
 #pragma warning disable TWP001
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading.Tasks;
@@ -17,18 +18,17 @@ public class Http2OriginStreamTableBoundsTests
 {
     private static readonly BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // -------------------------------------------------------------------------
     // StreamSlotTable<T> direct tests
-    // ─────────────────────────────────────────────────────────────────────────
+    // -------------------------------------------------------------------------
 
     [TestMethod]
     public void StreamSlotTable_StaysBoundedAfterFarMoreStreamIdsThanCapacity()
     {
         var table = new StreamSlotTable<object>();
-        var initialCapacity = table.Capacity;
         var value = new object();
 
-        // Sequential ids far beyond the initial capacity must never grow the table.
+        // Sequential ids far beyond the ring size must never grow the table.
         for (var i = 0; i < 200_000; i++)
         {
             var id = (i * 2) + 1;
@@ -38,20 +38,23 @@ public class Http2OriginStreamTableBoundsTests
                 Assert.Fail($"remove {id} failed");
         }
 
-        Assert.AreEqual(0, table.Count);
-        Assert.AreEqual(initialCapacity, table.Capacity, "sequential ids must not grow the table");
+        Assert.AreEqual(0, table.Count, "sequential ids must not leak entries");
+        Assert.AreEqual(256, GetSlotLength(table), "the ring must stay fixed at 256 slots");
+        Assert.AreEqual(0, GetOverflowCount(table), "the overflow table must be empty after sequential churn");
 
-        // A burst of concurrent streams grows the table, and draining it shrinks it back.
+        // A burst of concurrent streams spills into the overflow table, and draining it empties both.
         var burst = new StreamSlotTable<object>();
         for (var i = 0; i < 1000; i++)
             Assert.IsTrue(burst.TryAdd((i * 2) + 1, new object()));
-        Assert.IsTrue(burst.Capacity >= 1000, "table must grow to hold the active burst");
-        Assert.IsTrue(burst.Capacity <= 4096, "table must stay proportional to the active burst");
+        Assert.AreEqual(1000, burst.Count, "the table must hold the active burst");
+        Assert.AreEqual(256, GetSlotLength(burst), "the ring must stay fixed at 256 slots");
+        Assert.IsTrue(GetOverflowCount(burst) > 0, "a burst larger than the ring must spill into overflow");
 
         for (var i = 0; i < 1000; i++)
             Assert.IsTrue(burst.TryRemove((i * 2) + 1, out _));
-        Assert.AreEqual(0, burst.Count);
-        Assert.AreEqual(initialCapacity, burst.Capacity, "table must shrink back after the burst drains");
+        Assert.AreEqual(0, burst.Count, "the burst must not leak entries");
+        Assert.AreEqual(256, GetSlotLength(burst), "the ring must stay fixed at 256 slots");
+        Assert.AreEqual(0, GetOverflowCount(burst), "the overflow table must be empty after the burst drains");
     }
 
     [TestMethod]
@@ -61,24 +64,17 @@ public class Http2OriginStreamTableBoundsTests
         var longLived = new object();
         Assert.IsTrue(table.TryAdd(1, longLived));
 
-        // Find ids that hash to the same initial slot as id 1. Keep the table at its initial
-        // capacity so every one of them collides with the long-lived stream's slot.
-        var colliding = new List<int>();
-        for (var id = 3; id < 100_000 && colliding.Count < 6; id += 2)
-        {
-            if ((Hash(id) & 15) == (Hash(1) & 15))
-                colliding.Add(id);
-        }
-
-        Assert.AreEqual(6, colliding.Count, "expected colliding ids for the initial capacity");
+        // 513, 1025, 1537, 2049, 2561 and 3073 all map to the same fixed ring slot as id 1:
+        // (id >> 1) & 255 == 0. They must fall through to the overflow table.
+        var colliding = new[] { 513, 1025, 1537, 2049, 2561, 3073 };
         foreach (var id in colliding)
-            Assert.IsTrue(table.TryAdd(id, new object()));
+            Assert.IsTrue(table.TryAdd(id, new object()), $"colliding add {id} failed");
 
         // The long-lived stream must still resolve to its own value, not a colliding one.
         Assert.IsTrue(table.TryGet(1, out var found));
         Assert.AreSame(longLived, found);
         foreach (var id in colliding)
-            Assert.IsTrue(table.TryGet(id, out _));
+            Assert.IsTrue(table.TryGet(id, out _), $"colliding get {id} failed");
 
         // A duplicate add must not overwrite the long-lived stream.
         Assert.IsFalse(table.TryAdd(1, new object()));
@@ -87,10 +83,11 @@ public class Http2OriginStreamTableBoundsTests
 
         // Removing the colliding streams must leave the long-lived stream intact.
         foreach (var id in colliding)
-            Assert.IsTrue(table.TryRemove(id, out _));
+            Assert.IsTrue(table.TryRemove(id, out _), $"colliding remove {id} failed");
         Assert.IsTrue(table.TryGet(1, out found));
         Assert.AreSame(longLived, found);
         Assert.AreEqual(1, table.Count);
+        Assert.AreEqual(0, GetOverflowCount(table), "the overflow table must be empty after the colliding streams are removed");
     }
 
     [TestMethod]
@@ -132,9 +129,135 @@ public class Http2OriginStreamTableBoundsTests
         Assert.AreSame(longLived, found);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
+    [TestMethod]
+    public void StreamSlotTable_OverflowTable_HandlesRingCollisions()
+    {
+        var table = new StreamSlotTable<object>();
+        var longLived = new object();
+        Assert.IsTrue(table.TryAdd(1, longLived));
+
+        // 513, 1025 and 1537 all map to the same fixed ring slot as id 1:
+        // (id >> 1) & 255 == 0. They must fall through to the overflow table.
+        var collidingIds = new[] { 513, 1025, 1537 };
+        var collidingValues = new object[collidingIds.Length];
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            collidingValues[i] = new object();
+            Assert.IsTrue(table.TryAdd(collidingIds[i], collidingValues[i]),
+                $"overflow add {collidingIds[i]} failed");
+        }
+
+        // The long-lived ring stream and every overflow stream must resolve to their own value
+        // (no overwrite, no misroute).
+        Assert.IsTrue(table.TryGet(1, out var found));
+        Assert.AreSame(longLived, found);
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            Assert.IsTrue(table.TryGet(collidingIds[i], out found), $"overflow get {collidingIds[i]} failed");
+            Assert.AreSame(collidingValues[i], found);
+        }
+
+        Assert.AreEqual(1 + collidingIds.Length, table.Count);
+
+        // A duplicate add of an overflow id must not overwrite it.
+        Assert.IsFalse(table.TryAdd(513, new object()));
+        Assert.IsTrue(table.TryGet(513, out found));
+        Assert.AreSame(collidingValues[0], found);
+
+        // Removing the overflow ids must leave the long-lived ring stream intact.
+        for (var i = 0; i < collidingIds.Length; i++)
+        {
+            Assert.IsTrue(table.TryRemove(collidingIds[i], out var removed), $"overflow remove {collidingIds[i]} failed");
+            Assert.AreSame(collidingValues[i], removed);
+            Assert.IsFalse(table.TryGet(collidingIds[i], out _));
+        }
+
+        Assert.IsTrue(table.TryGet(1, out found));
+        Assert.AreSame(longLived, found);
+        Assert.AreEqual(1, table.Count);
+
+        // Removing the ring id must leave the table empty.
+        Assert.IsTrue(table.TryRemove(1, out var removedRing));
+        Assert.AreSame(longLived, removedRing);
+        Assert.AreEqual(0, table.Count);
+    }
+
+    [TestMethod]
+    public async Task StreamSlotTable_ConcurrentDrainRemoveAddReturnsEachEntryExactlyOnce()
+    {
+        var table = new StreamSlotTable<object>();
+        var returned = new ConcurrentDictionary<int, int>();
+
+        // Ids 1, 513, 1025 and 1537 all map to ring slot 0: (id >> 1) & 255 == 0.
+        var removeIds = new int[64];
+        removeIds[0] = 1;
+        removeIds[1] = 513;
+        removeIds[2] = 1025;
+        removeIds[3] = 1537;
+        for (var i = 4; i < removeIds.Length; i++)
+            removeIds[i] = 3 + 2 * (i - 4);
+
+        // Disjoint even ids; 2, 514, 1026 and 1538 all map to ring slot 1.
+        var addIds = new int[64];
+        addIds[0] = 2;
+        addIds[1] = 514;
+        addIds[2] = 1026;
+        addIds[3] = 1538;
+        for (var i = 4; i < addIds.Length; i++)
+            addIds[i] = 4 + 2 * (i - 4);
+
+        void Record(int id) => returned.AddOrUpdate(id, 1, (_, c) => c + 1);
+
+        const int rounds = 200;
+        for (var round = 0; round < rounds; round++)
+        {
+            foreach (var id in removeIds)
+                Assert.IsTrue(table.TryAdd(id, new Tracked(id)), $"round {round}: add {id} failed");
+
+            var drainTask = Task.Run(() =>
+            {
+                foreach (var value in table.DrainAll())
+                    Record(((Tracked)value).Id);
+            });
+
+            var removeTask = Task.Run(() =>
+            {
+                foreach (var id in removeIds)
+                {
+                    if (table.TryRemove(id, out var removed))
+                        Record(((Tracked)removed!).Id);
+                }
+            });
+
+            var addTask = Task.Run(() =>
+            {
+                foreach (var id in addIds)
+                    Assert.IsTrue(table.TryAdd(id, new Tracked(id)), $"round {round}: concurrent add {id} failed");
+            });
+
+            await Task.WhenAll(drainTask, removeTask, addTask);
+
+            // Collect anything the concurrent adds left behind.
+            foreach (var value in table.DrainAll())
+                Record(((Tracked)value).Id);
+
+            Assert.AreEqual(0, table.Count, $"round {round}: count must be zero after drain");
+        }
+
+        // Every id added in every round must have been returned exactly once.
+        var expected = new HashSet<int>(removeIds);
+        expected.UnionWith(addIds);
+        Assert.AreEqual(expected.Count, returned.Count, "every id must be returned");
+        foreach (var id in expected)
+        {
+            Assert.IsTrue(returned.TryGetValue(id, out var times), $"id {id} was never returned");
+            Assert.AreEqual(rounds, times, $"id {id} must be returned exactly once per round");
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Http2OriginConnection integration tests
-    // ─────────────────────────────────────────────────────────────────────────
+    // -------------------------------------------------------------------------
 
     [TestMethod]
     public async Task OriginConnection_StreamTableStaysBoundedAcrossManyStreamIds()
@@ -151,8 +274,9 @@ public class Http2OriginStreamTableBoundsTests
         }
 
         Assert.AreEqual(0, connection.ActiveStreamCount);
-        Assert.IsTrue(GetTableCapacity(connection, "streamTable") <= 64,
-            "the stream table must stay bounded by active streams, not by the stream id");
+        Assert.AreEqual(0, GetTableCount(connection, "streamTable"), "no stream entries may leak");
+        Assert.AreEqual(256, GetTableSlotLength(connection, "streamTable"), "the ring must stay fixed at 256 slots");
+        Assert.AreEqual(0, GetTableOverflowCount(connection, "streamTable"), "the overflow table must be empty after drain");
     }
 
     [TestMethod]
@@ -175,7 +299,9 @@ public class Http2OriginStreamTableBoundsTests
         Assert.IsTrue(TryGet(connection, 1, out var found));
         Assert.AreSame(longLived, found);
         Assert.AreEqual(1, connection.ActiveStreamCount);
-        Assert.IsTrue(GetTableCapacity(connection, "streamTable") <= 64);
+        Assert.AreEqual(1, GetTableCount(connection, "streamTable"), "only the long-lived stream may remain");
+        Assert.AreEqual(256, GetTableSlotLength(connection, "streamTable"), "the ring must stay fixed at 256 slots");
+        Assert.AreEqual(0, GetTableOverflowCount(connection, "streamTable"), "the overflow table must be empty after drain");
     }
 
     [TestMethod]
@@ -295,11 +421,50 @@ public class Http2OriginStreamTableBoundsTests
         Assert.IsTrue(TryGetDirect(connection, 1, out _));
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // -------------------------------------------------------------------------
     // Helpers
-    // ─────────────────────────────────────────────────────────────────────────
+    // -------------------------------------------------------------------------
 
-    private static int Hash(int streamId) => (int)((uint)streamId * 2654435761u) & 0x7fffffff;
+    private sealed class Tracked
+    {
+        internal readonly int Id;
+
+        internal Tracked(int id) => Id = id;
+    }
+
+    private static int GetSlotLength(StreamSlotTable<object> table) =>
+        ((Array)typeof(StreamSlotTable<object>).GetField("slots", PrivateInstance)!.GetValue(table)!).Length;
+
+    private static int GetOverflowCount(StreamSlotTable<object> table) =>
+        ((System.Collections.ICollection)typeof(StreamSlotTable<object>).GetField("overflow", PrivateInstance)!
+            .GetValue(table)!).Count;
+
+    private static object? GetTable(Http2OriginConnection connection, string fieldName) =>
+        typeof(Http2OriginConnection).GetField(fieldName, PrivateInstance)!.GetValue(connection);
+
+    private static int GetTableCount(Http2OriginConnection connection, string fieldName)
+    {
+        var table = GetTable(connection, fieldName);
+        return table == null ? 0 : (int)table.GetType().GetProperty("Count", PrivateInstance)!.GetValue(table)!;
+    }
+
+    private static int GetTableSlotLength(Http2OriginConnection connection, string fieldName)
+    {
+        var table = GetTable(connection, fieldName);
+        if (table == null)
+            return 0;
+        var slots = table.GetType().GetField("slots", PrivateInstance)!.GetValue(table)!;
+        return ((Array)slots).Length;
+    }
+
+    private static int GetTableOverflowCount(Http2OriginConnection connection, string fieldName)
+    {
+        var table = GetTable(connection, fieldName);
+        if (table == null)
+            return 0;
+        var overflow = table.GetType().GetField("overflow", PrivateInstance)!.GetValue(table)!;
+        return ((System.Collections.ICollection)overflow).Count;
+    }
 
     private static object CreatePending()
     {
@@ -341,15 +506,6 @@ public class Http2OriginStreamTableBoundsTests
             .Invoke(connection, args)!;
         pending = (DirectH1PendingStream?)args[1];
         return found;
-    }
-
-    private static int GetTableCapacity(Http2OriginConnection connection, string fieldName)
-    {
-        var field = typeof(Http2OriginConnection).GetField(fieldName, PrivateInstance)!;
-        var table = field.GetValue(connection);
-        if (table == null)
-            return 0;
-        return (int)table.GetType().GetProperty("Capacity", PrivateInstance)!.GetValue(table)!;
     }
 }
 #pragma warning restore TWP001
