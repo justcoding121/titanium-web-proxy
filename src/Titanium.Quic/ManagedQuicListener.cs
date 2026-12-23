@@ -51,6 +51,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
+    // The earliest next-timeout deadline across live connections, in UTC ticks, or long.MaxValue when none. Sessions
+    // update it when they publish a new deadline, so the receive loop reads the earliest deadline in O(1) instead of
+    // walking the connection map every pass. When the connection holding the minimum moves later or is removed, the
+    // cache is marked dirty and the next pass recomputes the true minimum.
+    private readonly object _deadlineGate = new();
+
+    private long _cachedMin = long.MaxValue;
+
+    private Tracked? _minHolder;
+
+    private volatile bool _deadlineDirty;
+
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
@@ -1237,9 +1249,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
         var session = new QuicConnectionSession(core, shard.Transport, LocalEndPoint, remote, ownsTransport: false);
+        var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
+        session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
-        return new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
+        return tracked;
     }
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -1330,6 +1344,76 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return Task.CompletedTask;
     }
 
+    // Called by a session under its gate whenever it publishes a new next-timeout deadline (UTC ticks, 0 for none).
+    // The cache holds the earliest deadline across all connections. A new earlier deadline replaces it; when the
+    // connection that held the minimum moves later (or loses its deadline), the cache is marked dirty so the next
+    // NextDelay recomputes the true minimum. A connection that is not the minimum moving later leaves the cache alone.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void NoteNextTimeout(Tracked tracked, long dueTicks)
+    {
+        lock (_deadlineGate)
+        {
+            if (dueTicks == 0)
+            {
+                if (ReferenceEquals(_minHolder, tracked))
+                {
+                    _deadlineDirty = true;
+                }
+
+                return;
+            }
+
+            if (dueTicks < _cachedMin)
+            {
+                _cachedMin = dueTicks;
+                _minHolder = tracked;
+                _deadlineDirty = false;
+                return;
+            }
+
+            if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+            {
+                _deadlineDirty = true;
+            }
+        }
+    }
+
+    // Recomputes the earliest deadline across the connection map when the cached minimum went stale. The scan reads
+    // each session's published deadline without taking its gate, so it never blocks a connection's wake or drain.
+    private long RecomputeEarliestDeadline()
+    {
+        lock (_deadlineGate)
+        {
+            if (!_deadlineDirty)
+            {
+                return _cachedMin;
+            }
+
+            long earliest = long.MaxValue;
+            Tracked? holder = null;
+            foreach (KeyValuePair<string, Tracked> entry in _connections)
+            {
+                Tracked tracked = entry.Value;
+                if (tracked.Removed)
+                {
+                    continue;
+                }
+
+                long dueTicks = tracked.Session.NextTimeoutTicksFast();
+                if (dueTicks != 0 && dueTicks < earliest)
+                {
+                    earliest = dueTicks;
+                    holder = tracked;
+                }
+            }
+
+            _cachedMin = earliest;
+            _minHolder = holder;
+            _deadlineDirty = false;
+            return earliest;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Forget(string key, Tracked tracked)
     {
@@ -1339,6 +1423,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
+                tracked.MarkRemoved();
+                lock (_deadlineGate)
+                {
+                    if (ReferenceEquals(_minHolder, tracked))
+                    {
+                        _deadlineDirty = true;
+                    }
+                }
             }
         }
     }
@@ -1346,27 +1438,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan NextDelay(DateTimeOffset now)
     {
-        // The receive loop runs this every pass, so it takes no listener gate and no snapshot: the connection map is
-        // concurrent and each session publishes its next deadline without the gate. A stale deadline costs one pass
-        // that finds the timer not due; it never drops a datagram.
-        long nowTicks = now.UtcTicks;
-        long waitTicks = long.MaxValue;
-        foreach (KeyValuePair<string, Tracked> entry in _connections)
-        {
-            long dueTicks = entry.Value.Session.NextTimeoutTicksFast();
-            if (dueTicks == 0)
-            {
-                continue;
-            }
-
-            long delayTicks = dueTicks - nowTicks;
-            if (delayTicks < waitTicks)
-            {
-                waitTicks = delayTicks;
-            }
-        }
-
-        return waitTicks == long.MaxValue ? TimeSpan.MaxValue : TimeSpan.FromTicks(waitTicks);
+        // The receive loop runs this every pass. The cached minimum is O(1) while it is current; it is recomputed
+        // only when the connection that held it moved its deadline later or was removed, so the loop never walks the
+        // connection map on a pass where the earliest deadline did not change.
+        long earliest = _deadlineDirty ? RecomputeEarliestDeadline() : Volatile.Read(ref _cachedMin);
+        return earliest == long.MaxValue ? TimeSpan.MaxValue : TimeSpan.FromTicks(earliest - now.UtcTicks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1582,18 +1658,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     internal bool RemoveConnectionForTest(byte[] id, object tracked)
     {
-        lock (_gate)
+        string key = Convert.ToHexString(id);
+        if (!_connections.TryGetValue(key, out Tracked? current) || !ReferenceEquals(current, tracked))
         {
-            string key = Convert.ToHexString(id);
-            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked)
-                && _connections.TryRemove(key, out _))
-            {
-                NoteIdLength(id.Length, -1);
-                return true;
-            }
-
             return false;
         }
+
+        Forget(key, (Tracked)tracked);
+        return true;
     }
 
     internal bool TryMatchShortForTest(byte[] datagram, out object? tracked)
@@ -1601,6 +1673,45 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         bool matched = TryMatchShort(datagram, out Tracked? known);
         tracked = known;
         return matched;
+    }
+
+    // Test hooks for the cached earliest-deadline tracker. They exercise the same update and recompute the receive loop uses.
+    internal void NoteNextTimeoutForTest(object tracked, long dueTicks) => NoteNextTimeout((Tracked)tracked, dueTicks);
+
+    internal TimeSpan NextDelayForTest(DateTimeOffset now) => NextDelay(now);
+
+    internal long EarliestDeadlineTicksForTest
+    {
+        get
+        {
+            lock (_deadlineGate)
+            {
+                return _cachedMin;
+            }
+        }
+    }
+
+    internal bool DeadlineDirtyForTest
+    {
+        get
+        {
+            lock (_deadlineGate)
+            {
+                return _deadlineDirty;
+            }
+        }
+    }
+
+    internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            var tracked = new Tracked(session, null!, id, key, DateTimeOffset.MaxValue, this);
+            NoteIdLength(id.Length, 1);
+            _connections[key] = tracked;
+            return tracked;
+        }
     }
 
     /// <summary>One UDP receive shard: its own socket, its own receive loop, and its own receive reactor.</summary>
@@ -1649,11 +1760,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         private int _published;
 
+        private volatile bool _removed;
+
         /// <summary>
         /// Atomically claims the single publish/fail transition for this connection. Returns true only for the first
         /// caller, so concurrent shard timer and handshake-completion paths cannot both accept or fail it.
         /// </summary>
         internal bool TryMarkPublished() => Interlocked.CompareExchange(ref _published, 1, 0) == 0;
+
+        /// <summary>True once the connection has been removed from the listener's map, so a cached deadline skips it.</summary>
+        internal bool Removed => _removed;
+
+        internal void MarkRemoved() => _removed = true;
 
         /// <summary>
         /// Established short-header datagrams for this connection, handled off the listener thread. Created the first time one

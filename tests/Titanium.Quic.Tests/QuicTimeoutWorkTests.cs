@@ -173,6 +173,73 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    public async Task PublishingANextTimeoutNotifiesTheObserver()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new CountingTransport();
+        using var session = NewClientSession(core, transport);
+        long observed = 0;
+        session.SetNextTimeoutObserver(ticks => Volatile.Write(ref observed, ticks));
+        await session.FlushAsync();
+
+        DateTimeOffset? armed = session.NextTimeout();
+        Assert.IsNotNull(armed, "the loss timer was armed");
+        Assert.AreEqual(
+            armed.Value.UtcTicks,
+            Volatile.Read(ref observed),
+            "the observer saw the deadline the session published");
+    }
+
+    [TestMethod]
+    public async Task CachedEarliestDeadlineLowersAndRecomputesWhenTheHolderMovesLater()
+    {
+        await using ManagedQuicListener listener = CreateInjectedListener();
+        using var coreA = new QuicConnectionCore();
+        using var coreB = new QuicConnectionCore();
+        using var sessionA = NewClientSession(coreA, new CountingTransport());
+        using var sessionB = NewClientSession(coreB, new CountingTransport());
+        object trackedA = listener.AddConnectionForTest([1, 2, 3, 4], sessionA);
+        object trackedB = listener.AddConnectionForTest([5, 6, 7, 8], sessionB);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long a = now.AddMilliseconds(100).UtcTicks;
+        long b = now.AddMilliseconds(200).UtcTicks;
+
+        sessionA.SetNextTimeoutTicksForTest(a);
+        sessionB.SetNextTimeoutTicksForTest(b);
+        listener.NoteNextTimeoutForTest(trackedA, a);
+        listener.NoteNextTimeoutForTest(trackedB, b);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(100), listener.NextDelayForTest(now), "the earliest deadline is cached");
+        Assert.IsFalse(listener.DeadlineDirtyForTest, "a non-minimum connection moving later does not dirty the cache");
+
+        long aLater = now.AddMilliseconds(300).UtcTicks;
+        sessionA.SetNextTimeoutTicksForTest(aLater);
+        listener.NoteNextTimeoutForTest(trackedA, aLater);
+        Assert.IsTrue(listener.DeadlineDirtyForTest, "the minimum holder moving later dirties the cache");
+        Assert.AreEqual(TimeSpan.FromMilliseconds(200), listener.NextDelayForTest(now), "the recompute finds the new minimum");
+        Assert.IsFalse(listener.DeadlineDirtyForTest, "the recompute clears the dirty flag");
+    }
+
+    [TestMethod]
+    public async Task CachedEarliestDeadlineSkipsARemovedConnection()
+    {
+        await using ManagedQuicListener listener = CreateInjectedListener();
+        using var core = new QuicConnectionCore();
+        using var session = NewClientSession(core, new CountingTransport());
+        byte[] id = [9, 9, 9, 9];
+        object tracked = listener.AddConnectionForTest(id, session);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long due = now.AddMilliseconds(50).UtcTicks;
+
+        session.SetNextTimeoutTicksForTest(due);
+        listener.NoteNextTimeoutForTest(tracked, due);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(50), listener.NextDelayForTest(now), "the deadline is cached");
+
+        Assert.IsTrue(listener.RemoveConnectionForTest(id, tracked));
+        Assert.IsTrue(listener.DeadlineDirtyForTest, "removing the minimum holder dirties the cache");
+        Assert.AreEqual(TimeSpan.MaxValue, listener.NextDelayForTest(now), "no live connection has a deadline");
+    }
+
+    [TestMethod]
     public async Task NextDelayDoesNotTakeTheListenerGate()
     {
         await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
@@ -221,6 +288,20 @@ public sealed class QuicTimeoutWorkTests
             holder.Join(TimeSpan.FromSeconds(5));
         }
     }
+
+    private static ManagedQuicListener CreateInjectedListener() =>
+        ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
 
     private static QuicConnectionSession NewClientSession(QuicConnectionCore core, IUdpPacketTransport transport, ulong idleTimeoutMs = 30_000)
     {
