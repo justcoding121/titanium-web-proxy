@@ -1,7 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -4458,102 +4457,22 @@ internal sealed class QuicConnectionSession : IDisposable
 /// posted flushes to this pool instead of starting a dedicated thread per connection, so the thread count stays
 /// bounded no matter how many connections are sending at once.
 /// </summary>
-internal static class SendReactorPool
+internal sealed class SendReactorPool : ReactorPoolBase<QuicConnectionSession>
 {
-    private static readonly int ThreadCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+    private static readonly SendReactorPool Instance = new();
 
-    // Lock-free handoff: a connection enqueues and a reactor thread dequeues. The queue stays bounded by the number
-    // of connections that have a drain pending.
-    private static readonly ConcurrentQueue<QuicConnectionSession> Pending = new();
-
-    // The reactor parks on this monitor instead of spinning on a SemaphoreSlim. A SemaphoreSlim.Wait spins before it
-    // blocks, which showed up as sched_yield on the send path; Monitor.Wait blocks without spinning.
-    private static readonly object Gate = new();
-
-    // Items in Pending not yet dequeued, threads parked in Monitor.Wait, and threads already pulsed for an item.
-    // A wake is only issued when a parked thread has no token yet, so a burst of enqueues coalesces into at most one
-    // pulse per parked reactor instead of one per item.
-    private static int _pendingCount;
-
-    private static int _waiters;
-
-    private static int _wakeTokens;
-
-    private static int _started;
+    private SendReactorPool()
+        : base("Titanium.Quic.SendReactor")
+    {
+    }
 
     /// <summary>Test hook. The fixed number of reactor threads in the shared pool.</summary>
-    internal static int ThreadCountForTest => ThreadCount;
+    internal static int ThreadCountForTest => Instance.ThreadCount;
 
     /// <summary>Test hook. Reactor threads currently parked waiting for work.</summary>
-    internal static int ParkedForTest => Volatile.Read(ref _waiters);
+    internal static int ParkedForTest => Instance.ParkedCount;
 
-    internal static void Enqueue(QuicConnectionSession session)
-    {
-        EnsureStarted();
-        lock (Gate)
-        {
-            Pending.Enqueue(session);
-            _pendingCount++;
-            if (_waiters > _wakeTokens)
-            {
-                _wakeTokens++;
-                Monitor.Pulse(Gate);
-            }
-        }
-    }
+    internal static void Enqueue(QuicConnectionSession session) => Instance.EnqueueItem(session);
 
-    private static void EnsureStarted()
-    {
-        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
-        {
-            return;
-        }
-
-        for (int i = 0; i < ThreadCount; i++)
-        {
-            var thread = new Thread(Loop)
-            {
-                IsBackground = true,
-                Name = "Titanium.Quic.SendReactor",
-            };
-            thread.Start();
-        }
-    }
-
-    private static void Loop()
-    {
-        while (true)
-        {
-            QuicConnectionSession? session = null;
-            lock (Gate)
-            {
-                while (_pendingCount == 0)
-                {
-                    _waiters++;
-                    try
-                    {
-                        Monitor.Wait(Gate);
-                    }
-                    finally
-                    {
-                        _waiters--;
-                    }
-                }
-
-                if (Pending.TryDequeue(out session))
-                {
-                    _pendingCount--;
-                    if (_wakeTokens > 0)
-                    {
-                        _wakeTokens--;
-                    }
-                }
-            }
-
-            if (session != null)
-            {
-                session.RunSendReactorDrain();
-            }
-        }
-    }
+    protected override void Process(QuicConnectionSession item) => item.RunSendReactorDrain();
 }
