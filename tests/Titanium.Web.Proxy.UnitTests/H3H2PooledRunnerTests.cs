@@ -427,6 +427,321 @@ public sealed class H3H2PooledRunnerTests
         }
     }
 
+    [TestMethod]
+    public async Task H3ToH2_MalformedSmallPostBody_FailsStream()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var cases = new (string Name, byte[] Request)[]
+            {
+                ("empty-data-then-eof", await SmallPostWithExtraAsync(Frame(0x0, Array.Empty<byte>()))),
+                ("trailers-before-body", await SmallPostWithExtraAsync(Frame(0x1, Array.Empty<byte>()))),
+                ("unexpected-frame", await SmallPostWithExtraAsync(Frame(0x3, Array.Empty<byte>()))),
+                ("data-exceeds-length", await SmallPostWithExtraAsync(Frame(0x0, new byte[5]))),
+                ("data-header-without-payload", await SmallPostWithExtraAsync(FrameHeader(0x0, 4))),
+                ("data-after-length", await SmallPostWithExtraAsync(
+                    Concat(Frame(0x0, "body"u8.ToArray()), Frame(0x0, new byte[1])))),
+            };
+
+            foreach (var (name, request) in cases)
+            {
+                var (response, completions, handoffs, stream) = await DispatchRawAsync(connection, request, cts.Token);
+                Assert.AreEqual(0, completions, $"{name}: a malformed small body must not complete");
+                Assert.AreEqual(0, handoffs, $"{name}: a malformed small body must stay on the flat path");
+                Assert.AreEqual(0, await ReadStatusAsync(response), $"{name}: no response may be written");
+                Assert.IsTrue(stream.IsDisposedForTest, $"{name}: the client stream must be released on failure");
+            }
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_SmallPostBodyWithTrailers_ReachesOrigin()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var body = "body"u8.ToArray();
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/trailers"),
+                ("content-length", body.Length.ToString()));
+            await request.WriteAsync(Frame(0x0, body));
+            await request.WriteAsync(Frame(0x1, Array.Empty<byte>()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(1, completions, "a small POST with trailing HEADERS must complete on the flat path");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual(1, peer.Bodies.Count);
+            CollectionAssert.AreEqual(body, peer.Bodies[0]);
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_BracketedAuthority_ForwardsToOrigin()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"[::1]:{peer.Port}"),
+                (":path", "/bracketed"));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(1, completions, "a bracketed authority must still route through the flat path");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual(1, peer.RequestCount, "the origin must receive the bracketed-authority request");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_InterimResponse_IsForwardedBeforeFinalResponse()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.InterimThenOk);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/interim"));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(1, completions);
+            Assert.AreEqual(0, handoffs);
+            var statuses = await ReadStatusesAsync(response);
+            CollectionAssert.AreEqual(new[] { 103, 200 }, statuses,
+                "the interim 103 must be forwarded before the final 200");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_ForwardFailure_LateTrailerThrowIsSwallowed()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        var lateTrailerCalls = 0;
+        H3FlatRequestRunner.AfterForwardForTest = fwd =>
+        {
+            fwd.TrailersAfterBody = _ =>
+            {
+                Interlocked.Increment(ref lateTrailerCalls);
+                throw new InvalidOperationException("simulated late trailer failure");
+            };
+            throw new InvalidOperationException("simulated forward failure");
+        };
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/late-trailer-throw"));
+
+            var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+
+            Assert.AreEqual(0, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(1, lateTrailerCalls,
+                "the late-trailers callback must run once even when it throws");
+        }
+        finally
+        {
+            H3FlatRequestRunner.AfterForwardForTest = null;
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_AsyncSmallBodyRead_CompletesOnContinuation()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var body = "async-body"u8.ToArray();
+            var headers = new MemoryStream();
+            await WriteHeadersFrame(headers, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/async-body"),
+                ("content-length", body.Length.ToString()));
+            var first = Concat(headers.ToArray(), FrameHeader(0x0, (ulong)body.Length));
+            var gated = new GatedStream(first, body);
+            var stream = new Http3QuicStream(gated, requiresExplicitFlush: false, atReadEnd: false);
+            var completions = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(stream, cts.Token);
+
+            gated.Release();
+            await connection.DrainBackgroundForTest();
+
+            Assert.AreEqual(1, H3FlatRequestRunner.Completions - completions,
+                "the async small-body read must complete on the continuation path");
+            Assert.AreEqual(1, peer.Bodies.Count);
+            CollectionAssert.AreEqual(body, peer.Bodies[0]);
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_AsyncSmallBodyRead_Cancelled_FailsStream()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var body = "async-body"u8.ToArray();
+            var headers = new MemoryStream();
+            await WriteHeadersFrame(headers, false,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/async-cancel"),
+                ("content-length", body.Length.ToString()));
+            var first = Concat(headers.ToArray(), FrameHeader(0x0, (ulong)body.Length));
+            var gated = new GatedStream(first, body);
+            var stream = new Http3QuicStream(gated, requiresExplicitFlush: false, atReadEnd: false);
+            var completions = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(stream, cts.Token);
+
+            cts.Cancel();
+            await connection.DrainBackgroundForTest();
+
+            Assert.AreEqual(0, H3FlatRequestRunner.Completions - completions,
+                "a cancelled small-body read must fail the stream, not complete it");
+            Assert.IsTrue(stream.IsDisposedForTest, "the client stream must be released on cancellation");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private static async Task<byte[]> SmallPostWithExtraAsync(byte[] extra)
+    {
+        var request = new MemoryStream();
+        await WriteHeadersFrame(request, false,
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":authority", "127.0.0.1:1"),
+            (":path", "/malformed"),
+            ("content-length", "4"));
+        await request.WriteAsync(extra);
+        return request.ToArray();
+    }
+
+    private static byte[] FrameHeader(ulong type, ulong length)
+    {
+        var prefix = new byte[16];
+        var n = Http3VarInt.Write(prefix, type);
+        n += Http3VarInt.Write(prefix.AsSpan(n), length);
+        return prefix.AsSpan(0, n).ToArray();
+    }
+
+    private static byte[] Concat(params byte[][] parts)
+    {
+        var total = 0;
+        foreach (var part in parts)
+            total += part.Length;
+        var result = new byte[total];
+        var offset = 0;
+        foreach (var part in parts)
+        {
+            part.CopyTo(result, offset);
+            offset += part.Length;
+        }
+        return result;
+    }
+
+    private static async Task<(byte[] Response, long Completions, long Handoffs, Http3QuicStream Stream)> DispatchRawAsync(
+        Http3Connection connection, byte[] request, CancellationToken token)
+    {
+        var sink = new MemoryStream();
+        await sink.WriteAsync(request);
+        sink.Position = 0;
+        var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
+        var completions = H3FlatRequestRunner.Completions;
+        var handoffs = H3FlatRequestRunner.Handoffs;
+        connection.DispatchForTest(stream, token);
+        await connection.DrainBackgroundForTest();
+        var all = sink.ToArray();
+        var response = all.Length > request.Length ? all.AsSpan(request.Length).ToArray() : Array.Empty<byte>();
+        return (response, H3FlatRequestRunner.Completions - completions, H3FlatRequestRunner.Handoffs - handoffs, stream);
+    }
+
+    private static async Task<List<int>> ReadStatusesAsync(byte[] response)
+    {
+        var statuses = new List<int>();
+        using var stream = new MemoryStream(response);
+        while (true)
+        {
+            var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, CancellationToken.None);
+            if (frame is null)
+                break;
+            try
+            {
+                if (frame.Type == Titanium.Http3.Http3FrameType.Headers)
+                {
+                    var decoded = QpackDecoder.Decode(frame.Payload.Span);
+                    foreach (var (name, value) in decoded)
+                    {
+                        if (name == ":status" && int.TryParse(value, out var status))
+                            statuses.Add(status);
+                    }
+                }
+            }
+            finally
+            {
+                frame.ReturnPayload();
+            }
+        }
+        return statuses;
+    }
+
     private static async Task<string> ReadBodyAsync(byte[] response)
     {
         using var stream = new MemoryStream(response);
@@ -521,6 +836,78 @@ public sealed class H3H2PooledRunnerTests
             new LoopbackConnection(), ep, auth, proxy, NullLogger.Instance, cts.Token, client);
     }
 
+    private sealed class GatedStream : Stream
+    {
+        private readonly byte[] _first;
+        private readonly byte[] _second;
+        private readonly TaskCompletionSource<int> _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _firstOffset;
+        private int _secondOffset;
+        private bool _firstDone;
+
+        internal GatedStream(byte[] first, byte[] second)
+        {
+            _first = first;
+            _second = second;
+        }
+
+        internal MemoryStream Response { get; } = new();
+
+        internal void Release() => _gate.TrySetResult(_second.Length);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => Response.Write(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_firstDone)
+            {
+                var take = Math.Min(buffer.Length, _first.Length - _firstOffset);
+                _first.AsSpan(_firstOffset, take).CopyTo(buffer.Span);
+                _firstOffset += take;
+                if (_firstOffset >= _first.Length)
+                    _firstDone = true;
+                return new ValueTask<int>(take);
+            }
+
+            if (_secondOffset < _second.Length)
+                return new ValueTask<int>(WaitSecondAsync(buffer, cancellationToken));
+
+            return new ValueTask<int>(0);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Response.Write(buffer.Span);
+            return default;
+        }
+
+        private async Task<int> WaitSecondAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            var available = await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var take = Math.Min(buffer.Length, available);
+            _second.AsSpan(_secondOffset, take).CopyTo(buffer.Span);
+            _secondOffset += take;
+            return take;
+        }
+    }
+
     private sealed class CountingBufferPool : IBufferPool
     {
         private readonly ConcurrentDictionary<byte[], int> _returns = new();
@@ -578,6 +965,7 @@ public sealed class H3H2PooledRunnerTests
             Ok,
             GoAwayAfterHeaders,
             HoldOpen,
+            InterimThenOk,
         }
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -705,6 +1093,8 @@ public sealed class H3H2PooledRunnerTests
 
                             if ((flags & EndStream) != 0)
                             {
+                                if (mode == Mode.InterimThenOk)
+                                    await WriteInterim(stream, id);
                                 await WriteResponse(stream, id);
                             }
                             else
@@ -739,6 +1129,20 @@ public sealed class H3H2PooledRunnerTests
             catch (Exception) when (_cts.IsCancellationRequested)
             {
             }
+        }
+
+        private static async Task WriteInterim(Stream stream, int streamId)
+        {
+            var encoder = new HpackEncoder(4096);
+            using var encoded = new MemoryStream();
+            using (var writer = new BinaryWriter(encoded, Encoding.ASCII, leaveOpen: true))
+            {
+                encoder.EncodeHeader(writer, StaticTable.KnownHeaderStatus, (ByteString)"103", false,
+                    HpackUtil.IndexType.None);
+                writer.Flush();
+            }
+
+            await WriteFrame(stream, 1, EndHeaders, streamId, encoded.ToArray());
         }
 
         private static async Task WriteResponse(Stream stream, int streamId)
