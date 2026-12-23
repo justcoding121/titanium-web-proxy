@@ -26,10 +26,19 @@ internal static class CliLicenseNotice
     /// <summary>Test hook so a run does not read or write the real per-user identity file.</summary>
     internal static string? IdentityPathForTests { get; set; }
 
-    private static readonly string DefaultIdentityPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "TitaniumCli",
-        "installed-release.json");
+    private static string DefaultIdentityPath
+    {
+        get
+        {
+            var xdg = OperatingSystem.IsWindows()
+                ? null
+                : Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            var dataHome = !string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg)
+                ? xdg
+                : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(dataHome, "TitaniumCli", "installed-release.json");
+        }
+    }
 
     private static readonly JsonSerializerOptions IdentityJson = new() { WriteIndented = true };
 

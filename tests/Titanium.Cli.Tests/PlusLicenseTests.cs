@@ -8,6 +8,7 @@ namespace Titanium.Cli.Tests;
 ///     (CI, piped output) while staying usable on a terminal, so every branch is pinned here.
 /// </summary>
 [TestClass]
+[DoNotParallelize]
 public class PlusLicenseTests
 {
     private string _root = null!;
@@ -368,6 +369,60 @@ public class PlusLicenseTests
             Console.SetError(previousErr);
             CliLicenseNotice.IdentityPathForTests = previous;
             CliLicenseNotice.ResetRecordFailureForTests();
+        }
+    }
+
+    [TestMethod]
+    public void IdentityPath_HonorsXdgDataHome()
+    {
+        var previousXdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        var previousHook = CliLicenseNotice.IdentityPathForTests;
+        var xdg = Path.Combine(_root, "xdg-data");
+        try
+        {
+            CliLicenseNotice.IdentityPathForTests = null;
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", xdg);
+
+            var expected = OperatingSystem.IsWindows()
+                ? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TitaniumCli",
+                    "installed-release.json")
+                : Path.Combine(xdg, "TitaniumCli", "installed-release.json");
+
+            Assert.AreEqual(expected, CliLicenseNotice.IdentityPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", previousXdg);
+            CliLicenseNotice.IdentityPathForTests = previousHook;
+        }
+    }
+
+    [TestMethod]
+    public void IdentityPath_FallsBackToLocalApplicationData_WhenXdgUnsetOrRelative()
+    {
+        var previousXdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        var previousHook = CliLicenseNotice.IdentityPathForTests;
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TitaniumCli",
+            "installed-release.json");
+        try
+        {
+            CliLicenseNotice.IdentityPathForTests = null;
+
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", null);
+            Assert.AreEqual(expected, CliLicenseNotice.IdentityPath);
+
+            // A relative XDG_DATA_HOME is invalid and must be ignored.
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", "relative");
+            Assert.AreEqual(expected, CliLicenseNotice.IdentityPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", previousXdg);
+            CliLicenseNotice.IdentityPathForTests = previousHook;
         }
     }
 
