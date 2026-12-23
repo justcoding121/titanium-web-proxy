@@ -167,6 +167,75 @@ public sealed class QuicStreamDrainTests
         session.RetireStream(stream);
     }
 
+    [TestMethod]
+    public async Task TwoParkedReadsOnAnInlineStreamDeferTheContinuationUntilAfterTheDispatchLock()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        core.StartServer(ServerId, certificate, Parameters(1 << 20));
+        byte[] payload = new byte[1024];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)(i + 1);
+        }
+
+        Inject(core, 0, payload);
+        using var session = Session(core);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+        stream.InlineBulkReadContinuation = true;
+
+        byte[] firstBuffer = new byte[2048];
+        byte[] secondBuffer = new byte[2048];
+        ValueTask<int> first = stream.ReadAsync(firstBuffer);
+        using var secondCancel = new CancellationTokenSource();
+        ValueTask<int> second = stream.ReadAsync(secondBuffer, secondCancel.Token);
+        Assert.IsFalse(first.IsCompleted, "the first read parks until the connection notifies");
+        Assert.IsFalse(second.IsCompleted, "the second read parks behind it");
+        Assert.IsFalse(stream.MayTakeBulkHandoff, "two parked reads are not a single bulk handoff");
+
+        int continuationThread = -1;
+        int count = 0;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() =>
+        {
+            continuationThread = Environment.CurrentManagedThreadId;
+            count = first.ConfigureAwait(false).GetAwaiter().GetResult();
+            done.TrySetResult(true);
+        });
+
+        bool counters = QuicPathCounters.Enabled;
+        QuicPathCounters.Enabled = true;
+        QuicPathCounters.Snapshot before = QuicPathCounters.Read();
+        int deliveringThread = -1;
+        var deliver = new Thread(() =>
+        {
+            deliveringThread = Environment.CurrentManagedThreadId;
+            session.NotifyStreams();
+        })
+        {
+            IsBackground = true,
+        };
+        try
+        {
+            deliver.Start();
+            await done.Task;
+            QuicPathCounters.Snapshot used = QuicPathCounters.Read().Since(before);
+
+            Assert.AreEqual(payload.Length, count);
+            CollectionAssert.AreEqual(payload, firstBuffer[..payload.Length]);
+            Assert.AreEqual(deliveringThread, continuationThread, "the deferred inline continuation ran on the delivering thread");
+            Assert.IsTrue(used.ReaderResumes >= 1, "the parked read was woken through the deferred path");
+        }
+        finally
+        {
+            QuicPathCounters.Enabled = counters;
+            secondCancel.Cancel();
+        }
+
+        session.RetireStream(stream);
+    }
+
     private static QuicConnectionSession Session(QuicConnectionCore core)
     {
         var transport = new NullTransport();

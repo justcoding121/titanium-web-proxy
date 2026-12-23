@@ -604,6 +604,86 @@ public sealed class Commit9JH3ZeroAllocTests
         await AssertOriginReply("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nping", "ping");
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task StreamingPostYieldsWhenTheOriginWriteDoesNotCompleteSynchronously()
+    {
+        const int bodyBytes = 4 * 1024 * 1024;
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var originDone = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var scratch = new byte[8192];
+                var pending = new System.IO.MemoryStream();
+                while (!Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length).Contains("\r\n\r\n"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                }
+
+                // Hold the body read until the pump has filled the socket send buffer and blocked on an
+                // incomplete origin write, then drain the whole body so the pump can finish.
+                await release.Task;
+                var headerEnd = Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length)
+                    .IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4;
+                var bodySeen = (int)pending.Length - headerEnd;
+                while (bodySeen < bodyBytes)
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    bodySeen += n;
+                }
+
+                originDone.TrySetResult(bodySeen);
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray());
+                await stream.FlushAsync();
+            }
+            catch (Exception ex)
+            {
+                release.TrySetResult();
+                originDone.TrySetException(ex);
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var sink = new System.IO.MemoryStream();
+            await WriteHeaders(sink, "POST", port, contentLength: bodyBytes);
+            var body = new byte[bodyBytes];
+            Array.Fill(body, (byte)'B');
+            await sink.WriteAsync(Frame(0x0, body));
+            sink.Position = 0;
+            var clientStream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
+            connection.DispatchForTest(clientStream, cts.Token);
+            // Let the pump fill the socket buffer and block on the origin write, then let the origin drain.
+            await Task.Delay(300);
+            release.TrySetResult();
+            await connection.DrainBackgroundForTest();
+            var seen = await originDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.AreEqual(bodyBytes, seen, "the origin received the whole body after the write yielded");
+            StringAssert.Contains(Encoding.ASCII.GetString(sink.ToArray()), "ok");
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            release.TrySetResult();
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
     private async Task AssertOriginReply(string? rawReply, string expected, string? contains = null)
     {
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
