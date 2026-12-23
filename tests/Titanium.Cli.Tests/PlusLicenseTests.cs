@@ -383,9 +383,14 @@ public class PlusLicenseTests
             CliLicenseNotice.IdentityPathForTests = null;
             Environment.SetEnvironmentVariable("XDG_DATA_HOME", xdg);
 
-            Assert.AreEqual(
-                Path.Combine(xdg, "TitaniumCli", "installed-release.json"),
-                CliLicenseNotice.IdentityPath);
+            var expected = OperatingSystem.IsWindows()
+                ? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TitaniumCli",
+                    "installed-release.json")
+                : Path.Combine(xdg, "TitaniumCli", "installed-release.json");
+
+            Assert.AreEqual(expected, CliLicenseNotice.IdentityPath);
         }
         finally
         {

@@ -30,7 +30,9 @@ internal static class CliLicenseNotice
     {
         get
         {
-            var xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            var xdg = OperatingSystem.IsWindows()
+                ? null
+                : Environment.GetEnvironmentVariable("XDG_DATA_HOME");
             var dataHome = !string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg)
                 ? xdg
                 : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
