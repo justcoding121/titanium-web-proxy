@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -25,6 +26,7 @@ public sealed class H3OneThreadLoopTests
     {
         H3OneThreadGate.ResetForTest();
         H3OneThreadGate.FailStartForTest = false;
+        H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
     }
 
@@ -198,6 +200,23 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task DescriptorFailureFallsBackToTodaysPath()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The one-thread loop starts only on Linux.");
+        }
+
+        H3OneThreadGate.EnableForTest();
+        H3OneThreadGate.FailDescriptorsForTest = true;
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        Assert.IsFalse(listener.OneThreadActiveForTest, "epoll, eventfd, or socket watch failure falls back");
+        await EchoOnce(listener);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task ShutdownDuringTrafficIsBounded()
     {
         RequireLinuxLoop();
@@ -247,6 +266,211 @@ public sealed class H3OneThreadLoopTests
         await Task.WhenAll(work);
         await pair.Server.PingAsync();
         Assert.IsTrue(pair.Server.SessionForTest.OffLoopFlushPostsForTest > 0, "stream writes from the test thread posted to the loop");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UnknownVersionGetsANegotiationReplyAndJunkIsIgnored()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        udp.ReceiveTimeout = 2000;
+        udp.SendTo(new byte[] { 0x40, 0x01 }, listener.LocalEndPoint);
+        udp.SendTo(new byte[] { 0xC0 }, listener.LocalEndPoint);
+        byte[] probe = new byte[1200];
+        probe[0] = 0xC0;
+        probe[1] = 0x57;
+        probe[2] = 0x41;
+        probe[3] = 0x49;
+        probe[4] = 0x54;
+        udp.SendTo(probe, listener.LocalEndPoint);
+        var reply = new byte[64];
+        EndPoint remote = new IPEndPoint(IPAddress.Loopback, 0);
+        int read = udp.ReceiveFrom(reply, ref remote);
+        Assert.IsTrue(read >= 11, "the loop answered the unknown version");
+        Assert.AreEqual(0, reply[1]);
+        Assert.AreEqual(0, reply[4]);
+        await EchoOnce(listener);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task CertificateCallbackFaultDoesNotStopTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        int calls = 0;
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    throw new InvalidOperationException("callback fault");
+                }
+
+                return ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+                });
+            },
+        });
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+        try
+        {
+            await using Pair failed = await Connect(listener);
+        }
+        catch (Exception)
+        {
+        }
+
+        await EchoOnce(listener);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "a callback fault closed one handshake, not the loop");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task HandshakeTimeoutClosesOnlyThatConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        var stall = new TaskCompletionSource<ManagedQuicServerConnectionOptions>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            HandshakeTimeout = TimeSpan.FromMilliseconds(400),
+            ConnectionOptionsCallback = (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    return new ValueTask<ManagedQuicServerConnectionOptions>(stall.Task);
+                }
+
+                return ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+                });
+            },
+        });
+        try
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+            {
+                RemoteEndPoint = listener.LocalEndPoint,
+                HandshakeTimeout = TimeSpan.FromSeconds(2),
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+                },
+            }, cancel.Token);
+        }
+        catch (Exception)
+        {
+        }
+
+        stall.TrySetCanceled();
+        await EchoOnce(listener);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "a handshake timeout left the loop running");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LoopRunsFlushWorkAndSurvivesAPostedFault()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        Assert.IsTrue(loop.OwnedCountForTest > 0, "the accepted connection is on the loop");
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() =>
+        {
+            pair.Server.SessionForTest.ScheduleFlush();
+            pair.Server.SessionForTest.RequestFlush();
+            pair.Server.SessionForTest.FlushAsync().AsTask().GetAwaiter().GetResult();
+            done.TrySetResult(true);
+        });
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        loop.Post(() => throw new InvalidOperationException("posted fault"));
+        await EchoOnce(pair);
+        listener.ArmOwnedDeadlineForTest(pair.Server, DateTime.UtcNow.AddMilliseconds(-5).Ticks);
+        await Task.Delay(50);
+        Assert.IsTrue(loop.LastWaitTimeoutMsForTest <= 1, "a deadline already due does not wait, last wait " + loop.LastWaitTimeoutMsForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task FullPostQueueWaitsOffTheLoopAndAStoppedLoopRunsThePost()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        int ran = 0;
+        Task flood = Task.Run(() =>
+        {
+            for (int i = 0; i < ManagedQuicListener.OneThreadPostCapacity + 1; i++)
+            {
+                loop.Post(() => Interlocked.Increment(ref ran));
+            }
+        });
+        await Task.Delay(50);
+        hold.Set();
+        await flood.WaitAsync(TimeSpan.FromSeconds(10));
+        var drained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() => drained.TrySetResult(true));
+        await drained.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(ManagedQuicListener.OneThreadPostCapacity + 1, ran, "every post ran after the queue filled");
+        await listener.DisposeAsync();
+        int afterStop = 0;
+        loop.Post(() => Interlocked.Increment(ref afterStop));
+        loop.Wake();
+        Assert.AreEqual(1, afterStop, "a post after stop still runs, and a wake on a closed event is ignored");
+        await pair.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task DatagramsAfterCloseAndAHeldBurstStayOnTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        for (int i = 0; i < 12; i++)
+        {
+            udp.SendTo(new byte[] { 0x40, 0x01, (byte)i }, listener.LocalEndPoint);
+        }
+
+        hold.Set();
+        await pair.Server.DisposeAsync();
+        try
+        {
+            await pair.Client.PingAsync();
+        }
+        catch (Exception)
+        {
+        }
+
+        await pair.DisposeAsync();
+        await EchoOnce(listener);
+        Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
     private static void RequireLinuxLoop()
