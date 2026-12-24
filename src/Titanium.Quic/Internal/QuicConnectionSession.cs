@@ -1322,6 +1322,17 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal int SendingStreamCountForTest
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed ? 0 : _core.SendingStreamCount;
+            }
+        }
+    }
+
     internal void ArmSendPause(ManagedQuicStream stream)
     {
         lock (_gate)

@@ -2296,9 +2296,11 @@ internal sealed class QuicSendBuffer
         _credited = _end;
     }
 
-    internal int Pending => (int)(_end - _credited);
+    internal int Pending => SaturateCount(_end - _credited);
 
-    internal int Ready => (int)(_credited - _framed);
+    internal int Ready => SaturateCount(_credited - _framed);
+
+    private static int SaturateCount(long value) => value > int.MaxValue ? int.MaxValue : value < 0 ? 0 : (int)value;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Write(ReadOnlySpan<byte> data)
