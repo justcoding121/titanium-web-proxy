@@ -695,6 +695,7 @@ internal static partial class Http3RequestStream
                 }
 
                 streamOwner?.UnregisterActiveStream(stream.Id);
+                Http3StallTrace.NoteSessionCompleted();
             }
         }
     }

@@ -12,6 +12,16 @@ internal static class Http3StallTrace
 {
     private static int _started;
 
+    internal static long SessionCompletions;
+
+    internal static void NoteSessionCompleted()
+    {
+        if (QuicStallTrace.Enabled)
+        {
+            Interlocked.Increment(ref SessionCompletions);
+        }
+    }
+
     internal static void StartIfRequested()
     {
         if (!QuicStallTrace.Enabled)
@@ -36,7 +46,6 @@ internal static class Http3StallTrace
     {
         long lastProgress = Progress();
         long lastMove = Environment.TickCount64;
-        bool dumpedThisStall = false;
         bool sawTraffic = false;
         while (true)
         {
@@ -47,7 +56,6 @@ internal static class Http3StallTrace
             {
                 lastProgress = nowProgress;
                 lastMove = now;
-                dumpedThisStall = false;
                 if (nowProgress > 0)
                 {
                     sawTraffic = true;
@@ -56,24 +64,29 @@ internal static class Http3StallTrace
                 continue;
             }
 
-            if (!sawTraffic || dumpedThisStall)
+            if (!sawTraffic)
             {
                 continue;
             }
 
-            if (now - lastMove < 1000)
+            long idleMs = now - lastMove;
+            if (idleMs < 1000)
             {
                 continue;
             }
 
-            dumpedThisStall = true;
+            lastMove = now;
             QuicStallTrace.WriteDump(
                 "stall completions=" + H3FlatRequestRunner.Completions
                 + " exchanges=" + H3SessionlessDispatch.Exchanges
-                + " idleMs=" + (now - lastMove));
+                + " sessions=" + Volatile.Read(ref SessionCompletions)
+                + " handoffs=" + H3FlatRequestRunner.Handoffs
+                + " idleMs=" + idleMs);
         }
     }
 
     private static long Progress() =>
-        Volatile.Read(ref H3FlatRequestRunner.Completions) + Volatile.Read(ref H3SessionlessDispatch.Exchanges);
+        Volatile.Read(ref H3FlatRequestRunner.Completions)
+        + Volatile.Read(ref H3SessionlessDispatch.Exchanges)
+        + Volatile.Read(ref SessionCompletions);
 }
