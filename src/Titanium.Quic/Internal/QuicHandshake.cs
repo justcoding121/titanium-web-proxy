@@ -403,18 +403,21 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// Same as <see cref="SendStream(ulong, ReadOnlySpan{byte}, bool)"/> for a buffer copied outside the connection gate.
     /// Takes ownership of <paramref name="rented"/> on every path.
     /// </summary>
+    internal int SendStreamOwned(ulong streamId, byte[] rented, int length, bool completeWrites = false) =>
+        SendStreamOwned(streamId, rented, 0, length, completeWrites, null);
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal int SendStreamOwned(ulong streamId, byte[] rented, int length, bool completeWrites = false)
+    internal int SendStreamOwned(ulong streamId, byte[] rented, int offset, int length, bool completeWrites = false, Action<byte[]>? returner = null)
     {
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
-            _buffers.ReturnStream(rented);
+            ReturnOwned(rented, returner);
             return 0;
         }
 
         if (length <= 0)
         {
-            _buffers.ReturnStream(rented);
+            ReturnOwned(rented, returner);
             if (completeWrites)
             {
                 FinishStream(streamId);
@@ -423,9 +426,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
-        int queued = _flow.QueueOwned(streamId, rented, length, out _, finish: completeWrites);
+        int queued = _flow.QueueOwned(streamId, rented, offset, length, out _, finish: completeWrites, returner);
         StageReady();
         return queued;
+    }
+
+    private void ReturnOwned(byte[] rented, Action<byte[]>? returner)
+    {
+        if (returner is not null)
+        {
+            returner(rented);
+            return;
+        }
+
+        _buffers.ReturnStream(rented);
     }
 
     /// <summary>

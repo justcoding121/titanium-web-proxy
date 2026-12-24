@@ -362,6 +362,56 @@ public sealed class ManagedQuicStream : Stream
         return default;
     }
 
+    /// <summary>
+    /// Writes bytes from a buffer the caller filled outside the connection gate and hands that buffer to the stream
+    /// instead of copying it. The stream returns the buffer to <paramref name="returnBuffer"/> once the bytes are
+    /// acknowledged. The caller must not touch <paramref name="buffer"/> after this call.
+    /// </summary>
+    internal ValueTask WriteOwnedAsync(byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            returnBuffer(buffer);
+            return ValueTask.FromException(new OperationCanceledException(cancellationToken));
+        }
+
+        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        {
+            _abortError = peerStop;
+            Volatile.Write(ref _writeAborted, 1);
+            returnBuffer(buffer);
+            throw new QuicException(QuicError.OperationAborted, peerStop, StreamAborted);
+        }
+
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            returnBuffer(buffer);
+            if (!completeWrites)
+            {
+                throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
+            }
+
+            return default;
+        }
+
+        if (length <= 0 && !completeWrites)
+        {
+            returnBuffer(buffer);
+            return default;
+        }
+
+        // Several request streams share one connection. Copy the small write into this stream and let the connection actor
+        // pack every stream that arrives before the turn runs. One request, or a server response, still sends below.
+        if (_session.CoalesceWrites && _session.ActiveBidirectionalStreams > 1)
+        {
+            returnBuffer(buffer);
+            return WriteCoalesced(buffer.AsMemory(offset, length), completeWrites, cancellationToken);
+        }
+
+        _session.SendAndScheduleFlushOwned((ulong)Id, buffer, offset, length, completeWrites, returnBuffer, ref _writesCompleted, ref _written);
+        return default;
+    }
+
     /// <summary>Sends bytes already accepted into the connection buffer. A coalesced write stays queued until this runs.</summary>
     internal ValueTask FlushBufferedAsync(CancellationToken cancellationToken = default)
     {
