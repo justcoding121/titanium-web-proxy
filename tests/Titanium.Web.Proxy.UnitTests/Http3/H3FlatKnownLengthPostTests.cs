@@ -82,8 +82,12 @@ public sealed class H3FlatKnownLengthPostTests
                 ("content-length", "100"));
             await request.WriteAsync(Frame(0x0, new byte[50]));
 
+            Origin.Trace("[TEST] dispatch start");
             var (_, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            Origin.Trace("[TEST] dispatch returned completions=" + completions + " handoffs=" + handoffs);
             await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Origin.Trace("[TEST] origin done receivedBodyBytes=" + origin.ReceivedBodyBytes);
+            DumpTrace();
 
             Assert.AreEqual(50, origin.ReceivedBodyBytes);
             Assert.AreEqual(0, completions, "a truncated body must not complete the exchange");
@@ -529,6 +533,26 @@ public sealed class H3FlatKnownLengthPostTests
         }
     }
 
+    private static void DumpTrace()
+    {
+        var all = string.Join("\n", Origin.TraceLog);
+        Console.WriteLine("[ORIGIN-TRACE-BEGIN]");
+        Console.WriteLine(all);
+        Console.WriteLine("[ORIGIN-TRACE-END]");
+        try
+        {
+            var dir = Environment.GetEnvironmentVariable("G7LQ_TRACE_DIR") ?? Path.GetTempPath();
+            File.WriteAllText(Path.Combine(dir, "g7lq-origin-trace.log"), all);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("[ORIGIN-TRACE] write failed: " + ex.Message);
+        }
+    }
+
+    [TestCleanup]
+    public void DumpTraceOnExit() => DumpTrace();
+
     private static async Task<string> ReadBodyAsync(byte[] response)
     {
         using var stream = new MemoryStream(response);
@@ -656,44 +680,82 @@ public sealed class H3FlatKnownLengthPostTests
 
         public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        internal static readonly System.Collections.Concurrent.ConcurrentQueue<string> TraceLog = new();
+
+        internal static void Trace(string m)
+        {
+            var line = DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + m;
+            TraceLog.Enqueue(line);
+            Console.WriteLine("[ORIGIN] " + line);
+        }
+
         private async Task AcceptAsync()
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            void P(string m) => Trace("[+" + sw.ElapsedMilliseconds + "ms] " + m);
             try
             {
                 using var client = await _listener.AcceptTcpClientAsync();
+                P("accepted remote=" + client.Client.RemoteEndPoint);
                 await using var stream = client.GetStream();
                 var header = new MemoryStream();
                 var buf = new byte[4096];
                 var headerEnd = -1;
                 while (headerEnd < 0)
                 {
-                    var n = await stream.ReadAsync(buf);
+                    int n;
+                    try
+                    {
+                        n = await stream.ReadAsync(buf);
+                    }
+                    catch (Exception ex)
+                    {
+                        P("HEADER READ THREW " + ex.GetType().Name + " err=" + (ex as System.Net.Sockets.SocketException)?.SocketErrorCode);
+                        throw;
+                    }
+                    P("header read n=" + n);
                     if (n == 0)
                         break;
                     header.Write(buf, 0, n);
                     headerEnd = FindHeaderEnd(header.GetBuffer(), (int)header.Length);
                 }
 
+                P("headerEnd=" + headerEnd + " headerBytes=" + header.Length);
+                if (header.Length > 0)
+                    P("HEAD=<<<" + Encoding.ASCII.GetString(header.GetBuffer(), 0, (int)header.Length).Replace("\r\n", "|") + ">>>");
                 var contentLength = headerEnd >= 0 ? ParseContentLength(header.GetBuffer(), headerEnd) : 0;
                 var already = headerEnd >= 0 ? (int)header.Length - headerEnd : 0;
                 var bodyRead = Math.Min(already, contentLength);
+                P("contentLength=" + contentLength + " alreadyBuffered=" + already);
                 var bodyBuf = new byte[8192];
                 while (bodyRead < contentLength)
                 {
                     var want = Math.Min(bodyBuf.Length, contentLength - bodyRead);
-                    var n = await stream.ReadAsync(bodyBuf.AsMemory(0, want));
+                    int n;
+                    try
+                    {
+                        n = await stream.ReadAsync(bodyBuf.AsMemory(0, want));
+                    }
+                    catch (Exception ex)
+                    {
+                        P("BODY READ THREW " + ex.GetType().Name + " err=" + (ex as System.Net.Sockets.SocketException)?.SocketErrorCode + " bodyRead=" + bodyRead);
+                        throw;
+                    }
+                    P("body read n=" + n + " bodyRead=" + bodyRead);
                     if (n == 0)
                         break;
                     bodyRead += n;
                 }
 
                 ReceivedBodyBytes = bodyRead;
+                P("FINAL bodyRead=" + bodyRead);
                 await stream.WriteAsync(_response);
                 await stream.FlushAsync();
+                P("response written");
             }
-            catch
+            catch (Exception ex)
             {
-                // The proxy may close the connection on a rejected body.
+                P("OUTER CATCH " + ex.GetType().Name + " err=" + (ex as System.Net.Sockets.SocketException)?.SocketErrorCode + " msg=" + ex.Message);
             }
             finally
             {

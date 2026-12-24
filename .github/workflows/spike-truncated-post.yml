@@ -1,0 +1,59 @@
+name: spike-truncated-post
+
+# Throwaway spike: run ONE test on Linux and Windows side by side, with a printed
+# trace of what the origin actually received. Never merge this branch.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Run the one test (5 times) with the trace
+        env:
+          TITANIUM_NO_ELEVATE: "1"
+          TITANIUM_SKIP_ROOT_STORE_UI: "1"
+        shell: bash
+        run: |
+          set -uo pipefail
+          for i in 1 2 3 4 5; do
+            echo "=========== attempt $i ==========="
+            dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj \
+              --configuration Release --nologo \
+              --settings tests/test.runsettings \
+              --filter "FullyQualifiedName~KnownLengthPost_TruncatedBody_IsRejected" \
+              --logger "console;verbosity=detailed" 2>&1 | tee "run-$i.log"
+            echo "--- attempt $i exit=$? ---"
+          done
+
+      - name: Show the origin trace
+        if: always()
+        shell: bash
+        run: |
+          echo "=== traces found ==="
+          grep -h -E '\[ORIGIN\]|ORIGIN-TRACE' run-*.log || echo "NO TRACE LINES"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: truncated-post-${{ matrix.os }}
+          path: run-*.log
+          if-no-files-found: warn
