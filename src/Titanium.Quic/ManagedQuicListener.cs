@@ -67,6 +67,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
 
+    /// <summary>Test hook. The next new server connection throws on its first handled datagram.</summary>
+    internal bool FaultNextHandshakeForTest { get; set; }
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
@@ -94,7 +97,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             for (int i = 0; i < shards.Length; i++)
             {
-                shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
+                Task loop = RunShardAsync(shards[i], _stop.Token);
+                shards[i].Loop = loop;
+                _ = loop.ContinueWith(
+                    static (task, state) => ((ManagedQuicListener)state!).OnShardLoopFaulted(task),
+                    this,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
     }
@@ -800,6 +810,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (created)
         {
             tracked.Session.SetRemote(remote);
+            if (FaultNextHandshakeForTest)
+            {
+                FaultNextHandshakeForTest = false;
+                tracked.Session.FaultNextHandleForTest = true;
+            }
         }
 
         // A long-header datagram, or the one that finishes the handshake, stays on the listener: the certificate callback and the
@@ -820,14 +835,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         !tracked.Connection.HandshakeCompleted || tracked.Session.HasPendingHello;
     private ValueTask<Tracked?> HandleHereAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
     {
-        PathInfo path = tracked.Session.CurrentPath();
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-        if (tracked.Session.TakePendingHello(out string serverName))
+        try
         {
-            return AcceptHelloAsync(tracked, serverName, cancellationToken);
-        }
+            PathInfo path = tracked.Session.CurrentPath();
+            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+            if (tracked.Session.TakePendingHello(out string serverName))
+            {
+                return AcceptHelloAsync(tracked, serverName, cancellationToken);
+            }
 
-        return new ValueTask<Tracked?>(tracked);
+            return new ValueTask<Tracked?>(tracked);
+        }
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
     }
 
     // Copies the datagram onto the connection's queue and returns at once, so the listener posts its next receive without waiting
@@ -936,10 +959,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             DeliverDrainBatch(queue, batch, lengths, taken, ref held, out leave);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (ShouldContain(exception))
         {
             // A connection that faults on its own thread must not take the drain down: the next datagram is still the
             // listener's to route, and the connection's own close path reports the fault to its reader.
+            if (queue.Owner is not null)
+            {
+                queue.Owner.Contain(queue, exception);
+            }
+
             DeliverPending(queue);
         }
 
@@ -1236,17 +1264,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that would free the socket.
     private Task CompleteAsync(Tracked tracked)
     {
-        tracked.Session.ReleaseAcknowledgement();
-        tracked.Session.RequestFlush();
-        tracked.Session.NotifyStreams();
-        if (Expire(tracked))
+        try
         {
+            tracked.Session.ReleaseAcknowledgement();
             tracked.Session.RequestFlush();
+            tracked.Session.NotifyStreams();
+            if (Expire(tracked))
+            {
+                tracked.Session.RequestFlush();
+                return Task.CompletedTask;
+            }
+
+            Publish(tracked);
             return Task.CompletedTask;
         }
-
-        Publish(tracked);
-        return Task.CompletedTask;
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return Task.CompletedTask;
+        }
     }
 
     private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
@@ -1340,32 +1376,39 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 continue;
             }
 
-            tracked.Session.Timeout(now, out bool flush, out bool notify);
-            if (flush)
+            try
             {
-                tracked.Session.RequestFlush();
-            }
+                tracked.Session.Timeout(now, out bool flush, out bool notify);
+                if (flush)
+                {
+                    tracked.Session.RequestFlush();
+                }
 
-            if (notify)
-            {
-                tracked.Session.NotifyStreams();
-            }
+                if (notify)
+                {
+                    tracked.Session.NotifyStreams();
+                }
 
-            // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
-            // datagram arrives to retire the map entry. Drop it on the tick that closed it.
-            if (tracked.Session.IdleTimedOut)
-            {
-                Forget(entry.Key, tracked);
-                continue;
-            }
+                // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
+                // datagram arrives to retire the map entry. Drop it on the tick that closed it.
+                if (tracked.Session.IdleTimedOut)
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
 
-            if (Expire(tracked))
-            {
-                tracked.Session.RequestFlush();
+                if (Expire(tracked))
+                {
+                    tracked.Session.RequestFlush();
+                }
+                else
+                {
+                    Publish(tracked);
+                }
             }
-            else
+            catch (Exception exception) when (ShouldContain(exception))
             {
-                Publish(tracked);
+                Contain(tracked, exception);
             }
         }
 
@@ -1539,6 +1582,88 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         FailClaimed(error);
+    }
+
+    private static bool ShouldContain(Exception exception) =>
+        exception is not OperationCanceledException
+        && exception is not ObjectDisposedException
+        && exception is not OutOfMemoryException;
+
+    private void Contain(ShortHeaderQueue queue, Exception exception)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Session, queue.Session) || ReferenceEquals(entry.Value.Queue, queue))
+            {
+                Contain(entry.Value, exception);
+                return;
+            }
+        }
+
+        CloseFaulted(queue.Session);
+    }
+
+    private void Contain(Tracked tracked, Exception exception)
+    {
+        CloseFaulted(tracked.Session);
+        tracked.Queue?.Close();
+        Forget(tracked.Key, tracked);
+        ReportFault(tracked, exception);
+    }
+
+    private static void CloseFaulted(QuicConnectionSession session)
+    {
+        try
+        {
+            if (!session.IsDisposed)
+            {
+                session.Close(QuicConnectionSession.QuicTransportFault);
+                session.RequestFlush();
+            }
+        }
+        catch (Exception closeError) when (ShouldContain(closeError))
+        {
+            // Closing after a fault is best-effort. The listener still forgets the connection.
+        }
+    }
+
+    private int _faultReports;
+    private long _faultWindowTicks;
+
+    private void ReportFault(Tracked tracked, Exception exception)
+    {
+        var reported = new QuicException(QuicError.InternalError, null, exception.GetType().Name);
+        if (!tracked.Connection.HandshakeCompleted)
+        {
+            Fail(tracked, reported);
+        }
+
+        long now = Environment.TickCount64;
+        long window = Volatile.Read(ref _faultWindowTicks);
+        if (now - window >= 1000)
+        {
+            Volatile.Write(ref _faultWindowTicks, now);
+            Volatile.Write(ref _faultReports, 0);
+        }
+
+        // A connection that keeps faulting must not fill the accept path or the trace. Eight reports a second is enough to see it.
+        if (Interlocked.Increment(ref _faultReports) > 8)
+        {
+            return;
+        }
+
+        _ = exception;
+    }
+
+    private void OnShardLoopFaulted(Task loop)
+    {
+        Exception? error = loop.Exception?.InnerException ?? loop.Exception;
+        if (error is null || error is OperationCanceledException || error is ObjectDisposedException)
+        {
+            return;
+        }
+
+        FailClaimed(error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
     }
 
     private void FailClaimed(Exception error)
