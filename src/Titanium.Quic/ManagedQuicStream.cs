@@ -133,6 +133,11 @@ public sealed class ManagedQuicStream : Stream
 
     private int _largeFin;
 
+    // The owned buffer handed to the large slot and the returner that gives it back once the bytes are copied.
+    private byte[]? _largeReturnBuffer;
+
+    private Action<byte[]>? _largeReturner;
+
     // 0 idle, 1 waiting for the actor, 2 the actor owns the bytes.
     private int _largeState;
 
@@ -205,6 +210,8 @@ public sealed class ManagedQuicStream : Stream
         Volatile.Write(ref _stageGate, 0);
         _large = default;
         _largeFin = 0;
+        _largeReturnBuffer = null;
+        _largeReturner = null;
         Volatile.Write(ref _largeState, 0);
         Id = id;
         Type = type;
@@ -404,8 +411,7 @@ public sealed class ManagedQuicStream : Stream
         // pack every stream that arrives before the turn runs. One request, or a server response, still sends below.
         if (_session.CoalesceWrites && _session.ActiveBidirectionalStreams > 1)
         {
-            returnBuffer(buffer);
-            return WriteCoalesced(buffer.AsMemory(offset, length), completeWrites, cancellationToken);
+            return WriteCoalesced(buffer.AsMemory(offset, length), completeWrites, cancellationToken, buffer, returnBuffer);
         }
 
         _session.SendAndScheduleFlushOwned((ulong)Id, buffer, offset, length, completeWrites, returnBuffer, ref _writesCompleted, ref _written);
@@ -1305,10 +1311,16 @@ public sealed class ManagedQuicStream : Stream
         while (Interlocked.CompareExchange(ref _knownReceiveLimit, limit, seen) != seen);
     }
 
-    private ValueTask WriteCoalesced(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
+    private ValueTask WriteCoalesced(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null)
     {
         if (buffer.Length <= SmallWriteBytes && TryStageSmall(buffer.Span, completeWrites))
         {
+            // TryStageSmall copied the bytes into the stream's stage buffer, so the owned buffer is free to return now.
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
             _written += (ulong)buffer.Length;
             if (completeWrites)
             {
@@ -1320,7 +1332,7 @@ public sealed class ManagedQuicStream : Stream
             return default;
         }
 
-        if (TryArmLarge(buffer, completeWrites, cancellationToken, out ValueTask pending))
+        if (TryArmLarge(buffer, completeWrites, cancellationToken, out ValueTask pending, ownedBuffer, returner))
         {
             _written += (ulong)buffer.Length;
             if (completeWrites)
@@ -1334,7 +1346,18 @@ public sealed class ManagedQuicStream : Stream
         }
 
         // The one large slot is already owned. Deliver this write on the direct path so the bytes are not dropped.
-        return WriteDirect(buffer, completeWrites);
+        // WriteDirect copies the bytes into the connection send buffer synchronously, so the owned buffer is free now.
+        try
+        {
+            return WriteDirect(buffer, completeWrites);
+        }
+        finally
+        {
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+        }
     }
 
     private bool TryCoalesceFin()
@@ -1425,7 +1448,7 @@ public sealed class ManagedQuicStream : Stream
         return count;
     }
 
-    private bool TryArmLarge(ReadOnlyMemory<byte> data, bool fin, CancellationToken cancellationToken, out ValueTask pending)
+    private bool TryArmLarge(ReadOnlyMemory<byte> data, bool fin, CancellationToken cancellationToken, out ValueTask pending, byte[]? ownedBuffer = null, Action<byte[]>? returner = null)
     {
         _writeWait ??= new WriteWait(this);
         if (!_writeWait.TryBegin(out pending))
@@ -1435,6 +1458,8 @@ public sealed class ManagedQuicStream : Stream
 
         _large = data;
         _largeFin = fin ? 1 : 0;
+        _largeReturnBuffer = ownedBuffer;
+        _largeReturner = returner;
         if (cancellationToken.CanBeCanceled)
         {
             _writeRegistration = cancellationToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelLarge(), this);
@@ -1454,6 +1479,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         _large = default;
+        ReturnLargeBuffer();
         _writeWait?.Fail(new OperationCanceledException());
     }
 
@@ -1550,6 +1576,13 @@ public sealed class ManagedQuicStream : Stream
 
         _large = default;
         ClearWriteRegistration();
+        // State 2 means the actor already took the bytes and is copying them; it returns the owned buffer in
+        // FinishOwnedLarge once the copy is done. Only return it here when the actor never took it (state 1).
+        if (state == 1)
+        {
+            ReturnLargeBuffer();
+        }
+
         if (defer)
         {
             _session.CaptureWriteSignal(this, error);
@@ -1562,6 +1595,9 @@ public sealed class ManagedQuicStream : Stream
 
     private void FinishOwnedLarge(Exception? error)
     {
+        // The actor has finished copying the large bytes (or failed to). Return the owned buffer now, exactly once,
+        // even if a concurrent FailPending already cleared the state.
+        ReturnLargeBuffer();
         if (Interlocked.CompareExchange(ref _largeState, 0, 2) != 2)
         {
             return;
@@ -1571,6 +1607,21 @@ public sealed class ManagedQuicStream : Stream
         ClearWriteRegistration();
         // The compare-exchange above won against cancel and dispose. The result itself runs after the gate drops.
         _session.CaptureWriteSignal(this, error);
+    }
+
+    private void ReturnLargeBuffer()
+    {
+        var buffer = Interlocked.Exchange(ref _largeReturnBuffer, null);
+        if (buffer is null)
+        {
+            return;
+        }
+
+        var returner = Interlocked.Exchange(ref _largeReturner, null);
+        if (returner is not null)
+        {
+            returner(buffer);
+        }
     }
 
     private void ClearWriteRegistration()
