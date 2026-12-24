@@ -48,6 +48,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private readonly PeerStreamWait _peerWait = new();
 
+    // Streams whose writer is parked because unsent bytes reached the pause mark. Resumed after the gate drops.
+    private readonly List<ManagedQuicStream> _sendPauses = [];
+
+    private int _sendPauseCount;
+
     private readonly CancellationTokenRegistration _peerStopRegistration;
 
     private CancellationToken _peerStickyToken;
@@ -350,6 +355,8 @@ internal sealed class QuicConnectionSession : IDisposable
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
             PublishNextTimeoutLocked();
         }
+
+        ResumeSendPauses();
     }
 
     // The caller holds _gate.
@@ -420,6 +427,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 // Completions leave the gate before the send. Bulk reads already own their bytes, so they finish here
                 // and are not woken. Write results share one pool item.
                 DispatchWriteSignals(writeSignals);
+                ResumeSendPauses();
                 if (work.BulkDone is not null)
                 {
                     CompleteBulk(work.BulkDone, work.BulkExtended);
@@ -938,6 +946,8 @@ internal sealed class QuicConnectionSession : IDisposable
             ReleaseStreamCreditWaiters();
             PublishNextTimeoutLocked();
         }
+
+        ResumeSendPauses();
     }
 
     internal int CopyReceived(int offset, Span<byte> destination)
@@ -1246,6 +1256,132 @@ internal sealed class QuicConnectionSession : IDisposable
 
         _writeSignals.Clear();
         return batch;
+    }
+
+    internal bool WriteShouldPause(ulong streamId, bool resume)
+    {
+        lock (_gate)
+        {
+            return !_disposed && !_core.IsClosed && _core.ShouldPauseWrite(streamId, resume);
+        }
+    }
+
+    internal int StreamUnsentForTest(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamUnsent(streamId);
+        }
+    }
+
+    internal int ConnectionUnsentForTest
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed ? 0 : _core.ConnectionUnsent;
+            }
+        }
+    }
+
+    internal void ArmSendPause(ManagedQuicStream stream)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _core.IsClosed)
+            {
+                return;
+            }
+
+            for (int i = 0; i < _sendPauses.Count; i++)
+            {
+                if (ReferenceEquals(_sendPauses[i], stream))
+                {
+                    return;
+                }
+            }
+
+            _sendPauses.Add(stream);
+            Volatile.Write(ref _sendPauseCount, _sendPauses.Count);
+        }
+    }
+
+    internal void DisarmSendPause(ManagedQuicStream stream)
+    {
+        lock (_gate)
+        {
+            RemoveSendPauseLocked(stream);
+        }
+    }
+
+    // Caller holds _gate.
+    private void RemoveSendPauseLocked(ManagedQuicStream stream)
+    {
+        for (int i = 0; i < _sendPauses.Count; i++)
+        {
+            if (!ReferenceEquals(_sendPauses[i], stream))
+            {
+                continue;
+            }
+
+            int last = _sendPauses.Count - 1;
+            _sendPauses[i] = _sendPauses[last];
+            _sendPauses.RemoveAt(last);
+            Volatile.Write(ref _sendPauseCount, _sendPauses.Count);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Wakes writers whose unsent bytes have drained. Completions run after <see cref="_gate"/> is released, and
+    /// each wait publishes its continuation asynchronously so the relay never runs under the connection lock.
+    /// </summary>
+    internal void ResumeSendPauses()
+    {
+        if (Volatile.Read(ref _sendPauseCount) == 0)
+        {
+            return;
+        }
+
+        ManagedQuicStream[] batch;
+        bool closed;
+        lock (_gate)
+        {
+            int count = _sendPauses.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            closed = _disposed || _core.IsClosed;
+            batch = new ManagedQuicStream[count];
+            for (int i = 0; i < count; i++)
+            {
+                batch[i] = _sendPauses[i];
+            }
+
+            if (closed)
+            {
+                _sendPauses.Clear();
+                Volatile.Write(ref _sendPauseCount, 0);
+            }
+        }
+
+        Exception? closedError = closed
+            ? new QuicException(QuicError.ConnectionAborted, null, "The connection closed.")
+            : null;
+        for (int i = 0; i < batch.Length; i++)
+        {
+            if (closedError is not null)
+            {
+                batch[i].FailSendPause(closedError);
+            }
+            else
+            {
+                batch[i].TryResumeSendPause();
+            }
+        }
     }
 
     private static void DispatchWriteSignals(WriteSignal[]? batch)
@@ -1575,7 +1711,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// flush that then fails still reports the send side as finished.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void SendAndScheduleFlush(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
+    internal bool SendAndScheduleFlush(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
     {
         ExclusiveFlush flush = default;
         WriteSignal[]? writeSignals = null;
@@ -1607,6 +1743,11 @@ internal sealed class QuicConnectionSession : IDisposable
                                 ? "a stateless reset"
                                 : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
                             throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                        }
+
+                        if (_core.ShouldPauseWrite(streamId, resume: false))
+                        {
+                            return false;
                         }
 
                         _core.ObserveTime(TimeProvider.System.GetUtcNow());
@@ -1645,6 +1786,7 @@ internal sealed class QuicConnectionSession : IDisposable
             finally
             {
                 DispatchWriteSignals(writeSignals);
+                ResumeSendPauses();
             }
         }
         catch (Exception error)
@@ -1667,23 +1809,24 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (!flush.Inline)
         {
-            return;
+            return true;
         }
 
         ValueTask pending = FinishPump(flush.Slices!, flush.Buffer, flush.Count, flush.More, flush.FlightHeld, wait: false);
         if (pending.IsCompletedSuccessfully)
         {
             pending.GetAwaiter().GetResult();
-            return;
+            return true;
         }
 
         if (pending.IsCompleted)
         {
             pending.GetAwaiter().GetResult();
-            return;
+            return true;
         }
 
         ObserveFlush(pending);
+        return true;
     }
 
     // A flush with nothing queued returns before any buffer is rented. When a send is already in flight this only sets the
@@ -1948,6 +2091,7 @@ internal sealed class QuicConnectionSession : IDisposable
             finally
             {
                 DispatchWriteSignals(writeSignals);
+                ResumeSendPauses();
             }
         }
         catch (Exception error)
@@ -2407,6 +2551,7 @@ internal sealed class QuicConnectionSession : IDisposable
             finally
             {
                 DispatchWriteSignals(writeSignals);
+                ResumeSendPauses();
             }
         }
         catch (Exception error)
@@ -2454,6 +2599,7 @@ internal sealed class QuicConnectionSession : IDisposable
             finally
             {
                 DispatchWriteSignals(writeSignals);
+                ResumeSendPauses();
             }
         }
 
@@ -2716,6 +2862,7 @@ internal sealed class QuicConnectionSession : IDisposable
         flightHeld = cursor.FlightHeld;
         high = cursor.High;
         DispatchWriteSignals(writeSignals);
+        ResumeSendPauses();
         if (cursor.Produced > 0)
         {
             return true;
@@ -3154,6 +3301,8 @@ internal sealed class QuicConnectionSession : IDisposable
                 Volatile.Write(ref _wakeDirect, direct);
             }
         }
+
+        ResumeSendPauses();
     }
 
     /// <summary>
@@ -3519,6 +3668,8 @@ internal sealed class QuicConnectionSession : IDisposable
         }
 
         flushIdle?.TrySetResult(true);
+
+        ResumeSendPauses();
 
         for (int i = 0; i < wakes.Count; i++)
         {

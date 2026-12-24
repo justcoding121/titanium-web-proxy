@@ -812,6 +812,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool StreamSendBlocked => _flow.SendBlocked;
 
+    internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);
+
+    internal int ConnectionUnsent => _flow.ConnectionUnsent();
+
+    internal bool ShouldPauseWrite(ulong streamId, bool resume) => _flow.ShouldPauseWrite(streamId, resume);
+
     internal int ReceivedStreamLength => _flow.ReceivedCount;
 
     internal byte[] ReceivedStream => _flow.Received;

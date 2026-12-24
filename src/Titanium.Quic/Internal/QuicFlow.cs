@@ -32,6 +32,25 @@ internal sealed class QuicFlow
     // this 256 KiB cap on the same host, because a wide flight on a dropping path is a deeper queue to drop.
     internal const int ApplicationFlightCap = 256 * 1024;
 
+    /// <summary>
+    /// Unsent stream bytes that pause the writer. 256 KiB matches the application flight cap, so a slow reader
+    /// stops the next origin read once one flight is already queued, instead of holding the whole response.
+    /// </summary>
+    internal const int StreamSendPauseBytes = 256 * 1024;
+
+    /// <summary>Resume a paused stream once unsent bytes fall below half the pause mark, so the wait does not flip on every packet.</summary>
+    internal const int StreamSendResumeBytes = StreamSendPauseBytes / 2;
+
+    /// <summary>
+    /// Unsent bytes across every stream of one connection. 2 MiB is the advertised receive window: many slow
+    /// streams share that budget instead of 256 KiB times the stream count. Fast responses frame immediately,
+    /// so this stays well above <see cref="ApplicationFlightCap"/>.
+    /// </summary>
+    internal const int ConnectionSendPauseBytes = 2 * 1024 * 1024;
+
+    /// <summary>Resume connection-paused writers once total unsent bytes fall below half the connection pause mark.</summary>
+    internal const int ConnectionSendResumeBytes = ConnectionSendPauseBytes / 2;
+
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
 
@@ -1594,6 +1613,60 @@ internal sealed class QuicFlow
 
         return count;
     }
+
+    /// <summary>Bytes queued on <paramref name="streamId"/> that have not been handed to a STREAM frame.</summary>
+    internal int StreamUnsent(ulong streamId)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return 0;
+        }
+
+        return UnsentOf(stream);
+    }
+
+    /// <summary>Bytes queued on every sending stream that have not been handed to a STREAM frame.</summary>
+    internal int ConnectionUnsent()
+    {
+        int count = 0;
+        for (int i = 0; i < _sending.Count; i++)
+        {
+            count += UnsentOf(_sending[i]);
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// True when a write on <paramref name="streamId"/> must wait. A stream with nothing unsent always accepts
+    /// the write, including a write larger than the pause mark. Unidirectional streams ignore the connection
+    /// mark so control and QPACK cannot deadlock behind paused request streams. <paramref name="resume"/>
+    /// uses the lower resume marks.
+    /// </summary>
+    internal bool ShouldPauseWrite(ulong streamId, bool resume)
+    {
+        int streamUnsent = StreamUnsent(streamId);
+        if (streamUnsent <= 0)
+        {
+            return false;
+        }
+
+        int streamMark = resume ? StreamSendResumeBytes : StreamSendPauseBytes;
+        if (streamUnsent >= streamMark)
+        {
+            return true;
+        }
+
+        if ((streamId & 2) != 0)
+        {
+            return false;
+        }
+
+        int connectionMark = resume ? ConnectionSendResumeBytes : ConnectionSendPauseBytes;
+        return ConnectionUnsent() >= connectionMark;
+    }
+
+    private static int UnsentOf(StreamFlow stream) => (int)(stream.Send.End - stream.Send.Framed);
 
     private ulong PeerStreamLimit(ulong streamId)
     {
