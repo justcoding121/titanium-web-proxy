@@ -444,9 +444,25 @@ public sealed class H3OneThreadLoopTests
         Assert.IsFalse(ping.IsCompleted, "the posted flush waited for the incomplete send");
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IncompleteReceiveSendDoesNotParkTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
         var receivePending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         QuicConnectionSession.IncompleteFlushForTest = receivePending.Task;
         Task echo = EchoOnce(pair);
+        await Task.Delay(40);
+        hold.Set();
         DateTime deadline = DateTime.UtcNow.AddSeconds(5);
         while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
         {
@@ -520,10 +536,16 @@ public sealed class H3OneThreadLoopTests
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
         QuicConnectionSession.IncompleteFlushForTest = Task.FromException(new InvalidOperationException("send fault"));
+        Task echo = EchoOnce(pair);
+        await Task.Delay(40);
+        hold.Set();
         try
         {
-            await EchoOnce(pair);
+            await echo.WaitAsync(TimeSpan.FromSeconds(10));
         }
         catch (Exception)
         {
