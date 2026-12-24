@@ -63,6 +63,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private volatile bool _deadlineDirty;
 
+    // Created on the first published deadline of a socket listener. An injected listener is driven by DriveAsync and never gets one.
+    private QuicDeadlineWake? _wake;
+
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
@@ -329,6 +332,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
+        Interlocked.Exchange(ref _wake, null)?.Dispose();
         for (int i = 0; i < _shards.Length; i++)
         {
             _shards[i].Transport.Dispose();
@@ -519,15 +523,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
         // already queued, and the acknowledgement in it is what opens the congestion window. race is set only on
         // the not-ready branches above, so a second ready check would always be false here.
+        if (!ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, race is null ? 1 : 2);
+        }
+
         if (race is TimeSpan delay
             && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
             && !receiveRace.Ready
             && !shard.Transport.DatagramPending)
         {
+            Volatile.Write(ref _receiveWaitForTest, 0);
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
             return new ListenerStep(true, immediate, carried, true);
         }
 
+        Volatile.Write(ref _receiveWaitForTest, race is null && !ready ? 1 : 0);
         return new ListenerStep(false, immediate, carried, true);
     }
 
@@ -553,6 +564,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         UdpReceived received = useWatch
             ? receiveRace.Take()
             : await pending.ConfigureAwait(false);
+        Volatile.Write(ref _receiveWaitForTest, 0);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
@@ -1375,13 +1387,58 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 _cachedMin = dueTicks;
                 _minHolder = tracked;
                 _deadlineDirty = false;
-                return;
             }
-
-            if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+            else if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
             {
                 _deadlineDirty = true;
             }
+
+        }
+
+        // A deadline that disappeared, or moved later, leaves the one-shot timer alone. It fires, sees the real earliest
+        // time, and either arms for that or stays off. An injected listener has no receive loop to miss the arm.
+        if (dueTicks != 0 && !_injected)
+        {
+            EnsureWake().Note(dueTicks);
+        }
+    }
+
+    private QuicDeadlineWake EnsureWake()
+    {
+        QuicDeadlineWake? wake = Volatile.Read(ref _wake);
+        if (wake is not null)
+        {
+            return wake;
+        }
+
+        var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
+        QuicDeadlineWake? winner = Interlocked.CompareExchange(ref _wake, created, null);
+        if (winner is null)
+        {
+            return created;
+        }
+
+        created.Dispose();
+        return winner;
+    }
+
+    private long EarliestWakeTicks()
+    {
+        long earliest = _deadlineDirty ? RecomputeEarliestDeadline() : Volatile.Read(ref _cachedMin);
+        return earliest;
+    }
+
+    private void OnWakeDue(DateTimeOffset now)
+    {
+        // Several shards already call this at the same time on Linux. Timeout takes the session gate, and RequestFlush
+        // only posts the send, so a timer callback beside the Windows or macOS receive loop is the same exclusion.
+        try
+        {
+            OnTimeoutAsync(now).GetAwaiter().GetResult();
+        }
+        catch (Exception exception) when (exception is ObjectDisposedException or OperationCanceledException)
+        {
+            // Dispose can close a session while this callback is already inside the timeout pass.
         }
     }
 
@@ -1697,6 +1754,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    // 1 while a shard is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
+    private int _receiveWaitForTest;
+
+    internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
 
     internal bool DeadlineDirtyForTest
     {
