@@ -545,13 +545,20 @@ public sealed partial class ManagedQuicListener
                     for (int i = 0; i < _touched.Count; i++)
                     {
                         Tracked tracked = _touched[i];
-                        _ = _owner.CompleteAsync(tracked);
-                        if (tracked.HomeLoop is null || ReferenceEquals(tracked.HomeLoop, this))
+                        OneThreadLoop? home = tracked.HomeLoop;
+                        if (home is not null && !ReferenceEquals(home, this))
                         {
-                            BindConnection(tracked.Connection, this);
-                            AddOwned(tracked);
+                            home.Post(() =>
+                            {
+                                _ = _owner.CompleteAsync(tracked);
+                                OneThreadAfterConnection?.Invoke(tracked.Connection);
+                            });
+                            continue;
                         }
 
+                        _ = _owner.CompleteAsync(tracked);
+                        BindConnection(tracked.Connection, this);
+                        AddOwned(tracked);
                         OneThreadAfterConnection?.Invoke(tracked.Connection);
                     }
                 }

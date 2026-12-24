@@ -76,6 +76,12 @@ internal static class H3OneThreadHttp3
     {
         if (Connections.TryGetValue(connection, out Conn? conn))
         {
+            if (!ReferenceEquals(H3OneThreadGate.CurrentLoop, conn.Loop))
+            {
+                conn.Loop.Post(conn.Pump);
+                return;
+            }
+
             conn.Pump();
         }
     }
