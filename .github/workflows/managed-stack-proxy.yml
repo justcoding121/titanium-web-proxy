@@ -46,7 +46,7 @@ jobs:
           $n = [Math]::Max(2, [Environment]::ProcessorCount)
           $workers = @()
           for ($i = 0; $i -lt $n; $i++) {
-            $workers += Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile','-Command','while ($true) { }' -PassThru -WindowStyle Hidden
+            $workers += Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile','-Command','while ($true) { }' -PassThru
           }
           $filter = 'FullyQualifiedName~SeveralSmallReadersPastTheConnectionWindowNeverStall|FullyQualifiedName~AnIdleTimeoutEndsAParkedWrite'
           $fails = 0
