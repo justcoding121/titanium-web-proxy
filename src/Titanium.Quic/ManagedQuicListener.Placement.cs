@@ -85,8 +85,9 @@ public sealed partial class ManagedQuicListener
             socket.Socket.Blocking = false;
             socket.Socket.Connect(remote);
         }
-        catch (SocketException)
+        catch (Exception ex)
         {
+            Console.Error.WriteLine("h3-one-thread place open: " + ex.GetType().Name + " " + ex.Message);
             return;
         }
 

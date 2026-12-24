@@ -390,6 +390,10 @@ public sealed partial class ManagedQuicListener
                     Interlocked.Add(ref _busyTicks, Stopwatch.GetTimestamp() - busyStart);
                 }
             }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("h3-one-thread loop=" + _index + " crash: " + ex);
+            }
             finally
             {
                 Dump();
@@ -491,7 +495,14 @@ public sealed partial class ManagedQuicListener
         {
             while (_posts.TryDequeue(out Action? work))
             {
-                work();
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("h3-one-thread loop=" + _index + " post: " + ex);
+                }
             }
         }
 
