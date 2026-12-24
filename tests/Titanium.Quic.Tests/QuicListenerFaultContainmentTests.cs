@@ -54,6 +54,49 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
+    public async Task ACompleteFaultClosesThatConnectionAndKeepsTheListener()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        listener.FaultNextCompleteForTest = true;
+        Task<ManagedQuicConnection> failedAccept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task failedConnect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        try
+        {
+            await failedAccept.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        }
+        catch (QuicException)
+        {
+        }
+
+        await failedConnect;
+        await DrainReadyAsync(listener);
+        await AssertNewClientConnects(listener, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AFaultedReceiveLoopFailsAPendingAccept()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        listener.FaultNextPassForTest = true;
+        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task connect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        QuicException error = await Assert.ThrowsExactlyAsync<QuicException>(async () => await pending.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        Assert.AreEqual(QuicError.InternalError, error.QuicError);
+        await connect;
+        try
+        {
+            await listener.DisposeAsync();
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    [TestMethod]
     public async Task ATimeoutFaultLeavesTheOtherClientsWorking()
     {
         using X509Certificate2 certificate = Certificate();
