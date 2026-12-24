@@ -88,6 +88,7 @@ public sealed partial class ManagedQuicListener
         catch (Exception ex)
         {
             Console.Error.WriteLine("h3-one-thread place open: " + ex.GetType().Name + " " + ex.Message);
+            try { File.AppendAllText("/tmp/h3-loop-crash.txt", "place open: " + ex + Environment.NewLine); } catch (IOException) { }
             return;
         }
 

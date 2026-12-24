@@ -393,6 +393,7 @@ public sealed partial class ManagedQuicListener
             catch (Exception ex)
             {
                 Console.Error.WriteLine("h3-one-thread loop=" + _index + " crash: " + ex);
+                try { File.AppendAllText("/tmp/h3-loop-crash.txt", "loop=" + _index + " crash: " + ex + Environment.NewLine); } catch (IOException) { }
             }
             finally
             {
@@ -502,6 +503,7 @@ public sealed partial class ManagedQuicListener
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine("h3-one-thread loop=" + _index + " post: " + ex);
+                    try { File.AppendAllText("/tmp/h3-loop-crash.txt", "loop=" + _index + " post: " + ex + Environment.NewLine); } catch (IOException) { }
                 }
             }
         }
