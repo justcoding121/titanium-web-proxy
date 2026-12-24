@@ -169,6 +169,37 @@ internal sealed class QuicFlow
 
     internal byte? FirstDelivered { get; private set; }
 
+    /// <summary>Throwaway stall dump of connection-level and stream-level credit.</summary>
+    internal void AppendStallDump(System.Text.StringBuilder sb)
+    {
+        ulong sendRoom = _peerMaxData > _dataSent ? _peerMaxData - _dataSent : 0;
+        ulong recvRoom = _localMaxData > _dataReceived ? _localMaxData - _dataReceived : 0;
+        sb.Append(" peerMax=").Append(_peerMaxData);
+        sb.Append(" dataSent=").Append(_dataSent);
+        sb.Append(" sendRoom=").Append(sendRoom);
+        sb.Append(" localMax=").Append(_localMaxData);
+        sb.Append(" dataRecv=").Append(_dataReceived);
+        sb.Append(" recvRoom=").Append(recvRoom);
+        sb.Append(" sendBlocked=").Append(SendBlocked);
+        sb.Append(" sending=").Append(_sending.Count);
+        long pending = 0;
+        ulong minStreamRoom = ulong.MaxValue;
+        for (int i = 0; i < _sending.Count; i++)
+        {
+            StreamFlow stream = _sending[i];
+            pending += stream.Send.Pending;
+            ulong credited = (ulong)stream.Send.Credited;
+            ulong streamRoom = stream.SendLimit > credited ? stream.SendLimit - credited : 0;
+            if (streamRoom < minStreamRoom)
+            {
+                minStreamRoom = streamRoom;
+            }
+        }
+
+        sb.Append(" pendingBytes=").Append(pending);
+        sb.Append(" minStreamRoom=").Append(_sending.Count == 0 ? 0 : minStreamRoom);
+    }
+
     internal int ReceivedCount
     {
         get

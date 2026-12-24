@@ -189,6 +189,9 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -n 65535 || true
+          export TWP_STALL_TRACE=1
+          export TWP_STALL_TRACE_DIR="$RUNNER_TEMP/ab-out/stall"
+          mkdir -p "$TWP_STALL_TRACE_DIR"
           extra=()
           if [ -n "${AB_PROBE_ARGS:-}" ]; then
             # shellcheck disable=SC2206
@@ -237,6 +240,7 @@ jobs:
             ${{ runner.temp }}/ab-out/**/*.csv
             ${{ runner.temp }}/ab-out/**/*.tsv
             ${{ runner.temp }}/ab-out/**/run.log
+            ${{ runner.temp }}/ab-out/stall/**
             ${{ runner.temp }}/ab-out/manifest.json
             ${{ runner.temp }}/ab-out/summary.md
           if-no-files-found: error

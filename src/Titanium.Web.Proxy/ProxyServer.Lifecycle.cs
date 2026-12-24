@@ -48,6 +48,8 @@ public partial class ProxyServer : IDisposable
     {
         if (ProxyRunning) throw new InvalidOperationException("Proxy is already running.");
 
+        Http3.Http3StallTrace.StartIfRequested();
+
         // Freeze the active logging configuration for the duration of this run.
         ApplyLoggingConfiguration();
         EnsureManagedStackAllowedUnderFips();

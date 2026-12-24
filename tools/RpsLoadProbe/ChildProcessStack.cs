@@ -337,7 +337,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             env["TWP_RPS_ORIGIN_CACHE_CONTROL"] = "public, max-age=60";
         // Forward Mac parity pool-pick digs into the proxy child (ProcessStartInfo env is a copy;
         // explicit forward avoids surprises when the parent only exported the vars briefly).
-        foreach (var key in new[] { "TWP_DIAG_POOL_PICK", "TWP_DIAG_POOL_PICK_OUT", "TWP_RPS_STAGE_TIMING", "TWP_H3_ERROR_LOG" })
+        foreach (var key in new[] { "TWP_DIAG_POOL_PICK", "TWP_DIAG_POOL_PICK_OUT", "TWP_RPS_STAGE_TIMING", "TWP_H3_ERROR_LOG", "TWP_STALL_TRACE", "TWP_STALL_TRACE_DIR" })
         {
             var value = Environment.GetEnvironmentVariable(key);
             if (!string.IsNullOrEmpty(value))

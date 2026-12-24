@@ -244,6 +244,31 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal int QueuedFlushes { get; private set; }
 
+    private long _lastRecvTicks;
+
+    private long _lastSendTicks;
+
+    internal void AppendStallDump(System.Text.StringBuilder sb, DateTimeOffset now)
+    {
+        long recv = Volatile.Read(ref _lastRecvTicks);
+        long send = Volatile.Read(ref _lastSendTicks);
+        sb.Append(" lastRecvAgeMs=").Append(recv == 0 ? -1 : Environment.TickCount64 - recv);
+        sb.Append(" lastSendAgeMs=").Append(send == 0 ? -1 : Environment.TickCount64 - send);
+        sb.Append(" actor=").Append(Volatile.Read(ref _actorState));
+        sb.Append(" flushPosted=").Append(Volatile.Read(ref _flushPosted));
+        sb.Append(" queuedFlushes=").Append(QueuedFlushes);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                sb.Append(" disposed=1");
+                return;
+            }
+
+            _core.AppendStallDump(sb, now);
+        }
+    }
+
     // 1 while a receive-loop flush is waiting for a pool thread. The receive thread must not send:
     // a full socket buffer blocks until the peer's acknowledgement is read, and only this loop can read it.
     private int _flushPosted;
@@ -357,6 +382,12 @@ internal sealed class QuicConnectionSession : IDisposable
     private void AcceptLocked(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now)
     {
         CatchUpCoreBidi();
+        if (QuicStallTrace.Enabled)
+        {
+            Volatile.Write(ref _lastRecvTicks, Environment.TickCount64);
+            QuicStallTrace.NoteDatagram();
+        }
+
         _core.HandleDatagram(now, datagram, path);
         ObserveHandshake();
         PublishPeerStreams();
@@ -2671,6 +2702,10 @@ internal sealed class QuicConnectionSession : IDisposable
             send = count == 1
                 ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
                 : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);
+            if (QuicStallTrace.Enabled)
+            {
+                Volatile.Write(ref _lastSendTicks, Environment.TickCount64);
+            }
             error = null;
             return true;
         }

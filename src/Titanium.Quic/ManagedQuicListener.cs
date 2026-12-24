@@ -90,12 +90,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _enableEarlyData = enableEarlyData;
         _earlySession = earlySession;
         LocalEndPoint = shards[0].Transport.LocalEndpoint;
+        QuicStallTrace.Register(this);
         if (!injected)
         {
             for (int i = 0; i < shards.Length; i++)
             {
                 shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
             }
+        }
+    }
+
+    internal void AppendStallDump(System.Text.StringBuilder sb, DateTimeOffset now)
+    {
+        sb.Append("listener port=").Append(LocalEndPoint.Port);
+        sb.Append(" connections=").Append(_connections.Count);
+        sb.Append(" shards=").Append(_shards.Length);
+        sb.AppendLine();
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            Tracked tracked = entry.Value;
+            sb.Append("  conn ").Append(entry.Key);
+            sb.Append(" hs=").Append(tracked.Connection.HandshakeCompleted);
+            if (tracked.Queue is ShortHeaderQueue queue)
+            {
+                sb.Append(" q=").Append(queue.Count);
+            }
+
+            tracked.Session.AppendStallDump(sb, now);
+            sb.AppendLine();
         }
     }
 
@@ -328,6 +350,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <returns>A task that completes when the socket is closed.</returns>
     public async ValueTask DisposeAsync()
     {
+        QuicStallTrace.Unregister(this);
         await _stop.CancelAsync().ConfigureAwait(false);
         for (int i = 0; i < _shards.Length; i++)
         {

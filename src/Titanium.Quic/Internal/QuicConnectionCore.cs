@@ -607,6 +607,38 @@ internal sealed partial class QuicConnectionCore
 
     internal long BytesInFlight => _loss.BytesInFlight;
 
+    /// <summary>Throwaway stall dump of congestion, loss timer, credit and queued sends.</summary>
+    internal void AppendStallDump(System.Text.StringBuilder sb, DateTimeOffset now)
+    {
+        DateTimeOffset? lossDue = _loss.Timeout;
+        sb.Append(" inflight=").Append(BytesInFlight);
+        sb.Append(" cwnd=").Append(CongestionWindow);
+        sb.Append(" pto=").Append(_loss.PtoCount);
+        sb.Append(" lost=").Append(DeclaredLost);
+        sb.Append(" staged=").Append(_stagedCount);
+        sb.Append(" pendingTx=").Append(HasPendingTransmit());
+        if (lossDue is DateTimeOffset due)
+        {
+            sb.Append(" lossDueMs=").Append((long)(due - now).TotalMilliseconds);
+        }
+        else
+        {
+            sb.Append(" lossDueMs=none");
+        }
+
+        DateTimeOffset? next = NextTimeout();
+        if (next is DateTimeOffset n)
+        {
+            sb.Append(" nextDueMs=").Append((long)(n - now).TotalMilliseconds);
+        }
+        else
+        {
+            sb.Append(" nextDueMs=none");
+        }
+
+        _flow.AppendStallDump(sb);
+    }
+
     /// <summary>Packets loss recovery has declared lost on this connection. Zero means the path has never shown loss.</summary>
     internal int DeclaredLost => _loss.DeclaredLost;
 
