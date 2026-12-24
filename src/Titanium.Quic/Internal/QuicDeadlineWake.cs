@@ -114,28 +114,45 @@ internal sealed class QuicDeadlineWake : IDisposable
             _armedFor = long.MaxValue;
         }
 
-        long earliest = _earliestTicks();
-        DateTimeOffset now = TimeProvider.System.GetUtcNow();
-        if (earliest == long.MaxValue)
+        try
         {
-            return;
+            long earliest = _earliestTicks();
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            if (earliest != long.MaxValue && earliest <= now.UtcTicks)
+            {
+                _onDue(now);
+            }
         }
-
-        if (earliest > now.UtcTicks)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            Note(earliest);
-            return;
+            // The callback must not leave this thread. The owner closes the failed connection.
         }
+        finally
+        {
+            RearmAfterFire();
+        }
+    }
 
-        _onDue(now);
-
+    private void RearmAfterFire()
+    {
         if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        earliest = _earliestTicks();
-        now = TimeProvider.System.GetUtcNow();
+        long earliest;
+        DateTimeOffset now;
+        try
+        {
+            earliest = _earliestTicks();
+            now = TimeProvider.System.GetUtcNow();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Note(TimeProvider.System.GetUtcNow().UtcTicks + QuicConnectionSession.StuckTimerRetry.Ticks);
+            return;
+        }
+
         if (earliest == long.MaxValue)
         {
             return;

@@ -84,6 +84,32 @@ public sealed class QuicDeadlineWakeTests
     }
 
     [TestMethod]
+    public async Task AFailedFirstDeadlineStillServesTheSecond()
+    {
+        long earliest = DateTimeOffset.UtcNow.AddMilliseconds(20).UtcTicks;
+        int fires = 0;
+        using var wake = new QuicDeadlineWake(() => earliest, _ =>
+        {
+            int n = Interlocked.Increment(ref fires);
+            if (n == 1)
+            {
+                earliest = DateTimeOffset.UtcNow.AddMilliseconds(25).UtcTicks;
+                throw new InvalidOperationException("injected timeout fault");
+            }
+
+            earliest = long.MaxValue;
+        });
+        wake.Note(earliest);
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref fires) < 2 && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(2, fires);
+    }
+
+    [TestMethod]
     public async Task DisposeStopsAPendingFire()
     {
         long earliest = DateTimeOffset.UtcNow.AddMilliseconds(40).UtcTicks;
