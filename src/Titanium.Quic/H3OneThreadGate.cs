@@ -22,6 +22,9 @@ internal static class H3OneThreadGate
     [ThreadStatic]
     internal static bool OnLoop;
 
+    [ThreadStatic]
+    internal static object? CurrentLoop;
+
     private static int ResolveLoopCount()
     {
         if (int.TryParse(Environment.GetEnvironmentVariable(LoopCountVariable), out int forced) && forced > 0)

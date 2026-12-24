@@ -1273,6 +1273,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             if (shard.OneThread is not null)
             {
                 BindConnection(tracked.Connection, shard.OneThread);
+                shard.OneThread.AddOwned(tracked);
             }
         }
         // A server response sends on the writer that produced it. Packing several responses into one actor
@@ -1448,6 +1449,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
                 tracked.MarkRemoved();
+                tracked.Shard?.OneThread?.RemoveOwned(tracked);
                 lock (_deadlineGate)
                 {
                     if (ReferenceEquals(_minHolder, tracked))
@@ -1758,7 +1760,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         internal OneThreadLoop? OneThread { get; set; }
     }
 
-    private sealed class Tracked
+    internal sealed class Tracked
     {
         internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner, UdpShard? shard = null)
         {

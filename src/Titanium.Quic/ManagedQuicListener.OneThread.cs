@@ -2,10 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Titanium.Quic.UdpOffload;
@@ -16,9 +15,6 @@ public sealed partial class ManagedQuicListener
 {
     /// <summary>Throwaway hook: HTTP/3 work after a connection's datagrams are handled on its loop.</summary>
     internal static Action<ManagedQuicConnection>? OneThreadAfterConnection;
-
-    /// <summary>Throwaway hook: origin and other descriptors owned by this loop.</summary>
-    internal static Action<int>? OneThreadPumpLoop;
 
     private static readonly ConcurrentDictionary<ManagedQuicConnection, OneThreadLoop> ConnectionLoops = new();
 
@@ -73,25 +69,37 @@ public sealed partial class ManagedQuicListener
         DumpOneThreadStats();
     }
 
-    /// <summary>One dedicated loop: UDP, QUIC, and later origin descriptors on the same epoll.</summary>
+    /// <summary>One dedicated loop: UDP, QUIC, and origin descriptors on the same epoll.</summary>
     internal sealed unsafe class OneThreadLoop
     {
         private readonly ManagedQuicListener _owner;
         private readonly UdpShard _shard;
         private readonly int _index;
-        private readonly ConcurrentDictionary<int, Action<uint>> _fds = new();
+        private readonly Dictionary<int, FdReg> _fds = new();
         private readonly ConcurrentQueue<Action> _posts = new();
+        private readonly List<Tracked> _owned = [];
+        private readonly List<Tracked> _touched = new(4);
         private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
         private Thread? _thread;
         private int _epoll = -1;
         private int _wake = -1;
         private int _udp = -1;
         private int _stop;
+        private int _generation;
         private long _busyTicks;
         private long _waitTicks;
         private long _requests;
+        private long _waits;
+        private long _recvs;
+        private long _sends;
+        private long _dials;
         private int _clients;
         private int _origins;
+        private int _idleOrigins;
+        private int _openOrigins;
+        private int _listedRequests;
+        private int _zombies;
+        private long _lastDumpTicks;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -102,11 +110,50 @@ public sealed partial class ManagedQuicListener
 
         internal int Index => _index;
 
+        internal void AddOwned(Tracked tracked)
+        {
+            if (!_owned.Contains(tracked))
+            {
+                _owned.Add(tracked);
+            }
+        }
+
+        internal void RemoveOwned(Tracked tracked) => _owned.Remove(tracked);
+
         internal void NoteClient() => Interlocked.Increment(ref _clients);
 
         internal void NoteRequest() => Interlocked.Increment(ref _requests);
 
         internal void NoteOrigin(int delta) => Interlocked.Add(ref _origins, delta);
+
+        internal void NoteDial() => Interlocked.Increment(ref _dials);
+
+        internal void NoteRecv() => Interlocked.Increment(ref _recvs);
+
+        internal void NoteSend() => Interlocked.Increment(ref _sends);
+
+        internal void SetHttpStats(int openOrigins, int idleOrigins, int listed, int zombies)
+        {
+            _openOrigins = openOrigins;
+            _idleOrigins = idleOrigins;
+            _listedRequests = listed;
+            _zombies = zombies;
+        }
+
+        internal void AssertOnLoop()
+        {
+            if (!H3OneThreadGate.Enabled)
+            {
+                return;
+            }
+
+            if (!H3OneThreadGate.OnLoop || !ReferenceEquals(H3OneThreadGate.CurrentLoop, this))
+            {
+                throw new InvalidOperationException("HTTP/3 one-thread request ran off its loop.");
+            }
+
+            Debug.Assert(H3OneThreadGate.OnLoop && ReferenceEquals(H3OneThreadGate.CurrentLoop, this));
+        }
 
         internal void Start()
         {
@@ -133,34 +180,44 @@ public sealed partial class ManagedQuicListener
 
         internal void Register(int fd, Action<uint> handler)
         {
-            _fds[fd] = handler;
+            int gen = ++_generation;
+            _fds[fd] = new FdReg(gen, handler);
             if (_epoll >= 0)
             {
-                _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, LinuxEpollNative.EpollIn, (ulong)(uint)fd);
+                int added = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
+                if (added != 0)
+                {
+                    _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
+                }
             }
 
             Wake();
         }
 
-        internal void Modify(int fd, bool write)
+        internal void Modify(int fd, bool read, bool write)
         {
-            if (_epoll < 0)
+            if (_epoll < 0 || !_fds.TryGetValue(fd, out FdReg? reg))
             {
                 return;
             }
 
-            uint ev = (uint)LinuxEpollNative.EpollIn;
+            uint ev = 0;
+            if (read)
+            {
+                ev |= (uint)LinuxEpollNative.EpollIn;
+            }
+
             if (write)
             {
                 ev |= (uint)LinuxEpollNative.EpollOut;
             }
 
-            _ = LinuxEpollNative.Control(_epoll, 3, fd, ev, (ulong)(uint)fd);
+            _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, ev, Pack(fd, reg.Generation));
         }
 
         internal void Unregister(int fd)
         {
-            _fds.TryRemove(fd, out _);
+            _fds.Remove(fd);
             if (_epoll >= 0)
             {
                 _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, fd, 0, 0);
@@ -173,9 +230,18 @@ public sealed partial class ManagedQuicListener
             double waitMs = _waitTicks * 1000.0 / Stopwatch.Frequency;
             string line =
                 "h3-one-thread loop=" + _index
+                + " id=" + GetHashCode().ToString(CultureInfo.InvariantCulture)
                 + " clients=" + Volatile.Read(ref _clients)
                 + " requests=" + Interlocked.Read(ref _requests)
                 + " origins=" + Volatile.Read(ref _origins)
+                + " open_origins=" + _openOrigins
+                + " idle_origins=" + _idleOrigins
+                + " dials=" + Interlocked.Read(ref _dials)
+                + " listed=" + _listedRequests
+                + " zombies=" + _zombies
+                + " waits=" + Interlocked.Read(ref _waits)
+                + " recvs=" + Interlocked.Read(ref _recvs)
+                + " sends=" + Interlocked.Read(ref _sends)
                 + " busy_ms=" + busyMs.ToString("0.0", CultureInfo.InvariantCulture)
                 + " wait_ms=" + waitMs.ToString("0.0", CultureInfo.InvariantCulture);
             Console.Error.WriteLine(line);
@@ -192,6 +258,8 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        private static ulong Pack(int fd, int generation) => (uint)fd | ((ulong)(uint)generation << 32);
+
         private void Wake()
         {
             if (_wake < 0)
@@ -207,6 +275,7 @@ public sealed partial class ManagedQuicListener
         {
             H3OneThreadGate.OnLoop = true;
             H3OneThreadGate.LoopIndex = _index;
+            H3OneThreadGate.CurrentLoop = this;
             try
             {
                 if (_shard.Transport is not UdpSocketTransport udp)
@@ -220,6 +289,7 @@ public sealed partial class ManagedQuicListener
                 _wake = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
                 _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _udp, LinuxEpollNative.EpollIn, 0);
                 _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _wake, LinuxEpollNative.EpollIn, 1);
+                _lastDumpTicks = Stopwatch.GetTimestamp();
 
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
@@ -231,6 +301,7 @@ public sealed partial class ManagedQuicListener
                         count = LinuxEpollNative.EpollWait(_epoll, pointer, LinuxEpollNative.WaitSlots, timeout);
                     }
 
+                    Interlocked.Increment(ref _waits);
                     Interlocked.Add(ref _waitTicks, Stopwatch.GetTimestamp() - waitStart);
                     if (count < 0)
                     {
@@ -256,9 +327,9 @@ public sealed partial class ManagedQuicListener
                         {
                             udpReady = true;
                         }
-                        else if (data != 1 && _fds.TryGetValue((int)data, out Action<uint>? handler))
+                        else if (data != 1)
                         {
-                            handler(events);
+                            DispatchFd(data, events);
                         }
                     }
 
@@ -268,13 +339,15 @@ public sealed partial class ManagedQuicListener
                     }
 
                     RunTimeouts();
-                    OneThreadPumpLoop?.Invoke(_index);
+                    MaybeDump();
                     Interlocked.Add(ref _busyTicks, Stopwatch.GetTimestamp() - busyStart);
                 }
             }
             finally
             {
+                Dump();
                 H3OneThreadGate.OnLoop = false;
+                H3OneThreadGate.CurrentLoop = null;
                 if (_wake >= 0)
                 {
                     _ = LinuxEpollNative.Close(_wake);
@@ -287,21 +360,73 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        private void DispatchFd(ulong data, uint events)
+        {
+            int fd = (int)(data & 0xffffffff);
+            int gen = (int)(data >> 32);
+            if (_fds.TryGetValue(fd, out FdReg? reg) && reg.Generation == gen)
+            {
+                reg.Handler(events);
+            }
+        }
+
         private int TimeoutMs()
         {
-            TimeSpan delay = _owner.NextDelay(TimeProvider.System.GetUtcNow());
-            if (delay == TimeSpan.MaxValue)
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            long earliest = long.MaxValue;
+            for (int i = 0; i < _owned.Count; i++)
             {
-                return -1;
+                Tracked tracked = _owned[i];
+                if (tracked.Removed || tracked.Session.IsDisposed)
+                {
+                    continue;
+                }
+
+                long due = tracked.Session.NextTimeoutTicksFast();
+                if (due != 0 && due < earliest)
+                {
+                    earliest = due;
+                }
+
+                if (!tracked.Connection.HandshakeCompleted)
+                {
+                    long deadline = tracked.Deadline.UtcTicks;
+                    if (deadline < earliest)
+                    {
+                        earliest = deadline;
+                    }
+                }
             }
 
-            if (delay <= TimeSpan.Zero)
+            long dumpDue = _lastDumpTicks + (2 * Stopwatch.Frequency);
+            long nowTicks = Stopwatch.GetTimestamp();
+            int dumpMs = dumpDue <= nowTicks ? 1 : Math.Max(1, (int)((dumpDue - nowTicks) * 1000 / Stopwatch.Frequency));
+
+            if (earliest == long.MaxValue)
             {
-                return 0;
+                return dumpMs;
             }
 
-            double ms = delay.TotalMilliseconds;
-            return ms >= int.MaxValue ? int.MaxValue : Math.Max(1, (int)ms);
+            long delayTicks = earliest - now.UtcTicks;
+            if (delayTicks <= 0)
+            {
+                return 1;
+            }
+
+            int ms = (int)Math.Min(int.MaxValue, Math.Max(1, delayTicks / TimeSpan.TicksPerMillisecond));
+            return Math.Min(ms, dumpMs);
+        }
+
+        private void MaybeDump()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now - _lastDumpTicks < 2 * Stopwatch.Frequency)
+            {
+                return;
+            }
+
+            _lastDumpTicks = now;
+            Dump();
         }
 
         private void DrainWake()
@@ -340,20 +465,22 @@ public sealed partial class ManagedQuicListener
                 }
 
                 taken += queued;
+                NoteRecv();
 
                 try
                 {
-                    var touched = new List<Tracked>(4);
+                    _touched.Clear();
                     for (int i = 0; i < queued; i++)
                     {
-                        ValueTaskAccept(((IUdpPacketTransport)udp).QueuedDatagram(i), ((IUdpPacketTransport)udp).QueuedRemote(i), touched);
+                        ValueTaskAccept(((IUdpPacketTransport)udp).QueuedDatagram(i), ((IUdpPacketTransport)udp).QueuedRemote(i), _touched);
                     }
 
-                    for (int i = 0; i < touched.Count; i++)
+                    for (int i = 0; i < _touched.Count; i++)
                     {
-                        Tracked tracked = touched[i];
+                        Tracked tracked = _touched[i];
                         _ = _owner.CompleteAsync(tracked);
                         BindConnection(tracked.Connection, this);
+                        AddOwned(tracked);
                         OneThreadAfterConnection?.Invoke(tracked.Connection);
                     }
                 }
@@ -389,21 +516,58 @@ public sealed partial class ManagedQuicListener
         private void RunTimeouts()
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
-            TimeSpan delay = _owner.NextDelay(now);
-            if (delay > TimeSpan.Zero && delay != TimeSpan.MaxValue)
+            for (int i = _owned.Count - 1; i >= 0; i--)
             {
-                return;
+                Tracked tracked = _owned[i];
+                if (tracked.Session.IsDisposed || tracked.Removed)
+                {
+                    _owned.RemoveAt(i);
+                    continue;
+                }
+
+                long due = tracked.Session.NextTimeoutTicksFast();
+                bool handshakeDue = !tracked.Connection.HandshakeCompleted && now > tracked.Deadline;
+                if ((due == 0 || due > now.UtcTicks) && !handshakeDue)
+                {
+                    continue;
+                }
+
+                tracked.Session.Timeout(now, out bool flush, out bool notify);
+                if (flush)
+                {
+                    tracked.Session.RequestFlush();
+                    NoteSend();
+                }
+
+                if (notify)
+                {
+                    tracked.Session.NotifyStreams();
+                }
+
+                if (_owner.Expire(tracked))
+                {
+                    tracked.Session.RequestFlush();
+                }
+                else
+                {
+                    _owner.Publish(tracked);
+                }
+
+                OneThreadAfterConnection?.Invoke(tracked.Connection);
+            }
+        }
+
+        private sealed class FdReg
+        {
+            internal FdReg(int generation, Action<uint> handler)
+            {
+                Generation = generation;
+                Handler = handler;
             }
 
-            _ = _owner.OnTimeoutAsync(now);
-            foreach (KeyValuePair<string, Tracked> entry in _owner._connections)
-            {
-                Tracked tracked = entry.Value;
-                if (tracked.Shard?.OneThread == this)
-                {
-                    OneThreadAfterConnection?.Invoke(tracked.Connection);
-                }
-            }
+            internal int Generation { get; }
+
+            internal Action<uint> Handler { get; }
         }
     }
 }

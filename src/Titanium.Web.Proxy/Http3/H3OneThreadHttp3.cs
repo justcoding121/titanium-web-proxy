@@ -1,11 +1,11 @@
 #pragma warning disable CA1416
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Http3;
@@ -25,7 +25,7 @@ internal static class H3OneThreadHttp3
 {
     private static readonly ConcurrentDictionary<ManagedQuicConnection, Conn> Connections = new();
 
-    private static readonly ConcurrentDictionary<ManagedQuicListener.OneThreadLoop, LoopOrigins> Origins = new();
+    private static readonly ConcurrentDictionary<ManagedQuicListener.OneThreadLoop, LoopState> Loops = new();
 
     private static int _hooked;
 
@@ -37,7 +37,6 @@ internal static class H3OneThreadHttp3
         }
 
         ManagedQuicListener.OneThreadAfterConnection = OnConnection;
-        ManagedQuicListener.OneThreadPumpLoop = PumpLoop;
     }
 
     internal static bool TryAttach(
@@ -76,28 +75,33 @@ internal static class H3OneThreadHttp3
         }
     }
 
-    private static void PumpLoop(int index)
+    private sealed class LoopState
     {
-        foreach (KeyValuePair<ManagedQuicListener.OneThreadLoop, LoopOrigins> pair in Origins)
-        {
-            if (pair.Key.Index == index)
-            {
-                pair.Value.Pump();
-            }
-        }
-    }
-
-    private sealed class LoopOrigins
-    {
-        internal readonly ConcurrentDictionary<int, Request> ByFd = new();
-
         internal readonly Stack<TcpServerConnection> Idle = new();
 
-        internal void Pump()
+        internal readonly Stack<byte[]> OriginBufs = new();
+
+        internal readonly Stack<byte[]> HeaderBufs = new();
+
+        internal readonly List<Request> Live = [];
+
+        internal byte[] RentOrigin() => OriginBufs.Count > 0 ? OriginBufs.Pop() : new byte[H3DataWire.BufferBytes];
+
+        internal void ReturnOrigin(byte[]? buf)
         {
-            foreach (KeyValuePair<int, Request> pair in ByFd)
+            if (buf is not null)
             {
-                pair.Value.OnOriginReady();
+                OriginBufs.Push(buf);
+            }
+        }
+
+        internal byte[] RentHeader() => HeaderBufs.Count > 0 ? HeaderBufs.Pop() : new byte[4096];
+
+        internal void ReturnHeader(byte[]? buf)
+        {
+            if (buf is not null)
+            {
+                HeaderBufs.Push(buf);
             }
         }
     }
@@ -129,6 +133,7 @@ internal static class H3OneThreadHttp3
 
         internal void Start()
         {
+            _loop.AssertOnLoop();
             if (_started)
             {
                 return;
@@ -142,10 +147,18 @@ internal static class H3OneThreadHttp3
                 var settings = new Http3Settings();
                 settings.SetMaxFieldSectionSize((ulong)Math.Max(0, _server.MaxDecodedHeaderListBytes));
                 byte[] payload = settings.Serialize();
-                byte[] frame = new byte[16 + payload.Length];
-                int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Settings, (ulong)payload.Length);
-                payload.CopyTo(frame.AsSpan(header));
-                WriteAll(control, frame.AsSpan(0, header + payload.Length));
+                byte[] frame = ArrayPool<byte>.Shared.Rent(16 + payload.Length);
+                try
+                {
+                    int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Settings, (ulong)payload.Length);
+                    payload.CopyTo(frame.AsSpan(header));
+                    WriteAll(control, frame.AsSpan(0, header + payload.Length));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(frame);
+                }
+
                 Flush();
             }
             catch (Exception ex)
@@ -158,6 +171,7 @@ internal static class H3OneThreadHttp3
 
         internal void Pump()
         {
+            _loop.AssertOnLoop();
             if (!_started)
             {
                 return;
@@ -168,11 +182,13 @@ internal static class H3OneThreadHttp3
                 stream.InlineBulkReadContinuation = true;
                 if (stream.Type == QuicStreamType.Unidirectional)
                 {
-                    _uni.Add(new Uni(stream));
+                    _uni.Add(new Uni(this, stream));
                 }
                 else
                 {
-                    _requests.Add(new Request(this, stream));
+                    var request = new Request(this, stream);
+                    _requests.Add(request);
+                    LoopState.Live.Add(request);
                 }
             }
 
@@ -183,11 +199,61 @@ internal static class H3OneThreadHttp3
 
             for (int i = _requests.Count - 1; i >= 0; i--)
             {
-                if (_requests[i].Pump())
+                Request request = _requests[i];
+                if (request.Finished || request.Pump())
                 {
-                    _requests.RemoveAt(i);
+                    Drop(request, i);
                 }
             }
+
+            PublishStats();
+        }
+
+        internal void Drop(Request request)
+        {
+            int at = _requests.IndexOf(request);
+            if (at >= 0)
+            {
+                Drop(request, at);
+            }
+
+            PublishStats();
+        }
+
+        private void Drop(Request request, int index)
+        {
+            if (!request.Listed)
+            {
+                return;
+            }
+
+            request.Listed = false;
+            _requests.RemoveAt(index);
+            LoopState.Live.Remove(request);
+        }
+
+        internal void PublishStats()
+        {
+            int zombies = 0;
+            int listed = 0;
+            int open = 0;
+            LoopState state = LoopState;
+            for (int i = 0; i < state.Live.Count; i++)
+            {
+                listed++;
+                Request live = state.Live[i];
+                if (live.Finished)
+                {
+                    zombies++;
+                }
+
+                if (live.HasOrigin)
+                {
+                    open++;
+                }
+            }
+
+            _loop.SetHttpStats(open, state.Idle.Count, listed, zombies);
         }
 
         internal ProxyEndPoint EndPoint => _endPoint;
@@ -198,7 +264,7 @@ internal static class H3OneThreadHttp3
 
         internal ManagedQuicListener.OneThreadLoop Loop => _loop;
 
-        internal LoopOrigins OriginState => Origins.GetOrAdd(_loop, static _ => new LoopOrigins());
+        internal LoopState LoopState => Loops.GetOrAdd(_loop, static _ => new LoopState());
 
         private ManagedQuicStream OpenUni()
         {
@@ -209,31 +275,39 @@ internal static class H3OneThreadHttp3
         private static void WriteAll(ManagedQuicStream stream, ReadOnlySpan<byte> data)
         {
             var pending = stream.WriteAsync(data.ToArray());
-            if (!pending.IsCompletedSuccessfully)
+            if (!pending.IsCompleted)
             {
-                pending.AsTask().GetAwaiter().GetResult();
+                throw new InvalidOperationException("control stream write did not complete inline");
             }
         }
 
         private void Flush()
         {
             var pending = _quic.Session.FlushAsync();
-            if (!pending.IsCompletedSuccessfully)
+            if (!pending.IsCompleted)
             {
-                pending.AsTask().GetAwaiter().GetResult();
+                throw new InvalidOperationException("control flush did not complete inline");
             }
         }
     }
 
     private sealed class Uni
     {
+        private readonly Conn _conn;
         private readonly ManagedQuicStream _stream;
         private readonly byte[] _buf = new byte[512];
+        private readonly Action _onReadDone;
         private ValueTask<int> _read;
         private bool _reading;
+        private bool _readArmed;
         private bool _done;
 
-        internal Uni(ManagedQuicStream stream) => _stream = stream;
+        internal Uni(Conn conn, ManagedQuicStream stream)
+        {
+            _conn = conn;
+            _stream = stream;
+            _onReadDone = OnReadDone;
+        }
 
         internal void Drain()
         {
@@ -248,15 +322,29 @@ internal static class H3OneThreadHttp3
                 {
                     _read = _stream.ReadAsync(_buf);
                     _reading = true;
+                    _readArmed = false;
+                }
+
+                if (!_read.IsCompleted)
+                {
+                    if (!_readArmed)
+                    {
+                        _readArmed = true;
+                        _read.GetAwaiter().UnsafeOnCompleted(_onReadDone);
+                    }
+
+                    return;
                 }
 
                 if (!_read.IsCompletedSuccessfully)
                 {
+                    _done = true;
                     return;
                 }
 
                 int n = _read.Result;
                 _reading = false;
+                _readArmed = false;
                 if (n == 0)
                 {
                     _done = true;
@@ -264,13 +352,22 @@ internal static class H3OneThreadHttp3
                 }
             }
         }
+
+        private void OnReadDone()
+        {
+            _conn.Loop.Post(() =>
+            {
+                _conn.Loop.AssertOnLoop();
+                Drain();
+            });
+        }
     }
 
     private sealed class Request
     {
         private readonly Conn _conn;
         private readonly ManagedQuicStream _stream;
-        private readonly byte[] _buf = new byte[4096];
+        private byte[]? _hdrBuf;
         private int _filled;
         private ValueTask<int> _read;
         private bool _reading;
@@ -278,31 +375,79 @@ internal static class H3OneThreadHttp3
         private int _fd = -1;
         private byte[]? _originBuf;
         private int _originFilled;
-        private int _originAt;
-        private long _contentLength = -1;
-        private long _bodySent;
-        private int _headerEnd = -1;
+        private int _payloadFilled;
+        private bool _headersParsed;
         private bool _headersDone;
         private bool _wroteRequest;
         private bool _dialing;
+        private bool _writePending;
+        private bool _flushPending;
+        private bool _pauseOrigin;
+        private bool _closeOrigin;
+        private bool _writeLast;
+        private bool _bodyWriteOutstanding;
+        private int _pendingTake;
+        private bool _pendingLast;
+        private bool _scratchReturned;
+        private ValueTask _write;
+        private byte[]? _writeBuf;
+        private byte[]? _originReq;
+        private int _originReqLen;
+        private int _originReqSent;
+        private long _contentLength = -1;
+        private long _bodySent;
         private string _method = "GET";
         private string _path = "/";
         private string _authority = "";
         private List<(string Name, string Value)>? _headers;
+        private byte[]? _qpack;
+        private int _qpackLen;
+        private bool _qpackRented;
+        private bool _readArmed;
+        private readonly Action _onWriteDone;
+        private readonly Action _onReadDone;
 
         internal Request(Conn conn, ManagedQuicStream stream)
         {
             _conn = conn;
             _stream = stream;
+            _hdrBuf = conn.LoopState.RentHeader();
+            _onWriteDone = OnWriteDone;
+            _onReadDone = OnReadDone;
         }
+
+        internal bool Finished { get; private set; }
+
+        internal bool Listed { get; set; } = true;
+
+        internal bool HasOrigin => _origin is not null;
 
         internal bool Pump()
         {
+            _conn.Loop.AssertOnLoop();
+            if (Finished)
+            {
+                return true;
+            }
+
             try
             {
+                if (_writePending)
+                {
+                    if (!FinishWrite())
+                    {
+                        return false;
+                    }
+
+                    if (Finished)
+                    {
+                        return true;
+                    }
+                }
+
                 if (!_headersDone && !ReadHeaders())
                 {
-                    return false;
+                    return Finished;
                 }
 
                 if (_origin is null)
@@ -312,12 +457,15 @@ internal static class H3OneThreadHttp3
                         BeginOrigin();
                     }
 
-                    return false;
+                    if (_origin is null)
+                    {
+                        return Finished;
+                    }
                 }
 
-                if (!_wroteRequest)
+                if (!_wroteRequest && !WriteOriginRequest())
                 {
-                    WriteOriginRequest();
+                    return false;
                 }
 
                 return ReadOriginAndRespond();
@@ -325,26 +473,29 @@ internal static class H3OneThreadHttp3
             catch (Exception ex)
             {
                 Console.Error.WriteLine("h3-one-thread request: " + ex.GetType().Name + " " + ex.Message);
-                try
-                {
-                    System.IO.File.AppendAllText("/tmp/h3-one-thread-fail.txt", ex.GetType().Name + " " + ex.Message + Environment.NewLine);
-                }
-                catch (System.IO.IOException)
-                {
-                }
                 Fail();
                 return true;
             }
         }
 
-        internal void OnOriginReady()
+        internal void OnOriginReady(uint events)
         {
-            if (_origin is null)
+            _conn.Loop.AssertOnLoop();
+            if (Finished)
             {
                 return;
             }
 
-            _ = Pump();
+            if ((events & (uint)(LinuxEpollNative.EpollOut | LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
+                    | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup)) == 0)
+            {
+                return;
+            }
+
+            if (Pump())
+            {
+                _conn.Drop(this);
+            }
         }
 
         private bool ReadHeaders()
@@ -358,19 +509,34 @@ internal static class H3OneThreadHttp3
 
                 if (!_reading)
                 {
-                    _read = _stream.ReadAsync(_buf.AsMemory(_filled, _buf.Length - _filled));
+                    _read = _stream.ReadAsync(_hdrBuf.AsMemory(_filled, _hdrBuf!.Length - _filled));
                     _reading = true;
+                    _readArmed = false;
+                }
+
+                if (!_read.IsCompleted)
+                {
+                    if (!_readArmed)
+                    {
+                        _readArmed = true;
+                        _read.GetAwaiter().UnsafeOnCompleted(_onReadDone);
+                    }
+
+                    return false;
                 }
 
                 if (!_read.IsCompletedSuccessfully)
                 {
+                    Fail();
                     return false;
                 }
 
                 int n = _read.Result;
                 _reading = false;
+                _readArmed = false;
                 if (n == 0)
                 {
+                    Fail();
                     return false;
                 }
 
@@ -380,7 +546,7 @@ internal static class H3OneThreadHttp3
 
         private bool TryTakeHeaders()
         {
-            if (!Http3FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out ulong type, out ulong length, out int header))
+            if (!Http3FrameCodec.ReadFrameHeader(_hdrBuf.AsSpan(0, _filled), out ulong type, out ulong length, out int header))
             {
                 return false;
             }
@@ -397,7 +563,7 @@ internal static class H3OneThreadHttp3
             }
 
             _headers = Http3RequestStream.RentHeaderList();
-            QpackDecoder.DecodeInto(_buf.AsMemory(header, (int)length), context: null, _headers);
+            QpackDecoder.DecodeInto(_hdrBuf.AsMemory(header, (int)length), context: null, _headers);
             var pseudo = Http3RequestStream.ExtractPseudoHeaders(_headers);
             _method = pseudo.Method ?? "GET";
             _path = string.IsNullOrEmpty(pseudo.Path) ? "/" : pseudo.Path!;
@@ -408,14 +574,16 @@ internal static class H3OneThreadHttp3
 
         private void BeginOrigin()
         {
-            LoopOrigins state = _conn.OriginState;
+            LoopState state = _conn.LoopState;
             if (state.Idle.Count > 0)
             {
                 Attach(state.Idle.Pop());
+                _conn.Loop.NoteOrigin(-1);
                 return;
             }
 
             _dialing = true;
+            _conn.Loop.NoteDial();
             ThreadPool.UnsafeQueueUserWorkItem(
                 static s => ((Request)s!).Dial(),
                 this,
@@ -441,15 +609,30 @@ internal static class H3OneThreadHttp3
             TcpServerConnection? captured = connection;
             _conn.Loop.Post(() =>
             {
+                _conn.Loop.AssertOnLoop();
                 _dialing = false;
+                if (Finished)
+                {
+                    if (captured is not null)
+                    {
+                        RecycleOrClose(captured, keepAlive: !captured.IsClosed);
+                    }
+
+                    return;
+                }
+
                 if (captured is null)
                 {
                     Fail();
+                    _conn.Drop(this);
                     return;
                 }
 
                 Attach(captured);
-                _ = Pump();
+                if (Pump())
+                {
+                    _conn.Drop(this);
+                }
             });
         }
 
@@ -458,57 +641,90 @@ internal static class H3OneThreadHttp3
             _origin = origin;
             origin.TcpSocket.Blocking = false;
             _fd = (int)origin.TcpSocket.Handle;
-            _conn.OriginState.ByFd[_fd] = this;
-            _conn.Loop.Register(_fd, _ => OnOriginReady());
+            _conn.Loop.Register(_fd, OnOriginReady);
             _conn.Loop.NoteOrigin(1);
-            _originBuf = new byte[65536];
+            _originBuf = _conn.LoopState.RentOrigin();
             _originFilled = 0;
-            _originAt = 0;
+            _payloadFilled = 0;
         }
 
-        private void WriteOriginRequest()
+        private bool WriteOriginRequest()
         {
-            var builder = HeaderBuilder.Rent();
-            try
+            if (_originReq is null)
             {
-                var target = Http3OriginBridge.ResolveFlatOriginTarget(_conn.EndPoint, _authority, isHttps: false);
-                Http3OriginBridge.WriteFlatRequest(builder, _method, _path, target.HostHeader, _headers!);
-                var segment = builder.GetBuffer();
-                SendAll(_fd, segment.AsSpan());
-                _wroteRequest = true;
+                var builder = HeaderBuilder.Rent();
+                try
+                {
+                    var target = Http3OriginBridge.ResolveFlatOriginTarget(_conn.EndPoint, _authority, isHttps: false);
+                    Http3OriginBridge.WriteFlatRequest(builder, _method, _path, target.HostHeader, _headers!);
+                    var segment = builder.GetBuffer();
+                    _originReq = ArrayPool<byte>.Shared.Rent(segment.Count);
+                    segment.AsSpan().CopyTo(_originReq);
+                    _originReqLen = segment.Count;
+                    _originReqSent = 0;
+                }
+                finally
+                {
+                    HeaderBuilder.Return(builder);
+                }
             }
-            finally
+
+            if (!TrySend(_fd, _originReq.AsSpan(_originReqSent, _originReqLen - _originReqSent), out int sent))
             {
-                HeaderBuilder.Return(builder);
+                _originReqSent += sent;
+                _conn.Loop.Modify(_fd, read: false, write: true);
+                return false;
             }
+
+            _originReqSent = _originReqLen;
+            ArrayPool<byte>.Shared.Return(_originReq);
+            _originReq = null;
+            _wroteRequest = true;
+            _conn.Loop.Modify(_fd, read: true, write: false);
+            _conn.Loop.NoteSend();
+            return true;
         }
 
         private bool ReadOriginAndRespond()
         {
-            int budget = 65536;
-            while (budget > 0 && _originFilled < _originBuf!.Length)
-            {
-                int n = Recv(_fd, _originBuf.AsSpan(_originFilled, Math.Min(budget, _originBuf.Length - _originFilled)));
-                if (n <= 0)
-                {
-                    break;
-                }
-
-                _originFilled += n;
-                budget -= n;
-            }
-
-            if (_originFilled == 0)
+            if (_pauseOrigin)
             {
                 return false;
             }
 
-            if (_headerEnd < 0)
+            int budget = 65536;
+            if (!_headersParsed)
             {
-                _headerEnd = IndexOfHeaderEnd(_originBuf!, _originFilled);
-                if (_headerEnd < 0)
+                int room = _originBuf!.Length - _originFilled;
+                while (budget > 0 && room > 0)
                 {
-                    if (_originFilled == _originBuf!.Length)
+                    int n = Recv(_fd, _originBuf.AsSpan(_originFilled, Math.Min(budget, room)));
+                    _conn.Loop.NoteRecv();
+                    if (n < 0)
+                    {
+                        break;
+                    }
+
+                    if (n == 0)
+                    {
+                        Fail();
+                        return true;
+                    }
+
+                    _originFilled += n;
+                    budget -= n;
+                    room -= n;
+                }
+
+                if (_originFilled == 0)
+                {
+                    return false;
+                }
+
+                int headerEnd = IndexOfHeaderEnd(_originBuf, _originFilled);
+                if (headerEnd < 0)
+                {
+                    if (_originFilled == _originBuf.Length)
                     {
                         Fail();
                         return true;
@@ -517,95 +733,411 @@ internal static class H3OneThreadHttp3
                     return false;
                 }
 
-                if (!TryParseResponse(_originBuf!, _headerEnd, out int status, out _contentLength))
+                if (!H3H1QpackResponseReader.TryReadBufferedHead(
+                        _originBuf.AsSpan(0, headerEnd), qpackContext: null, out var parsed, out int status)
+                    || parsed is null)
                 {
                     Fail();
                     return true;
                 }
 
-                WriteClientHeaders(status, _contentLength);
-                _originAt = _headerEnd;
+                _ = status;
+                var head = parsed.Value;
+                if (head.IsChunked || head.ContentLength < 0)
+                {
+                    if (head.QpackRented)
+                    {
+                        ArrayPool<byte>.Shared.Return(head.QpackHeaders);
+                    }
+
+                    Fail();
+                    return true;
+                }
+
+                _contentLength = head.ContentLength;
+                _closeOrigin = head.ConnectionClose;
+                _qpack = head.QpackHeaders;
+                _qpackLen = head.QpackLength > 0 ? head.QpackLength : head.QpackHeaders.Length;
+                _qpackRented = head.QpackRented;
+                _headersParsed = true;
+
+                int leftover = _originFilled - headerEnd;
+                if (leftover > 0)
+                {
+                    Buffer.BlockCopy(_originBuf, headerEnd, _originBuf, H3DataWire.HeaderReserve, leftover);
+                }
+
+                _payloadFilled = leftover;
+                _originFilled = leftover;
+            }
+            else
+            {
+                int room = H3DataWire.MaxPayload - _payloadFilled;
+                while (budget > 0 && room > 0)
+                {
+                    int n = Recv(_fd, _originBuf.AsSpan(H3DataWire.HeaderReserve + _payloadFilled, Math.Min(budget, room)));
+                    _conn.Loop.NoteRecv();
+                    if (n < 0)
+                    {
+                        break;
+                    }
+
+                    if (n == 0)
+                    {
+                        if (_bodySent + _payloadFilled < _contentLength)
+                        {
+                            Fail();
+                            return true;
+                        }
+
+                        break;
+                    }
+
+                    _payloadFilled += n;
+                    budget -= n;
+                    room -= n;
+                }
             }
 
-            int available = _originFilled - _originAt;
-            if (available > 0)
+            return WriteAvailableBody();
+        }
+
+        private bool WriteAvailableBody()
+        {
+            if (!_clientHeadersWritten)
             {
-                int take = available;
+                bool whole = _contentLength >= 0 && _payloadFilled >= _contentLength;
+                if (whole && _contentLength <= H3DataWire.MaxPayload)
+                {
+                    return WritePackedSmallBody();
+                }
+
+                if (!WriteClientHeaders())
+                {
+                    return false;
+                }
+            }
+
+            if (_bodyWriteOutstanding)
+            {
+                return false;
+            }
+
+            while (_payloadFilled > 0)
+            {
+                int take = _payloadFilled;
                 if (_contentLength >= 0)
                 {
                     take = (int)Math.Min(take, _contentLength - _bodySent);
                 }
 
-                bool last = _contentLength >= 0 && _bodySent + take >= _contentLength;
-                WriteClientData(_originBuf.AsMemory(_originAt, take), last);
-                _bodySent += take;
-                _originAt += take;
-            }
+                if (take <= 0)
+                {
+                    break;
+                }
 
-            if (_originAt < _originFilled)
-            {
-                Buffer.BlockCopy(_originBuf!, _originAt, _originBuf!, 0, _originFilled - _originAt);
-                _originFilled -= _originAt;
-                _originAt = 0;
-                _headerEnd = 0;
-            }
-            else
-            {
-                _originFilled = 0;
-                _originAt = 0;
-                _headerEnd = 0;
+                take = Math.Min(take, H3DataWire.MaxPayload);
+                bool last = _contentLength >= 0 && _bodySent + take >= _contentLength;
+                if (!WriteClientData(take, last))
+                {
+                    _bodyWriteOutstanding = true;
+                    _pendingTake = take;
+                    _pendingLast = last;
+                    return false;
+                }
+
+                CommitBodyWrite(take);
             }
 
             if (_contentLength >= 0 && _bodySent >= _contentLength)
             {
-                ReleaseOrigin(keepAlive: true);
-                _conn.Loop.NoteRequest();
-                if (_headers is not null)
-                {
-                    Http3RequestStream.ReturnHeaderList(_headers);
-                    _headers = null;
-                }
-
+                Succeed();
                 return true;
             }
 
             return false;
         }
 
-        private void WriteClientHeaders(int status, long contentLength)
+        private bool _clientHeadersWritten;
+
+        private bool WritePackedSmallBody()
         {
-            var response = new Response { StatusCode = status };
-            if (contentLength >= 0)
+            int payload = (int)_contentLength;
+            int packed = 16 + _qpackLen + (payload > 0 ? 16 + payload : 0);
+            byte[] wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
+            int n = Http3FrameCodec.WriteHeader(wire, Http3FrameType.Headers, (ulong)_qpackLen);
+            _qpack.AsSpan(0, _qpackLen).CopyTo(wire.AsSpan(n));
+            n += _qpackLen;
+            if (payload > 0)
             {
-                response.Headers.AddHeader("content-length", contentLength.ToString());
+                n += Http3FrameCodec.WriteHeader(wire.AsSpan(n), Http3FrameType.Data, (ulong)payload);
+                _originBuf.AsSpan(H3DataWire.HeaderReserve, payload).CopyTo(wire.AsSpan(n));
+                n += payload;
             }
 
-            byte[] qpack = Qpack.QpackEncoder.EncodeResponse(response, context: null);
-            byte[] frame = new byte[16 + qpack.Length];
-            int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)qpack.Length);
-            qpack.CopyTo(frame.AsSpan(header));
-            var pending = _stream.WriteAsync(frame.AsMemory(0, header + qpack.Length));
-            if (!pending.IsCompletedSuccessfully)
+            _clientHeadersWritten = true;
+            _bodySent = payload;
+            _payloadFilled = 0;
+            _writeLast = true;
+            return BeginWrite(wire, 0, n, last: true, rented: true);
+        }
+
+        private bool WriteClientHeaders()
+        {
+            byte[] frame = ArrayPool<byte>.Shared.Rent(16 + _qpackLen);
+            int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)_qpackLen);
+            _qpack.AsSpan(0, _qpackLen).CopyTo(frame.AsSpan(header));
+            _clientHeadersWritten = true;
+            return BeginWrite(frame, 0, header + _qpackLen, last: false, rented: true);
+        }
+
+        private bool WriteClientData(int payload, bool last)
+        {
+            int start = H3DataWire.PrefixDataHeader(_originBuf, payload);
+            return BeginWrite(_originBuf!, start, H3DataWire.HeaderReserve - start + payload, last, rented: false);
+        }
+
+        private bool BeginWrite(byte[] buffer, int offset, int length, bool last, bool rented)
+        {
+            var pending = _stream.WriteAsync(buffer.AsMemory(offset, length), completeWrites: last, CancellationToken.None);
+            if (!pending.IsCompleted)
             {
-                pending.AsTask().GetAwaiter().GetResult();
+                ArmWrite(pending, rented ? buffer : null, last);
+                return false;
+            }
+
+            pending.GetAwaiter().GetResult();
+            if (rented)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            _writeLast = last;
+            return FlushClient();
+        }
+
+        private void ArmWrite(ValueTask pending, byte[]? rented, bool last)
+        {
+            _writePending = true;
+            _flushPending = false;
+            _write = pending;
+            _writeBuf = rented;
+            _writeLast = last;
+            _pauseOrigin = true;
+            if (_fd >= 0)
+            {
+                _conn.Loop.Modify(_fd, read: false, write: false);
+            }
+
+            pending.GetAwaiter().UnsafeOnCompleted(_onWriteDone);
+        }
+
+        private void OnWriteDone()
+        {
+            _conn.Loop.Post(() =>
+            {
+                _conn.Loop.AssertOnLoop();
+                if (Finished && !_writePending)
+                {
+                    ReturnScratch();
+                    return;
+                }
+
+                _conn.Pump();
+            });
+        }
+
+        private void OnReadDone()
+        {
+            _conn.Loop.Post(() =>
+            {
+                _conn.Loop.AssertOnLoop();
+                if (!Finished)
+                {
+                    _conn.Pump();
+                }
+            });
+        }
+
+        private bool FinishWrite()
+        {
+            if (!_write.IsCompleted)
+            {
+                return false;
+            }
+
+            _write.GetAwaiter().GetResult();
+            _writePending = false;
+            if (_writeBuf is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_writeBuf);
+                _writeBuf = null;
+            }
+
+            if (_flushPending)
+            {
+                _flushPending = false;
+                _pauseOrigin = false;
+                if (_fd >= 0)
+                {
+                    _conn.Loop.Modify(_fd, read: true, write: false);
+                }
+
+                _conn.Loop.NoteSend();
+                if (_bodyWriteOutstanding)
+                {
+                    _bodyWriteOutstanding = false;
+                    CommitBodyWrite(_pendingTake);
+                    _pendingTake = 0;
+                }
+
+                if (_writeLast && _bodySent >= _contentLength && _contentLength >= 0)
+                {
+                    Succeed();
+                }
+
+                return true;
+            }
+
+            return FlushClient();
+        }
+
+        private bool FlushClient()
+        {
+            var flush = _stream.FlushBufferedAsync(CancellationToken.None);
+            if (!flush.IsCompleted)
+            {
+                _writePending = true;
+                _flushPending = true;
+                _write = flush;
+                _pauseOrigin = true;
+                if (_fd >= 0)
+                {
+                    _conn.Loop.Modify(_fd, read: false, write: false);
+                }
+
+                flush.GetAwaiter().UnsafeOnCompleted(_onWriteDone);
+                return false;
+            }
+
+            flush.GetAwaiter().GetResult();
+            _pauseOrigin = false;
+            if (_fd >= 0)
+            {
+                _conn.Loop.Modify(_fd, read: true, write: false);
+            }
+
+            _conn.Loop.NoteSend();
+            if (_bodyWriteOutstanding)
+            {
+                _bodyWriteOutstanding = false;
+                CommitBodyWrite(_pendingTake);
+                _pendingTake = 0;
+            }
+
+            if (_writeLast && _contentLength >= 0 && _bodySent >= _contentLength)
+            {
+                Succeed();
+            }
+
+            return true;
+        }
+
+        private void CommitBodyWrite(int take)
+        {
+            _bodySent += take;
+            int rest = _payloadFilled - take;
+            if (rest > 0)
+            {
+                Buffer.BlockCopy(_originBuf!, H3DataWire.HeaderReserve + take, _originBuf!, H3DataWire.HeaderReserve, rest);
+            }
+
+            _payloadFilled = Math.Max(0, rest);
+        }
+
+        private void Succeed()
+        {
+            if (Finished)
+            {
+                return;
+            }
+
+            Finished = true;
+            ReleaseOrigin(keepAlive: !_closeOrigin);
+            _conn.Loop.NoteRequest();
+            if (!_writePending)
+            {
+                ReturnScratch();
             }
         }
 
-        private void WriteClientData(ReadOnlyMemory<byte> body, bool last)
+        private void Fail()
         {
-            byte[] frame = new byte[16 + body.Length];
-            int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Data, (ulong)body.Length);
-            body.Span.CopyTo(frame.AsSpan(header));
-            var pending = _stream.WriteAsync(frame.AsMemory(0, header + body.Length), completeWrites: last, CancellationToken.None);
-            if (!pending.IsCompletedSuccessfully)
+            if (Finished)
             {
-                pending.AsTask().GetAwaiter().GetResult();
+                return;
             }
 
-            var flush = _stream.FlushAsync(CancellationToken.None);
-            if (!flush.IsCompletedSuccessfully)
+            Finished = true;
+            try
             {
-                flush.GetAwaiter().GetResult();
+                byte[] qpack = H3SessionlessDispatch.StatusBlock(502);
+                byte[] frame = ArrayPool<byte>.Shared.Rent(16 + qpack.Length);
+                int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)qpack.Length);
+                qpack.CopyTo(frame.AsSpan(header));
+                var pending = _stream.WriteAsync(frame.AsMemory(0, header + qpack.Length), completeWrites: true, CancellationToken.None);
+                if (pending.IsCompleted)
+                {
+                    ArrayPool<byte>.Shared.Return(frame);
+                }
+            }
+            catch (Exception)
+            {
+            }
+
+            ReleaseOrigin(keepAlive: false);
+            if (!_writePending)
+            {
+                ReturnScratch();
+            }
+        }
+
+        private void ReturnScratch()
+        {
+            if (_scratchReturned)
+            {
+                return;
+            }
+
+            _scratchReturned = true;
+            if (_headers is not null)
+            {
+                Http3RequestStream.ReturnHeaderList(_headers);
+                _headers = null;
+            }
+
+            if (_qpackRented && _qpack is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_qpack);
+            }
+
+            _qpack = null;
+            _conn.LoopState.ReturnHeader(_hdrBuf);
+            _hdrBuf = null;
+            _conn.LoopState.ReturnOrigin(_originBuf);
+            _originBuf = null;
+            if (_originReq is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_originReq);
+                _originReq = null;
+            }
+
+            try
+            {
+                _stream.Dispose();
+            }
+            catch (Exception)
+            {
             }
         }
 
@@ -614,7 +1146,6 @@ internal static class H3OneThreadHttp3
             if (_fd >= 0)
             {
                 _conn.Loop.Unregister(_fd);
-                _conn.OriginState.ByFd.TryRemove(_fd, out _);
                 _conn.Loop.NoteOrigin(-1);
                 _fd = -1;
             }
@@ -624,34 +1155,21 @@ internal static class H3OneThreadHttp3
                 return;
             }
 
-            if (keepAlive && !_origin.IsClosed)
+            RecycleOrClose(_origin, keepAlive);
+            _origin = null;
+        }
+
+        private void RecycleOrClose(TcpServerConnection origin, bool keepAlive)
+        {
+            if (keepAlive && !origin.IsClosed && _conn.LoopState.Idle.Count < 128)
             {
-                _conn.OriginState.Idle.Push(_origin);
+                _conn.LoopState.Idle.Push(origin);
                 _conn.Loop.NoteOrigin(1);
             }
             else
             {
-                Http3OriginBridge.ReleaseFlatOrigin(_conn.Server, _origin, close: true);
+                Http3OriginBridge.ReleaseFlatOrigin(_conn.Server, origin, close: true);
             }
-
-            _origin = null;
-        }
-
-        private void Fail()
-        {
-            try
-            {
-                byte[] qpack = H3SessionlessDispatch.StatusBlock(502);
-                byte[] frame = new byte[16 + qpack.Length];
-                int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)qpack.Length);
-                qpack.CopyTo(frame.AsSpan(header));
-                _ = _stream.WriteAsync(frame.AsMemory(0, header + qpack.Length), completeWrites: true, CancellationToken.None);
-            }
-            catch (Exception)
-            {
-            }
-
-            ReleaseOrigin(keepAlive: false);
         }
     }
 
@@ -666,45 +1184,6 @@ internal static class H3OneThreadHttp3
         }
 
         return -1;
-    }
-
-    private static bool TryParseResponse(byte[] buffer, int headerEnd, out int status, out long contentLength)
-    {
-        status = 0;
-        contentLength = -1;
-        string text = Encoding.ASCII.GetString(buffer, 0, headerEnd);
-        int lineEnd = text.IndexOf("\r\n", StringComparison.Ordinal);
-        if (lineEnd < 0)
-        {
-            return false;
-        }
-
-        string[] parts = text[..lineEnd].Split(' ');
-        if (parts.Length < 2 || !int.TryParse(parts[1], out status))
-        {
-            return false;
-        }
-
-        int at = lineEnd + 2;
-        while (at < headerEnd)
-        {
-            int next = text.IndexOf("\r\n", at, StringComparison.Ordinal);
-            if (next < 0 || next == at)
-            {
-                break;
-            }
-
-            ReadOnlySpan<char> line = text.AsSpan(at, next - at);
-            int colon = line.IndexOf(':');
-            if (colon > 0 && line[..colon].Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-            {
-                _ = long.TryParse(line[(colon + 1)..].Trim(), out contentLength);
-            }
-
-            at = next + 2;
-        }
-
-        return status > 0;
     }
 
     private static unsafe int Recv(int fd, Span<byte> buffer)
@@ -727,15 +1206,15 @@ internal static class H3OneThreadHttp3
         }
     }
 
-    private static unsafe void SendAll(int fd, ReadOnlySpan<byte> data)
+    private static unsafe bool TrySend(int fd, ReadOnlySpan<byte> data, out int sent)
     {
-        int sent = 0;
+        sent = 0;
         while (sent < data.Length)
         {
             nint n;
             fixed (byte* pointer = data)
             {
-                n = LinuxEpollNative.Send(fd, pointer + sent, (nuint)(data.Length - sent), LinuxEpollNative.MsgNoSignal);
+                n = LinuxEpollNative.Send(fd, pointer + sent, (nuint)(data.Length - sent), LinuxEpollNative.MsgNoSignal | LinuxEpollNative.MsgDontWait);
             }
 
             if (n > 0)
@@ -747,10 +1226,12 @@ internal static class H3OneThreadHttp3
             int err = Marshal.GetLastPInvokeError();
             if (err is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr)
             {
-                continue;
+                return false;
             }
 
             throw new SocketException(err);
         }
+
+        return true;
     }
 }

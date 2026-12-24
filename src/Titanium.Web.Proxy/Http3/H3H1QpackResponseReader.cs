@@ -37,6 +37,62 @@ internal static class H3H1QpackResponseReader
     }
 
     /// <summary>
+    ///     Parses a complete H1 response head already in <paramref name="head"/> (status line through the
+    ///     blank line) into a pooled QPACK block. Used by the one-thread loop so it does not allocate an
+    ///     <see cref="HttpStream"/> or round-trip header bytes through strings.
+    /// </summary>
+    internal static bool TryReadBufferedHead(ReadOnlySpan<byte> head, QpackContext? qpackContext, out Result? result, out int statusCode)
+    {
+        result = null;
+        statusCode = 0;
+        var lineEnd = IndexOfCrlf(head);
+        if (lineEnd < 0)
+            return false;
+
+        var statusLine = head[..lineEnd];
+        var sp1 = statusLine.IndexOf((byte)' ');
+        if (sp1 < 0 || sp1 + 4 > statusLine.Length)
+            return false;
+        if (!Utf8Parser.TryParse(statusLine.Slice(sp1 + 1, 3), out statusCode, out _) || statusCode <= 0)
+            return false;
+
+        using var builder = QpackEncoder.RentResponseBlockBuilder(statusCode, qpackContext);
+        long contentLength = -1;
+        var isChunked = false;
+        var connectionClose = false;
+        var at = lineEnd + 2;
+        while (at < head.Length)
+        {
+            var rest = head[at..];
+            var next = IndexOfCrlf(rest);
+            if (next < 0)
+                return false;
+            if (next == 0)
+            {
+                result = Finish(builder, contentLength, isChunked, connectionClose, default, used: null);
+                return result is not null;
+            }
+
+            ConsumeLine(rest[..next], builder, ref contentLength, ref isChunked, ref connectionClose,
+                alsoPopulate: null, responsePatch: default, used: null);
+            at += next + 2;
+        }
+
+        return false;
+    }
+
+    private static int IndexOfCrlf(ReadOnlySpan<byte> data)
+    {
+        for (var i = 1; i < data.Length; i++)
+        {
+            if (data[i] == (byte)'\n' && data[i - 1] == (byte)'\r')
+                return i - 1;
+        }
+
+        return -1;
+    }
+
+    /// <summary>
     ///     Parses a header block that is already in the unread window. False when another read is required,
     ///     so the caller does not enter the async fill path.
     /// </summary>

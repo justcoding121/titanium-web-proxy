@@ -24,6 +24,8 @@ internal static unsafe partial class LinuxEpollNative // NOSONAR S6640 -- kernel
 
     internal const int EpollCtlDel = 2;
 
+    internal const int EpollCtlMod = 3;
+
     internal const int EpollCloExec = 0x80000;
 
     internal const int EfdNonBlock = 0x800;
