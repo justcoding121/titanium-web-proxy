@@ -10,9 +10,15 @@ internal static class H3OneThreadGate
 
     internal const string LoopCountVariable = "TITANIUM_H3_ONE_THREAD_LOOPS";
 
+    internal const string PlaceVariable = "TITANIUM_H3_ONE_THREAD_PLACE";
+
     internal static readonly bool Enabled =
         OperatingSystem.IsLinux()
         && string.Equals(Environment.GetEnvironmentVariable(EnableVariable), "1", StringComparison.Ordinal);
+
+    internal static readonly bool PlaceEnabled =
+        Enabled
+        && string.Equals(Environment.GetEnvironmentVariable(PlaceVariable), "1", StringComparison.Ordinal);
 
     internal static readonly int LoopCount = Enabled ? ResolveLoopCount() : 0;
 

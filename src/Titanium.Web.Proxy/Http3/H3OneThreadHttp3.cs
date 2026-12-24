@@ -56,6 +56,11 @@ internal static class H3OneThreadHttp3
             return false;
         }
 
+        if (H3OneThreadGate.PlaceEnabled)
+        {
+            loop = ManagedQuicListener.PlaceAfterHandshake(connection, loop);
+        }
+
         var conn = new Conn(connection, endPoint, auth, server, loop);
         if (!Connections.TryAdd(connection, conn))
         {

@@ -814,6 +814,15 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         // listener has no receive loop to keep responsive, and its caller expects the replies before the handle call returns.
         if (_injected || H3OneThreadGate.Enabled || TrackHandshakeOnListener(tracked))
         {
+            if (H3OneThreadGate.PlaceEnabled
+                && tracked.HomeLoop is not null
+                && H3OneThreadGate.CurrentLoop is OneThreadLoop here
+                && !ReferenceEquals(here, tracked.HomeLoop))
+            {
+                // The datagram arrived on a loop that does not own the connection. The caller posts it.
+                return new ValueTask<Tracked?>(tracked);
+            }
+
             return HandleHereAsync(tracked, datagram, cancellationToken);
         }
 
@@ -1274,8 +1283,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             {
                 BindConnection(tracked.Connection, shard.OneThread);
                 shard.OneThread.AddOwned(tracked);
+                tracked.HomeLoop = shard.OneThread;
             }
         }
+
+        ConnectionTracked[tracked.Connection] = tracked;
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
         return tracked;
@@ -1449,7 +1461,17 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
                 tracked.MarkRemoved();
-                tracked.Shard?.OneThread?.RemoveOwned(tracked);
+                OneThreadLoop? home = tracked.HomeLoop ?? tracked.Shard?.OneThread;
+                if (home is not null)
+                {
+                    home.Post(() =>
+                    {
+                        home.DropPlaced(tracked);
+                        home.RemoveOwned(tracked);
+                    });
+                }
+                ConnectionLoops.TryRemove(tracked.Connection, out _);
+                ConnectionTracked.TryRemove(tracked.Connection, out _);
                 lock (_deadlineGate)
                 {
                     if (ReferenceEquals(_minHolder, tracked))
@@ -1777,6 +1799,14 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         /// <summary>The shard that owns this connection's socket, or null for a test-only placeholder.</summary>
         internal UdpShard? Shard { get; }
+
+        /// <summary>The one-thread loop that owns this connection after placement, or the shard loop.</summary>
+        internal OneThreadLoop? HomeLoop { get; set; }
+
+        /// <summary>Connected receive socket for this connection when placement is on.</summary>
+        internal UdpSocketTransport? PlacedSocket { get; set; }
+
+        internal IPEndPoint? PlacedPeer { get; set; }
 
         internal byte[] LocalId { get; }
 

@@ -18,6 +18,8 @@ public sealed partial class ManagedQuicListener
 
     private static readonly ConcurrentDictionary<ManagedQuicConnection, OneThreadLoop> ConnectionLoops = new();
 
+    private static readonly ConcurrentDictionary<ManagedQuicConnection, Tracked> ConnectionTracked = new();
+
     private OneThreadLoop[]? _oneThreadLoops;
 
     private void StartOneThreadLoops()
@@ -99,6 +101,11 @@ public sealed partial class ManagedQuicListener
         private int _openOrigins;
         private int _listedRequests;
         private int _zombies;
+        private int _liveConns;
+        private int _reserved;
+        private int _placed;
+        private long _posted;
+        private long _placedRecvs;
         private long _lastDumpTicks;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
@@ -110,15 +117,46 @@ public sealed partial class ManagedQuicListener
 
         internal int Index => _index;
 
+        internal int LiveConnections => Volatile.Read(ref _liveConns) + Volatile.Read(ref _reserved);
+
+        internal void ReserveConnection() => Interlocked.Increment(ref _reserved);
+
         internal void AddOwned(Tracked tracked)
         {
             if (!_owned.Contains(tracked))
             {
                 _owned.Add(tracked);
+                Interlocked.Increment(ref _liveConns);
+                if (Volatile.Read(ref _reserved) > 0)
+                {
+                    Interlocked.Decrement(ref _reserved);
+                }
             }
         }
 
-        internal void RemoveOwned(Tracked tracked) => _owned.Remove(tracked);
+        internal void RemoveOwned(Tracked tracked)
+        {
+            if (_owned.Remove(tracked))
+            {
+                Interlocked.Decrement(ref _liveConns);
+            }
+        }
+
+        internal void NotePlaced() => Interlocked.Increment(ref _placed);
+
+        internal void NoteUnplaced() => Interlocked.Decrement(ref _placed);
+
+        internal void NotePosted() => Interlocked.Increment(ref _posted);
+
+        internal void OpenPlacedIfNeeded(Tracked? tracked)
+        {
+            if (tracked is not null)
+            {
+                _owner.OpenPlacedSocket(tracked, this);
+            }
+        }
+
+        internal void DropPlaced(Tracked tracked) => _owner.ClosePlacedSocket(tracked);
 
         internal void NoteClient() => Interlocked.Increment(ref _clients);
 
@@ -231,6 +269,12 @@ public sealed partial class ManagedQuicListener
             string line =
                 "h3-one-thread loop=" + _index
                 + " id=" + GetHashCode().ToString(CultureInfo.InvariantCulture)
+                + " conns=" + Volatile.Read(ref _liveConns)
+                + " open_req=" + _listedRequests
+                + " origin_socks=" + _openOrigins
+                + " placed=" + Volatile.Read(ref _placed)
+                + " posted=" + Interlocked.Read(ref _posted)
+                + " placed_recvs=" + Interlocked.Read(ref _placedRecvs)
                 + " clients=" + Volatile.Read(ref _clients)
                 + " requests=" + Interlocked.Read(ref _requests)
                 + " origins=" + Volatile.Read(ref _origins)
@@ -336,6 +380,11 @@ public sealed partial class ManagedQuicListener
                     if (udpReady)
                     {
                         DrainUdp();
+                    }
+
+                    if (H3OneThreadGate.PlaceEnabled)
+                    {
+                        DrainAllPlaced();
                     }
 
                     RunTimeouts();
@@ -472,21 +521,111 @@ public sealed partial class ManagedQuicListener
                     _touched.Clear();
                     for (int i = 0; i < queued; i++)
                     {
-                        ValueTaskAccept(((IUdpPacketTransport)udp).QueuedDatagram(i), ((IUdpPacketTransport)udp).QueuedRemote(i), _touched);
+                        ReadOnlySpan<byte> datagram = ((IUdpPacketTransport)udp).QueuedDatagram(i);
+                        IPEndPoint remote = ((IUdpPacketTransport)udp).QueuedRemote(i);
+                        if (TryForward(datagram, remote))
+                        {
+                            continue;
+                        }
+
+                        ValueTaskAccept(datagram, remote, _touched);
                     }
 
                     for (int i = 0; i < _touched.Count; i++)
                     {
                         Tracked tracked = _touched[i];
                         _ = _owner.CompleteAsync(tracked);
-                        BindConnection(tracked.Connection, this);
-                        AddOwned(tracked);
+                        if (tracked.HomeLoop is null || ReferenceEquals(tracked.HomeLoop, this))
+                        {
+                            BindConnection(tracked.Connection, this);
+                            AddOwned(tracked);
+                        }
+
                         OneThreadAfterConnection?.Invoke(tracked.Connection);
                     }
                 }
                 finally
                 {
                     ((IUdpPacketTransport)udp).ReleaseQueued();
+                }
+            }
+        }
+
+        private bool TryForward(ReadOnlySpan<byte> datagram, IPEndPoint remote)
+        {
+            if (!H3OneThreadGate.PlaceEnabled)
+            {
+                return false;
+            }
+
+            if (!_owner.TryPeekTracked(datagram, out Tracked? tracked) || tracked is null)
+            {
+                return false;
+            }
+
+            OneThreadLoop? home = tracked.HomeLoop;
+            if (home is null || ReferenceEquals(home, this))
+            {
+                return false;
+            }
+
+            byte[] copy = datagram.ToArray();
+            IPEndPoint peer = new(remote.Address, remote.Port);
+            NotePosted();
+            home.Post(() => home.AcceptPosted(tracked, copy, peer));
+            return true;
+        }
+
+        internal void AcceptPosted(Tracked tracked, byte[] datagram, IPEndPoint remote)
+        {
+            _owner.HandlePlacedDatagram(tracked, datagram, remote);
+        }
+
+        internal void DrainPlaced(Tracked tracked)
+        {
+            UdpSocketTransport? socket = tracked.PlacedSocket;
+            if (socket is null)
+            {
+                return;
+            }
+
+            int taken = 0;
+            while (taken < 32)
+            {
+                int queued = ((IUdpPacketTransport)socket).ReceiveQueued(32 - taken);
+                if (queued <= 0)
+                {
+                    break;
+                }
+
+                taken += queued;
+                Interlocked.Increment(ref _placedRecvs);
+                NoteRecv();
+                try
+                {
+                    for (int i = 0; i < queued; i++)
+                    {
+                        _owner.HandlePlacedDatagram(
+                            tracked,
+                            ((IUdpPacketTransport)socket).QueuedDatagram(i),
+                            ((IUdpPacketTransport)socket).QueuedRemote(i));
+                    }
+                }
+                finally
+                {
+                    ((IUdpPacketTransport)socket).ReleaseQueued();
+                }
+            }
+        }
+
+        private void DrainAllPlaced()
+        {
+            for (int i = 0; i < _owned.Count; i++)
+            {
+                Tracked tracked = _owned[i];
+                if (tracked.PlacedSocket is not null)
+                {
+                    DrainPlaced(tracked);
                 }
             }
         }
