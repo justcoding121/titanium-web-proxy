@@ -147,6 +147,7 @@ internal sealed class QuicPlaintextSpans
                 written = header.Length;
             }
 
+            // Bytes past the written prefix were never stored, so they stay zero and only this prefix is cleared.
             if (written > 0)
             {
                 System.Security.Cryptography.CryptographicOperations.ZeroMemory(header.AsSpan(0, written));

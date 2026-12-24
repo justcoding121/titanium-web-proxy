@@ -2349,6 +2349,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (extras.Prepared)
         {
             keyPhase = extras.KeyPhase;
+            // The batch snapshot is valid only while this phase can still seal. Crossing the confidentiality
+            // limit mid-batch must rotate keys or close, the same as the per-packet check.
+            if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true } && !_keys.CanSealOneMore()
+                && !TryPrepareOneRttSend(kind, ref protector, buffer, out keyPhase))
+            {
+                return 0;
+            }
+
+            if (_applicationSend is not null)
+            {
+                protector = _applicationSend;
+            }
         }
         else if (!TryPrepareOneRttSend(kind, ref protector, buffer, out keyPhase))
         {
@@ -3782,6 +3794,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int sealedLength = SealAndStageSpans(QuicPacketKind.OneRtt, protector, spans, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase));
         cursor.Spans = null;
         cursor.Frame = null!;
+        if (prepared && _applicationSend is not null)
+        {
+            cursor.PreparedProtector = _applicationSend;
+            cursor.PreparedKeyPhase = SendKeyPhase;
+        }
+
         if (sealedLength > 0)
         {
             cursor.Frame = _buffers.Rent(cursor.FrameRoom);
