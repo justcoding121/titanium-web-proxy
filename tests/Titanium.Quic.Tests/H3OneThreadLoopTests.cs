@@ -444,7 +444,19 @@ public sealed class H3OneThreadLoopTests
         Assert.IsFalse(ping.IsCompleted, "the posted flush waited for the incomplete send");
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
-        await EchoOnce(pair);
+        var receivePending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuicConnectionSession.IncompleteFlushForTest = receivePending.Task;
+        Task echo = EchoOnce(pair);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the receive path took the incomplete send");
+        Assert.IsFalse(echo.IsCompleted, "the receive flush waited for the incomplete send");
+        receivePending.TrySetResult(true);
+        await echo.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
@@ -472,10 +484,53 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
-        Task echo = EchoOnce(pair);
-        await Task.Delay(30);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        var payload = new byte[24 * 1024];
+        payload[0] = 9;
+        Task write = outbound.WriteAsync(payload, completeWrites: true, cancel.Token).AsTask();
+        await Task.Delay(50);
         hold.Set();
-        await echo.WaitAsync(TimeSpan.FromSeconds(10));
+        await write.WaitAsync(TimeSpan.FromSeconds(10));
+        ManagedQuicStream inbound = await accept;
+        var sink = new byte[payload.Length];
+        int got = 0;
+        while (got < payload.Length)
+        {
+            int read = await inbound.ReadAsync(sink.AsMemory(got), cancel.Token);
+            Assert.IsTrue(read > 0, "the held burst reached the server");
+            got += read;
+        }
+
+        Assert.AreEqual(9, sink[0]);
+        await inbound.WriteAsync(new byte[] { 9 }, completeWrites: true, cancel.Token);
+        var back = new byte[1];
+        int echoed = await outbound.ReadAsync(back, cancel.Token);
+        Assert.AreEqual(1, echoed);
+        Assert.AreEqual(9, back[0]);
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AFaultedLoopSendLeavesTheLoopUp()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        QuicConnectionSession.IncompleteFlushForTest = Task.FromException(new InvalidOperationException("send fault"));
+        try
+        {
+            await EchoOnce(pair);
+        }
+        catch (Exception)
+        {
+        }
+
+        await using Pair next = await Connect(listener);
+        await EchoOnce(next);
         Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
