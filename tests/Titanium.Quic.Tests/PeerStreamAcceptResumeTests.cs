@@ -48,18 +48,22 @@ public sealed class PeerStreamAcceptResumeTests
         Assert.IsFalse(wait.IsCompleted);
 
         int resumeThread = 0;
+        bool resumedDuringFlush = false;
+        bool flushReturned = false;
         var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
         wait.GetAwaiter().OnCompleted(() =>
         {
+            resumedDuringFlush = !Volatile.Read(ref flushReturned);
             resumeThread = Environment.CurrentManagedThreadId;
             done.TrySetResult(wait.GetAwaiter().GetResult());
         });
 
         Assert.IsTrue(pair.Server.SessionForTest.CompletePeerAcceptForTest(8, resumeInline: false));
+        Volatile.Write(ref flushReturned, true);
         ulong id = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(8UL, id);
         Assert.AreNotEqual(0, resumeThread);
-        Assert.AreNotEqual(Environment.CurrentManagedThreadId, resumeThread);
+        Assert.IsFalse(resumedDuringFlush, "A listener flush must not resume the accept on the flushing thread.");
     }
 
     [TestMethod]
