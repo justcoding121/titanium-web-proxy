@@ -128,6 +128,18 @@ public sealed class QuicReceiveRaceTests
         Assert.AreEqual(2, race.Take().Count);
     }
 
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task AWaitLongerThanTheTimerMaximumDoesNotThrow()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var hanging = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<bool> wait = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(hanging.Task), TimeSpan.MaxValue, CancellationToken.None);
+        hanging.SetResult(new UdpReceived(3, new IPEndPoint(IPAddress.Loopback, 9)));
+        Assert.IsTrue(await wait);
+        Assert.AreEqual(3, race.Take().Count);
+    }
+
     private static bool RunsContinuationsAsynchronously(QuicReceiveRace race)
     {
         object boxed = typeof(QuicReceiveRace).GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)!
