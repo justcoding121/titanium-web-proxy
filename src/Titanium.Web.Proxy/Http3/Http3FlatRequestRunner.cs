@@ -1540,32 +1540,31 @@ internal sealed class H3FlatRequestRunner
         while (left > 0)
         {
             var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
-            int got;
+            var handedOff = false;
             try
             {
                 var want = (int)Math.Min(H3DataWire.MaxPayload, left);
-                got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
+                int got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
                     .ConfigureAwait(false);
-            }
-            catch
-            {
-                ArrayPool<byte>.Shared.Return(buf);
-                throw;
-            }
+                if (got <= 0)
+                {
+                    _closeOrigin = true;
+                    break;
+                }
 
-            if (got <= 0)
-            {
-                ArrayPool<byte>.Shared.Return(buf);
-                _closeOrigin = true;
-                break;
+                left -= got;
+                var start = H3DataWire.PrefixDataHeader(buf, got);
+                var complete = left == 0;
+                handedOff = true;
+                await _stream.WriteOwnedAsync(buf, start, H3DataWire.HeaderReserve - start + got, complete, ReturnSharedBuffer, _token)
+                    .ConfigureAwait(false);
+                MarkResponseWritten(complete);
             }
-
-            left -= got;
-            var start = H3DataWire.PrefixDataHeader(buf, got);
-            var complete = left == 0;
-            await _stream.WriteOwnedAsync(buf, start, H3DataWire.HeaderReserve - start + got, complete, ReturnSharedBuffer, _token)
-                .ConfigureAwait(false);
-            MarkResponseWritten(complete);
+            finally
+            {
+                if (!handedOff)
+                    ArrayPool<byte>.Shared.Return(buf);
+            }
         }
     }
 

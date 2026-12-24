@@ -493,6 +493,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryGetPeerStop(ulong streamId, out long applicationError) =>
         _flow.TryGetPeerStop(streamId, out applicationError);
 
+    internal void NotePeerStopForTest(ulong streamId, long applicationError) =>
+        _flow.ForcePeerStopForTest(streamId, applicationError);
+
     /// <summary>Takes the streams that became readable since the last drain. See `QuicFlow.DrainWake`.</summary>
     internal void DrainReadable(List<ulong> destination) => _flow.DrainWake(destination);
 

@@ -200,7 +200,7 @@ public sealed class QuicOwnedBufferHandoffTests
         var remote = new IPEndPoint(IPAddress.Loopback, 9);
         using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
-        session.StopSending(0, 42);
+        core.NotePeerStopForTest(0, 42);
 
         var returned = new List<byte[]>();
         byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);

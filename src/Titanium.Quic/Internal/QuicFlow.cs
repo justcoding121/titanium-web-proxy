@@ -1119,6 +1119,13 @@ internal sealed class QuicFlow
         return true;
     }
 
+    internal void ForcePeerStopForTest(ulong streamId, long applicationError)
+    {
+        StreamFlow stream = OpenObserved(streamId);
+        stream.StopSending = true;
+        stream.StopError = applicationError;
+    }
+
     internal bool TryGetPeerStop(ulong streamId, out long applicationError)
     {
         applicationError = 0;
