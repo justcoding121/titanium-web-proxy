@@ -51,10 +51,14 @@ public class Http2ConnectionBoundAuthDowngradeTests
         }
 
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (diagnostics.IsEmpty && DateTime.UtcNow < deadline)
-            await Task.Delay(50).ConfigureAwait(false);
+        AuthDiagnosticEventArgs? report = null;
+        while (report == null && DateTime.UtcNow < deadline)
+        {
+            report = diagnostics.FirstOrDefault(d => d.Kind == AuthDiagnosticKind.Http11Required);
+            if (report == null)
+                await Task.Delay(50).ConfigureAwait(false);
+        }
 
-        var report = diagnostics.FirstOrDefault(d => d.Kind == AuthDiagnosticKind.Http11Required);
         Assert.IsNotNull(report, "the HTTP_1_1_REQUIRED downgrade must be reported");
         Assert.AreEqual(401, report!.StatusCode);
         Assert.AreEqual("Negotiate", report.Scheme);
