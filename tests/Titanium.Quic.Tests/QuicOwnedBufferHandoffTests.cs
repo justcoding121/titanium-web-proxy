@@ -229,4 +229,125 @@ public sealed class QuicOwnedBufferHandoffTests
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
     }
+
+    [TestMethod]
+    public void AdoptOfSixtyFourKilobytesAfterHeadersTakesTheBufferAndReadsAcrossTheEdge()
+    {
+        var send = new QuicSendBuffer();
+        byte[] adopted = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var returned = new List<byte[]>();
+        try
+        {
+            byte[] header = new byte[10];
+            for (int i = 0; i < header.Length; i++)
+                header[i] = (byte)(0x10 + i);
+            send.Write(header);
+
+            const int length = 64 * 1024;
+            for (int i = 0; i < length; i++)
+                adopted[i] = (byte)(i * 7 + 3);
+
+            send.Adopt(adopted, 0, length, returned.Add);
+
+            Assert.AreEqual(0, returned.Count, "a 64 KB adopt is taken whole, not copied");
+            Assert.AreEqual(header.Length + length, send.End);
+            Assert.AreEqual(2, send.PooledBlockCount);
+            Assert.AreEqual(header.Length, send.FirstCapacity, "the header block is sealed at its written bytes");
+            Assert.AreEqual(length, send.TailCapacity);
+
+            (byte[] array, int offset) = send.PayloadSpan(header.Length);
+            Assert.AreSame(adopted, array);
+            Assert.AreEqual(0, offset);
+
+            byte[] all = send.ToArray(0, header.Length + length);
+            CollectionAssert.AreEqual(header, all.AsSpan(0, header.Length).ToArray());
+            CollectionAssert.AreEqual(adopted.AsSpan(0, length).ToArray(), all.AsSpan(header.Length, length).ToArray());
+        }
+        finally
+        {
+            send.Discard();
+            if (returned.Count == 0)
+                ArrayPool<byte>.Shared.Return(adopted);
+        }
+    }
+
+    [TestMethod]
+    public void AdoptOfSixtyFourKilobytesWhileTheHeaderBlockIsReferencedStillTakesTheBuffer()
+    {
+        var send = new QuicSendBuffer();
+        byte[] adopted = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var returned = new List<byte[]>();
+        try
+        {
+            byte[] header = new byte[10];
+            for (int i = 0; i < header.Length; i++)
+                header[i] = (byte)(0x20 + i);
+            send.Write(header);
+            send.Retain(0, header.Length);
+
+            const int length = 64 * 1024;
+            for (int i = 0; i < length; i++)
+                adopted[i] = (byte)(i * 5 + 1);
+
+            send.Adopt(adopted, 0, length, returned.Add);
+
+            Assert.AreEqual(0, returned.Count, "the referenced header block is not returned and the adopt is taken whole");
+            Assert.AreEqual(2, send.PooledBlockCount);
+            Assert.AreEqual(header.Length, send.FirstCapacity);
+
+            (byte[] array, int offset) = send.PayloadSpan(header.Length);
+            Assert.AreSame(adopted, array);
+            Assert.AreEqual(0, offset);
+
+            byte[] all = send.ToArray(0, header.Length + length);
+            CollectionAssert.AreEqual(header, all.AsSpan(0, header.Length).ToArray());
+            CollectionAssert.AreEqual(adopted.AsSpan(0, length).ToArray(), all.AsSpan(header.Length, length).ToArray());
+
+            send.Release(0, header.Length);
+        }
+        finally
+        {
+            send.Discard();
+            if (returned.Count == 0)
+                ArrayPool<byte>.Shared.Return(adopted);
+        }
+    }
+
+    [TestMethod]
+    public void AdoptBelowTheCopyThresholdStillCopies()
+    {
+        var send = new QuicSendBuffer();
+        byte[] adopted = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var returned = new List<byte[]>();
+        try
+        {
+            byte[] header = new byte[10];
+            for (int i = 0; i < header.Length; i++)
+                header[i] = (byte)(0x30 + i);
+            send.Write(header);
+
+            const int length = 4095;
+            byte[] expected = new byte[length];
+            for (int i = 0; i < length; i++)
+                expected[i] = (byte)(i * 3 + 2);
+            expected.CopyTo(adopted, 0);
+
+            send.Adopt(adopted, 0, length, returned.Add);
+
+            Assert.AreEqual(1, returned.Count, "an adopt below 4,096 bytes is copied and the buffer returned immediately");
+            Assert.AreSame(adopted, returned[0]);
+            Assert.AreEqual(header.Length + length, send.End);
+
+            byte[] all = send.ToArray(0, header.Length + length);
+            CollectionAssert.AreEqual(header, all.AsSpan(0, header.Length).ToArray());
+            CollectionAssert.AreEqual(expected, all.AsSpan(header.Length, length).ToArray());
+        }
+        finally
+        {
+            send.Discard();
+            if (returned.Count == 0)
+                ArrayPool<byte>.Shared.Return(adopted);
+        }
+    }
+
 }
