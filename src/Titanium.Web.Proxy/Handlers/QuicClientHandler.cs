@@ -423,6 +423,7 @@ public partial class ProxyServer
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
             MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
+            IdleTimeout = endPoint.IdleTimeout,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,

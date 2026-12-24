@@ -55,6 +55,8 @@ Titanium.Quic.ManagedQuicServerConnectionOptions
 Titanium.Quic.ManagedQuicServerConnectionOptions.AllowManagedStackUnderFips.get -> bool
 Titanium.Quic.ManagedQuicServerConnectionOptions.AllowManagedStackUnderFips.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.ManagedQuicServerConnectionOptions() -> void
+Titanium.Quic.ManagedQuicServerConnectionOptions.IdleTimeout.get -> System.TimeSpan
+Titanium.Quic.ManagedQuicServerConnectionOptions.IdleTimeout.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.MaxDatagramFrameSize.get -> int
 Titanium.Quic.ManagedQuicServerConnectionOptions.MaxDatagramFrameSize.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.ServerAuthenticationOptions.get -> System.Net.Security.SslServerAuthenticationOptions?

@@ -209,6 +209,17 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool IdleTimedOut
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _core.IdleTimedOut;
+            }
+        }
+    }
+
     /// <summary>
     /// True once the connection is closed, read without the gate. A read that has seen nothing notified to its stream parks
     /// only when this is false: a connection that died before the stream was opened moves no generation, so parking on it
@@ -1380,6 +1391,14 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.SetLocalMaxDatagramFrameSize(size);
+        }
+    }
+
+    internal void SetLocalIdleTimeout(ulong milliseconds)
+    {
+        lock (_gate)
+        {
+            _core.SetLocalIdleTimeout(milliseconds);
         }
     }
 

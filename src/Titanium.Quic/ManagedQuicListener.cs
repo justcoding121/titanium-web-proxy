@@ -211,6 +211,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
     internal static int ShardCountForTest => ShardCount();
 
+    /// <summary>Test hook. How many connections this listener still tracks.</summary>
+    internal int ConnectionCountForTest => _connections.Count;
+
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
     /// The listener does not open a socket.
@@ -1302,6 +1305,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.SetLocalMaxDatagramFrameSize((ulong)chosen.MaxDatagramFrameSize);
             }
 
+            if (chosen.IdleTimeout < TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(tracked), "The idle timeout is negative.");
+            }
+
+            if (chosen.IdleTimeout > TimeSpan.Zero)
+            {
+                tracked.Session.SetLocalIdleTimeout((ulong)chosen.IdleTimeout.TotalMilliseconds);
+            }
+
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {
                 Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));
@@ -1336,6 +1349,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (notify)
             {
                 tracked.Session.NotifyStreams();
+            }
+
+            // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
+            // datagram arrives to retire the map entry. Drop it on the tick that closed it.
+            if (tracked.Session.IdleTimedOut)
+            {
+                Forget(entry.Key, tracked);
+                continue;
             }
 
             if (Expire(tracked))

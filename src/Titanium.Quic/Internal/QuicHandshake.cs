@@ -3176,6 +3176,34 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Rewrites the local transport parameters before the server's first flight so <c>max_idle_timeout</c> is advertised
+    /// and enforced. The listener learns the value from the connection-options callback, which runs after <see cref="StartServer"/>.
+    /// Zero keeps the timeout disabled.
+    /// </summary>
+    internal void SetLocalIdleTimeout(ulong milliseconds)
+    {
+        _localIdleMs = milliseconds;
+        ArmIdle(_now);
+        if (_engine?.LocalTransportParameters is not byte[] current)
+        {
+            return;
+        }
+
+        if (!QuicTransportParametersCodec.TryRead(current, fromServer: !_client, retryReceived: false, out QuicTransportParameters parsed, out _))
+        {
+            return;
+        }
+
+        parsed.MaxIdleTimeout = milliseconds;
+        byte[] buffer = new byte[current.Length + 32];
+        int written = QuicTransportParametersCodec.Write(parsed, buffer);
+        if (written > 0)
+        {
+            _engine.LocalTransportParameters = buffer[..written];
+        }
+    }
+
     internal DatagramSendStatus TrySendDatagram(ReadOnlySpan<byte> payload, bool enforcePeerLimit = true)
     {
         if (IsClosed || _applicationSend is null || !HandshakeComplete)

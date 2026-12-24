@@ -220,4 +220,7 @@ public sealed class ManagedQuicServerConnectionOptions
     /// Zero, the default, does not advertise the parameter, so a received DATAGRAM frame is a protocol violation.
     /// </summary>
     public int MaxDatagramFrameSize { get; set; }
+
+    /// <summary>Gets or sets the idle timeout advertised to the peer. Zero leaves the timeout disabled. The default is zero.</summary>
+    public TimeSpan IdleTimeout { get; set; }
 }
