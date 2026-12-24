@@ -24,7 +24,6 @@ jobs:
     env:
       TITANIUM_SKIP_ROOT_STORE_UI: 1
       TITANIUM_NO_ELEVATE: 1
-      TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -42,6 +41,8 @@ jobs:
 
       - name: Repeat the full QUIC suite 15 times
         shell: pwsh
+        env:
+          TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $fails = 0
