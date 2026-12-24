@@ -132,8 +132,15 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
 
+    /// <summary>Test hook. The next loop flush returns this task so an incomplete send can be observed.</summary>
+    internal static Task? IncompleteFlushForTest;
+
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
-    internal Task FlushOnLoop() => StartFlush(wait: true).AsTask();
+    internal Task FlushOnLoop()
+    {
+        Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
+        return pending ?? StartFlush(wait: true).AsTask();
+    }
 
     private bool IsOwnedLoopCurrent()
     {

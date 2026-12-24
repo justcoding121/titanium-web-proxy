@@ -28,6 +28,23 @@ public sealed class H3OneThreadLoopTests
         H3OneThreadGate.FailStartForTest = false;
         H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
+        QuicConnectionSession.IncompleteFlushForTest = null;
+    }
+
+    [TestMethod]
+    public void SwitchFollowsTheOperatingSystemWhenTestsDoNotForceIt()
+    {
+        H3OneThreadGate.ResetForTest();
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.IsFalse(H3OneThreadGate.IsEnabled, "the loop stays off outside Linux");
+            return;
+        }
+
+        Assert.AreEqual(
+            H3OneThreadGate.DefaultEnabled
+                || string.Equals(Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable), "1", StringComparison.Ordinal),
+            H3OneThreadGate.IsEnabled);
     }
 
     [TestMethod]
@@ -401,9 +418,65 @@ public sealed class H3OneThreadLoopTests
         await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
         loop.Post(() => throw new InvalidOperationException("posted fault"));
         await EchoOnce(pair);
+        int wakesBefore = loop.WakeCountForTest;
         listener.ArmOwnedDeadlineForTest(pair.Server, DateTime.UtcNow.AddMilliseconds(-5).Ticks);
-        await Task.Delay(50);
-        Assert.IsTrue(loop.LastWaitTimeoutMsForTest <= 1, "a deadline already due does not wait, last wait " + loop.LastWaitTimeoutMsForTest);
+        var until = DateTime.UtcNow.AddSeconds(2);
+        while (loop.WakeCountForTest <= wakesBefore && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(loop.WakeCountForTest > wakesBefore, "a deadline already due woke the loop");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IncompleteSendDoesNotParkTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        Task ping = pair.Server.PingAsync().AsTask();
+        await Task.Delay(40);
+        Assert.IsFalse(ping.IsCompleted, "the posted flush waited for the incomplete send");
+        pending.TrySetResult(true);
+        await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        await EchoOnce(pair);
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UnknownHandshakeAndAHeldBurstStayOnTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using (var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+        {
+            udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            byte[] handshake =
+            [
+                0xE0, 0, 0, 0, 1,
+                1, 0xAA,
+                1, 0xBB,
+                2, 6, 7,
+            ];
+            udp.SendTo(handshake, listener.LocalEndPoint);
+        }
+
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        Task echo = EchoOnce(pair);
+        await Task.Delay(30);
+        hold.Set();
+        await echo.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
     [TestMethod]
