@@ -389,6 +389,30 @@ internal static partial class LinuxEpollEngine
             }
         }
 
+        /// <summary>
+        /// Parks until the socket is writable. Used for a non-blocking connect so the wait stays on
+        /// this engine and never registers the socket with the runtime socket engine.
+        /// </summary>
+        internal ValueTask WaitWritableAsync(CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled(cancellationToken);
+            }
+
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return ValueTask.FromException(new ObjectDisposedException(EpollStreamName));
+            }
+
+            if (_writable)
+            {
+                return default;
+            }
+
+            return Park(read: false, _writeEpoch, cancellationToken);
+        }
+
         internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
             if (buffer.Length == 0)
