@@ -1625,6 +1625,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (written == 0)
         {
             _buffers.Return(buffer);
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
+            }
+
             return;
         }
 
@@ -2395,6 +2400,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
             if (buffer.Shared)
             {
                 RewindFlight(buffer.FlightAt);
+            }
+
+            // A native seal failure zeros the packet and poisons the protector. The packet number is not
+            // advanced, so a retry would reuse the nonce. Close instead of sealing again.
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
             }
 
             return 0;
