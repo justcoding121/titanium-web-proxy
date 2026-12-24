@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // The test names the BCL error type. It does not open a platform listener.
 using System;
+using System.Diagnostics.Tracing;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -117,6 +118,221 @@ public sealed class QuicListenerFaultContainmentTests
         await AssertNewClientConnects(listener, cancel.Token);
         await secondClient.CloseAsync(0, cancel.Token);
         await secondServer.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AReleaseFaultClosesThatConnectionAndKeepsTheListener()
+    {
+        await AssertDrainFaultCloses(async (listener, server, client, cancel) =>
+        {
+            await PingAsync(client, cancel);
+            server.SessionForTest.FaultNextReleaseForTest = true;
+            listener.TryReleaseForTest(server);
+            await Task.CompletedTask;
+        });
+    }
+
+    [TestMethod]
+    public async Task AFlushFaultOnTheDrainClosesThatConnectionAndKeepsTheListener()
+    {
+        await AssertDrainFaultCloses(async (listener, server, client, cancel) =>
+        {
+            server.SessionForTest.FaultNextFlushForTest = true;
+            await PingAsync(client, cancel);
+        });
+    }
+
+    [TestMethod]
+    public async Task APoolDrainFaultClosesThatConnectionAndKeepsTheListener()
+    {
+        await AssertDrainFaultCloses(async (listener, server, client, cancel) =>
+        {
+            await PingAsync(client, cancel);
+            listener.FaultNextDrainForTest(server, preferReactor: false);
+            await PingAsync(client, cancel);
+        });
+    }
+
+    [TestMethod]
+    public async Task AReactorDrainFaultClosesThatConnectionAndKeepsTheListener()
+    {
+        await AssertDrainFaultCloses(async (listener, server, client, cancel) =>
+        {
+            await PingAsync(client, cancel);
+            listener.FaultNextDrainForTest(server, preferReactor: true);
+            await PingAsync(client, cancel);
+        });
+    }
+
+    [TestMethod]
+    public async Task AStartServerFaultLeavesTheListenerAccepting()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        listener.FaultNextStartServerForTest = true;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task failedConnect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await failedConnect;
+        await DrainReadyAsync(listener);
+        await AssertNewClientConnects(listener, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AFaultedReceiveLoopFailsEveryPendingAccept()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> first = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task<ManagedQuicConnection> second = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        listener.FaultNextPassForTest = true;
+        Task connect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await first.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await second.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        await connect;
+        try
+        {
+            await listener.DisposeAsync();
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    [TestMethod]
+    public async Task FaultReportsStopAtEightPerSecond()
+    {
+        using var sink = new FaultSink();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        for (int i = 0; i < 12; i++)
+        {
+            listener.ReportFaultForTest();
+        }
+
+        Assert.AreEqual(8, sink.Count, "fault reports were not limited to eight in one second");
+        foreach (string payload in sink.Payloads)
+        {
+            Assert.AreEqual("InvalidOperationException", payload);
+            Assert.IsFalse(payload.Contains("127.0.0.1", StringComparison.Ordinal), "a report carried a peer address");
+        }
+
+        await Task.CompletedTask;
+    }
+
+    [TestMethod]
+    public async Task AClientTimeoutFaultClosesThatSession()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+        client.SessionForTest.FaultNextTimeoutForTest = true;
+        await WaitClosed(client, cancel.Token);
+        Assert.IsTrue(client.SessionForTest.IsClosed, "the client timeout fault left the session open");
+        await AssertNewClientConnects(listener, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AnOrphanQueueFaultClosesTheSession()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+        await server.CloseAsync(0, cancel.Token);
+        listener.ContainOrphanQueueForTest(server.SessionForTest);
+        Assert.IsTrue(server.SessionForTest.IsClosed || server.SessionForTest.IsDisposed, "the orphan queue fault left the session open");
+        await client.CloseAsync(0, cancel.Token);
+        await AssertNewClientConnects(listener, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task ACloseFaultDuringContainStillForgetsTheConnection()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> acceptFirst = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection firstClient = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection firstServer = await acceptFirst;
+        firstServer.SessionForTest.FaultNextCloseForTest = true;
+        firstServer.SessionForTest.FaultNextHandleForTest = true;
+        await PingAsync(firstClient, cancel.Token);
+        await WaitClosed(firstServer, cancel.Token);
+        await AssertNewClientConnects(listener, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AClientFlushFaultClosesThatSession()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+        client.SessionForTest.FaultNextFlushForTest = true;
+        client.SessionForTest.RequestFlush();
+        await WaitClosed(client, cancel.Token);
+        Assert.IsTrue(client.SessionForTest.IsClosed, "the client flush fault left the session open");
+        await AssertNewClientConnects(listener, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    private static async Task AssertDrainFaultCloses(Func<ManagedQuicListener, ManagedQuicConnection, ManagedQuicConnection, CancellationToken, Task> fault)
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> acceptFirst = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection firstClient = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection firstServer = await acceptFirst;
+        Task<ManagedQuicConnection> acceptSecond = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection secondClient = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection secondServer = await acceptSecond;
+        await fault(listener, firstServer, firstClient, cancel.Token);
+        await WaitClosed(firstServer, cancel.Token);
+        Assert.IsTrue(firstServer.SessionForTest.IsClosed, "the drain fault left the connection open");
+        await PingAsync(secondClient, cancel.Token);
+        Assert.IsFalse(secondServer.SessionForTest.IsClosed, "the other client closed after the drain fault");
+        await AssertNewClientConnects(listener, cancel.Token);
+        await secondClient.CloseAsync(0, cancel.Token);
+        await secondServer.CloseAsync(0, cancel.Token);
+    }
+
+    private sealed class FaultSink : EventListener
+    {
+        internal int Count;
+
+        internal readonly System.Collections.Generic.List<string> Payloads = [];
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "Titanium-Quic")
+            {
+                EnableEvents(eventSource, EventLevel.Error);
+            }
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (eventData.EventName != "ConnectionFault")
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref Count);
+            if (eventData.Payload is { Count: > 0 } && eventData.Payload[0] is string text)
+            {
+                Payloads.Add(text);
+            }
+        }
     }
 
     private static async Task DrainReadyAsync(ManagedQuicListener listener)

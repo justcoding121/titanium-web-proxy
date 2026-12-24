@@ -76,6 +76,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws.</summary>
     internal bool FaultNextCompleteForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="StartServer"/> throws before a connection is stored.</summary>
+    internal bool FaultNextStartServerForTest { get; set; }
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
@@ -797,10 +800,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
                     string key = new string(hex[..hexLength]);
-                    tracked = StartServer(shard, id.ToArray(), remote, key);
-                    NoteIdLength(id.Length, 1);
-                    _connections[key] = tracked;
-                    created = true;
+                    try
+                    {
+                        tracked = StartServer(shard, id.ToArray(), remote, key);
+                    }
+                    catch (Exception exception) when (ShouldContain(exception))
+                    {
+                        ReportFault(exception);
+                        tracked = null;
+                    }
+
+                    if (tracked is not null)
+                    {
+                        NoteIdLength(id.Length, 1);
+                        _connections[key] = tracked;
+                        created = true;
+                    }
                 }
             }
         }
@@ -909,6 +924,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // claimed across the handoff, so the reactor continues the same drain and no second drain can start.
     private static bool DrainQueue(ShortHeaderQueue queue)
     {
+        if (queue.FaultNextDrainForTest)
+        {
+            queue.FaultNextDrainForTest = false;
+            throw new InvalidOperationException("injected drain fault");
+        }
+
         byte[][] batch = queue.Batch;
         int[] lengths = queue.Lengths;
         while (true)
@@ -1182,10 +1203,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             queue.Session.ReleaseAcknowledgement();
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (ShouldContain(exception))
         {
-            // A failed acknowledgement release must not tear down the listener.
+            ContainDrainFault(queue, exception);
         }
+    }
+
+    // A drain fault belongs to one connection. Close and forget that connection, then stop its drain.
+    // Cancellation, disposal, and out of memory are not contained.
+    private static void ContainDrainFault(ShortHeaderQueue queue, Exception exception)
+    {
+        if (queue.Owner is not null)
+        {
+            queue.Owner.Contain(queue, exception);
+        }
+
+        StopDrain(queue);
     }
 
     private static void ReturnBatch(ShortHeaderQueue queue, byte[][] batch, int taken)
@@ -1226,9 +1259,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             StopDrain(queue);
             return;
         }
-        catch (Exception)
+        catch (Exception exception) when (ShouldContain(exception))
         {
-            // A failed flush is observed here; the connection's own close path reports it to its reader.
+            ReturnBatch(queue, batch, taken);
+            ContainDrainFault(queue, exception);
+            return;
         }
 
         try
@@ -1258,10 +1293,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             // The session stopped while this drain was flushing. The drain ends; the process does not.
             StopDrain(queue);
         }
-        catch (Exception)
+        catch (Exception exception) when (ShouldContain(exception))
         {
-            // A connection that faults on its own thread must not take the drain down.
-            StopDrain(queue);
+            ContainDrainFault(queue, exception);
         }
     }
 
@@ -1305,6 +1339,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
     {
+        if (FaultNextStartServerForTest)
+        {
+            FaultNextStartServerForTest = false;
+            throw new InvalidOperationException("injected start fault");
+        }
+
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
         {
@@ -1656,6 +1696,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             Fail(tracked, reported);
         }
 
+        ReportFault(exception);
+    }
+
+    private void ReportFault(Exception exception)
+    {
         long now = Environment.TickCount64;
         long window = Volatile.Read(ref _faultWindowTicks);
         if (now - window >= 1000)
@@ -1664,13 +1709,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             Volatile.Write(ref _faultReports, 0);
         }
 
-        // A connection that keeps faulting must not fill the accept path or the trace. Eight reports a second is enough to see it.
         if (Interlocked.Increment(ref _faultReports) > 8)
         {
             return;
         }
 
-        _ = exception;
+        QuicEventSource.Log.ConnectionFault(exception.GetType().Name);
     }
 
     private void OnShardLoopFaulted(Task loop)
@@ -1681,7 +1725,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        FailClaimed(error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
+        ReportFault(error);
+        FailAllWaiters(error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
     }
 
     private void FailClaimed(Exception error)
@@ -1693,6 +1738,21 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         waiter?.TrySetException(error);
+    }
+
+    private void FailAllWaiters(Exception error)
+    {
+        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        lock (_gate)
+        {
+            waiters = _waiters.ToArray();
+            _waiters.Clear();
+        }
+
+        for (int i = 0; i < waiters.Length; i++)
+        {
+            waiters[i].TrySetException(error);
+        }
     }
 
     private static X509Certificate2 Certificate(ManagedQuicServerConnectionOptions options)
@@ -1844,6 +1904,64 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         bool matched = TryMatchShort(datagram, out Tracked? known);
         tracked = known;
         return matched;
+    }
+
+    internal void ReportFaultForTest() => ReportFault(new InvalidOperationException("injected report"));
+
+    internal void ContainOrphanQueueForTest(QuicConnectionSession session)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Session, session))
+            {
+                Forget(entry.Key, entry.Value);
+                break;
+            }
+        }
+
+        var queue = new ShortHeaderQueue { Owner = this, Session = session };
+        Contain(queue, new InvalidOperationException("injected orphan fault"));
+    }
+
+    internal void TryReleaseForTest(ManagedQuicConnection connection)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is not null)
+        {
+            TryRelease(queue);
+        }
+    }
+
+    internal void FaultNextDrainForTest(ManagedQuicConnection connection, bool preferReactor)
+    {
+        if (preferReactor)
+        {
+            connection.SessionForTest.PreferReceiveReactorForTest();
+        }
+
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is not null)
+        {
+            if (preferReactor)
+            {
+                queue.PreferReactor();
+            }
+
+            queue.FaultNextDrainForTest = true;
+        }
+    }
+
+    private ShortHeaderQueue? FindQueue(ManagedQuicConnection connection)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Connection, connection) || ReferenceEquals(entry.Value.Session, connection.SessionForTest))
+            {
+                return entry.Value.Queue;
+            }
+        }
+
+        return null;
     }
 
     // Test hooks for the cached earliest-deadline tracker. They exercise the same update and recompute the receive loop uses.
@@ -2281,10 +2399,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         StopDrain(this);
                         return;
                     }
-                    catch (Exception)
+                    catch (Exception exception) when (ShouldContain(exception))
                     {
-                        // A connection that faults on its own thread must not take the drain down.
-                        StopDrain(this);
+                        ContainDrainFault(this, exception);
                         return;
                     }
                 }
@@ -2460,15 +2577,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     // The session stopped while this drain was flushing. The drain ends; the process does not.
                     StopDrain(queue);
                 }
-                catch (Exception)
+                catch (Exception exception) when (ShouldContain(exception))
                 {
-                    // A connection that faults on its own thread must not take the drain down.
-                    StopDrain(queue);
+                    ContainDrainFault(queue, exception);
                 }
             }
         }
 
         internal ManagedQuicListener Owner { get; set; } = null!;
+
+        /// <summary>Test hook. The next <see cref="DrainQueue"/> throws.</summary>
+        internal bool FaultNextDrainForTest { get; set; }
 
         internal QuicConnectionSession Session { get; set; } = null!;
 
