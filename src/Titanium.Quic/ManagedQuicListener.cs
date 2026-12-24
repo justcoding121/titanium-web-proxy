@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -924,10 +925,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // claimed across the handoff, so the reactor continues the same drain and no second drain can start.
     private static bool DrainQueue(ShortHeaderQueue queue)
     {
-        if (queue.FaultNextDrainForTest)
+        if (queue.NextDrainExceptionForTest is { } injected)
         {
-            queue.FaultNextDrainForTest = false;
-            throw new InvalidOperationException("injected drain fault");
+            queue.NextDrainExceptionForTest = null;
+            throw injected;
         }
 
         byte[][] batch = queue.Batch;
@@ -992,11 +993,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             DeliverDrainBatch(queue, batch, lengths, taken, ref held, out leave);
         }
-        catch (Exception exception) when (ShouldContain(exception))
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // A connection that faults on its own thread must not take the drain down: the next datagram is still the
             // listener's to route, and the connection's own close path reports the fault to its reader.
-            if (queue.Owner is not null)
+            if (!IsQuietClose(queue, exception) && queue.Owner is not null)
             {
                 queue.Owner.Contain(queue, exception);
             }
@@ -1161,40 +1162,47 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // A drain that ends because the session stopped (a cancelled flush or a fault) must still finish its deferred bulk
     // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it. StopDrain is safe to
-    // call more than once and never throws: the deferred and pending lists are taken out before the work runs, so a
-    // second call sees empty lists, and a fault in one finish cannot escape the stop.
+    // call more than once. Only out of memory may leave it: the deferred and pending lists are taken out before the work
+    // runs, so a second call sees empty lists, and any other fault is contained or ends quietly.
     private static void StopDrain(ShortHeaderQueue queue)
     {
         try
         {
-            try
+            if (queue.NextStopDrainExceptionForTest is { } injected)
             {
-                List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
-                if (deferred.Count > 0)
-                {
-                    queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
-                }
-
-                queue.DatagramsSinceBulk = 0;
-            }
-            catch (Exception)
-            {
-                // A fault while finishing a deferred bulk read must not escape the drain stop.
+                queue.NextStopDrainExceptionForTest = null;
+                throw injected;
             }
 
-            try
+            List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
+            if (deferred.Count > 0)
             {
-                DeliverPending(queue);
+                queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
             }
-            catch (Exception)
-            {
-                // A fault while publishing pending wakes must not escape the drain stop.
-            }
+
+            queue.DatagramsSinceBulk = 0;
+            DeliverPending(queue);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            HandleStopDrainFault(queue, exception);
         }
         finally
         {
             queue.Stop();
         }
+    }
+
+    // StopDrain already ends the drain. A closing disposed or cancelled fault stays quiet; an open session is contained
+    // without calling StopDrain again.
+    private static void HandleStopDrainFault(ShortHeaderQueue queue, Exception exception)
+    {
+        if (IsQuietClose(queue, exception) || queue.Owner is null)
+        {
+            return;
+        }
+
+        queue.Owner.Contain(queue, exception);
     }
 
     private static void TryRelease(ShortHeaderQueue queue)
@@ -1203,14 +1211,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             queue.Session.ReleaseAcknowledgement();
         }
-        catch (Exception exception) when (ShouldContain(exception))
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            ContainDrainFault(queue, exception);
+            HandleDrainException(queue, exception);
         }
     }
 
     // A drain fault belongs to one connection. Close and forget that connection, then stop its drain.
-    // Cancellation, disposal, and out of memory are not contained.
+    // Only out of memory may leave the drain. A disposed or cancelled fault while the session or listener is
+    // closing ends the drain quietly; the same fault on an open session closes that connection.
     private static void ContainDrainFault(ShortHeaderQueue queue, Exception exception)
     {
         if (queue.Owner is not null)
@@ -1220,6 +1229,28 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         StopDrain(queue);
     }
+
+    private static void HandleDrainException(ShortHeaderQueue queue, Exception exception)
+    {
+        if (IsQuietClose(queue, exception))
+        {
+            StopDrain(queue);
+            return;
+        }
+
+        ContainDrainFault(queue, exception);
+    }
+
+    private static bool IsQuietClose(ShortHeaderQueue queue, Exception exception) =>
+        exception is OperationCanceledException or ObjectDisposedException
+        && DrainIsClosing(queue);
+
+    private static bool DrainIsClosing(ShortHeaderQueue queue) =>
+        queue.IsClosed
+        || queue.Session.IsDisposed
+        || queue.Session.IsClosed
+        || queue.Session.IsClosing
+        || (queue.Owner is not null && queue.Owner.IsStopping);
 
     private static void ReturnBatch(ShortHeaderQueue queue, byte[][] batch, int taken)
     {
@@ -1253,16 +1284,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             await flush.ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             ReturnBatch(queue, batch, taken);
-            StopDrain(queue);
-            return;
-        }
-        catch (Exception exception) when (ShouldContain(exception))
-        {
-            ReturnBatch(queue, batch, taken);
-            ContainDrainFault(queue, exception);
+            HandleDrainException(queue, exception);
             return;
         }
 
@@ -1288,14 +1313,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // The session stopped while this drain was flushing. The drain ends; the process does not.
-            StopDrain(queue);
-        }
-        catch (Exception exception) when (ShouldContain(exception))
-        {
-            ContainDrainFault(queue, exception);
+            HandleDrainException(queue, exception);
         }
     }
 
@@ -1464,8 +1484,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     Publish(tracked);
                 }
             }
-            catch (Exception exception) when (ShouldContain(exception))
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
+                if (exception is OperationCanceledException or ObjectDisposedException
+                    && (tracked.Session.IsDisposed || tracked.Session.IsClosed || tracked.Session.IsClosing || _stop.IsCancellationRequested))
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
+
                 Contain(tracked, exception);
             }
         }
@@ -1647,6 +1674,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         && exception is not ObjectDisposedException
         && exception is not OutOfMemoryException;
 
+    internal bool IsStopping => _stop.IsCancellationRequested;
+
     private void Contain(ShortHeaderQueue queue, Exception exception)
     {
         foreach (KeyValuePair<string, Tracked> entry in _connections)
@@ -1714,7 +1743,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        QuicEventSource.Log.ConnectionFault(exception.GetType().Name);
+        QuicEventSource.Log.ConnectionFault(FormatFault(exception));
     }
 
     private void OnShardLoopFaulted(Task loop)
@@ -1906,7 +1935,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return matched;
     }
 
-    internal void ReportFaultForTest() => ReportFault(new InvalidOperationException("injected report"));
+    internal void ReportFaultForTest()
+    {
+        try
+        {
+            throw new InvalidOperationException("injected report");
+        }
+        catch (InvalidOperationException exception)
+        {
+            ReportFault(exception);
+        }
+    }
+
+    internal static string FormatFault(Exception exception)
+    {
+        var text = new System.Text.StringBuilder(exception.GetType().Name);
+        StackTrace trace = new(exception, fNeedFileInfo: false);
+        int frames = Math.Min(8, trace.FrameCount);
+        for (int i = 0; i < frames; i++)
+        {
+            string? name = trace.GetFrame(i)?.GetMethod()?.Name;
+            if (!string.IsNullOrEmpty(name))
+            {
+                text.Append(' ').Append(name);
+            }
+        }
+
+        return text.ToString();
+    }
 
     internal void ContainOrphanQueueForTest(QuicConnectionSession session)
     {
@@ -1934,6 +1990,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     internal void FaultNextDrainForTest(ManagedQuicConnection connection, bool preferReactor)
     {
+        FaultNextDrainForTest(connection, preferReactor, new InvalidOperationException("injected drain fault"));
+    }
+
+    internal void FaultNextDrainForTest(ManagedQuicConnection connection, bool preferReactor, Exception exception)
+    {
         if (preferReactor)
         {
             connection.SessionForTest.PreferReceiveReactorForTest();
@@ -1947,8 +2008,54 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 queue.PreferReactor();
             }
 
-            queue.FaultNextDrainForTest = true;
+            queue.NextDrainExceptionForTest = exception;
         }
+    }
+
+    // path 0 = thread-pool DrainItem, 1 = reactor RunReactorDrain, 2 = DrainAfterFlush continuation.
+    internal void RunDrainFaultForTest(ManagedQuicConnection connection, int path, Exception exception)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is null)
+        {
+            return;
+        }
+
+        if (path == 2)
+        {
+            DrainAfterFlush(queue, queue.Batch, 0, ValueTask.FromException(exception));
+            return;
+        }
+
+        if (path == 3)
+        {
+            queue.NextDrainExceptionForTest = exception;
+            DrainAfterFlush(queue, queue.Batch, 0, ValueTask.CompletedTask);
+            return;
+        }
+
+        queue.NextDrainExceptionForTest = exception;
+        if (path == 1)
+        {
+            queue.PreferReactor();
+            queue.WakeDrainForTest();
+            queue.RunReactorDrain();
+            return;
+        }
+
+        queue.ExecutePoolDrainForTest();
+    }
+
+    internal void StopDrainForTest(ManagedQuicConnection connection, Exception exception)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is null)
+        {
+            return;
+        }
+
+        queue.NextStopDrainExceptionForTest = exception;
+        StopDrain(queue);
     }
 
     private ShortHeaderQueue? FindQueue(ManagedQuicConnection connection)
@@ -1966,6 +2073,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // Test hooks for the cached earliest-deadline tracker. They exercise the same update and recompute the receive loop uses.
     internal void NoteNextTimeoutForTest(object tracked, long dueTicks) => NoteNextTimeout((Tracked)tracked, dueTicks);
+
+    internal Task TickTimeoutsForTest() => OnTimeoutAsync(TimeProvider.System.GetUtcNow());
 
     internal TimeSpan NextDelayForTest(DateTimeOffset now) => NextDelay(now);
 
@@ -2393,15 +2502,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             Interlocked.Exchange(ref _drainWakeSignaled, 1);
                         }
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception exception) when (exception is not OutOfMemoryException)
                     {
-                        // The session stopped while this drain was flushing. The drain ends; the process does not.
-                        StopDrain(this);
-                        return;
-                    }
-                    catch (Exception exception) when (ShouldContain(exception))
-                    {
-                        ContainDrainFault(this, exception);
+                        HandleDrainException(this, exception);
                         return;
                     }
                 }
@@ -2572,22 +2675,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         }
                     }
                 }
-                catch (OperationCanceledException)
+                catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
-                    // The session stopped while this drain was flushing. The drain ends; the process does not.
-                    StopDrain(queue);
-                }
-                catch (Exception exception) when (ShouldContain(exception))
-                {
-                    ContainDrainFault(queue, exception);
+                    HandleDrainException(queue, exception);
                 }
             }
         }
 
         internal ManagedQuicListener Owner { get; set; } = null!;
 
-        /// <summary>Test hook. The next <see cref="DrainQueue"/> throws.</summary>
-        internal bool FaultNextDrainForTest { get; set; }
+        /// <summary>Test hook. The next <see cref="DrainQueue"/> throws this exception.</summary>
+        internal Exception? NextDrainExceptionForTest { get; set; }
+
+        /// <summary>Test hook. The next <see cref="StopDrain"/> throws this exception.</summary>
+        internal Exception? NextStopDrainExceptionForTest { get; set; }
+
+        internal bool IsClosed => Volatile.Read(ref _closedFlag) != 0;
+
+        internal void WakeDrainForTest() => Interlocked.Exchange(ref _drainWakeSignaled, 1);
+
+        internal void ExecutePoolDrainForTest() => ((IThreadPoolWorkItem)new DrainItem(this)).Execute();
 
         internal QuicConnectionSession Session { get; set; } = null!;
 
