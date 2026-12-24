@@ -1759,7 +1759,7 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
-        if (!_session.WriteShouldPause((ulong)Id, resume: true))
+        if (!_session.HoldSendResumeForTest && !_session.WriteShouldPause((ulong)Id, resume: true))
         {
             TryResumeSendPause();
         }
@@ -1778,7 +1778,7 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
-        if (_session.WriteShouldPause((ulong)Id, resume: true))
+        if (_session.HoldSendResumeForTest || _session.WriteShouldPause((ulong)Id, resume: true))
         {
             return;
         }

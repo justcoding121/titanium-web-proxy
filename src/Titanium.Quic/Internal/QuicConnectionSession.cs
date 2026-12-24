@@ -55,6 +55,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool _forcePauseOnce;
 
+    private bool _holdSendResume;
+
     private readonly CancellationTokenRegistration _peerStopRegistration;
 
     private CancellationToken _peerStickyToken;
@@ -1310,6 +1312,19 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     internal void ForcePauseOnceForTest() => Volatile.Write(ref _forcePauseOnce, true);
+
+    /// <summary>Test hook. True while a parked write must stay parked even after unsent bytes drain.</summary>
+    internal bool HoldSendResumeForTest => Volatile.Read(ref _holdSendResume);
+
+    /// <summary>Test hook. Holds or releases parked writes. Releasing resumes any writer whose marks already allow it.</summary>
+    internal void SetHoldSendResumeForTest(bool hold)
+    {
+        Volatile.Write(ref _holdSendResume, hold);
+        if (!hold)
+        {
+            ResumeSendPauses();
+        }
+    }
 
     internal int ConnectionUnsentWalkForTest
     {

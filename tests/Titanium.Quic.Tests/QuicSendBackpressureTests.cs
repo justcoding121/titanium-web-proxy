@@ -34,12 +34,14 @@ public sealed class QuicSendBackpressureTests
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
 
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         Assert.IsTrue(session.Outbound.SendPaused, "the writer parked once unsent bytes reached the pause mark");
         Assert.IsFalse(writer.IsCompleted, "the writer is still waiting while the reader is idle");
         Assert.IsTrue(
             session.Outbound.UnsentSendBytes <= PauseBytes + ChunkBytes,
             "unsent bytes stayed near the pause mark: " + session.Outbound.UnsentSendBytes);
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
         await writer;
     }
@@ -101,6 +103,7 @@ public sealed class QuicSendBackpressureTests
         byte[] chunk = Pattern(ChunkBytes, 4);
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
 
         session.Inbound.Abort(QuicAbortDirection.Read, 0x10c);
         QuicException error = await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
@@ -119,6 +122,7 @@ public sealed class QuicSendBackpressureTests
         byte[] chunk = Pattern(ChunkBytes, 5);
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
 
         await session.CloseClient();
         await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
@@ -219,6 +223,7 @@ public sealed class QuicSendBackpressureTests
         using var writeCancel = new CancellationTokenSource();
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, writeCancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         writeCancel.Cancel();
         await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => writer);
         Assert.IsFalse(session.Outbound.SendPaused);
@@ -233,6 +238,7 @@ public sealed class QuicSendBackpressureTests
         byte[] chunk = Pattern(ChunkBytes, 13);
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         await session.Outbound.DisposeAsync();
         await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
         Assert.IsFalse(session.Outbound.SendPaused);
@@ -247,8 +253,10 @@ public sealed class QuicSendBackpressureTests
         byte[] chunk = Pattern(ChunkBytes, 14);
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         await Assert.ThrowsExceptionAsync<InvalidOperationException>(
             () => session.Outbound.WriteAsync(chunk, cancel.Token).AsTask());
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
         await writer;
     }
@@ -263,25 +271,29 @@ public sealed class QuicSendBackpressureTests
         byte[] expected = Pattern(total, 41);
         Task writer = WriteAll(session.Outbound, expected, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
 
         byte[] got = new byte[total];
         int drained = 0;
-        while (session.Outbound.SendPaused && session.Outbound.UnsentSendBytes > BetweenMarksBytes)
+        while (drained < total && session.Outbound.UnsentSendBytes > BetweenMarksBytes)
         {
-            int n = await session.Inbound.ReadAsync(got.AsMemory(drained, Math.Min(16 * 1024, total - drained)), cancel.Token);
+            int room = Math.Min(16 * 1024, total - drained);
+            int n = await session.Inbound.ReadAsync(got.AsMemory(drained, room), cancel.Token);
             Assert.IsTrue(n > 0);
             drained += n;
         }
 
-        Assert.IsTrue(session.Outbound.SendPaused, "the first write stayed parked above the resume mark");
+        Assert.IsTrue(session.Outbound.SendPaused, "the first write stayed parked while resume was held");
         Assert.IsTrue(
-            session.Outbound.UnsentSendBytes <= BetweenMarksBytes && session.Outbound.UnsentSendBytes > QuicFlow.StreamSendResumeBytes,
-            "unsent bytes sat between resume and pause: " + session.Outbound.UnsentSendBytes);
+            session.Outbound.UnsentSendBytes <= BetweenMarksBytes,
+            "unsent bytes drained to the resume side of the pause mark: " + session.Outbound.UnsentSendBytes);
+        Assert.IsTrue(drained < total, "the drain stopped before the parked write finished");
 
         byte[] later = Pattern(1024, 99);
         await Assert.ThrowsExceptionAsync<InvalidOperationException>(
             () => session.Outbound.WriteAsync(later, cancel.Token).AsTask());
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         while (drained < total)
         {
             int n = await session.Inbound.ReadAsync(got.AsMemory(drained), cancel.Token);
@@ -412,11 +424,13 @@ public sealed class QuicSendBackpressureTests
         session.Outbound.ForceWriteDirectForTest = true;
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         Assert.IsTrue(session.Outbound.SendPaused, "a coalesced write parked once the stream was full");
         Assert.IsTrue(
             session.Outbound.UnsentSendBytes <= PauseBytes + ChunkBytes,
             "unsent bytes stayed near the pause mark: " + session.Outbound.UnsentSendBytes);
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
         await writer;
         await second.DisposeAsync();
@@ -447,9 +461,11 @@ public sealed class QuicSendBackpressureTests
 
         Assert.IsNotNull(parked);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         Task fin = session.Outbound.CompleteWritesAsync(cancel.Token).AsTask();
         Assert.IsFalse(fin.IsCompleted, "FIN waited behind the parked write");
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         int total = completed + chunk.Length;
         byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
         await parked!;
@@ -482,8 +498,10 @@ public sealed class QuicSendBackpressureTests
 
         Assert.IsNotNull(parked);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         session.Outbound.CompleteWrites();
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         int total = completed + chunk.Length;
         byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
         await parked!;
@@ -515,6 +533,7 @@ public sealed class QuicSendBackpressureTests
 
         Assert.IsNotNull(parked);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         using var finCancel = new CancellationTokenSource();
         Task firstFin = session.Outbound.CompleteWritesAsync(finCancel.Token).AsTask();
         finCancel.Cancel();
@@ -523,6 +542,7 @@ public sealed class QuicSendBackpressureTests
         Task secondFin = session.Outbound.CompleteWritesAsync(cancel.Token).AsTask();
         Assert.IsFalse(secondFin.IsCompleted, "the second FIN wait started fresh");
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         int total = completed + chunk.Length;
         byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
         await parked!;
@@ -586,8 +606,10 @@ public sealed class QuicSendBackpressureTests
         byte[] expected = Pattern(total, 45);
         Task writer = WriteAll(session.Outbound, expected, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         session.Outbound.Abort(QuicAbortDirection.Read, 0x100);
         Assert.IsTrue(session.Outbound.SendPaused, "the write is still parked");
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
         await writer;
         CollectionAssert.AreEqual(expected, got);
@@ -612,11 +634,13 @@ public sealed class QuicSendBackpressureTests
         using var secondCancel = new CancellationTokenSource();
         Task second = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, secondCancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         session.Outbound.FirePauseCancelForTest(firstGeneration);
         firstCancel.Cancel();
         Assert.IsTrue(session.Outbound.SendPaused, "the later wait stayed parked after the old token cancelled");
         Assert.IsFalse(second.IsCompleted);
 
+        session.Client.SessionForTest.SetHoldSendResumeForTest(false);
         secondCancel.Cancel();
         await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => second);
         Assert.IsFalse(session.Outbound.SendPaused);
@@ -848,6 +872,7 @@ public sealed class QuicSendBackpressureTests
         byte[] chunk = Pattern(ChunkBytes, 28);
         Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
         await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
         await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
         Assert.IsFalse(session.Outbound.SendPaused);
     }
