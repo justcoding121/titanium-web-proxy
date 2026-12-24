@@ -59,7 +59,7 @@ public sealed class LinuxOriginConnectTests
         cancel.Cancel();
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(
             () => connect.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = socket.Connected);
+        Assert.ThrowsExactly<ObjectDisposedException>(() => socket.Send(new byte[] { 1 }));
     }
 
     [TestMethod]
@@ -113,7 +113,7 @@ public sealed class LinuxOriginConnectTests
         using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
         int before = CountDescriptors();
         socket.Dispose();
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = socket.Connected);
+        Assert.ThrowsExactly<ObjectDisposedException>(() => socket.Send(new byte[] { 1 }));
         int after = CountDescriptors();
         Assert.IsTrue(after <= before, "Disposing the connected socket leaked a descriptor.");
     }
