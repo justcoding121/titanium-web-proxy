@@ -1380,7 +1380,16 @@ internal partial class TcpConnectionFactory : IDisposable
                         connectCts.CancelAfter(connectTimeoutMs);
                         try
                         {
-                            await attemptSocket.ConnectAsync(new IPEndPoint(ipAddress, port), connectCts.Token);
+                            var remote = new IPEndPoint(ipAddress, port);
+                            if (LinuxOriginConnect.ShouldUse(socks))
+                            {
+                                await LinuxOriginConnect.ConnectAsync(attemptSocket, remote, connectCts.Token)
+                                    .ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await attemptSocket.ConnectAsync(remote, connectCts.Token);
+                            }
                         }
                         catch (OperationCanceledException) when (!attemptToken.IsCancellationRequested)
                         {
