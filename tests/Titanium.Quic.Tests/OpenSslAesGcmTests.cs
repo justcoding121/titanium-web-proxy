@@ -17,7 +17,7 @@ namespace Titanium.Quic.Tests;
 /// </summary>
 [TestClass]
 [DoNotParallelize]
-public sealed class OpenSslAesGcmTests
+public sealed unsafe class OpenSslAesGcmTests
 {
     private static readonly byte[] DestinationId = Convert.FromHexString("8394c8f03e515708");
 
@@ -289,6 +289,7 @@ public sealed class OpenSslAesGcmTests
     {
         FipsEnvironment.Use(new FixedFipsProbe());
         QuicManagedAesGcm.ResetForTest();
+        Assert.IsFalse(OpenSslAesGcmLibrary.Available);
         using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
         Assert.IsFalse(protector.UsesOpenSslAead);
         Assert.IsFalse(protector.UsesManagedAead);
@@ -343,6 +344,33 @@ public sealed class OpenSslAesGcmTests
         hold.Set();
         thread.Join();
         Assert.IsNull(fault);
+
+        using OpenSslAesGcm raced = OpenSslAesGcm.TryCreate(key)!;
+        int failures = 0;
+        var go = new ManualResetEventSlim(false);
+        ThreadStart race = () =>
+        {
+            go.Wait();
+            byte[] ciphertext = new byte[plain.Length];
+            byte[] tag = new byte[16];
+            var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+            for (int i = 0; i < 2000; i++)
+            {
+                if (!raced.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, header))
+                {
+                    Interlocked.Increment(ref failures);
+                }
+            }
+        };
+        var first = new Thread(race);
+        var second = new Thread(race);
+        first.Start();
+        second.Start();
+        go.Set();
+        first.Join();
+        second.Join();
+        Assert.IsTrue(failures > 0, "two threads in one context must fail a seal");
+        Assert.IsTrue(raced.Failed);
     }
 
     [TestMethod]
@@ -437,6 +465,117 @@ public sealed class OpenSslAesGcmTests
         client.PollTransmit(Now, buffer, out _);
         Assert.IsTrue(client.IsClosed);
         Assert.AreEqual(0x01UL, client.CloseError);
+    }
+
+    [TestMethod]
+    public void ASuccessfulSealIncrementsTheSealCount()
+    {
+        SkipUnlessOpenSsl();
+        using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16))!;
+        Assert.IsNotNull(gcm);
+        long before = OpenSslAesGcm.SealCount;
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] plain = [1, 2, 3, 4];
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        byte[] ciphertext = new byte[plain.Length];
+        byte[] tag = new byte[16];
+        Assert.IsTrue(gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, [9]));
+        Assert.IsTrue(OpenSslAesGcm.SealCount > before);
+    }
+
+    [TestMethod]
+    public void NativeCreateAndSealFailuresStayClosed()
+    {
+        SkipUnlessOpenSsl();
+        Assert.IsTrue(OpenSslAesGcmLibrary.Available);
+        nint live = OpenSslAesGcmLibrary.CtxNew();
+        Assert.AreNotEqual(0, live);
+        OpenSslAesGcmLibrary.CtxFree(live);
+
+        OpenSslAesGcmLibrary.CtxNew = &ZeroCtx;
+        Assert.IsNull(OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16)));
+        OpenSslAesGcmLibrary.ResetForTest();
+        Assert.IsTrue(OpenSslAesGcmLibrary.Available);
+
+        int liveBefore = OpenSslAesGcm.LiveContexts;
+        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
+        Assert.IsNull(OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16)));
+        Assert.AreEqual(liveBefore, OpenSslAesGcm.LiveContexts);
+        OpenSslAesGcmLibrary.ResetForTest();
+        Assert.IsTrue(OpenSslAesGcmLibrary.Available);
+
+        AssertSealFailsAfter(gcm => OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit);
+        AssertSealFailsAfter(gcm => OpenSslAesGcmLibrary.EncryptUpdate = &FailEncryptUpdate);
+        AssertSealFailsAfter(gcm => OpenSslAesGcmLibrary.EncryptFinal = &FailEncryptFinal);
+        AssertSealFailsAfter(gcm => OpenSslAesGcmLibrary.Ctrl = &FailCtrl);
+    }
+
+    [TestMethod]
+    public void SelfTestNativeFailuresFallBackToTheManagedCipher()
+    {
+        SkipUnlessOpenSsl();
+        AssertSelfTestFallsBack(new ExportOverrideLoader { ZeroCtx = true });
+        AssertSelfTestFallsBack(new ExportOverrideLoader { FailInit = true });
+        AssertSelfTestFallsBack(new ExportOverrideLoader { FailFinal = true });
+        AssertSelfTestFallsBack(new ExportOverrideLoader { FailGetTag = true });
+    }
+
+    [TestMethod]
+    public void AResealFailureAfterARetiredConnectionIdClosesTheConnection()
+    {
+        SkipUnlessOpenSsl();
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+        server.StartServer(ServerId, certificate, Parameters(false));
+        Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
+        Drain(client);
+        Drain(server);
+        client.SendStreamByte(0x2A);
+        Assert.IsTrue(client.StagedLiveForTest >= 1, "a staged packet");
+        OpenSslAesGcm.FailNextSealForTest();
+        server.IssueConnectionId(retirePriorTo: 1);
+        byte[] buffer = new byte[16384];
+        int count = server.PollTransmit(Now, buffer, out PathInfo path);
+        Assert.IsTrue(count > 0, "server NEW_CONNECTION_ID datagram");
+        client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        Assert.IsTrue(client.IsClosed);
+        Assert.AreEqual(0x01UL, client.CloseError);
+    }
+
+    [TestMethod]
+    public void ConcurrentLoadsShareOneDecision()
+    {
+        OpenSslAesGcmLibrary.ResetForTest();
+        var go = new ManualResetEventSlim(false);
+        int ready = 0;
+        bool[] results = new bool[4];
+        Thread[] threads = new Thread[4];
+        for (int i = 0; i < threads.Length; i++)
+        {
+            int at = i;
+            threads[i] = new Thread(() =>
+            {
+                Interlocked.Increment(ref ready);
+                go.Wait();
+                results[at] = OpenSslAesGcmLibrary.TryLoad();
+            });
+            threads[i].Start();
+        }
+
+        while (Volatile.Read(ref ready) < threads.Length)
+        {
+            Thread.SpinWait(20);
+        }
+
+        go.Set();
+        for (int i = 0; i < threads.Length; i++)
+        {
+            threads[i].Join();
+            Assert.AreEqual(results[0], results[i]);
+        }
     }
 
     [TestMethod]
@@ -777,6 +916,58 @@ public sealed class OpenSslAesGcmTests
         }
     }
 
+    private static void AssertSealFailsAfter(Action<OpenSslAesGcm> breakNative)
+    {
+        OpenSslAesGcmLibrary.ResetForTest();
+        Assert.IsTrue(OpenSslAesGcmLibrary.Available);
+        using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16))!;
+        breakNative(gcm);
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] plain = [4, 5, 6, 7];
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        byte[] ciphertext = new byte[plain.Length];
+        byte[] tag = new byte[16];
+        Assert.IsFalse(gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, [1, 2, 3]));
+        Assert.IsTrue(gcm.Failed);
+        CollectionAssert.AreEqual(new byte[ciphertext.Length], ciphertext);
+        CollectionAssert.AreEqual(new byte[tag.Length], tag);
+        OpenSslAesGcmLibrary.ResetForTest();
+    }
+
+    private static void AssertSelfTestFallsBack(ExportOverrideLoader loader)
+    {
+        OpenSslAesGcmLibrary.UseLoaderForTest(loader);
+        QuicManagedAesGcm.UseForTest(true);
+        Assert.IsFalse(OpenSslAesGcmLibrary.Available);
+        using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        Assert.IsFalse(protector.UsesOpenSslAead);
+        AssertRoundTrip(protector);
+        OpenSslAesGcmLibrary.ResetForTest();
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nint ZeroCtx() => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FailEncryptInit(nint ctx, nint cipher, nint engine, byte* key, byte* iv) => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FailEncryptUpdate(nint ctx, byte* output, int* outLength, byte* input, int length) => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FailEncryptFinal(nint ctx, byte* output, int* outLength) => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FailCtrl(nint ctx, int type, int arg, byte* ptr) => 0;
+
+    private static void Drain(QuicConnectionCore core)
+    {
+        byte[] buffer = new byte[16384];
+        while (core.PollTransmit(Now, buffer, out _) > 0)
+        {
+        }
+    }
+
     private static void Pump(QuicConnectionCore left, QuicConnectionCore right) => PumpAt(left, right, Now);
 
     private static void PumpAt(QuicConnectionCore left, QuicConnectionCore right, DateTimeOffset now)
@@ -904,6 +1095,82 @@ public sealed class OpenSslAesGcmTests
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         private static uint VersionNum() => s_version;
+    }
+
+    private sealed unsafe class ExportOverrideLoader : IOpenSslLibraryLoader
+    {
+        private readonly NativeOpenSslLibraryLoader _inner = new();
+
+        public bool ZeroCtx { get; init; }
+
+        public bool FailInit { get; init; }
+
+        public bool FailFinal { get; init; }
+
+        public bool FailGetTag { get; init; }
+
+        public bool TryLoad(string name, out nint handle) => _inner.TryLoad(name, out handle);
+
+        public unsafe bool TryGetExport(nint handle, string name, out nint export)
+        {
+            if (ZeroCtx && string.Equals(name, "EVP_CIPHER_CTX_new", StringComparison.Ordinal))
+            {
+                export = (nint)(delegate* unmanaged[Cdecl]<nint>)&ZeroCtxExport;
+                return true;
+            }
+
+            if (FailInit && string.Equals(name, "EVP_EncryptInit_ex", StringComparison.Ordinal))
+            {
+                export = (nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailInitExport;
+                return true;
+            }
+
+            if (FailFinal && string.Equals(name, "EVP_EncryptFinal_ex", StringComparison.Ordinal))
+            {
+                export = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, int*, int>)&FailFinalExport;
+                return true;
+            }
+
+            if (FailGetTag && string.Equals(name, "EVP_CIPHER_CTX_ctrl", StringComparison.Ordinal))
+            {
+                if (!_inner.TryGetExport(handle, name, out nint real) || real == 0)
+                {
+                    export = 0;
+                    return false;
+                }
+
+                s_realCtrl = real;
+                export = (nint)(delegate* unmanaged[Cdecl]<nint, int, int, byte*, int>)&CtrlExport;
+                return true;
+            }
+
+            return _inner.TryGetExport(handle, name, out export);
+        }
+
+        public void Free(nint handle) => _inner.Free(handle);
+
+        private static nint s_realCtrl;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static nint ZeroCtxExport() => 0;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static int FailInitExport(nint ctx, nint cipher, nint engine, byte* key, byte* iv) => 0;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static int FailFinalExport(nint ctx, byte* output, int* outLength) => 0;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static int CtrlExport(nint ctx, int type, int arg, byte* ptr)
+        {
+            if (type == OpenSslAesGcmLibrary.CtrlAeadGetTag)
+            {
+                return 0;
+            }
+
+            var real = (delegate* unmanaged[Cdecl]<nint, int, int, byte*, int>)s_realCtrl;
+            return real(ctx, type, arg, ptr);
+        }
     }
 
     private sealed class ThrowingLoader : IOpenSslLibraryLoader
