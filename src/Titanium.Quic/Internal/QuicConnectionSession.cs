@@ -333,6 +333,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         // Test hook: a stalled worker. See HoldForTest.
         HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+        bool handled = false;
         lock (_gate)
         {
             if (_disposed)
@@ -349,6 +350,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
             PublishNextTimeoutLocked();
+            handled = true;
+        }
+
+        if (handled)
+        {
+            FlushPeerAccept();
         }
     }
 
@@ -439,6 +446,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (work.ClosedEarly)
         {
+            FlushPeerAccept();
             return default;
         }
 
@@ -458,6 +466,10 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             DispatchInbound(wakes);
         }
+
+        // Accept resumes on this thread only after the connection lock is released, and after the
+        // datagram's stream bytes are visible to the reader.
+        FlushPeerAccept();
 
         if (!work.Inline)
         {
@@ -4226,15 +4238,21 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
-            if (!_peerWait.TryComplete(id))
+            if (!_peerWait.IsArmed)
             {
                 return false;
             }
 
+            _pendingPeer.Enqueue(id);
             _peerArmedStop = false;
-            return true;
         }
+
+        FlushPeerAccept();
+        return true;
     }
+
+    /// <summary>True while this thread holds the connection lock. Tests use this to prove accept resume is outside it.</summary>
+    internal bool IsGateHeldByCurrentThread => Monitor.IsEntered(_gate);
 
     private ValueTask<ulong> AdoptStickyPeerWait(CancellationToken cancellationToken)
     {
@@ -4317,27 +4335,59 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void PublishPeerStreams()
     {
+        // Queue only. Completing the wait here would resume the accept loop while _gate is held.
         while (_core.TryDequeuePeerOpened(out ulong id))
         {
-            if (_peerWait.TryComplete(id))
-            {
-                _peerArmedStop = false;
-                continue;
-            }
-
-            TaskCompletionSource<ulong>? waiter = _peerFallback;
-            if (waiter is not null && waiter.TrySetResult(id))
-            {
-                _peerFallback = null;
-                continue;
-            }
-
             _pendingPeer.Enqueue(id);
         }
 
         if (_core.IsClosed)
         {
             FailPeerWaiter();
+        }
+    }
+
+    /// <summary>
+    /// Completes a parked accept after <see cref="_gate"/> is released, so the accept loop can resume
+    /// on this thread. Extra streams stay queued; the accept loop dequeues them without another wait.
+    /// </summary>
+    internal void FlushPeerAccept()
+    {
+        ulong id = 0;
+        bool have = false;
+        lock (_gate)
+        {
+            if (_peerWait.IsArmed && _pendingPeer.Count > 0)
+            {
+                id = _pendingPeer.Dequeue();
+                _peerArmedStop = false;
+                have = true;
+            }
+        }
+
+        if (!have)
+        {
+            return;
+        }
+
+        if (_peerWait.TryComplete(id))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            var rest = new Queue<ulong>();
+            rest.Enqueue(id);
+            while (_pendingPeer.Count > 0)
+            {
+                rest.Enqueue(_pendingPeer.Dequeue());
+            }
+
+            while (rest.Count > 0)
+            {
+                _pendingPeer.Enqueue(rest.Dequeue());
+            }
         }
     }
 
