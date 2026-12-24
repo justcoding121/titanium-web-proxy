@@ -18,7 +18,7 @@ await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync
 
 ## Limits
 
-The client Initial offers `TLS_AES_128_GCM_SHA256`. HTTP/3 framing on an accepted proxy connection still uses the platform stream. 0-RTT stays off unless the caller turns it on. The first client Initial is padded to 1200 bytes.
+The client Initial offers `TLS_AES_128_GCM_SHA256`. HTTP/3 framing on an accepted proxy connection still uses the platform stream. 0-RTT stays off unless the caller turns it on. The first client Initial is padded to 1200 bytes. On Linux, AES-128-GCM sealing uses the system `libcrypto.so.3` when it is usable; otherwise the managed cipher runs. Set `TITANIUM_OPENSSL_AESGCM=0` to keep the managed cipher.
 
 This package is experimental. It is not a FIPS-validated module. While FIPS mode is on, a connection throws unless `AllowManagedStackUnderFips` is set or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`.
 
