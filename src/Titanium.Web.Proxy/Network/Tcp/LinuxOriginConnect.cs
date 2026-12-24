@@ -44,11 +44,22 @@ internal static class LinuxOriginConnect
 
             try
             {
-                await registration.WaitWritableAsync(cancellationToken).ConfigureAwait(false);
+                // A finished handshake is already writable. An edge that arrived before the poll
+                // is visible here; otherwise park on our epoll until the write edge.
+                if (!socket.Poll(0, SelectMode.SelectWrite) && !socket.Poll(0, SelectMode.SelectError))
+                {
+                    await registration.WaitConnectAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 int error = (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
                 if (error != 0)
                 {
                     throw new SocketException(error);
+                }
+
+                if (!socket.Connected)
+                {
+                    throw new SocketException((int)SocketError.NotConnected);
                 }
             }
             finally
