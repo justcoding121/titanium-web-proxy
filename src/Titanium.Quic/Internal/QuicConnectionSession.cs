@@ -328,11 +328,22 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal SemaphoreSlim? HoldForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="Handle"/> throws, so a listener test can fault one connection.</summary>
+    internal bool FaultNextHandleForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws.</summary>
+    internal bool FaultNextTimeoutForTest { get; set; }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
         // Test hook: a stalled worker. See HoldForTest.
         HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+        if (FaultNextHandleForTest)
+        {
+            FaultNextHandleForTest = false;
+            throw new InvalidOperationException("injected handle fault");
+        }
         lock (_gate)
         {
             if (_disposed)
@@ -852,6 +863,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         flush = false;
         notify = false;
+        if (FaultNextTimeoutForTest)
+        {
+            FaultNextTimeoutForTest = false;
+            throw new InvalidOperationException("injected timeout fault");
+        }
+
         lock (_gate)
         {
             if (_disposed)

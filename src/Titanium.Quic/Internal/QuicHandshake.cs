@@ -1401,7 +1401,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
         long flightBefore = _loss.BytesInFlight;
-        TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
+        TimeSpan delay = DecodeAckDelay(frame.AckDelay);
         if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
         {
             MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
@@ -4109,6 +4109,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
             AckRangeCount = rangeCount,
         };
         return QuicFrameWriter.Write(in ack, ranges, frame);
+    }
+
+    // ACK Delay is a varint. The default exponent of 3 makes one unit 80 ticks, and a delay near 2^62
+    // overflows that multiply. Cap the units so TimeSpan.FromTicks cannot throw.
+    internal static TimeSpan DecodeAckDelay(ulong units)
+    {
+        const ulong maxUnits = (ulong)(long.MaxValue / 80);
+        if (units > maxUnits)
+        {
+            units = maxUnits;
+        }
+
+        return TimeSpan.FromTicks((long)units * 80);
     }
 
     // The peer's ack_delay_exponent is the default of 3, so one unit is 8 microseconds, or 80 ticks.
