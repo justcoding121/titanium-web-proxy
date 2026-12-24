@@ -602,6 +602,9 @@ internal sealed class Http3Connection
 
         try
         {
+            // Interception and session callbacks stay off the receive thread. The accept loop
+            // itself has already handed the stream over and returned to the next wait.
+            await Task.Yield();
             await Http3RequestStream.HandleAsync(
                 stream, _connection, _endPoint, _authArgs, _server, _logger, ct,
                 onSessionCreated: null,
