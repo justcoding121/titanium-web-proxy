@@ -482,7 +482,6 @@ public sealed class ManagedQuicStream : Stream
 
         _abortError = errorCode;
         FailPending(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
-        FailSendPause(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
             AbortRead(errorCode);
@@ -491,6 +490,9 @@ public sealed class ManagedQuicStream : Stream
         if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both)
         {
             AbortWrite(errorCode);
+
+            // After the abort flag is set, so a resume that is running now sees it if it parks again.
+            FailSendPause(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
         }
 
         _session.ScheduleFlush();
@@ -1744,7 +1746,8 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
-        if (_session.IsClosed || Volatile.Read(ref _connClosed) != 0 || Volatile.Read(ref _writeAborted) != 0)
+        if (_session.IsClosed || Volatile.Read(ref _connClosed) != 0 || Volatile.Read(ref _writeAborted) != 0
+            || Volatile.Read(ref _disposed))
         {
             FailSendPause(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             return;
@@ -1820,8 +1823,9 @@ public sealed class ManagedQuicStream : Stream
 
     internal void FailSendPause(Exception error)
     {
-        int paused = Volatile.Read(ref _sendPaused);
-        if (paused == 0 || Interlocked.CompareExchange(ref _sendPaused, 0, paused) != paused)
+        // State 2 is a resume that is copying the caller's buffer. It owns the wait: ending the wait here would hand
+        // the buffer back during the copy. If that resume parks again, RecheckSendPause sees the reason for this call.
+        if (Interlocked.CompareExchange(ref _sendPaused, 0, 1) != 1)
         {
             return;
         }
@@ -1837,10 +1841,13 @@ public sealed class ManagedQuicStream : Stream
     private ValueTask ParkFinAfterPause(CancellationToken cancellationToken)
     {
         Volatile.Write(ref _finAfterPause, 1);
-        if (_finWait is null || _finWait.Task.IsCompleted)
+        TaskCompletionSource? wait = _finWait;
+        if (wait is null || wait.Task.IsCompleted)
         {
-            _finWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _finWait = wait;
         }
+
         if (cancellationToken.CanBeCanceled)
         {
             _finRegistration = cancellationToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelFinWait(), this);
@@ -1852,7 +1859,7 @@ public sealed class ManagedQuicStream : Stream
             FinishAfterPause();
         }
 
-        return new ValueTask(_finWait.Task);
+        return new ValueTask(wait.Task);
     }
 
     private void FinishAfterPause()
