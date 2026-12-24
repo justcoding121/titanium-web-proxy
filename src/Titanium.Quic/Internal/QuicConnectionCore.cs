@@ -562,6 +562,8 @@ internal sealed partial class QuicConnectionCore
             staged.Payload?.Release(_buffers);
         }
 
+        ReleaseBurst();
+
         _staged = new Staged[StagedRingInitial];
         _stagedHead = 0;
         _stagedCount = 0;
@@ -653,6 +655,11 @@ internal sealed partial class QuicConnectionCore
             return true;
         }
 
+        if (_burstCount > 0)
+        {
+            return !PacerHolds;
+        }
+
         if (_stagedCount == 0)
         {
             return false;
@@ -699,6 +706,33 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
+        if (PreviewBurst(budget, out shared, out length))
+        {
+            return true;
+        }
+
+        // Burst packets keep the packet numbers they were sealed with. Later staged data must not
+        // overtake them: the peer would see a gap, and a probe could outrun the replay window.
+        if (_burstCount > 0)
+        {
+            int exempt = SelectStaged(budget, data: false);
+            if (exempt < 0)
+            {
+                return false;
+            }
+
+            Staged waiting = _staged[exempt];
+            if (!Fits(waiting.Path, waiting.Length, out _))
+            {
+                return false;
+            }
+
+            _prepared = exempt;
+            shared = waiting.Shared;
+            length = waiting.Length;
+            return true;
+        }
+
         int chosen = SelectStaged(budget, data: true);
         if (chosen < 0)
         {
@@ -737,6 +771,11 @@ internal sealed partial class QuicConnectionCore
         aliased = false;
         int chosen = _prepared;
         _prepared = -1;
+        if (chosen == BurstPrepared)
+        {
+            return EmitBurst(budget, copyDest, allowAlias, out path, out slice, out aliased);
+        }
+
         if (!StagedContains(chosen))
         {
             return 0;
@@ -829,7 +868,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool FlightInStaged() => _stagedSharedCount > 0;
+    private bool FlightInStaged() => _stagedSharedCount > 0 || BurstHoldsFlight();
 
     /// <summary>True when this 1-RTT payload can be sealed into the flight buffer. Small packets stay on the per-packet buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -977,7 +1016,7 @@ internal sealed partial class QuicConnectionCore
 
     /// <summary>Bytes of staged, unsent packets that count against the congestion window.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long StagedCountedBytes() => _stagedCountedBytes;
+    private long StagedCountedBytes() => _stagedCountedBytes + _burstCountedBytes;
 
     internal long BytesReceived(in PathInfo path)
     {

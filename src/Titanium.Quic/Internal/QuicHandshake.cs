@@ -2533,7 +2533,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
             KeyPhase = keyPhase,
         };
         byte[] packet = buffer.Packet!;
-        if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
+        if (_burstPacking)
+        {
+            if (!TryStageBurstSlot(extras.Path ?? _path, packet, written, in staged))
+            {
+                RewindShared(buffer);
+                return false;
+            }
+        }
+        else if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
         {
             RewindShared(buffer);
             return false;
@@ -3549,6 +3557,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         IReadOnlyList<Outgoing> ready = _flow.TakeReady();
+
+        // A single credited stream with a full packet or more takes the burst packer: one plan, N seals
+        // into the flight, and a sequential queue the drain walks by index. Anything else stays on PackReady.
+        if (TryStageBurst(ready, frameRoom, held))
+        {
+            FlushControlFrames();
+            return;
+        }
 
         // The acknowledgement is encoded once and rides at the front of the first packet this call stages. One outstanding
         // ack-eliciting packet is enough: the two-packet threshold still decides when an idle connection sends an ACK-only
