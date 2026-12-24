@@ -156,7 +156,7 @@ public sealed partial class ManagedQuicListener
             }
         }
 
-        internal void DropPlaced(Tracked tracked) => _owner.ClosePlacedSocket(tracked);
+        internal void DropPlaced(Tracked tracked) => ClosePlacedSocket(tracked);
 
         internal void NoteClient() => Interlocked.Increment(ref _clients);
 

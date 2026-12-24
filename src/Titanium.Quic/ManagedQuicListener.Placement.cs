@@ -140,7 +140,7 @@ public sealed partial class ManagedQuicListener
         return chosen;
     }
 
-    internal void ClosePlacedSocket(Tracked tracked)
+    internal static void ClosePlacedSocket(Tracked tracked)
     {
         UdpSocketTransport? socket = tracked.PlacedSocket;
         if (socket is null)
