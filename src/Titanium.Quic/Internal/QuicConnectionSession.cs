@@ -249,7 +249,7 @@ internal sealed class QuicConnectionSession : IDisposable
         Volatile.Write(ref _clientFastBidi, 1);
         _loop = RunClientAsync(_stop.Token);
         long ticks = Volatile.Read(ref _nextTimeoutTicks);
-        if (ticks != 0)
+        if (ticks != 0 && Volatile.Read(ref _disposedFlag) == 0)
         {
             EnsureWake().Note(ticks);
         }
@@ -357,6 +357,12 @@ internal sealed class QuicConnectionSession : IDisposable
     /// keep a peer from answering so a loss probe has to leave on its own.
     /// </summary>
     internal SemaphoreSlim? HoldForTest { get; set; }
+
+    /// <summary>Test hook. The next timeout pass throws.</summary>
+    internal bool FaultNextTimeoutForTest { get; set; }
+
+    /// <summary>Test hook. The next send throws <see cref="SocketException"/>.</summary>
+    internal bool FaultNextSendForTest { get; set; }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
@@ -882,6 +888,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         flush = false;
         notify = false;
+        if (FaultNextTimeoutForTest)
+        {
+            FaultNextTimeoutForTest = false;
+            throw new InvalidOperationException("injected timeout fault");
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -948,7 +960,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         Volatile.Write(ref _nextTimeoutTicks, ticks);
         Volatile.Read(ref _nextTimeoutObserver)?.Invoke(ticks);
-        if (ticks != 0 && _loop is not null)
+        if (ticks != 0 && _loop is not null && Volatile.Read(ref _disposedFlag) == 0)
         {
             EnsureWake().Note(ticks);
         }
@@ -962,15 +974,34 @@ internal sealed class QuicConnectionSession : IDisposable
             return wake;
         }
 
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return ClosedWake;
+        }
+
         var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
         QuicDeadlineWake? winner = Interlocked.CompareExchange(ref _wake, created, null);
         if (winner is null)
         {
+            if (Volatile.Read(ref _disposedFlag) != 0)
+            {
+                created.Dispose();
+            }
+
             return created;
         }
 
         created.Dispose();
         return winner;
+    }
+
+    private static readonly QuicDeadlineWake ClosedWake = CreateClosedWake();
+
+    private static QuicDeadlineWake CreateClosedWake()
+    {
+        var wake = new QuicDeadlineWake(static () => long.MaxValue, static _ => { });
+        wake.Dispose();
+        return wake;
     }
 
     private long EarliestWakeTicks()
@@ -982,7 +1013,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private void OnWakeDue(DateTimeOffset now)
     {
         // The receive loop may be parked in TakeClientDatagramAsync. Timeout takes the same gate that loop uses, and
-        // FlushAsync only asks the send actor to run, so this callback can run beside that wait.
+        // RequestFlush only posts the send, so this callback can run beside that wait.
         if (Volatile.Read(ref _disposedFlag) != 0)
         {
             return;
@@ -991,15 +1022,12 @@ internal sealed class QuicConnectionSession : IDisposable
         try
         {
             Timeout(now);
-            ValueTask flush = FlushAsync();
-            if (!flush.IsCompletedSuccessfully)
-            {
-                flush.AsTask().GetAwaiter().GetResult();
-            }
+            RequestFlush();
         }
-        catch (Exception exception) when (exception is ObjectDisposedException or OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // Dispose can close the socket while this callback is already inside the flush.
+            // The receive loop closes a live connection on the same fault. The timer thread must not end the process.
+            FaultIfAlive(_stop.Token);
         }
     }
 
@@ -1877,10 +1905,18 @@ internal sealed class QuicConnectionSession : IDisposable
             // item. One posted flush is one pool item, not two.
             ScheduleFlush(runActorInline: true);
         }
-        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
         {
             // The receive loop queued this send and does not await it. Shutdown cancels or closes the
             // socket; an exception that leaves this pool item takes the process down.
+        }
+        catch (SocketException)
+        {
+            FaultIfAlive(_stop.Token);
+        }
+        catch (Exception)
+        {
+            FaultIfAlive(_stop.Token);
         }
     }
 
@@ -2592,6 +2628,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
             ReturnDrainBuffers(buffer, slices, cursor.High);
             FailFlush(cursor.FlightHeld, error!);
+            if (error is SocketException)
+            {
+                FaultIfAlive(_stop.Token);
+            }
+
             throw error!;
         }
 
@@ -2760,6 +2801,12 @@ internal sealed class QuicConnectionSession : IDisposable
             QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
 #endif
             Interlocked.Add(ref _datagramsSent, count);
+            if (FaultNextSendForTest)
+            {
+                FaultNextSendForTest = false;
+                throw new SocketException((int)SocketError.NetworkUnreachable);
+            }
+
             send = count == 1
                 ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
                 : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);
@@ -3617,7 +3664,7 @@ internal sealed class QuicConnectionSession : IDisposable
             wakes[i].Wake();
         }
 
-        Interlocked.Exchange(ref _wake, null)?.Dispose();
+        Volatile.Read(ref _wake)?.Dispose();
         _peerStickyReg.Dispose();
         _stop.Cancel();
         _peerStopRegistration.Dispose();
