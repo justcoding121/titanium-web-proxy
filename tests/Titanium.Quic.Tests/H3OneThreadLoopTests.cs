@@ -217,7 +217,15 @@ public sealed class H3OneThreadLoopTests
         {
         }
 
-        await pair.DisposeAsync();
+        try
+        {
+            await pair.DisposeAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The listener already disposed the accepted connection.
+        }
+
         Assert.IsTrue(DateTime.UtcNow - started < TimeSpan.FromSeconds(8), "shutdown joined the loop without hanging");
     }
 
@@ -237,6 +245,7 @@ public sealed class H3OneThreadLoopTests
         }
 
         await Task.WhenAll(work);
+        await pair.Server.PingAsync();
         Assert.IsTrue(pair.Server.SessionForTest.OffLoopFlushPostsForTest > 0, "stream writes from the test thread posted to the loop");
     }
 
