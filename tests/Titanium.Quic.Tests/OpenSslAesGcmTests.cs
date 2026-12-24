@@ -134,14 +134,24 @@ public sealed class OpenSslAesGcmTests
         client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
         server.StartServer(ServerId, certificate, Parameters(false));
         Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
+        Assert.IsTrue(server.HandshakeComplete, "server handshake close {0}", server.CloseError);
+        int liveAtStart = OpenSslAesGcm.LiveContexts;
+        Assert.IsTrue(liveAtStart >= 2, "client and server send keys each hold an EVP context");
         client.SendStreamByte(0x01);
-        Pump(client, server);
-        Assert.IsTrue(client.TryInitiateKeyUpdate());
         client.SendStreamByte(0x02);
         Pump(client, server);
+        PumpAt(client, server, Now.AddMilliseconds(50));
+        Assert.IsTrue(client.TryInitiateKeyUpdate());
+        Assert.IsTrue(OpenSslAesGcm.LiveContexts >= 2, "the new send keys still hold EVP contexts");
+        client.SendStreamByte(0x11);
+        Pump(client, server);
         Assert.IsFalse(server.IsClosed, "server close {0}", server.CloseError);
-        Assert.IsTrue(server.ReceivedStreamLength >= 2);
-        Assert.AreEqual(0x02, server.ReceivedStream[1]);
+        Assert.IsTrue(server.ReceivedStreamLength >= 3);
+        Assert.AreEqual(0x11, server.ReceivedStream[2]);
+        client.Dispose();
+        server.Dispose();
+        Assert.AreEqual(0, OpenSslAesGcm.LiveContexts);
     }
 
     [TestMethod]
@@ -767,21 +777,23 @@ public sealed class OpenSslAesGcmTests
         }
     }
 
-    private static void Pump(QuicConnectionCore left, QuicConnectionCore right)
+    private static void Pump(QuicConnectionCore left, QuicConnectionCore right) => PumpAt(left, right, Now);
+
+    private static void PumpAt(QuicConnectionCore left, QuicConnectionCore right, DateTimeOffset now)
     {
         byte[] buffer = new byte[16384];
         for (int i = 0; i < 24; i++)
         {
-            int count = left.PollTransmit(Now, buffer, out PathInfo path);
+            int count = left.PollTransmit(now, buffer, out PathInfo path);
             if (count > 0)
             {
-                right.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+                right.HandleDatagram(now, buffer.AsSpan(0, count), path);
             }
 
-            count = right.PollTransmit(Now, buffer, out path);
+            count = right.PollTransmit(now, buffer, out path);
             if (count > 0)
             {
-                left.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+                left.HandleDatagram(now, buffer.AsSpan(0, count), path);
             }
         }
     }
