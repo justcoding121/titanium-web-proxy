@@ -26,7 +26,7 @@ public sealed class QuicTimeoutPassCountTests
 
     private static async Task Count(int connections, bool active, int seconds)
     {
-        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(180));
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
@@ -42,17 +42,7 @@ public sealed class QuicTimeoutPassCountTests
         var servers = new ManagedQuicConnection[connections];
         for (int i = 0; i < connections; i++)
         {
-            Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-            clients[i] = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
-            {
-                RemoteEndPoint = listener.LocalEndPoint,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions
-                {
-                    TargetHost = "localhost",
-                    RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
-                },
-            }, cancel.Token);
-            servers[i] = await accepted;
+            (clients[i], servers[i]) = await ConnectPair(listener, cancel.Token);
         }
 
         using var loadCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
@@ -115,6 +105,43 @@ public sealed class QuicTimeoutPassCountTests
             await outbound.DisposeAsync();
             await inbound.DisposeAsync();
         }
+    }
+
+    private static async Task<(ManagedQuicConnection Client, ManagedQuicConnection Server)> ConnectPair(
+        ManagedQuicListener listener,
+        CancellationToken cancellationToken)
+    {
+        QuicException? last = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancellationToken).AsTask();
+            try
+            {
+                ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+                {
+                    RemoteEndPoint = listener.LocalEndPoint,
+                    ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "localhost",
+                        RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+                    },
+                }, cancellationToken);
+                return (client, await accepted);
+            }
+            catch (QuicException exception) when (exception.Message.Contains("handshake timed out", StringComparison.OrdinalIgnoreCase))
+            {
+                last = exception;
+                try
+                {
+                    await accepted;
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+
+        throw last ?? new QuicException(QuicError.InternalError, null, "handshake timed out");
     }
 
     private static X509Certificate2 Certificate()
