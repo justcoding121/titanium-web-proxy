@@ -2,17 +2,34 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
+using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.UnitTests.Support;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class LinuxOriginConnectTests
 {
+    [TestCleanup]
+    public void ClearSeams()
+    {
+        LinuxOriginConnect.AfterPollBeforeWaitForTest = null;
+        LinuxOriginConnect.FailRegisterForTest = false;
+        LinuxEpollEngine.HoldWriteReadyForTest?.Set();
+        LinuxEpollEngine.HoldWriteReadyForTest = null;
+    }
+
     [TestMethod]
     public async Task ConnectsToALoopbackListener()
     {
@@ -21,6 +38,78 @@ public sealed class LinuxOriginConnectTests
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         Task<Socket> accepted = listener.AcceptSocketAsync();
         await LinuxOriginConnect.ConnectAsync(socket, listener.LocalEndpoint, CancellationToken.None);
+        using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(socket.Connected);
+        Assert.IsTrue(peer.Connected);
+    }
+
+    [TestMethod]
+    public async Task LostWakeupAfterPollStillCompletesASuccessfulConnect()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        LinuxOriginConnect.AfterPollBeforeWaitForTest = WaitUntilConnectEdge;
+        await LinuxOriginConnect.ConnectAsync(socket, listener.LocalEndpoint, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+        using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(socket.Connected);
+        Assert.IsTrue(peer.Connected);
+    }
+
+    [TestMethod]
+    public async Task LostWakeupAfterPollStillReportsARefusedConnect()
+    {
+        RequireLinux();
+        int port = FreePort();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        LinuxOriginConnect.AfterPollBeforeWaitForTest = WaitUntilConnectEdge;
+        SocketException error = await Assert.ThrowsExactlyAsync<SocketException>(
+            () => LinuxOriginConnect.ConnectAsync(socket, new IPEndPoint(IPAddress.Loopback, port), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.AreEqual(SocketError.ConnectionRefused, error.SocketErrorCode);
+    }
+
+    [TestMethod]
+    public async Task ParkedConnectContinuationIsNotOnAnEpollThread()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        var hold = new ManualResetEventSlim(false);
+        LinuxEpollEngine.HoldWriteReadyForTest = hold;
+        LinuxOriginConnect.AfterPollBeforeWaitForTest = _ => { };
+        Task connect = LinuxOriginConnect.ConnectAsync(socket, listener.LocalEndpoint, CancellationToken.None);
+        await Task.Delay(40);
+        Assert.IsFalse(connect.IsCompleted, "The connect finished before the write edge was released.");
+
+        string? completedOn = null;
+        Task observed = connect.ContinueWith(
+            _ => completedOn = Thread.CurrentThread.Name,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        hold.Set();
+        await observed.WaitAsync(TimeSpan.FromSeconds(5));
+        using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(socket.Connected);
+        Assert.IsFalse(
+            completedOn != null && completedOn.StartsWith("titanium-epoll-", StringComparison.Ordinal),
+            "The parked connect continued on " + completedOn);
+    }
+
+    [TestMethod]
+    public async Task FailedRegistrationWaitsOnTheConnectAlreadyInProgress()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        LinuxOriginConnect.FailRegisterForTest = true;
+        await LinuxOriginConnect.ConnectAsync(socket, listener.LocalEndpoint, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
         using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(socket.Connected);
         Assert.IsTrue(peer.Connected);
@@ -136,6 +225,130 @@ public sealed class LinuxOriginConnectTests
         CollectionAssert.AreEqual(payload, got);
     }
 
+    [TestMethod]
+    public async Task OriginResetAfterConnectIsVisibleOnTheNextRead()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        await LinuxOriginConnect.ConnectAsync(client, listener.LocalEndpoint, CancellationToken.None);
+        Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+        peer.LingerState = new LingerOption(true, 0);
+        peer.Dispose();
+        await using var stream = new LinuxEpollStream(client, ownsSocket: false);
+        byte[] buf = new byte[8];
+        try
+        {
+            int n = await stream.ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(0, n);
+        }
+        catch (IOException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+    }
+
+    [TestMethod]
+    public async Task TlsOriginConnectsThroughTheLinuxPath()
+    {
+        RequireLinux();
+        using X509Certificate2 cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            using var session = TestSessions.Create(proxy);
+            var factory = new TcpConnectionFactory(proxy);
+            try
+            {
+                using TcpServerConnection? connection = await factory.GetServerConnection(
+                    proxy, "127.0.0.1", port, HttpHeader.Version11, isHttps: true, applicationProtocols: null,
+                    isConnect: false, session, upStreamEndPoint: new IPEndPoint(IPAddress.Loopback, port),
+                    externalProxy: null, noCache: true, prefetch: false, CancellationToken.None);
+                Assert.IsNotNull(connection);
+            }
+            finally
+            {
+                factory.Dispose();
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [TestMethod]
+    public async Task HappyEyeballsCancelsTheLosingAddress()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        using var proxy = new ProxyServer(false, false, false);
+        using var session = TestSessions.Create(proxy);
+        var factory = new TcpConnectionFactory(proxy);
+        try
+        {
+            using TcpServerConnection? connection = await factory.GetServerConnection(
+                proxy, "origin.test", port, HttpHeader.Version11, isHttps: false, applicationProtocols: null,
+                isConnect: false, session, upStreamEndPoint: null, externalProxy: null, noCache: true,
+                prefetch: false, CancellationToken.None,
+                upStreamEndPointIPv4: new IPEndPoint(IPAddress.Loopback, port),
+                upStreamEndPointIPv6: new IPEndPoint(IPAddress.Parse("2001:db8::1"), port))
+                .WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.IsNotNull(connection);
+            using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(peer.Connected);
+        }
+        finally
+        {
+            factory.Dispose();
+        }
+    }
+
+    private static void WaitUntilConnectEdge(LinuxEpollEngine.Registration registration)
+    {
+        // Let the edge-triggered write or error event run after Poll and before the wait parks.
+        // That is the window that used to lose the wakeup.
+        int start = registration.WriteEpoch;
+        long until = Environment.TickCount64 + 1000;
+        while (registration.WriteEpoch == start && Environment.TickCount64 < until)
+        {
+            Thread.Sleep(1);
+        }
+    }
+
     private static TcpListener Listen()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -155,6 +368,19 @@ public sealed class LinuxOriginConnectTests
     private static int CountDescriptors()
     {
         return Directory.GetFiles("/proc/self/fd").Length;
+    }
+
+    private static X509Certificate2 CreateOriginCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
+        var pfx = created.Export(X509ContentType.Pfx);
+        return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
     }
 
     private static void RequireLinux()
