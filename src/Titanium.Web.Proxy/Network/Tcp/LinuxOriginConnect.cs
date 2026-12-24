@@ -13,6 +13,12 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// </summary>
 internal static class LinuxOriginConnect
 {
+    /// <summary>Test seam that runs after the connect poll and before the epoll wait.</summary>
+    internal static Action<LinuxEpollEngine.Registration>? AfterPollBeforeWaitForTest;
+
+    /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
+    internal static bool FailRegisterForTest;
+
     internal static bool ShouldUse(bool socks) =>
         !socks && OperatingSystem.IsLinux();
 
@@ -35,36 +41,42 @@ internal static class LinuxOriginConnect
             {
             }
 
-            if (!LinuxEpollEngine.TryRegister(socket, out LinuxEpollEngine.Registration? registration) || registration == null)
+            if (FailRegisterForTest
+                || !LinuxEpollEngine.TryRegister(socket, out LinuxEpollEngine.Registration? registration)
+                || registration == null)
             {
-                socket.Blocking = true;
-                await socket.ConnectAsync(remote, cancellationToken).ConfigureAwait(false);
-                return;
+                // The connect is already in progress. A second ConnectAsync on this socket is not valid.
+                await WaitWithoutEngineAsync(socket, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                try
+                {
+                    // Capture the epoch before the poll. An edge that arrives after the poll then
+                    // advances this value, and the wait parks on the captured epoch rather than the new one.
+                    int epoch = registration.WriteEpoch;
+                    bool ready = socket.Poll(0, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError);
+                    AfterPollBeforeWaitForTest?.Invoke(registration);
+                    if (!ready || AfterPollBeforeWaitForTest != null)
+                    {
+                        await registration.WaitConnectAsync(epoch, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    registration.Dispose();
+                }
             }
 
-            try
+            int error = (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
+            if (error != 0)
             {
-                // A finished handshake is already writable. An edge that arrived before the poll
-                // is visible here; otherwise park on our epoll until the write edge.
-                if (!socket.Poll(0, SelectMode.SelectWrite) && !socket.Poll(0, SelectMode.SelectError))
-                {
-                    await registration.WaitConnectAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                int error = (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
-                if (error != 0)
-                {
-                    throw new SocketException(error);
-                }
-
-                if (!socket.Connected)
-                {
-                    throw new SocketException((int)SocketError.NotConnected);
-                }
+                throw new SocketException(error);
             }
-            finally
+
+            if (!socket.Connected)
             {
-                registration.Dispose();
+                throw new SocketException((int)SocketError.NotConnected);
             }
         }
         catch (OperationCanceledException)
@@ -91,6 +103,20 @@ internal static class LinuxOriginConnect
             catch (ObjectDisposedException)
             {
             }
+        }
+    }
+
+    private static async Task WaitWithoutEngineAsync(Socket socket, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (socket.Poll(50_000, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError))
+            {
+                return;
+            }
+
+            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
         }
     }
 
