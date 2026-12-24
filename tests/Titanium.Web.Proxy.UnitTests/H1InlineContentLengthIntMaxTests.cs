@@ -352,7 +352,6 @@ public class H1InlineContentLengthIntMaxTests
     private sealed class ScriptedInlineKernel : IH1InlineKernel
     {
         private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
-        private readonly Dictionary<int, Queue<SendStep>> _send = new();
 
         internal readonly List<byte[]> SentToOrigin = new();
         internal readonly List<byte[]> SentToClient = new();
@@ -438,12 +437,6 @@ public class H1InlineContentLengthIntMaxTests
 
         public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
         {
-            if (_send.TryGetValue(descriptor, out Queue<SendStep>? queue) && queue.Count > 0)
-            {
-                SendStep step = queue.Dequeue();
-                return new H1InlineIoResult(-1, step.Error);
-            }
-
             Capture(descriptor, buffer);
             return new H1InlineIoResult(buffer.Length, 0);
         }
@@ -470,11 +463,6 @@ public class H1InlineContentLengthIntMaxTests
         {
             internal byte[] Data = Array.Empty<byte>();
             internal int Offset;
-        }
-
-        private sealed class SendStep
-        {
-            internal int Error;
         }
     }
 }
