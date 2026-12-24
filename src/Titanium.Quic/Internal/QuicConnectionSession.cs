@@ -209,6 +209,10 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool IsClosing => ForceClosingForTest || _disposed || IsClosed || _stop.IsCancellationRequested;
+
+    /// <summary>Test hook. Treats this session as closing without disposing it.</summary>
+    internal bool ForceClosingForTest { get; set; }
     /// <summary>
     /// True once the connection is closed, read without the gate. A read that has seen nothing notified to its stream parks
     /// only when this is false: a connection that died before the stream was opened moves no generation, so parking on it
@@ -342,11 +346,20 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws this exception.</summary>
+    internal Exception? NextTimeoutExceptionForTest { get; set; }
+
     /// <summary>Test hook. The next <see cref="ReleaseAcknowledgement"/> throws.</summary>
     internal bool FaultNextReleaseForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="ReleaseAcknowledgement"/> throws this exception.</summary>
+    internal Exception? NextReleaseExceptionForTest { get; set; }
+
     /// <summary>Test hook. The next <see cref="StartFlush"/> throws.</summary>
     internal bool FaultNextFlushForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="PostedFlush"/> throws this exception.</summary>
+    internal Exception? NextPostedFlushExceptionForTest { get; set; }
 
     /// <summary>Test hook. The next <see cref="Close"/> throws.</summary>
     internal bool FaultNextCloseForTest { get; set; }
@@ -813,6 +826,13 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void ReleaseAcknowledgement()
     {
+        if (NextReleaseExceptionForTest is { } releaseFault)
+        {
+            NextReleaseExceptionForTest = null;
+            FaultNextReleaseForTest = false;
+            throw releaseFault;
+        }
+
         if (FaultNextReleaseForTest)
         {
             FaultNextReleaseForTest = false;
@@ -889,6 +909,13 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         flush = false;
         notify = false;
+        if (NextTimeoutExceptionForTest is { } timeoutFault)
+        {
+            NextTimeoutExceptionForTest = null;
+            FaultNextTimeoutForTest = false;
+            throw timeoutFault;
+        }
+
         if (FaultNextTimeoutForTest)
         {
             FaultNextTimeoutForTest = false;
@@ -933,7 +960,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             Timeout(now);
         }
-        catch (Exception error)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
             CloseAfterFault(error);
         }
@@ -945,7 +972,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             return FlushAsync(cancellationToken);
         }
-        catch (Exception error)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
             CloseAfterFault(error);
             return default;
@@ -1856,17 +1883,26 @@ internal sealed class QuicConnectionSession : IDisposable
         Interlocked.Exchange(ref _flushPosted, 0);
         try
         {
+            if (NextPostedFlushExceptionForTest is { } injected)
+            {
+                NextPostedFlushExceptionForTest = null;
+                throw injected;
+            }
+
             // This is already a pool item, so an actor turn it would schedule runs here instead of queueing a second
             // item. One posted flush is one pool item, not two.
             ScheduleFlush(runActorInline: true);
         }
-        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
-            // The receive loop queued this send and does not await it. Shutdown cancels or closes the
-            // socket; an exception that leaves this pool item takes the process down.
-        }
-        catch (Exception error)
-        {
+            // The receive loop queued this send and does not await it. An exception that leaves this pool item
+            // takes the process down. A disposed, cancelled, or socket fault while closing ends quietly; the same
+            // fault on an open session closes that connection.
+            if (error is OperationCanceledException or ObjectDisposedException or SocketException && IsClosing)
+            {
+                return;
+            }
+
             CloseAfterFault(error);
         }
     }
@@ -2173,7 +2209,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 }
             }
         }
-        catch (Exception error)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
             CloseAfterFault(error);
         }
@@ -2233,7 +2269,7 @@ internal sealed class QuicConnectionSession : IDisposable
                         ExecuteActor();
                     }
                 }
-                catch (Exception error)
+                catch (Exception error) when (error is not OutOfMemoryException)
                 {
                     CloseAfterFault(error);
                 }
@@ -3638,11 +3674,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>
     /// Closes this session after an unexpected timeout or flush fault. The timer path uses the same helper.
-    /// Cancellation, disposal, and out of memory are left to the caller.
+    /// Out of memory is left to the caller. A disposed or cancelled fault while closing stays quiet; the same
+    /// fault on an open session closes that connection.
     /// </summary>
     internal void CloseAfterFault(Exception exception)
     {
-        if (exception is OperationCanceledException or ObjectDisposedException or OutOfMemoryException)
+        if (exception is OperationCanceledException or ObjectDisposedException && IsClosing)
         {
             return;
         }
