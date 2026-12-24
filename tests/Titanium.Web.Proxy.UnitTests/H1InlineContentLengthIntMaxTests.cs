@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -28,6 +29,24 @@ public class H1InlineContentLengthIntMaxTests
 
     private const string PostRequest =
         "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3000000000\r\n\r\n";
+
+    [DllImport("libc", EntryPoint = "socketpair", SetLastError = true)]
+    private static extern int SocketPair(int domain, int type, int protocol, int[] fds);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int CloseFd(int fd);
+
+    /// <summary>
+    ///     Creates a connected AF_UNIX socket pair so the plain-leg handoff's real
+    ///     <see cref="System.Net.Sockets.Socket" /> wraps a valid descriptor instead of a process descriptor another
+    ///     test may have closed.
+    /// </summary>
+    private static (int ClientFd, int PeerFd) CreateClientSocketPair()
+    {
+        int[] fds = new int[2];
+        Assert.AreEqual(0, SocketPair(1, 1, 0, fds), "socketpair(AF_UNIX, SOCK_STREAM) failed");
+        return (fds[0], fds[1]);
+    }
 
     private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
 
@@ -149,23 +168,31 @@ public class H1InlineContentLengthIntMaxTests
         var (proxy, target) = CreateTarget();
         using (proxy)
         {
-            var kernel = new ScriptedInlineKernel();
-            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(PostRequest));
-            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
-
+            var (clientFd, peerFd) = CreateClientSocketPair();
             try
             {
-                Assert.IsTrue(connection.Register());
-                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
-            }
-            catch (Exception ex)
-            {
-                Assert.Fail($"plain POST leg threw {ex.GetType().Name}: {ex.Message}");
-            }
+                var kernel = new ScriptedInlineKernel();
+                kernel.EnqueueRecv(clientFd, Encoding.ASCII.GetBytes(PostRequest));
+                var connection = new H1InlineConnection(kernel, proxy, target, clientFd);
 
-            Assert.IsTrue(kernel.DetachCount == 1 || kernel.SentToOrigin.Count == 1,
-                $"a POST Content-Length above int.MaxValue must hand off or relay, not overflow " +
-                $"(detach={kernel.DetachCount}, sent={kernel.SentToOrigin.Count})");
+                try
+                {
+                    Assert.IsTrue(connection.Register());
+                    connection.OnEvent(clientFd, H1InlineReady.Read);
+                }
+                catch (Exception ex)
+                {
+                    Assert.Fail($"plain POST leg threw {ex.GetType().Name}: {ex.Message}");
+                }
+
+                Assert.IsTrue(kernel.DetachCount == 1 || kernel.SentToOrigin.Count == 1,
+                    $"a POST Content-Length above int.MaxValue must hand off or relay, not overflow " +
+                    $"(detach={kernel.DetachCount}, sent={kernel.SentToOrigin.Count})");
+            }
+            finally
+            {
+                CloseFd(peerFd);
+            }
         }
     }
 
@@ -208,35 +235,43 @@ public class H1InlineContentLengthIntMaxTests
         var (proxy, target) = CreateTarget();
         using (proxy)
         {
-            const string first = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
-            const string second = "POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 3000000000\r\n\r\n";
-            var kernel = new ScriptedInlineKernel();
-            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(first + second));
-            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
-
+            var (clientFd, peerFd) = CreateClientSocketPair();
             try
             {
-                Assert.IsTrue(connection.Register());
-                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                const string first = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                const string second = "POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 3000000000\r\n\r\n";
+                var kernel = new ScriptedInlineKernel();
+                kernel.EnqueueRecv(clientFd, Encoding.ASCII.GetBytes(first + second));
+                var connection = new H1InlineConnection(kernel, proxy, target, clientFd);
 
-                // The first request is relayed inline; the pipelined second request waits for its response.
-                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the first request is relayed to the origin");
-                Assert.AreEqual(0, kernel.DetachCount, "the first request must not hand off");
+                try
+                {
+                    Assert.IsTrue(connection.Register());
+                    connection.OnEvent(clientFd, H1InlineReady.Read);
 
-                kernel.EnqueueRecv(OriginDescriptor,
-                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
-                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                    // The first request is relayed inline; the pipelined second request waits for its response.
+                    Assert.AreEqual(1, kernel.SentToOrigin.Count, "the first request is relayed to the origin");
+                    Assert.AreEqual(0, kernel.DetachCount, "the first request must not hand off");
 
-                // The response completed, so the pipelined second request is scanned and handed off.
-                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                    kernel.EnqueueRecv(OriginDescriptor,
+                        Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+                    connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                    // The response completed, so the pipelined second request is scanned and handed off.
+                    connection.OnEvent(clientFd, H1InlineReady.Read);
+                }
+                catch (Exception ex)
+                {
+                    Assert.Fail($"pipelined plain leg threw {ex.GetType().Name}: {ex.Message}");
+                }
+
+                Assert.AreEqual(1, kernel.DetachCount,
+                    "a pipelined second request with Content-Length above int.MaxValue must hand off, not overflow");
             }
-            catch (Exception ex)
+            finally
             {
-                Assert.Fail($"pipelined plain leg threw {ex.GetType().Name}: {ex.Message}");
+                CloseFd(peerFd);
             }
-
-            Assert.AreEqual(1, kernel.DetachCount,
-                "a pipelined second request with Content-Length above int.MaxValue must hand off, not overflow");
         }
     }
 
