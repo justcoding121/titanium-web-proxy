@@ -1,23 +1,8 @@
 name: managed-stack-proxy
 
-# Soft gate. TWP_MANAGED_TLS=1 turns both managed stacks on for the existing proxy suites.
-# A failure here is a triage item (managed bug, parity gap, or a test that assumes the platform stack).
-# The job stays green until that triage is the required gate.
+# Throwaway spike: full QUIC suite 15 times. Never merge this branch.
 
 on:
-  pull_request:
-    branches:
-      - develop
-      - beta
-      - stable
-    paths:
-      - 'src/Titanium.Web.Proxy/**'
-      - 'src/Titanium.Tls/**'
-      - 'src/Titanium.Quic/**'
-      - 'src/Titanium.Net.Compatibility/**'
-      - 'tests/Titanium.Web.Proxy.UnitTests/**'
-      - 'tests/Titanium.Web.Proxy.IntegrationTests/**'
-      - '.github/workflows/managed-stack-proxy.yml'
   workflow_dispatch:
 
 permissions:
@@ -29,8 +14,17 @@ concurrency:
 
 jobs:
   proxy-suites:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: quic-full-repeat (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      TITANIUM_SKIP_ROOT_STORE_UI: 1
+      TITANIUM_NO_ELEVATE: 1
+      TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -40,33 +34,48 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
-        continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
+      - name: Build the QUIC tests
+        shell: pwsh
         run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+          dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Integration tests with the managed stack
-        id: integration
-        continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
+      - name: Repeat the full QUIC suite 15 times
+        shell: pwsh
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
-
-      - name: Record the soft result
-        if: always()
-        run: |
-          {
-            echo "### Managed stack proxy suites"
-            echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
-            echo
-            echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
-          } >> "$GITHUB_STEP_SUMMARY"
+          $ErrorActionPreference = 'Stop'
+          $fails = 0
+          New-Item -ItemType Directory -Force -Path artifacts/r6 | Out-Null
+          for ($i = 1; $i -le 15; $i++) {
+            $started = [DateTime]::UtcNow.ToString('o')
+            Write-Host "=== repeat $i/15 start $started ==="
+            $trxDir = "artifacts/r6/run-$i"
+            New-Item -ItemType Directory -Force -Path $trxDir | Out-Null
+            dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo --no-build --settings tests/test.runsettings --filter "TestCategory!=Slow&TestCategory!=Perf" --logger "trx;LogFileName=quic.trx" --logger "console;verbosity=detailed" --results-directory $trxDir
+            $code = $LASTEXITCODE
+            $ended = [DateTime]::UtcNow.ToString('o')
+            Write-Host "=== repeat $i/15 end $ended exit=$code ==="
+            $trx = Join-Path $trxDir 'quic.trx'
+            if (Test-Path $trx) {
+              [xml]$doc = Get-Content -Raw $trx
+              $results = @($doc.TestRun.Results.UnitTestResult)
+              $failed = @($results | Where-Object { $_.outcome -ne 'Passed' -and $_.outcome -ne 'NotExecuted' })
+              foreach ($f in $failed) {
+                $fails++
+                Write-Host ("FAIL time={0} test={1} outcome={2} start={3} end={4} duration={5}" -f $ended, $f.testName, $f.outcome, $f.startTime, $f.endTime, $f.duration)
+                $fs = [DateTime]$f.startTime
+                $fe = [DateTime]$f.endTime
+                $overlap = @($results | Where-Object {
+                  $_.testName -ne $f.testName -and $_.startTime -and $_.endTime -and ([DateTime]$_.startTime) -lt $fe -and ([DateTime]$_.endTime) -gt $fs
+                } | ForEach-Object { $_.testName })
+                Write-Host ("SAME_MOMENT count={0} tests={1}" -f $overlap.Count, ($overlap -join ','))
+                if ($f.Output.ErrorInfo.Message) { Write-Host ("MESSAGE {0}" -f $f.Output.ErrorInfo.Message) }
+              }
+            }
+            elseif ($code -ne 0) {
+              $fails++
+              Write-Host "FAIL time=$ended test=(suite) outcome=exit$code"
+            }
+          }
+          Write-Host "failures=$fails"
+          if ($fails -ne 0) { exit 1 }
