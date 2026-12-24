@@ -113,7 +113,7 @@ public sealed class ManagedQuicServerIdleTimeoutTests
             ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
             ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
             {
-                IdleTimeout = TimeSpan.FromMilliseconds(-1),
+                IdleTimeout = TimeSpan.FromMilliseconds(-2),
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
             }),
         });
@@ -123,6 +123,62 @@ public sealed class ManagedQuicServerIdleTimeoutTests
         QuicException error = await Assert.ThrowsExactlyAsync<QuicException>(async () => await accepted);
         Assert.AreEqual(QuicError.CallbackError, error.QuicError);
         await connect;
+    }
+
+    [TestMethod]
+    public async Task AnInfiniteServerIdleTimeoutLeavesTheConnectionOpen()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, Timeout.InfiniteTimeSpan);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, TimeSpan.Zero, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Assert.IsFalse(server.SessionForTest.IsClosed, "Timeout.InfiniteTimeSpan closed the server connection");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AnInfiniteClientIdleTimeoutConnects()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.Zero);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, Timeout.InfiniteTimeSpan, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Assert.IsFalse(client.SessionForTest.IsClosed, "Timeout.InfiniteTimeSpan closed the client connection");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AMaxValueServerIdleTimeoutDoesNotThrow()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.MaxValue);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, TimeSpan.Zero, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Assert.IsFalse(server.SessionForTest.IsClosed, "TimeSpan.MaxValue closed the connection during the handshake");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task ASubMillisecondServerIdleTimeoutIsAccepted()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromMilliseconds(0.5));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, TimeSpan.Zero, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Assert.IsFalse(server.SessionForTest.IsClosed, "a 0.5 ms idle timeout closed the connection during the handshake");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
     }
 
     private static async Task AssertClosedWithin(ManagedQuicConnection server, TimeSpan budget, string message)

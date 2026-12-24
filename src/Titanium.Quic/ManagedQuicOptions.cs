@@ -69,7 +69,7 @@ public sealed class ManagedQuicClientConnectionOptions
     /// <summary>Gets or sets how often a PING is sent after the handshake. <see cref="Timeout.InfiniteTimeSpan"/> sends none. The default sends none.</summary>
     public TimeSpan KeepAliveInterval { get; set; } = Timeout.InfiniteTimeSpan;
 
-    /// <summary>Gets or sets the idle timeout advertised to the peer. Zero leaves the timeout disabled. The default is zero.</summary>
+    /// <summary>Gets or sets the idle timeout advertised to the peer. Zero or <see cref="Timeout.InfiniteTimeSpan"/> leaves the timeout disabled. The default is zero.</summary>
     public TimeSpan IdleTimeout { get; set; }
 
     /// <summary>Gets or sets how many remotely opened bidirectional streams this connection accepts. The default is 16.</summary>
@@ -221,6 +221,6 @@ public sealed class ManagedQuicServerConnectionOptions
     /// </summary>
     public int MaxDatagramFrameSize { get; set; }
 
-    /// <summary>Gets or sets the idle timeout advertised to the peer. Zero leaves the timeout disabled. The default is zero.</summary>
+    /// <summary>Gets or sets the idle timeout advertised to the peer. Zero or <see cref="Timeout.InfiniteTimeSpan"/> leaves the timeout disabled. The default is zero.</summary>
     public TimeSpan IdleTimeout { get; set; }
 }

@@ -1305,14 +1305,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.SetLocalMaxDatagramFrameSize((ulong)chosen.MaxDatagramFrameSize);
             }
 
-            if (chosen.IdleTimeout < TimeSpan.Zero)
+            if (!QuicIdleTimeout.TryMilliseconds(chosen.IdleTimeout, out ulong idleMs))
             {
                 throw new ArgumentOutOfRangeException(nameof(tracked), "The idle timeout is negative.");
             }
 
-            if (chosen.IdleTimeout > TimeSpan.Zero)
+            if (idleMs != 0)
             {
-                tracked.Session.SetLocalIdleTimeout((ulong)chosen.IdleTimeout.TotalMilliseconds);
+                tracked.Session.SetLocalIdleTimeout(idleMs);
             }
 
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))

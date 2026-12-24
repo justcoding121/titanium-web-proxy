@@ -3429,11 +3429,26 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        TimeSpan period = TimeSpan.FromMilliseconds(chosen);
+        // A peer may announce up to 2^62-1 ms. TimeSpan.FromMilliseconds throws above TimeSpan.MaxValue,
+        // and now + period can overflow DateTimeOffset. Clamp so neither a local nor a peer value throws.
+        double milliseconds = chosen;
+        double maxMilliseconds = TimeSpan.MaxValue.TotalMilliseconds;
+        if (milliseconds > maxMilliseconds)
+        {
+            milliseconds = maxMilliseconds;
+        }
+
+        TimeSpan period = TimeSpan.FromMilliseconds(milliseconds);
         TimeSpan floor = TimeSpan.FromTicks(_loss.CurrentProbeTimeout().Ticks * 3);
         if (period < floor)
         {
             period = floor;
+        }
+
+        TimeSpan room = DateTimeOffset.MaxValue - now;
+        if (period > room)
+        {
+            period = room;
         }
 
         _idleDeadline = now + period;
