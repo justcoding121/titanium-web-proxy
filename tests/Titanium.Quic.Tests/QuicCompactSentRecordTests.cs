@@ -1,0 +1,532 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Titanium.Quic.Tests;
+
+[TestClass]
+public sealed class QuicCompactSentRecordTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static readonly PathInfo Path = new([10, 0, 0, 1], 443, [10, 0, 0, 2], 50000);
+
+    private static readonly byte[] ClientId = [0xC1, 0xC1, 0xC1, 0xC1];
+
+    private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
+
+    [TestMethod]
+    public void ACompactRecordIsAtMostSixtyFourBytes()
+    {
+        Assert.IsTrue(Unsafe.SizeOf<QuicCompactSentRecord>() <= 64, "record is " + Unsafe.SizeOf<QuicCompactSentRecord>() + " bytes");
+    }
+
+    [TestMethod]
+    public void RingGrowsDoublesAndWrapsWithoutLosingRecords()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[4096]);
+        send.Frame(4096);
+        for (int i = 0; i < 80; i++)
+        {
+            send.RetainRange(i, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i, Length = 1 });
+        }
+
+        Assert.IsTrue(ring.Capacity >= 128, "ring grew by doubling");
+        Assert.AreEqual(80, ring.Count);
+
+        var ranges = new QuicAckRange[1];
+        ranges[0] = new QuicAckRange { Length = 9 };
+        ring.Acknowledge(9, ranges, 1);
+        Assert.AreEqual(70, ring.Count);
+        Assert.IsTrue(ring.TryGet(10, out _));
+        Assert.IsFalse(ring.TryGet(0, out _));
+
+        for (int i = 80; i < 140; i++)
+        {
+            send.RetainRange(i % 4096, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i % 4096, Length = 1 });
+        }
+
+        Assert.AreEqual(130, ring.Count);
+        ring.ReleaseAll();
+        Assert.AreEqual(0, ring.Count);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+    }
+
+    [TestMethod]
+    public void RingAcknowledgementHonoursGapsDuplicatesAndOverlaps()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[16]);
+        send.Frame(16);
+        for (int i = 0; i < 8; i++)
+        {
+            send.RetainRange(i, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i, Length = 1 });
+        }
+
+        var gap = new QuicAckRange[2];
+        gap[0] = new QuicAckRange { Length = 1 };
+        gap[1] = new QuicAckRange { Gap = 1, Length = 1 };
+        ring.Acknowledge(7, gap, 2);
+        Assert.AreEqual(4, ring.Count);
+        Assert.IsTrue(ring.TryGet(4, out _));
+        Assert.IsTrue(ring.TryGet(5, out _));
+        Assert.IsFalse(ring.TryGet(7, out _));
+        Assert.IsFalse(ring.TryGet(2, out _));
+        Assert.IsTrue(ring.TryGet(0, out _));
+
+        ring.Acknowledge(7, gap, 2);
+        Assert.AreEqual(4, ring.Count);
+
+        var overlap = new QuicAckRange[1];
+        overlap[0] = new QuicAckRange { Length = 7 };
+        ring.Acknowledge(7, overlap, 1);
+        Assert.AreEqual(0, ring.Count);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+    }
+
+    [TestMethod]
+    public void AcknowledgementsInOrderOutOfOrderGapsDuplicatesAndOverlapsReleaseOnce()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        byte[] data = Pattern(8000);
+        Assert.AreEqual(data.Length, client.SendStream(0, data));
+        PumpData(client, server);
+        Assert.IsTrue(client.LiveCompactRecords > 0, "STREAM packets take the compact path");
+        CollectionAssert.AreEqual(data, server.ReceivedStream);
+
+        DateTimeOffset ackAt = Now + TimeSpan.FromMilliseconds(30);
+        PumpAcks(server, client, ackAt);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+
+        Assert.AreEqual(200, client.SendStream(0, Pattern(200)));
+        PumpData(client, server);
+        int afterSend = client.LiveCompactRecords;
+        PumpAcks(server, client, ackAt);
+        PumpAcks(server, client, ackAt);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+
+        Assert.AreEqual(4000, client.SendStream(0, Pattern(4000)));
+        PumpData(client, server);
+        int live = client.LiveCompactRecords;
+        Assert.IsTrue(live >= 2);
+        PumpAcks(server, client, ackAt);
+        PumpAcks(server, client, ackAt);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+    }
+
+    [TestMethod]
+    public void LossThenLateAcknowledgementOfTheSamePacketReleasesOnce()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        byte[] data = Pattern(6000);
+        Assert.AreEqual(data.Length, client.SendStream(0, data));
+        byte[] held = [];
+        int heldLength = 0;
+        PathInfo heldPath = default;
+        byte[] buffer = new byte[16384];
+        int datagrams = 0;
+        int count;
+        while ((count = client.PollTransmit(Now, buffer, out PathInfo path)) > 0)
+        {
+            datagrams++;
+            if (datagrams == 1)
+            {
+                held = buffer.AsSpan(0, count).ToArray();
+                heldLength = count;
+                heldPath = path;
+                continue;
+            }
+
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        Assert.IsTrue(heldLength > 0);
+        PumpAcks(server, client);
+        DateTimeOffset later = Now + TimeSpan.FromMilliseconds(400);
+        client.HandleTimeout(later);
+        PumpData(client, server, later);
+        PumpAcks(server, client, later);
+
+        server.HandleDatagram(later, held.AsSpan(0, heldLength), heldPath);
+        PumpAcks(server, client, later);
+        CollectionAssert.AreEqual(data, server.ReceivedStream);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+        Assert.IsFalse(client.IsClosed);
+    }
+
+    [TestMethod]
+    public void RetransmittedStreamBytesMatchTheOriginalIncludingFin()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        byte[] data = Pattern(3500);
+        Assert.AreEqual(data.Length, client.SendStream(0, data, completeWrites: true));
+        byte[] buffer = new byte[16384];
+        int dropped = 0;
+        int count;
+        while ((count = client.PollTransmit(Now, buffer, out PathInfo path)) > 0)
+        {
+            if (dropped == 0)
+            {
+                dropped++;
+                continue;
+            }
+
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        PumpAcks(server, client);
+        DateTimeOffset later = Now + TimeSpan.FromMilliseconds(400);
+        Assert.IsTrue(client.HandleTimeout(later));
+        PumpData(client, server, later);
+        PumpAcks(server, client, later);
+        CollectionAssert.AreEqual(data, server.ReceivedStream);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+    }
+
+    [TestMethod]
+    public void EightStreamsFinishTogetherAndEchoBytes()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        byte[] payload = [9, 8, 7, 6, 5, 4, 3, 2];
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.AreEqual(payload.Length, client.SendStream((ulong)(i * 4), payload, completeWrites: true));
+        }
+
+        PumpData(client, server);
+        PumpAcks(server, client);
+        Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x"));
+        Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
+        Assert.AreEqual(64, server.ReceivedStreamLength);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+
+        using var client64 = new QuicConnectionCore();
+        using var server64 = new QuicConnectionCore();
+        client64.StartClient(Path, ClientId, ServerId, Parameters(client: true, maxStreams: 64));
+        server64.StartServer(ServerId, certificate, Parameters(client: false, maxStreams: 64));
+        Pump(client64, server64);
+        for (int i = 0; i < 64; i++)
+        {
+            Assert.AreEqual(payload.Length, client64.SendStream((ulong)(i * 4), payload, completeWrites: true));
+        }
+
+        PumpData(client64, server64);
+        PumpAcks(server64, client64);
+        Assert.IsFalse(server64.IsClosed, "server64 closed 0x" + server64.CloseError.ToString("x"));
+        Assert.AreEqual(512, server64.ReceivedStreamLength);
+
+        using var clientSeq = new QuicConnectionCore();
+        using var serverSeq = new QuicConnectionCore();
+        Connect(clientSeq, serverSeq, certificate);
+        Assert.AreEqual(payload.Length, clientSeq.SendStream(0, payload, completeWrites: true));
+        PumpData(clientSeq, serverSeq);
+        Assert.AreEqual(payload.Length, serverSeq.SendStream(0, payload, completeWrites: true));
+        PumpData(serverSeq, clientSeq);
+        PumpAcks(serverSeq, clientSeq);
+        PumpAcks(clientSeq, serverSeq);
+        Assert.AreEqual(payload.Length, clientSeq.SendStream(4, payload, completeWrites: true));
+        PumpData(clientSeq, serverSeq);
+        Assert.AreEqual(payload.Length, serverSeq.SendStream(4, payload, completeWrites: true));
+        PumpData(serverSeq, clientSeq);
+        PumpAcks(serverSeq, clientSeq);
+        PumpAcks(clientSeq, serverSeq);
+        Assert.IsFalse(serverSeq.IsClosed, "serverSeq closed 0x" + serverSeq.CloseError.ToString("x"));
+        Assert.IsFalse(clientSeq.IsClosed, "clientSeq closed 0x" + clientSeq.CloseError.ToString("x"));
+        Assert.AreEqual(16, serverSeq.ReceivedStreamLength);
+        Assert.AreEqual(16, clientSeq.ReceivedStreamLength);
+        Assert.AreEqual(0, clientSeq.LiveCompactRecords);
+        Assert.AreEqual(0, serverSeq.LiveCompactRecords);
+    }
+
+    [TestMethod]
+    public void OnePacketMayCarryTwoStreamsOnTheExistingPath()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        Assert.AreEqual(3, client.SendStream(0, [1, 2, 3]));
+        Assert.AreEqual(3, client.SendStream(4, [4, 5, 6]));
+        PumpData(client, server);
+        PumpAcks(server, client);
+        Assert.IsTrue(server.ReceivedStreamLength >= 3);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+        Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x"));
+        Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
+    }
+
+    [TestMethod]
+    public void StreamResetWithPacketsInFlightReleasesEveryRange()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        Assert.AreEqual(5000, client.SendStream(0, Pattern(5000)));
+        PumpData(client, server);
+        Assert.IsTrue(client.LiveCompactRecords > 0);
+        client.ResetStream(0, 1, 5000);
+        PumpData(client, server);
+        PumpAcks(server, client);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+        Assert.IsFalse(client.IsClosed);
+    }
+
+    [TestMethod]
+    public void ConnectionCloseWithPacketsInFlightReturnsEveryBuffer()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        Assert.AreEqual(4000, client.SendStream(0, Pattern(4000)));
+        byte[] buffer = new byte[16384];
+        while (client.PollTransmit(Now, buffer, out _) > 0)
+        {
+        }
+
+        Assert.IsTrue(client.LiveCompactRecords > 0);
+        client.Dispose();
+        Assert.AreEqual(0, client.LiveCompactRecords);
+    }
+
+    [TestMethod]
+    public void AReleasedBlockIsNotReadAfterItReturnsToThePool()
+    {
+        var send = new QuicSendBuffer();
+        byte[] first = Pattern(64);
+        send.Write(first);
+        send.Frame(64);
+        send.RetainRange(0, 64);
+        send.Collect();
+        Assert.AreEqual(1, send.PooledBlockCount);
+
+        send.ReleaseRange(0, 64);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+
+        byte[] second = new byte[64];
+        Array.Fill(second, (byte)0xFF);
+        send.Write(second);
+        CollectionAssert.AreEqual(second, send.ToArray(64, 64));
+    }
+
+    [TestMethod]
+    public void SixtyFourKilobyteFinRoundTrip()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        byte[] data = Pattern(65536);
+        Assert.AreEqual(data.Length, client.SendStream(0, data, completeWrites: true));
+        for (int i = 0; i < 8; i++)
+        {
+            PumpData(client, server);
+            PumpAcks(server, client);
+            PumpAcks(client, server);
+            client.StageAllReadyForTest();
+        }
+
+        Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x") + " got " + server.ReceivedStreamLength);
+        Assert.AreEqual(data.Length, server.ReceivedStreamLength, "got " + server.ReceivedStreamLength);
+        CollectionAssert.AreEqual(data, server.ReceivedStream);
+        Assert.AreEqual(0, client.LiveCompactRecords);
+
+        using var clientOwned = new QuicConnectionCore();
+        using var serverOwned = new QuicConnectionCore();
+        Connect(clientOwned, serverOwned, certificate);
+        byte[] rented = clientOwned.Buffers.RentStream(data.Length);
+        data.CopyTo(rented, 0);
+        Assert.AreEqual(data.Length, clientOwned.SendStreamOwned(0, rented, data.Length, completeWrites: true));
+        for (int i = 0; i < 8; i++)
+        {
+            PumpData(clientOwned, serverOwned);
+            PumpAcks(serverOwned, clientOwned);
+            PumpAcks(clientOwned, serverOwned);
+        }
+
+        Assert.IsFalse(serverOwned.IsClosed, "owned server closed 0x" + serverOwned.CloseError.ToString("x") + " got " + serverOwned.ReceivedStreamLength);
+        CollectionAssert.AreEqual(data, serverOwned.ReceivedStream);
+    }
+
+    [TestMethod]
+    public void SixtyFourKilobyteLossRetransmitsWithoutDroppingTheRecord()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        byte[] data = Pattern(65536);
+        byte[] rented = client.Buffers.RentStream(data.Length);
+        data.CopyTo(rented, 0);
+        Assert.AreEqual(data.Length, client.SendStreamOwned(0, rented, data.Length, completeWrites: true));
+        byte[] buffer = new byte[16384];
+        int datagrams = 0;
+        int count;
+        while ((count = client.PollTransmit(Now, buffer, out PathInfo path)) > 0)
+        {
+            datagrams++;
+            if (datagrams == 8)
+            {
+                continue;
+            }
+
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        PumpAcks(server, client);
+        DateTimeOffset later = Now + TimeSpan.FromMilliseconds(400);
+        client.HandleTimeout(later);
+        for (int i = 0; i < 8; i++)
+        {
+            PumpData(client, server, later);
+            PumpAcks(server, client, later);
+            PumpAcks(client, server, later);
+        }
+
+        Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
+        Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x") + " got " + server.ReceivedStreamLength);
+        Assert.AreEqual(data.Length, server.ReceivedStreamLength, "got " + server.ReceivedStreamLength);
+    }
+
+    [TestMethod]
+    public void AfterManyRequestsLiveRecordsReturnToIdle()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        byte[] chunk = Pattern(32);
+        for (int i = 0; i < 10000; i++)
+        {
+            Assert.AreEqual(chunk.Length, client.SendStream(0, chunk));
+            PumpData(client, server);
+            PumpAcks(server, client, Now + TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.AreEqual(0, client.LiveCompactRecords);
+        Assert.AreEqual(320000, server.ReceivedStream.Length);
+    }
+
+    private static void Connect(QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate)
+    {
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete, "client handshake close 0x" + client.CloseError.ToString("x"));
+        Assert.IsTrue(server.HandshakeComplete, "server handshake close 0x" + server.CloseError.ToString("x"));
+    }
+
+    private static void Pump(QuicConnectionCore left, QuicConnectionCore right)
+    {
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 16; i++)
+        {
+            int count = left.PollTransmit(Now, buffer, out PathInfo path);
+            if (count > 0)
+            {
+                right.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+
+            count = right.PollTransmit(Now, buffer, out path);
+            if (count > 0)
+            {
+                left.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+        }
+    }
+
+    private static void PumpData(QuicConnectionCore from, QuicConnectionCore to, DateTimeOffset? now = null)
+    {
+        DateTimeOffset clock = now ?? Now;
+        byte[] buffer = new byte[16384];
+        int count;
+        while ((count = from.PollTransmit(clock, buffer, out PathInfo path)) > 0)
+        {
+            to.HandleDatagram(clock, buffer.AsSpan(0, count), path);
+        }
+    }
+
+    private static void PumpAcks(QuicConnectionCore from, QuicConnectionCore to, DateTimeOffset? now = null)
+    {
+        DateTimeOffset clock = now ?? Now + TimeSpan.FromMilliseconds(30);
+        from.SendDueAcknowledgement(clock);
+        byte[] buffer = new byte[16384];
+        int count;
+        while ((count = from.PollTransmit(clock, buffer, out PathInfo path)) > 0)
+        {
+            to.HandleDatagram(clock, buffer.AsSpan(0, count), path);
+        }
+    }
+
+    private static byte[] Pattern(int length)
+    {
+        var data = new byte[length];
+        for (int i = 0; i < length; i++)
+        {
+            data[i] = (byte)(i * 31);
+        }
+
+        return data;
+    }
+
+    private static byte[] Parameters(bool client, int maxStreams = 8)
+    {
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = client ? ClientId : ServerId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = (ulong)maxStreams,
+            InitialMaxStreamsUni = (ulong)maxStreams,
+        };
+        if (!client)
+        {
+            parameters.OriginalDestinationConnectionId = ServerId;
+        }
+
+        byte[] buffer = new byte[512];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    }
+}
