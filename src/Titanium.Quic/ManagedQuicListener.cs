@@ -70,6 +70,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>Test hook. The next new server connection throws on its first handled datagram.</summary>
     internal bool FaultNextHandshakeForTest { get; set; }
 
+    /// <summary>Test hook. The next listener receive pass throws before it routes a datagram.</summary>
+    internal bool FaultNextPassForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws.</summary>
+    internal bool FaultNextCompleteForTest { get; set; }
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
@@ -550,6 +556,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         List<Tracked> touched,
         CancellationToken cancellationToken)
     {
+        if (FaultNextPassForTest)
+        {
+            FaultNextPassForTest = false;
+            throw new InvalidOperationException("injected listener pass fault");
+        }
+
         bool useWatch = receiveRace.Watching;
         bool backlog = useWatch ? receiveRace.Ready : pending.IsCompleted;
         if (useWatch)
@@ -1263,6 +1275,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         try
         {
+            if (FaultNextCompleteForTest)
+            {
+                FaultNextCompleteForTest = false;
+                throw new InvalidOperationException("injected complete fault");
+            }
+
             tracked.Session.ReleaseAcknowledgement();
             tracked.Session.RequestFlush();
             tracked.Session.NotifyStreams();

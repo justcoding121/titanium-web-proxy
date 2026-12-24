@@ -334,6 +334,9 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="ReleaseAcknowledgement"/> throws.</summary>
+    internal bool FaultNextReleaseForTest { get; set; }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
@@ -793,6 +796,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void ReleaseAcknowledgement()
     {
+        if (FaultNextReleaseForTest)
+        {
+            FaultNextReleaseForTest = false;
+            throw new InvalidOperationException("injected release fault");
+        }
+
         lock (_gate)
         {
             if (!_disposed)
