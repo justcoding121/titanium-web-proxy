@@ -120,20 +120,26 @@ public sealed partial class ManagedQuicListener
         if (!ReferenceEquals(chosen, current))
         {
             chosen.ReserveConnection();
-        }
+            tracked.HomeLoop = chosen;
+            BindConnection(connection, chosen);
+            if (ReferenceEquals(H3OneThreadGate.CurrentLoop, current))
+            {
+                current.RemoveOwned(tracked);
+            }
+            else
+            {
+                current.Post(() => current.RemoveOwned(tracked));
+            }
 
-        if (!ReferenceEquals(chosen, current))
-        {
-            current.Post(() => current.RemoveOwned(tracked));
             chosen.Post(() =>
             {
                 chosen.AddOwned(tracked);
-                tracked.HomeLoop = chosen;
-                BindConnection(connection, chosen);
                 chosen.OpenPlacedIfNeeded(tracked);
             });
-            BindConnection(connection, chosen);
-            tracked.HomeLoop = chosen;
+        }
+        else if (ReferenceEquals(H3OneThreadGate.CurrentLoop, chosen))
+        {
+            chosen.OpenPlacedIfNeeded(tracked);
         }
         else
         {

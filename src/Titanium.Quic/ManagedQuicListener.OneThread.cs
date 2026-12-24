@@ -351,42 +351,51 @@ public sealed partial class ManagedQuicListener
                     }
 
                     long busyStart = Stopwatch.GetTimestamp();
-                    DrainWake();
-                    DrainPosts();
-                    bool udpReady = count == 0;
-                    for (int i = 0; i < count; i++)
+                    try
                     {
-                        uint events;
-                        ulong data;
-                        fixed (byte* pointer = _events)
+                        DrainWake();
+                        DrainPosts();
+                        bool udpReady = count == 0;
+                        for (int i = 0; i < count; i++)
                         {
-                            byte* slot = pointer + (i * LinuxEpollNative.EventStride);
-                            events = LinuxEpollNative.ReadEvents(slot);
-                            data = LinuxEpollNative.ReadData(slot);
+                            uint events;
+                            ulong data;
+                            fixed (byte* pointer = _events)
+                            {
+                                byte* slot = pointer + (i * LinuxEpollNative.EventStride);
+                                events = LinuxEpollNative.ReadEvents(slot);
+                                data = LinuxEpollNative.ReadData(slot);
+                            }
+
+                            if (data == 0)
+                            {
+                                udpReady = true;
+                            }
+                            else if (data != 1)
+                            {
+                                DispatchFd(data, events);
+                            }
                         }
 
-                        if (data == 0)
+                        if (udpReady)
                         {
-                            udpReady = true;
+                            DrainUdp();
                         }
-                        else if (data != 1)
+
+                        if (H3OneThreadGate.PlaceEnabled)
                         {
-                            DispatchFd(data, events);
+                            DrainAllPlaced();
                         }
-                    }
 
-                    if (udpReady)
+                        RunTimeouts();
+                        MaybeDump();
+                    }
+                    catch (Exception ex)
                     {
-                        DrainUdp();
+                        Console.Error.WriteLine("h3-one-thread loop=" + _index + " turn: " + ex);
+                        try { File.AppendAllText("/tmp/h3-loop-crash.txt", "loop=" + _index + " turn: " + ex + Environment.NewLine); } catch (IOException) { }
                     }
 
-                    if (H3OneThreadGate.PlaceEnabled)
-                    {
-                        DrainAllPlaced();
-                    }
-
-                    RunTimeouts();
-                    MaybeDump();
                     Interlocked.Add(ref _busyTicks, Stopwatch.GetTimestamp() - busyStart);
                 }
             }
@@ -539,7 +548,18 @@ public sealed partial class ManagedQuicListener
                             continue;
                         }
 
-                        ValueTaskAccept(datagram, remote, _touched);
+                        Tracked? accepted = ValueTaskAccept(datagram, remote, _touched);
+                        OneThreadLoop? acceptedHome = accepted?.HomeLoop;
+                        if (accepted is not null
+                            && acceptedHome is not null
+                            && !ReferenceEquals(acceptedHome, this))
+                        {
+                            byte[] copy = datagram.ToArray();
+                            IPEndPoint peer = new(remote.Address, remote.Port);
+                            Tracked captured = accepted;
+                            NotePosted();
+                            acceptedHome.Post(() => acceptedHome.AcceptPosted(captured, copy, peer));
+                        }
                     }
 
                     for (int i = 0; i < _touched.Count; i++)
@@ -648,7 +668,7 @@ public sealed partial class ManagedQuicListener
             }
         }
 
-        private void ValueTaskAccept(ReadOnlySpan<byte> datagram, IPEndPoint remote, List<Tracked> touched)
+        private Tracked? ValueTaskAccept(ReadOnlySpan<byte> datagram, IPEndPoint remote, List<Tracked> touched)
         {
             var pending = _owner.AcceptDatagramAsync(_shard, datagram, remote, _owner._stop.Token);
             Tracked? tracked = pending.IsCompletedSuccessfully
@@ -656,18 +676,25 @@ public sealed partial class ManagedQuicListener
                 : pending.AsTask().GetAwaiter().GetResult();
             if (tracked is null)
             {
-                return;
+                return null;
+            }
+
+            OneThreadLoop? home = tracked.HomeLoop;
+            if (home is not null && !ReferenceEquals(home, this))
+            {
+                return tracked;
             }
 
             for (int i = 0; i < touched.Count; i++)
             {
                 if (ReferenceEquals(touched[i], tracked))
                 {
-                    return;
+                    return tracked;
                 }
             }
 
             touched.Add(tracked);
+            return tracked;
         }
 
         private void RunTimeouts()
@@ -679,6 +706,13 @@ public sealed partial class ManagedQuicListener
                 if (tracked.Session.IsDisposed || tracked.Removed)
                 {
                     _owned.RemoveAt(i);
+                    continue;
+                }
+
+                if (tracked.HomeLoop is not null && !ReferenceEquals(tracked.HomeLoop, this))
+                {
+                    _owned.RemoveAt(i);
+                    Interlocked.Decrement(ref _liveConns);
                     continue;
                 }
 
