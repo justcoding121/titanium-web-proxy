@@ -191,4 +191,42 @@ public sealed class QuicOwnedBufferHandoffTests
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
     }
+
+    [TestMethod]
+    public async Task WriteOwnedAsyncReturnsTheBufferWhenThePeerStoppedSending()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.StopSending(0, 42);
+
+        var returned = new List<byte[]>();
+        byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+            await stream.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add));
+        Assert.AreEqual(1, returned.Count);
+        Assert.AreSame(rented, returned[0]);
+    }
+
+    [TestMethod]
+    public async Task WriteOwnedAsyncReturnsTheBufferWhenWritesAreCoalesced()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var first = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        var second = new ManagedQuicStream(session, 4, QuicStreamType.Bidirectional);
+        session.AddStream(first);
+        session.AddStream(second);
+        session.EnableCoalesceForTest();
+
+        var returned = new List<byte[]>();
+        byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        await first.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add);
+        Assert.AreEqual(1, returned.Count);
+        Assert.AreSame(rented, returned[0]);
+    }
 }
