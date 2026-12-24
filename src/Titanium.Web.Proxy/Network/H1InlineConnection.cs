@@ -1851,6 +1851,14 @@ internal sealed class H1InlineConnection
 
     private bool RejectOversizedRequest(in H1FlatRequestHead head, int peeked, bool stripsConnection)
     {
+        // A known length past 2 GiB cannot be addressed as one flat prefix; the session path owns it (mirrors
+        // H1FlatWireRelay.Loop's guard). Without this the inline path casts ContentLength to int and overflows.
+        if (head.ContentLength > int.MaxValue - head.HeadLength)
+        {
+            HandOff(H1InlineHandoffReason.BodyTooLarge);
+            return true;
+        }
+
         var stagedHost = EffectiveHostOverride(head);
 
         if (head.ContentLength > 0)
