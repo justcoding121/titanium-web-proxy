@@ -247,7 +247,10 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        if (_controlLength > 0 || _stagedCount > 0 || _burstCount > 0 || _flightHolds > 0)
+        // A held flight cannot take another shared seal, but the burst can still pack into
+        // rented buffers. Falling back to PackReady here sent a third of a bulk body on the
+        // old path, because receive ran StageReady while the previous drain still held the flight.
+        if (_controlLength > 0 || _stagedCount > 0 || _burstCount > 0)
         {
             return false;
         }
