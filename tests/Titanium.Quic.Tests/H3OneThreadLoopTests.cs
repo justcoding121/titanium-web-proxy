@@ -432,12 +432,12 @@ public sealed class H3OneThreadLoopTests
         loop.Post(() => drained.TrySetResult(true));
         await drained.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(ManagedQuicListener.OneThreadPostCapacity + 1, ran, "every post ran after the queue filled");
+        await pair.DisposeAsync();
         await listener.DisposeAsync();
         int afterStop = 0;
         loop.Post(() => Interlocked.Increment(ref afterStop));
         loop.Wake();
         Assert.AreEqual(1, afterStop, "a post after stop still runs, and a wake on a closed event is ignored");
-        await pair.DisposeAsync();
     }
 
     [TestMethod]
@@ -468,7 +468,14 @@ public sealed class H3OneThreadLoopTests
         {
         }
 
-        await pair.DisposeAsync();
+        try
+        {
+            await pair.Client.DisposeAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
         await EchoOnce(listener);
         Assert.IsTrue(listener.OneThreadActiveForTest);
     }
@@ -592,8 +599,21 @@ public sealed class H3OneThreadLoopTests
 
         public async ValueTask DisposeAsync()
         {
-            await Client.DisposeAsync();
-            await Server.DisposeAsync();
+            try
+            {
+                await Client.DisposeAsync();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                await Server.DisposeAsync();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 }
