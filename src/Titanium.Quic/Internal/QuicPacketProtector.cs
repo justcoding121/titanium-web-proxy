@@ -17,6 +17,7 @@ internal sealed class QuicPacketProtector : IDisposable
 {
     // Either the managed cipher or the platform one, never both. The default is per platform (managed on Linux and macOS, platform on Windows); TITANIUM_MANAGED_AESGCM overrides it both ways, and FIPS mode or a CPU without the instructions always gives the platform cipher. FIPS is checked first.
     private readonly ManagedAesGcm? _managed;
+    private readonly OpenSslDirectAesGcm? _direct;
     private readonly AesGcm? _aead;
     private readonly ChaCha20Poly1305? _chacha;
     private readonly QuicHeaderProtection _header;
@@ -33,7 +34,12 @@ internal sealed class QuicPacketProtector : IDisposable
         {
             // The managed AES-GCM is a 16-byte-key implementation, so AES-256-GCM uses the platform cipher.
             _managed = protection.Cipher == QuicPacketCipher.Aes128Gcm ? ManagedAesGcm.TryCreate(key) : null;
-            if (_managed is null)
+            if (_managed is not null)
+            {
+                // Direct EVP is encrypt-only and sits in front of the managed cipher. Decrypt stays managed.
+                _direct = OpenSslDirectAesGcm.TryCreate(key);
+            }
+            else
             {
                 _aead = new AesGcm(key, 16);
             }
@@ -129,7 +135,11 @@ internal sealed class QuicPacketProtector : IDisposable
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
-        EncryptSpans(nonce, plaintext, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength]);
+        if (!EncryptSpans(nonce, plaintext, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength]))
+        {
+            destination[..(headerLength + plaintextLength + 16)].Clear();
+            return 0;
+        }
 
         if (probe)
         {
@@ -255,8 +265,13 @@ internal sealed class QuicPacketProtector : IDisposable
     /// assembled; the platform cipher and ChaCha20Poly1305 assemble a contiguous scratch buffer for the one-shot call.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void EncryptSpans(ReadOnlySpan<byte> nonce, ReadOnlySpan<QuicPlaintextSpan> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> header)
+    private bool EncryptSpans(ReadOnlySpan<byte> nonce, ReadOnlySpan<QuicPlaintextSpan> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> header)
     {
+        if (_direct is not null)
+        {
+            return _direct.TryEncryptSpans(nonce, plaintext, ciphertext, tag, header);
+        }
+
         if (_managed is not null)
         {
             ManagedAesGcm.Stream stream = _managed.CreateStream();
@@ -270,7 +285,7 @@ internal sealed class QuicPacketProtector : IDisposable
             }
 
             stream.Finish(tag);
-            return;
+            return true;
         }
 
         int total = 0;
@@ -296,10 +311,15 @@ internal sealed class QuicPacketProtector : IDisposable
         {
             ArrayPool<byte>.Shared.Return(rented);
         }
+
+        return true;
     }
 
     /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>
     internal bool UsesManagedAead => _managed is not null;
+
+    /// <summary>True when this protector seals AES-128-GCM through the direct libcrypto EVP path.</summary>
+    internal bool UsesDirectAead => _direct is not null;
 
     /// <summary>
     /// Opens a packet without changing it. Only the header bytes up to the packet-number field are copied, so header protection is removed
@@ -458,6 +478,7 @@ internal sealed class QuicPacketProtector : IDisposable
         _disposed = true;
         _aead?.Dispose();
         _chacha?.Dispose();
+        _direct?.Dispose();
         _managed?.Dispose();
         _header.Dispose();
         CryptographicOperations.ZeroMemory(_iv);
