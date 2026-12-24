@@ -47,6 +47,9 @@ internal sealed class QuicPlaintextSpans
 
     private bool _inPool;
 
+    /// <summary>Highest header-buffer byte written by AddHeader or FromCopy; Release zeroes only this prefix.</summary>
+    private int _headerWritten;
+
     internal int Count;
 
     internal int TotalLength;
@@ -64,13 +67,19 @@ internal sealed class QuicPlaintextSpans
     {
         HeaderBuffer = array;
         Pooled = true;
+        int end = offset + length;
+        if (end > _headerWritten)
+        {
+            _headerWritten = end;
+        }
+
         Add(new QuicPlaintextSpan(array, offset, length, null, 0));
     }
 
     /// <summary>Wraps an already-copied contiguous payload as a single-span list, for the non-STREAM send path.</summary>
     internal static QuicPlaintextSpans FromCopy(byte[] copy, int length, bool pooled)
     {
-        var spans = new QuicPlaintextSpans { HeaderBuffer = copy, Pooled = pooled };
+        var spans = new QuicPlaintextSpans { HeaderBuffer = copy, Pooled = pooled, _headerWritten = length };
         spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
         return spans;
     }
@@ -81,6 +90,7 @@ internal sealed class QuicPlaintextSpans
         QuicPlaintextSpans spans = buffers.RentSpans();
         spans.HeaderBuffer = copy;
         spans.Pooled = pooled;
+        spans._headerWritten = length;
         spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
         return spans;
     }
@@ -93,6 +103,7 @@ internal sealed class QuicPlaintextSpans
         TotalLength = 0;
         HeaderBuffer = null;
         Pooled = false;
+        _headerWritten = 0;
     }
 
     internal void AddPayload(QuicSendBuffer source, long offset, int length)
@@ -130,7 +141,17 @@ internal sealed class QuicPlaintextSpans
         byte[]? header = HeaderBuffer;
         if (header is not null)
         {
-            System.Security.Cryptography.CryptographicOperations.ZeroMemory(header.AsSpan());
+            int written = _headerWritten;
+            if (written > header.Length)
+            {
+                written = header.Length;
+            }
+
+            if (written > 0)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(header.AsSpan(0, written));
+            }
+
             if (Pooled)
             {
                 buffers.Return(header);
@@ -142,6 +163,7 @@ internal sealed class QuicPlaintextSpans
         Count = 0;
         TotalLength = 0;
         Pooled = false;
+        _headerWritten = 0;
         _inPool = true;
         buffers.ReturnSpans(this);
     }

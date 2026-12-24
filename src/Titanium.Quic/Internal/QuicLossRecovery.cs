@@ -87,8 +87,6 @@ internal sealed class QuicLossRecovery
 
     // Scratch lists for one acknowledgement. The loss detector is driven by one caller at a time, and none of these is
     // held across a call, so each is cleared and reused instead of allocated (with a growing array) for every ACK.
-    private readonly List<Flight> _newlyAcked = [];
-
     private readonly List<Flight> _lostScratch = [];
 
     private readonly List<Flight> _congestionScratch = [];
@@ -274,40 +272,60 @@ internal sealed class QuicLossRecovery
         }
 
         ClearPending();
-        List<Flight> newly = _newlyAcked;
-        newly.Clear();
-        RemoveAcked(space, largest, ranges, rangeCount, newly);
-        if (newly.Count == 0)
+        AckedSummary acked = default;
+        RemoveAcked(space, largest, ranges, rangeCount, ref acked);
+        if (!acked.Any)
         {
             Arm(now);
             return true;
         }
 
-        // RemoveAcked walks the flight forward. The flight is already in packet-number order, so newly is too.
-        if (newly[^1].Number == largest)
+        // RemoveAcked walks the flight forward, so the last acknowledged packet it saw is the largest one.
+        if (acked.LastNumber == largest)
         {
-            _latest = now - newly[^1].Sent;
+            _latest = now - acked.LastSent;
             UpdateRtt(ackDelay, now);
         }
 
-        foreach (Flight packet in newly)
+        if (acked.Bytes > 0)
         {
-            ReleasePayload(in packet);
-            if (packet.Pmtu)
-            {
-                AckedPmtu.Add(packet.Number);
-                continue;
-            }
-
-            RecordAckedSendTime(packet.Sent);
-            _controller.OnAcked(packet.Bytes, packet.Sent, now, grow);
+            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow);
         }
 
         DeclareLost(space, now);
-        newly.Clear();
         _ptoCount = 0;
         Arm(now);
         return true;
+    }
+
+    // One acknowledgement's worth of removed packets, accumulated in place during the flight scan so no Flight struct
+    // is copied out of the list (and no GC write barrier runs for its Payload reference).
+    private struct AckedSummary
+    {
+        internal int Bytes;
+
+        internal ulong LastNumber;
+
+        internal DateTimeOffset LastSent;
+
+        internal bool Any;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ProcessAcked(in Flight packet, ref AckedSummary acked)
+    {
+        ReleasePayload(in packet);
+        acked.Any = true;
+        acked.LastNumber = packet.Number;
+        acked.LastSent = packet.Sent;
+        if (packet.Pmtu)
+        {
+            AckedPmtu.Add(packet.Number);
+            return;
+        }
+
+        RecordAckedSendTime(packet.Sent);
+        acked.Bytes += packet.Bytes;
     }
 
     // The send times of acknowledged packets are read only by the persistent-congestion check, which asks whether an
@@ -888,7 +906,7 @@ internal sealed class QuicLossRecovery
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void RemoveAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
+    private void RemoveAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ref AckedSummary acked)
     {
         List<Flight> flight = _flight[space];
         if (flight.Count == 0)
@@ -915,7 +933,7 @@ internal sealed class QuicLossRecovery
 
                 if (packet.Number >= firstStart && packet.Number <= largest)
                 {
-                    newly.Add(packet);
+                    ProcessAcked(in packet, ref acked);
                     continue;
                 }
 
@@ -940,20 +958,20 @@ internal sealed class QuicLossRecovery
             smallest = rangeEnd - ranges[i].Length;
         }
 
-        CompactAcked(flight, smallest, ranges, rangeCount, newly, ascending);
+        CompactAcked(flight, smallest, ranges, rangeCount, ref acked, ascending);
         MarkAscendingIfEmpty(space, flight);
     }
 
-    // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
-    // The flight is ascending and the ACK ranges are descending, so the range cursor walks upward once as the flight
-    // advances instead of re-scanning every range for every packet.
+    // One forward pass. Survivors stay in packet-number order and acknowledged packets are processed in place as they
+    // are found. The flight is ascending and the ACK ranges are descending, so the range cursor walks upward once as the
+    // flight advances instead of re-scanning every range for every packet.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void CompactAcked(
+    private void CompactAcked(
         List<Flight> flight,
         ulong smallest,
         ReadOnlySpan<QuicAckRange> ranges,
         int rangeCount,
-        List<Flight> newly,
+        ref AckedSummary acked,
         bool ascending)
     {
         int range = rangeCount - 1;
@@ -988,10 +1006,10 @@ internal sealed class QuicLossRecovery
                 break;
             }
 
-            bool acked = range >= 0 && number >= rangeStart && number <= rangeEnd;
-            if (acked)
+            bool isAcked = range >= 0 && number >= rangeStart && number <= rangeEnd;
+            if (isAcked)
             {
-                newly.Add(packet);
+                ProcessAcked(in packet, ref acked);
                 continue;
             }
 
