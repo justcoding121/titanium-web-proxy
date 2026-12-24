@@ -4,6 +4,9 @@ name: spike-truncated-post
 # trace of what the origin actually received. Never merge this branch.
 
 on:
+  push:
+    branches:
+      - spike/truncated-post
   workflow_dispatch:
 
 permissions:
