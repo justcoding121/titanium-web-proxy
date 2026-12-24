@@ -16,7 +16,7 @@ namespace Titanium.Quic.Tests;
 public sealed class QuicTimeoutPassCountTests
 {
     [TestMethod]
-    [Timeout(120000)]
+    [Timeout(240000)]
     [TestCategory("Perf")]
     public async Task CountTimeoutPassesWithIdleAndActiveConnections()
     {

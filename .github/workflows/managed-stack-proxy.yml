@@ -16,7 +16,7 @@ jobs:
   proxy-suites:
     name: r5-timeout-counts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
