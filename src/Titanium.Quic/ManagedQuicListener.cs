@@ -63,6 +63,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private volatile bool _deadlineDirty;
 
+    private long _timeoutPasses;
+
+    private long _timeoutPassesNothingDue;
+
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
@@ -1317,6 +1321,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
+        Interlocked.Increment(ref _timeoutPasses);
+        long earliest = _deadlineDirty ? RecomputeEarliestDeadline() : Volatile.Read(ref _cachedMin);
+        if (earliest > now.UtcTicks)
+        {
+            Interlocked.Increment(ref _timeoutPassesNothingDue);
+        }
+
         // The connection map is concurrent, so the tick walks it without copying a snapshot array or taking the gate.
         foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
@@ -1686,6 +1697,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     internal void NoteNextTimeoutForTest(object tracked, long dueTicks) => NoteNextTimeout((Tracked)tracked, dueTicks);
 
     internal TimeSpan NextDelayForTest(DateTimeOffset now) => NextDelay(now);
+
+    internal long TimeoutPassesForTest => Volatile.Read(ref _timeoutPasses);
+
+    internal long TimeoutPassesNothingDueForTest => Volatile.Read(ref _timeoutPassesNothingDue);
 
     internal long EarliestDeadlineTicksForTest
     {
