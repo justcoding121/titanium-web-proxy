@@ -52,13 +52,7 @@ public partial class ProxyServer : IDisposable
         ApplyLoggingConfiguration();
         EnsureManagedStackAllowedUnderFips();
 
-        // The one-thread HTTP/3 loop owns receive, QUIC, origin and send. Raising the
-        // pool floor to ThreadPoolWorkerThread leaves dozens of workers spinning at
-        // one request. Switch off keeps the shipping floor.
-        if (!Titanium.Quic.H3OneThreadGate.Enabled)
-        {
-            SetThreadPoolMinThread(ThreadPoolWorkerThread);
-        }
+        SetThreadPoolMinThread(ThreadPoolWorkerThread);
 
         // Only create the root certificate when at least one endpoint will actually perform
         // TLS decryption and does not already have a custom GenericCertificate.  Endpoints
