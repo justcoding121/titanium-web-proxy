@@ -814,7 +814,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);
 
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end) => _flow.SetSendOffsetsForTest(streamId, framed, end);
+
+    internal void SetUnsentForTest(ulong streamId, long unsent) => _flow.SetUnsentForTest(streamId, unsent);
+
     internal int ConnectionUnsent => _flow.ConnectionUnsent();
+
+    internal int ConnectionUnsentWalk => _flow.ConnectionUnsentWalk();
 
     internal bool ShouldPauseWrite(ulong streamId, bool resume) => _flow.ShouldPauseWrite(streamId, resume);
 

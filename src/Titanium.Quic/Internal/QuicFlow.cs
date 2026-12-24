@@ -51,6 +51,12 @@ internal sealed class QuicFlow
     /// <summary>Resume connection-paused writers once total unsent bytes fall below half the connection pause mark.</summary>
     internal const int ConnectionSendResumeBytes = ConnectionSendPauseBytes / 2;
 
+    /// <summary>
+    /// A stream whose own unsent bytes are below this floor may always write, even when the connection total is
+    /// over the connection pause mark. Healthy streams then keep moving while stalled streams fill the connection.
+    /// </summary>
+    internal const int StreamSendFloorBytes = 64 * 1024;
+
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
 
@@ -1622,30 +1628,46 @@ internal sealed class QuicFlow
             return 0;
         }
 
-        return UnsentOf(stream);
+        return Saturate(UnsentOf(stream));
+    }
+
+    /// <summary>Test hook. Moves framed and end so a test can observe a send buffer larger than <see cref="int.MaxValue"/>.</summary>
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end)
+    {
+        StreamFlow stream = Open(streamId);
+        stream.Send.SetOffsetsForTest(framed, end);
+        AddSending(stream);
+    }
+
+    /// <summary>Test hook. Reports <paramref name="unsent"/> unsent bytes without making those bytes ready to frame.</summary>
+    internal void SetUnsentForTest(ulong streamId, long unsent)
+    {
+        StreamFlow stream = Open(streamId);
+        stream.Send.SetUnsentForTest(unsent);
     }
 
     /// <summary>Bytes queued on every sending stream that have not been handed to a STREAM frame.</summary>
-    internal int ConnectionUnsent()
-    {
-        int count = 0;
-        for (int i = 0; i < _sending.Count; i++)
-        {
-            count += UnsentOf(_sending[i]);
-        }
+    internal int ConnectionUnsent() => Saturate(WalkUnsent());
 
-        return count;
-    }
+    /// <summary>Test hook. Walks every stream and sums unsent bytes. The write path uses the same walk.</summary>
+    internal int ConnectionUnsentWalk() => Saturate(WalkUnsent());
 
     /// <summary>
     /// True when a write on <paramref name="streamId"/> must wait. A stream with nothing unsent always accepts
-    /// the write, including a write larger than the pause mark. Unidirectional streams ignore the connection
-    /// mark so control and QPACK cannot deadlock behind paused request streams. <paramref name="resume"/>
-    /// uses the lower resume marks.
+    /// the write, including a write larger than the pause mark. A stream below <see cref="StreamSendFloorBytes"/>
+    /// may always write, so a healthy stream is not held by stalled siblings. Unidirectional streams ignore the
+    /// connection mark so control and QPACK cannot deadlock behind paused request streams. <paramref name="resume"/>
+    /// uses the lower resume marks. A stream paused by the connection limit resumes when its own unsent bytes
+    /// fall below the floor or the connection total falls below the connection resume mark.
     /// </summary>
     internal bool ShouldPauseWrite(ulong streamId, bool resume)
     {
-        int streamUnsent = StreamUnsent(streamId);
+        long streamUnsent = 0;
+        if (_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            streamUnsent = UnsentOf(stream);
+        }
+
         if (streamUnsent <= 0)
         {
             return false;
@@ -1657,7 +1679,7 @@ internal sealed class QuicFlow
             return true;
         }
 
-        if ((streamId & 2) != 0)
+        if ((streamId & 2) != 0 || streamUnsent < StreamSendFloorBytes)
         {
             return false;
         }
@@ -1666,7 +1688,24 @@ internal sealed class QuicFlow
         return ConnectionUnsent() >= connectionMark;
     }
 
-    private static int UnsentOf(StreamFlow stream) => (int)(stream.Send.End - stream.Send.Framed);
+    private static long UnsentOf(StreamFlow stream)
+    {
+        long unsent = stream.Send.End - stream.Send.Framed;
+        return unsent < 0 ? 0 : unsent;
+    }
+
+    private static int Saturate(long value) => value > int.MaxValue ? int.MaxValue : (int)value;
+
+    private long WalkUnsent()
+    {
+        long count = 0;
+        foreach (StreamFlow stream in _streams.Values)
+        {
+            count += UnsentOf(stream);
+        }
+
+        return count;
+    }
 
     private ulong PeerStreamLimit(ulong streamId)
     {
@@ -2385,6 +2424,22 @@ internal sealed class QuicSendBuffer
         _framed = offset;
         _credited = offset;
         _end = offset;
+    }
+
+    /// <summary>Test hook. Sets the send cursors without allocating the bytes they name.</summary>
+    internal void SetOffsetsForTest(long framed, long end)
+    {
+        Discard();
+        _framed = framed;
+        _credited = end;
+        _end = end;
+    }
+
+    /// <summary>Test hook. Moves the end cursor so unsent accounting sees <paramref name="unsent"/> bytes, and leaves nothing ready to frame.</summary>
+    internal void SetUnsentForTest(long unsent)
+    {
+        _end = _framed + unsent;
+        _credited = _framed;
     }
 
     /// <summary>Marks bytes up to the end of the pending region as counted against flow control.</summary>

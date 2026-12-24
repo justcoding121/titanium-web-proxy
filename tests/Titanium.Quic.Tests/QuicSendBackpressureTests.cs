@@ -301,6 +301,331 @@ public sealed class QuicSendBackpressureTests
         await secondIn.DisposeAsync();
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AResumeThatReparksStillSeesALaterDrain()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 8);
+        byte[] chunk = Pattern(ChunkBytes, 21);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+
+        session.Client.SessionForTest.ForcePauseOnceForTest();
+        Task drain = ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
+        await writer;
+        await drain;
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task StopSendingBetweenFullAndParkEndsTheWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 22);
+        session.Outbound.BeforeParkSendPauseForTest = () =>
+        {
+            session.Inbound.Abort(QuicAbortDirection.Read, 0x10c);
+            while (!session.Outbound.PeerStoppedSending)
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+            }
+        };
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        QuicException error = await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
+        Assert.IsTrue(
+            error.QuicError is QuicError.OperationAborted or QuicError.ConnectionAborted or QuicError.StreamAborted,
+            error.QuicError.ToString());
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task CancelBeforeThePausedFlagEndsTheWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 23);
+        using var writeCancel = new CancellationTokenSource();
+        session.Outbound.BeforeParkSendPauseForTest = () => writeCancel.Cancel();
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, writeCancel.Token);
+        await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => writer);
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ACoalescedDirectWriteHonoursTheStreamLimit()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 8);
+        ManagedQuicStream second = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await second.WriteAsync(new byte[] { 2 }, cancel.Token);
+        ManagedQuicStream secondIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] opened = new byte[1];
+        Assert.AreEqual(1, await secondIn.ReadAsync(opened, cancel.Token));
+
+        byte[] chunk = Pattern(ChunkBytes, 24);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        Assert.IsTrue(session.Outbound.SendPaused, "a coalesced write parked once the stream was full");
+        Assert.IsTrue(
+            session.Outbound.UnsentSendBytes <= PauseBytes + ChunkBytes,
+            "unsent bytes stayed near the pause mark: " + session.Outbound.UnsentSendBytes);
+
+        await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
+        await writer;
+        await second.DisposeAsync();
+        await secondIn.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task CompleteWritesWaitsBehindAParkedWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 25);
+        int completed = 0;
+        Task? parked = null;
+        while (completed + chunk.Length <= 4 * 1024 * 1024)
+        {
+            Task write = session.Outbound.WriteAsync(chunk, cancel.Token).AsTask();
+            if (!write.IsCompletedSuccessfully)
+            {
+                parked = write;
+                break;
+            }
+
+            await write;
+            completed += chunk.Length;
+        }
+
+        Assert.IsNotNull(parked);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        Task fin = session.Outbound.CompleteWritesAsync(cancel.Token).AsTask();
+        Assert.IsFalse(fin.IsCompleted, "FIN waited behind the parked write");
+
+        int total = completed + chunk.Length;
+        byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
+        await parked!;
+        await fin;
+        CollectionAssert.AreEqual(Pattern(total, 25), got);
+        Assert.AreEqual(0, await session.Inbound.ReadAsync(new byte[1], cancel.Token));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task FinDuringParkDoesNotOvertakeTheWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 30);
+        Task? fin = null;
+        session.Outbound.BeforeParkSendPauseForTest = () =>
+        {
+            fin = session.Outbound.CompleteWritesAsync(cancel.Token).AsTask();
+        };
+
+        int completed = 0;
+        Task? parked = null;
+        while (completed + chunk.Length <= 4 * 1024 * 1024)
+        {
+            Task write = session.Outbound.WriteAsync(chunk, cancel.Token).AsTask();
+            if (!write.IsCompletedSuccessfully)
+            {
+                parked = write;
+                break;
+            }
+
+            await write;
+            completed += chunk.Length;
+        }
+
+        Assert.IsNotNull(parked);
+        Assert.IsNotNull(fin);
+        await WaitUntil(() => session.Outbound.SendPaused || fin!.IsCompleted, cancel.Token);
+        Assert.IsFalse(fin!.IsCompleted, "FIN waited behind the write that was parking");
+
+        int total = completed + chunk.Length;
+        byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
+        await parked!;
+        await fin;
+        CollectionAssert.AreEqual(Pattern(total, 30), got);
+        Assert.AreEqual(0, await session.Inbound.ReadAsync(new byte[1], cancel.Token));
+    }
+
+    [TestMethod]
+    [Timeout(40000)]
+    public async Task AHealthyStreamKeepsMovingWhenStalledStreamsFillTheConnection()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        const int stalled = 8;
+        await using Session session = await Session.Open(cancel.Token, streams: stalled + 3);
+        ManagedQuicStream healthy = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await healthy.WriteAsync(new byte[] { 9 }, cancel.Token);
+        ManagedQuicStream healthyIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] openedHealthy = new byte[1];
+        Assert.AreEqual(1, await healthyIn.ReadAsync(openedHealthy, cancel.Token));
+
+        var outbound = new ManagedQuicStream[stalled];
+        var inbound = new ManagedQuicStream[stalled];
+        outbound[0] = session.Outbound;
+        inbound[0] = session.Inbound;
+        for (int i = 1; i < stalled; i++)
+        {
+            outbound[i] = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await outbound[i].WriteAsync(new byte[] { (byte)i }, cancel.Token);
+            inbound[i] = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            byte[] opened = new byte[1];
+            Assert.AreEqual(1, await inbound[i].ReadAsync(opened, cancel.Token));
+        }
+
+        byte[] chunk = Pattern(ChunkBytes, 26);
+        var writers = new Task[stalled];
+        for (int i = 0; i < stalled; i++)
+        {
+            writers[i] = FillUntilPaused(outbound[i], chunk, 2 * 1024 * 1024, cancel.Token);
+        }
+
+        await WaitUntil(() =>
+        {
+            int paused = 0;
+            for (int i = 0; i < stalled; i++)
+            {
+                if (outbound[i].SendPaused)
+                {
+                    paused++;
+                }
+            }
+
+            return paused >= 2;
+        }, cancel.Token);
+
+        Assert.IsFalse(
+            session.Client.SessionForTest.WriteShouldPause((ulong)healthy.Id, resume: false),
+            "a healthy stream below the 64 KiB floor is not held by the connection mark");
+
+        // Stalled readers drain during the healthy transfer so the 2 MiB receive window still has room.
+        var readers = new Task[stalled];
+        for (int i = 0; i < stalled; i++)
+        {
+            int already = i == 0 ? 0 : 1;
+            readers[i] = ReadExact(inbound[i], (2 * 1024 * 1024) - already, cancel.Token);
+        }
+
+        const int healthyBytes = 4 * 1024 * 1024;
+        byte[] payload = Pattern(healthyBytes, 27);
+        Task healthyWrite = WriteAll(healthy, payload, cancel.Token);
+        byte[] got = await ReadExact(healthyIn, healthyBytes, cancel.Token);
+        await healthyWrite;
+        CollectionAssert.AreEqual(payload, got);
+        Assert.IsFalse(healthy.SendPaused);
+
+        await Task.WhenAll(readers);
+        await Task.WhenAll(writers);
+        for (int i = 1; i < stalled; i++)
+        {
+            await outbound[i].DisposeAsync();
+            await inbound[i].DisposeAsync();
+        }
+
+        await healthy.DisposeAsync();
+        await healthyIn.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AVeryLargeUnsentCountStillPausesTheWriter()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        session.Outbound.SetSendOffsetsForTest(0, (long)int.MaxValue + 8192);
+        Assert.IsTrue(
+            session.Client.SessionForTest.WriteShouldPause((ulong)session.Outbound.Id, resume: false),
+            "a send buffer larger than int.MaxValue still pauses");
+        await Task.CompletedTask;
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AHealthyStreamBelowTheFloorIgnoresTheConnectionMark()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        const int stalled = 8;
+        await using Session session = await Session.Open(cancel.Token, streams: stalled + 3);
+        ManagedQuicStream healthy = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await healthy.WriteAsync(new byte[] { 9 }, cancel.Token);
+        ManagedQuicStream healthyIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] openedHealthy = new byte[1];
+        Assert.AreEqual(1, await healthyIn.ReadAsync(openedHealthy, cancel.Token));
+
+        var outbound = new ManagedQuicStream[stalled];
+        outbound[0] = session.Outbound;
+        for (int i = 1; i < stalled; i++)
+        {
+            outbound[i] = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await outbound[i].WriteAsync(new byte[] { (byte)i }, cancel.Token);
+            ManagedQuicStream inbound = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            byte[] opened = new byte[1];
+            Assert.AreEqual(1, await inbound.ReadAsync(opened, cancel.Token));
+            await inbound.DisposeAsync();
+        }
+
+        for (int i = 0; i < stalled; i++)
+        {
+            outbound[i].SetUnsentForTest(QuicFlow.StreamSendPauseBytes);
+        }
+
+        healthy.SetUnsentForTest(QuicFlow.StreamSendFloorBytes / 2);
+
+        Assert.IsTrue(
+            session.Client.SessionForTest.ConnectionUnsentWalkForTest >= QuicFlow.ConnectionSendPauseBytes,
+            "eight streams at the stream pause mark filled the connection pause mark");
+        Assert.IsTrue(session.Client.SessionForTest.WriteShouldPause((ulong)outbound[0].Id, resume: false));
+        Assert.IsFalse(session.Client.SessionForTest.WriteShouldPause((ulong)healthy.Id, resume: false));
+        Assert.IsFalse(session.Client.SessionForTest.WriteShouldPause((ulong)healthy.Id, resume: true));
+
+        for (int i = 1; i < stalled; i++)
+        {
+            await outbound[i].DisposeAsync();
+        }
+
+        await healthy.DisposeAsync();
+        await healthyIn.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AnIdleTimeoutEndsAParkedWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4, idle: TimeSpan.FromMilliseconds(400));
+        byte[] chunk = Pattern(ChunkBytes, 28);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ConnectionUnsentMatchesTheSendingWalk()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 29);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        Assert.IsTrue(session.Outbound.UnsentSendBytes > 0);
+        Assert.IsTrue(session.Client.SessionForTest.ConnectionUnsentWalkForTest > 0);
+        await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
+        await writer;
+        await WaitUntil(() => session.Client.SessionForTest.ConnectionUnsentWalkForTest == 0, cancel.Token);
+    }
+
     private static async Task FillUntilPaused(ManagedQuicStream stream, byte[] chunk, int cap, CancellationToken cancellationToken)
     {
         int sent = 0;
@@ -404,12 +729,12 @@ public sealed class QuicSendBackpressureTests
             await Client.DisposeAsync();
         }
 
-        internal static async Task<Session> Open(CancellationToken cancellationToken, int streams)
+        internal static async Task<Session> Open(CancellationToken cancellationToken, int streams, TimeSpan idle = default)
         {
             X509Certificate2 certificate = CertificateFactory();
-            ManagedQuicListener listener = await Listen(certificate, cancellationToken);
+            ManagedQuicListener listener = await Listen(certificate, cancellationToken, idle);
             listener.AdvertisedBidirectionalStreams = (ulong)streams;
-            ManagedQuicConnection client = await Connect(listener, cancellationToken);
+            ManagedQuicConnection client = await Connect(listener, cancellationToken, idle);
             ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancellationToken);
             ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
             await outbound.WriteAsync(new byte[] { 1 }, cancellationToken);
@@ -434,7 +759,7 @@ public sealed class QuicSendBackpressureTests
         }
     }
 
-    private static async Task<ManagedQuicListener> Listen(X509Certificate2 certificate, CancellationToken cancellationToken)
+    private static async Task<ManagedQuicListener> Listen(X509Certificate2 certificate, CancellationToken cancellationToken, TimeSpan idle = default)
     {
         return await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
@@ -446,10 +771,11 @@ public sealed class QuicSendBackpressureTests
         }, cancellationToken);
     }
 
-    private static Task<ManagedQuicConnection> Connect(ManagedQuicListener listener, CancellationToken cancellationToken) =>
+    private static Task<ManagedQuicConnection> Connect(ManagedQuicListener listener, CancellationToken cancellationToken, TimeSpan idle = default) =>
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
+            IdleTimeout = idle,
             ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancellationToken).AsTask();
 

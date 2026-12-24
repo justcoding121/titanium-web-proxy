@@ -53,6 +53,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private int _sendPauseCount;
 
+    private bool _forcePauseOnce;
+
     private readonly CancellationTokenRegistration _peerStopRegistration;
 
     private CancellationToken _peerStickyToken;
@@ -1274,6 +1276,28 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end)
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.SetSendOffsetsForTest(streamId, framed, end);
+            }
+        }
+    }
+
+    internal void SetUnsentForTest(ulong streamId, long unsent)
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.SetUnsentForTest(streamId, unsent);
+            }
+        }
+    }
+
     internal int ConnectionUnsentForTest
     {
         get
@@ -1281,6 +1305,19 @@ internal sealed class QuicConnectionSession : IDisposable
             lock (_gate)
             {
                 return _disposed ? 0 : _core.ConnectionUnsent;
+            }
+        }
+    }
+
+    internal void ForcePauseOnceForTest() => Volatile.Write(ref _forcePauseOnce, true);
+
+    internal int ConnectionUnsentWalkForTest
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed ? 0 : _core.ConnectionUnsentWalk;
             }
         }
     }
@@ -1743,6 +1780,12 @@ internal sealed class QuicConnectionSession : IDisposable
                                 ? "a stateless reset"
                                 : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
                             throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                        }
+
+                        if (Volatile.Read(ref _forcePauseOnce))
+                        {
+                            Volatile.Write(ref _forcePauseOnce, false);
+                            return false;
                         }
 
                         if (_core.ShouldPauseWrite(streamId, resume: false))

@@ -156,6 +156,20 @@ public sealed class ManagedQuicStream : Stream
 
     private int _pauseRegistered;
 
+    private int _finAfterPause;
+
+    private TaskCompletionSource? _finWait;
+
+    private CancellationTokenRegistration _finRegistration;
+
+    private int _finRegistered;
+
+    /// <summary>Test hook. Runs after a write decides to park and before the paused flag is published.</summary>
+    internal Action? BeforeParkSendPauseForTest;
+
+    /// <summary>Test hook. Runs after a resume disarms the pause and before the queued write is retried.</summary>
+    internal Action? AfterDisarmSendPauseForTest;
+
     internal ManagedQuicStream(QuicConnectionSession session, long id, QuicStreamType type)
     {
         _session = session;
@@ -340,7 +354,7 @@ public sealed class ManagedQuicStream : Stream
             throw new QuicException(QuicError.OperationAborted, peerStop, StreamAborted);
         }
 
-        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
         {
             if (!completeWrites)
             {
@@ -372,6 +386,7 @@ public sealed class ManagedQuicStream : Stream
         // already takes, so the fast path pays no extra lock, allocation, or thread hop.
         if (!_session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written))
         {
+            Volatile.Write(ref _sendPaused, 1);
             return ParkSendPause(buffer, completeWrites, cancellationToken);
         }
 #if QUIC_TRACE
@@ -399,6 +414,11 @@ public sealed class ManagedQuicStream : Stream
             return default;
         }
 
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            return ParkFinAfterPause(cancellationToken);
+        }
+
         _writesCompleted = true;
         if (TryCoalesceFin())
         {
@@ -415,6 +435,12 @@ public sealed class ManagedQuicStream : Stream
     {
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
         {
+            return;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            Volatile.Write(ref _finAfterPause, 1);
             return;
         }
 
@@ -1296,6 +1322,7 @@ public sealed class ManagedQuicStream : Stream
     {
         if (_session.WriteShouldPause((ulong)Id, resume: false))
         {
+            Volatile.Write(ref _sendPaused, 1);
             return ParkSendPause(buffer, completeWrites, cancellationToken);
         }
 
@@ -1326,7 +1353,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         // The one large slot is already owned. Deliver this write on the direct path so the bytes are not dropped.
-        return WriteDirect(buffer, completeWrites);
+        return WriteDirect(buffer, completeWrites, cancellationToken);
     }
 
     private bool TryCoalesceFin()
@@ -1341,24 +1368,14 @@ public sealed class ManagedQuicStream : Stream
         return true;
     }
 
-    private ValueTask WriteDirect(ReadOnlyMemory<byte> buffer, bool completeWrites)
+    private ValueTask WriteDirect(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
     {
-        if (completeWrites)
+        if (!_session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written))
         {
-            _session.Send((ulong)Id, buffer.Span, completeWrites: true);
-        }
-        else
-        {
-            _session.Send((ulong)Id, buffer.Span);
+            Volatile.Write(ref _sendPaused, 1);
+            return ParkSendPause(buffer, completeWrites, cancellationToken);
         }
 
-        _written += (ulong)buffer.Length;
-        if (completeWrites)
-        {
-            _writesCompleted = true;
-        }
-
-        _session.ScheduleFlush();
         return default;
     }
 
@@ -1640,24 +1657,62 @@ public sealed class ManagedQuicStream : Stream
         _pausedWrite = buffer;
         _pausedFin = completeWrites ? 1 : 0;
         _pausedToken = cancellationToken;
-        if (cancellationToken.CanBeCanceled)
+        Volatile.Write(ref _sendPaused, 1);
+        BeforeParkSendPauseForTest?.Invoke();
+        RegisterPauseCancel();
+        ArmAndRecheckSendPause();
+        return pending;
+    }
+
+    private void RegisterPauseCancel()
+    {
+        if (!_pausedToken.CanBeCanceled || Interlocked.CompareExchange(ref _pauseRegistered, 1, 0) != 0)
         {
-            _pauseRegistration = cancellationToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelSendPause(), this);
-            _pauseRegistered = 1;
+            return;
         }
 
-        Volatile.Write(ref _sendPaused, 1);
+        _pauseRegistration = _pausedToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelSendPause(), this);
+        if (_pausedToken.IsCancellationRequested)
+        {
+            CancelSendPause();
+        }
+    }
+
+    private void ArmAndRecheckSendPause()
+    {
         _session.ArmSendPause(this);
+        RecheckSendPause();
+    }
+
+    private void RecheckSendPause()
+    {
+        if (Volatile.Read(ref _sendPaused) == 0)
+        {
+            return;
+        }
+
+        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        {
+            FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
+            return;
+        }
+
         if (_session.IsClosed || Volatile.Read(ref _connClosed) != 0 || Volatile.Read(ref _writeAborted) != 0)
         {
             FailSendPause(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            return;
         }
-        else if (!_session.WriteShouldPause((ulong)Id, resume: true))
+
+        if (_pausedToken.IsCancellationRequested)
+        {
+            CancelSendPause();
+            return;
+        }
+
+        if (!_session.WriteShouldPause((ulong)Id, resume: true))
         {
             TryResumeSendPause();
         }
-
-        return pending;
     }
 
     internal void TryResumeSendPause()
@@ -1689,6 +1744,7 @@ public sealed class ManagedQuicStream : Stream
         _pausedFin = 0;
         ClearPauseRegistration();
         _session.DisarmSendPause(this);
+        AfterDisarmSendPauseForTest?.Invoke();
         try
         {
             _pausedToken.ThrowIfCancellationRequested();
@@ -1697,15 +1753,18 @@ public sealed class ManagedQuicStream : Stream
                 _pausedWrite = buffer;
                 _pausedFin = completeWrites ? 1 : 0;
                 Volatile.Write(ref _sendPaused, 1);
-                _session.ArmSendPause(this);
+                RegisterPauseCancel();
+                ArmAndRecheckSendPause();
                 return;
             }
 
             _sendPause?.Succeed();
+            FinishAfterPause();
         }
         catch (Exception error)
         {
             _sendPause?.Fail(error);
+            FailFinWait(error);
         }
     }
 
@@ -1721,6 +1780,75 @@ public sealed class ManagedQuicStream : Stream
         ClearPauseRegistration();
         _session.DisarmSendPause(this);
         _sendPause?.Fail(error);
+        FailFinWait(error);
+    }
+
+    private ValueTask ParkFinAfterPause(CancellationToken cancellationToken)
+    {
+        Volatile.Write(ref _finAfterPause, 1);
+        _finWait ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (cancellationToken.CanBeCanceled)
+        {
+            _finRegistration = cancellationToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelFinWait(), this);
+            _finRegistered = 1;
+        }
+
+        if (Volatile.Read(ref _sendPaused) == 0)
+        {
+            FinishAfterPause();
+        }
+
+        return new ValueTask(_finWait.Task);
+    }
+
+    private void FinishAfterPause()
+    {
+        if (Interlocked.Exchange(ref _finAfterPause, 0) == 0)
+        {
+            return;
+        }
+
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            CompleteFinWait();
+            return;
+        }
+
+        _writesCompleted = true;
+        if (!TryCoalesceFin())
+        {
+            _session.Finish((ulong)Id);
+            _session.ScheduleFlush();
+        }
+
+        CompleteFinWait();
+    }
+
+    private void CancelFinWait() => FailFinWait(new OperationCanceledException());
+
+    private void CompleteFinWait()
+    {
+        ClearFinRegistration();
+        _finWait?.TrySetResult();
+    }
+
+    private void FailFinWait(Exception error)
+    {
+        if (Interlocked.Exchange(ref _finAfterPause, 0) == 0 && _finWait is null)
+        {
+            return;
+        }
+
+        ClearFinRegistration();
+        _finWait?.TrySetException(error);
+    }
+
+    private void ClearFinRegistration()
+    {
+        if (Interlocked.Exchange(ref _finRegistered, 0) == 1)
+        {
+            _finRegistration.Dispose();
+        }
     }
 
     private void CancelSendPause() => FailSendPause(new OperationCanceledException(_pausedToken));
@@ -1735,6 +1863,10 @@ public sealed class ManagedQuicStream : Stream
 
     /// <summary>Test hook. Bytes queued on this stream that have not been handed to a STREAM frame.</summary>
     internal int UnsentSendBytes => _session.StreamUnsentForTest((ulong)Id);
+
+    internal void SetSendOffsetsForTest(long framed, long end) => _session.SetSendOffsetsForTest((ulong)Id, framed, end);
+
+    internal void SetUnsentForTest(long unsent) => _session.SetUnsentForTest((ulong)Id, unsent);
 
     /// <summary>Test hook. True while a write is parked for send room.</summary>
     internal bool SendPaused => Volatile.Read(ref _sendPaused) != 0;
