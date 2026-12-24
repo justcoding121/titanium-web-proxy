@@ -262,6 +262,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal bool PreferReceiveReactor => Volatile.Read(ref _preferReceiveReactor) != 0;
 
+    // Throwaway: the one-thread loop sends on the owner thread and must not wake Titanium.Quic.S.
+    internal bool PreferInlineSend;
+
     internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
 
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
@@ -1745,6 +1748,13 @@ internal sealed class QuicConnectionSession : IDisposable
         }
 
         Interlocked.Increment(ref _flushPosts);
+        if (PreferInlineSend)
+        {
+            Interlocked.Exchange(ref _flushPosted, 0);
+            ScheduleFlush(runActorInline: true);
+            return;
+        }
+
         // Signal the send reactor instead of queueing a pool item per receive burst. The reactor runs the flush on its
         // own thread, so the receive loop is never parked on a send.
         SignalReactor();
@@ -1894,7 +1904,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
                 // Run the turn on the reactor thread, or signal the reactor from a writer thread, instead of queueing a
                 // pool work item per burst.
-                if (ThreadFacts.ManagedThreadId == _reactorThreadId)
+                if (PreferInlineSend || ThreadFacts.ManagedThreadId == _reactorThreadId)
                 {
                     ExecuteActor();
                 }
@@ -4169,6 +4179,21 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     internal CancellationToken StopToken => _stop.Token;
+
+    internal bool TryTakePendingPeer(out ulong id)
+    {
+        lock (_gate)
+        {
+            if (_pendingPeer.Count > 0)
+            {
+                id = _pendingPeer.Dequeue();
+                return true;
+            }
+        }
+
+        id = 0;
+        return false;
+    }
 
     internal int PendingPeerCount
     {

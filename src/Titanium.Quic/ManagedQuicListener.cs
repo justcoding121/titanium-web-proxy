@@ -17,7 +17,7 @@ using Titanium.Quic.UdpOffload;
 namespace Titanium.Quic;
 
 /// <summary>A UDP listener that accepts managed QUIC connections.</summary>
-public sealed class ManagedQuicListener : IAsyncDisposable
+public sealed partial class ManagedQuicListener : IAsyncDisposable
 {
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
@@ -92,9 +92,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         LocalEndPoint = shards[0].Transport.LocalEndpoint;
         if (!injected)
         {
-            for (int i = 0; i < shards.Length; i++)
+            if (H3OneThreadGate.Enabled)
             {
-                shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
+                StartOneThreadLoops();
+            }
+            else
+            {
+                for (int i = 0; i < shards.Length; i++)
+                {
+                    shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
+                }
             }
         }
     }
@@ -196,7 +203,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
     private const int MaxShardCount = 4;
 
-    private static int ShardCount() => ShardCountForProcessorCount(Environment.ProcessorCount);
+    private static int ShardCount() =>
+        H3OneThreadGate.Enabled ? H3OneThreadGate.LoopCount : ShardCountForProcessorCount(Environment.ProcessorCount);
 
     internal static int ShardCountForProcessorCount(int processorCount)
     {
@@ -329,6 +337,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
+        StopOneThreadLoops();
         for (int i = 0; i < _shards.Length; i++)
         {
             _shards[i].Transport.Dispose();
@@ -803,7 +812,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // handshake deadline are the listener's. An established short-header datagram goes to the connection's own queue so one
         // connection that is slow to decrypt or send cannot delay the next receive for every other connection. An injected
         // listener has no receive loop to keep responsive, and its caller expects the replies before the handle call returns.
-        if (_injected || TrackHandshakeOnListener(tracked))
+        if (_injected || H3OneThreadGate.Enabled || TrackHandshakeOnListener(tracked))
         {
             return HandleHereAsync(tracked, datagram, cancellationToken);
         }
@@ -1258,6 +1267,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         var session = new QuicConnectionSession(core, shard.Transport, LocalEndPoint, remote, ownsTransport: false);
         var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
+        if (H3OneThreadGate.Enabled)
+        {
+            session.PreferInlineSend = true;
+            if (shard.OneThread is not null)
+            {
+                BindConnection(tracked.Connection, shard.OneThread);
+            }
+        }
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
         return tracked;
@@ -1722,7 +1739,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     /// <summary>One UDP receive shard: its own socket, its own receive loop, and its own receive reactor.</summary>
-    private sealed class UdpShard
+    internal sealed class UdpShard
     {
         internal UdpShard(IUdpPacketTransport transport, ReceiveReactorPool reactor)
         {
@@ -1735,6 +1752,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ReceiveReactorPool Reactor { get; }
 
         internal Task Loop { get; set; } = Task.CompletedTask;
+
+        internal int Index { get; set; }
+
+        internal OneThreadLoop? OneThread { get; set; }
     }
 
     private sealed class Tracked

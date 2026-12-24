@@ -590,6 +590,11 @@ public partial class ProxyServer
         BeforeQuicAuthenticateEventArgs authArgs,
         CancellationToken cancellationToken)
     {
+        if (H3OneThreadHttp3.TryAttach(connection, endPoint.ProxyEndPoint, authArgs, this))
+        {
+            return;
+        }
+
         await RunManagedHttp3ConnectionAsync(connection, endPoint.ProxyEndPoint, authArgs, cancellationToken)
             .ConfigureAwait(false);
     }

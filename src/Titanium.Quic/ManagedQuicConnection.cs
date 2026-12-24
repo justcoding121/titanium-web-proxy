@@ -39,6 +39,25 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Test hook. The session behind this connection, for a test that needs to stall or inspect it.</summary>
     internal QuicConnectionSession SessionForTest => _session;
 
+    internal QuicConnectionSession Session => _session;
+
+    internal bool TryAcceptPeerStream(out ManagedQuicStream? stream)
+    {
+        stream = null;
+        if (!HandshakeCompleted)
+        {
+            return false;
+        }
+
+        if (!_session.TryTakePendingPeer(out ulong id))
+        {
+            return false;
+        }
+
+        stream = MaterializePeerStream(id);
+        return true;
+    }
+
     /// <summary>Test hook. How many bidirectional streams the client may still open on the peer's current credit.</summary>
     internal int InitialBidirectionalStreamCreditForTest() => (int)_session.PeerBidirectionalStreamCreditForTest();
 

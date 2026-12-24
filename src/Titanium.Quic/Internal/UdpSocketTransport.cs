@@ -1405,6 +1405,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return ReceiveQueuedPlain(limit);
         }
 
+        if (H3OneThreadGate.Enabled && OperatingSystem.IsLinux())
+        {
+            _batchMode = 1;
+        }
+
         if (_gro || (_bulk && StartCoalescing()))
         {
             return ReceiveQueuedCoalesced(limit);
