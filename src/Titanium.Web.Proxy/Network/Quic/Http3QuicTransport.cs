@@ -247,6 +247,47 @@ internal sealed class Http3QuicStream : Stream
             _managed!.CompleteWrites();
     }
 
+    /// <summary>
+    ///     Writes bytes from a buffer the caller filled outside the connection gate and hands that buffer to the managed
+    ///     stream instead of copying it. The stream returns the buffer to <paramref name="returnBuffer"/> once the bytes
+    ///     are acknowledged. Platform and sink streams copy and return the buffer immediately.
+    /// </summary>
+    internal ValueTask WriteOwnedAsync(byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
+    {
+        if (_sink is not null)
+            return WriteOwnedToSinkAsync(_sink, buffer, offset, length, returnBuffer, cancellationToken);
+        if (_platform is not null)
+            return WriteOwnedToPlatformAsync(_platform, buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
+        return _managed!.WriteOwnedAsync(buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
+    }
+
+    private static async ValueTask WriteOwnedToSinkAsync(Stream sink, byte[] buffer, int offset, int length, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await sink.WriteAsync(buffer.AsMemory(offset, length), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            returnBuffer(buffer);
+        }
+    }
+
+    private static async ValueTask WriteOwnedToPlatformAsync(QuicStream platform, byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (completeWrites)
+                await platform.WriteAsync(buffer.AsMemory(offset, length), completeWrites: true, cancellationToken).ConfigureAwait(false);
+            else
+                await platform.WriteAsync(buffer.AsMemory(offset, length), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            returnBuffer(buffer);
+        }
+    }
+
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
     {
         if (!completeWrites)

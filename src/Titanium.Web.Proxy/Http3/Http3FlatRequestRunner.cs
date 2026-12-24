@@ -1532,34 +1532,40 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
+    private static readonly Action<byte[]> ReturnSharedBuffer = static b => ArrayPool<byte>.Shared.Return(b);
+
     private async Task StreamKnownBodyAsync(HttpStream stream, long length, CancellationToken token)
     {
         var left = length;
-        var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
-        try
+        while (left > 0)
         {
-            while (left > 0)
+            var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
+            int got;
+            try
             {
                 var want = (int)Math.Min(H3DataWire.MaxPayload, left);
-                var got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
+                got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
                     .ConfigureAwait(false);
-                if (got <= 0)
-                {
-                    _closeOrigin = true;
-                    break;
-                }
-
-                left -= got;
-                var start = H3DataWire.PrefixDataHeader(buf, got);
-                var complete = left == 0;
-                await _stream.WriteAsync(buf.AsMemory(start, H3DataWire.HeaderReserve - start + got), complete, _token)
-                    .ConfigureAwait(false);
-                MarkResponseWritten(complete);
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buf);
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+                throw;
+            }
+
+            if (got <= 0)
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+                _closeOrigin = true;
+                break;
+            }
+
+            left -= got;
+            var start = H3DataWire.PrefixDataHeader(buf, got);
+            var complete = left == 0;
+            await _stream.WriteOwnedAsync(buf, start, H3DataWire.HeaderReserve - start + got, complete, ReturnSharedBuffer, _token)
+                .ConfigureAwait(false);
+            MarkResponseWritten(complete);
         }
     }
 
