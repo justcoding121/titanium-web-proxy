@@ -1,7 +1,7 @@
 name: spike-truncated-post
 
-# Throwaway spike: run ONE test on Linux and Windows side by side, with a printed
-# trace of what the origin actually received. Never merge this branch.
+# Throwaway spike: run ONE test on Linux and Windows side by side, 20 times each.
+# Never merge this branch.
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
@@ -29,29 +29,33 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Run the one test (5 times) with the trace
+      - name: Build
+        shell: bash
+        run: |
+          dotnet build tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj -c Release --nologo
+
+      - name: Run the one test 20 times
         env:
           TITANIUM_NO_ELEVATE: "1"
           TITANIUM_SKIP_ROOT_STORE_UI: "1"
         shell: bash
         run: |
           set -uo pipefail
-          for i in 1 2 3 4 5; do
-            echo "=========== attempt $i ==========="
-            dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj \
-              --configuration Release --nologo \
+          pass=0; fail=0
+          for i in $(seq 1 20); do
+            if dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj \
+              --configuration Release --nologo --no-build \
               --settings tests/test.runsettings \
               --filter "FullyQualifiedName~KnownLengthPost_TruncatedBody_IsRejected" \
-              --logger "console;verbosity=detailed" 2>&1 | tee "run-$i.log"
-            echo "--- attempt $i exit=$? ---"
+              > "run-$i.log" 2>&1; then
+              pass=$((pass+1)); echo "run $i PASS"
+            else
+              fail=$((fail+1)); echo "run $i FAIL"
+              grep -E 'Assert|Expected' "run-$i.log" | head -3
+            fi
           done
-
-      - name: Show the origin trace
-        if: always()
-        shell: bash
-        run: |
-          echo "=== traces found ==="
-          grep -h -E '\[ORIGIN\]|ORIGIN-TRACE' run-*.log || echo "NO TRACE LINES"
+          echo "================ RESULT pass=$pass fail=$fail ================"
+          if [ "$fail" -ne 0 ]; then exit 1; fi
 
       - name: Upload logs
         if: always()
