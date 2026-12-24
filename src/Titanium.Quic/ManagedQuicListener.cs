@@ -1466,7 +1466,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 {
                     home.Post(() =>
                     {
-                        home.DropPlaced(tracked);
+                        ClosePlacedSocket(tracked);
                         home.RemoveOwned(tracked);
                     });
                 }
