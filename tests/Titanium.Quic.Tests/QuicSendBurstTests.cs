@@ -48,7 +48,7 @@ public sealed class QuicSendBurstTests
         byte[] payload = Payload(256 * 1024);
         Assert.AreEqual(payload.Length, client.SendStream(0, payload, completeWrites: true));
         PumpUntil(client, server, payload.Length);
-        Assert.IsTrue(client.BurstPacketsSealed > 0, "the burst path sealed no packets");
+        Assert.IsTrue(client.BurstPacketsSealed >= 150, "burst sealed " + client.BurstPacketsSealed + " packets of a 256 KiB body");
         CollectionAssert.AreEqual(payload, CopyReceived(server, payload.Length));
         Assert.IsFalse(server.IsClosed);
         Assert.IsFalse(client.IsClosed);

@@ -3556,6 +3556,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
+        // A queued burst already owns the next packet numbers. Packing more stream bytes here
+        // would put later packets on the staged ring and mix the two paths on one body.
+        if (_burstCount > 0)
+        {
+            FlushControlFrames();
+            return;
+        }
+
         IReadOnlyList<Outgoing> ready = _flow.TakeReady();
 
         // A single credited stream with a full packet or more takes the burst packer: one plan, N seals
