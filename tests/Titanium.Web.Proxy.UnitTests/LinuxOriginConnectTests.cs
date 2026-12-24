@@ -292,7 +292,7 @@ public sealed class LinuxOriginConnectTests
             {
                 using TcpServerConnection? connection = await factory.GetServerConnection(
                     proxy, "127.0.0.1", port, HttpHeader.Version11, isHttps: true, applicationProtocols: null,
-                    isConnect: false, session, upStreamEndPoint: new IPEndPoint(IPAddress.Loopback, port),
+                    isConnect: false, session, upStreamEndPoint: null,
                     externalProxy: null, noCache: true, prefetch: false, CancellationToken.None);
                 Assert.IsNotNull(connection);
             }
@@ -312,23 +312,31 @@ public sealed class LinuxOriginConnectTests
     public async Task HappyEyeballsCancelsTheLosingAddress()
     {
         RequireLinux();
-        using var listener = Listen();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        Task<Socket> accepted = listener.AcceptSocketAsync();
+        if (!Socket.OSSupportsIPv6)
+        {
+            Assert.Inconclusive("IPv6 loopback is not available.");
+        }
+
+        using var listener4 = Listen();
+        int port = ((IPEndPoint)listener4.LocalEndpoint).Port;
+        using var listener6 = new TcpListener(IPAddress.IPv6Loopback, port);
+        listener6.Server.DualMode = false;
+        listener6.Start();
+        Task<Socket> accepted4 = listener4.AcceptSocketAsync();
+        Task<Socket> accepted6 = listener6.AcceptSocketAsync();
         using var proxy = new ProxyServer(false, false, false);
         using var session = TestSessions.Create(proxy);
         var factory = new TcpConnectionFactory(proxy);
         try
         {
             using TcpServerConnection? connection = await factory.GetServerConnection(
-                proxy, "origin.test", port, HttpHeader.Version11, isHttps: false, applicationProtocols: null,
+                proxy, "localhost", port, HttpHeader.Version11, isHttps: false, applicationProtocols: null,
                 isConnect: false, session, upStreamEndPoint: null, externalProxy: null, noCache: true,
-                prefetch: false, CancellationToken.None,
-                upStreamEndPointIPv4: new IPEndPoint(IPAddress.Loopback, port),
-                upStreamEndPointIPv6: new IPEndPoint(IPAddress.Parse("2001:db8::1"), port))
+                prefetch: false, CancellationToken.None)
                 .WaitAsync(TimeSpan.FromSeconds(8));
             Assert.IsNotNull(connection);
-            using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+            Task<Socket> winner = await Task.WhenAny(accepted4, accepted6).WaitAsync(TimeSpan.FromSeconds(5));
+            using Socket peer = await winner;
             Assert.IsTrue(peer.Connected);
         }
         finally
