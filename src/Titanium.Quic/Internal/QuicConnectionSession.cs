@@ -135,6 +135,16 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop() => StartFlush(wait: true).AsTask();
 
+    private bool IsOwnedLoopCurrent()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return true;
+        }
+
+        return loop.IsCurrent;
+    }
+
     // Mixed mode: a writer that is not the owning loop posts the send. The inline send of an owned
     // connection runs only on that loop, including after a request was handed off.
     private bool TryDeferFlushToLoop(bool wait, out ValueTask posted)
@@ -1711,7 +1721,11 @@ internal sealed class QuicConnectionSession : IDisposable
                             writesCompleted = true;
                         }
 
-                        TryStartExclusiveTurn(wait: false, ref flush);
+                        // Bytes may be queued on any thread. The send of a loop-owned connection runs on that loop.
+                        if (IsOwnedLoopCurrent())
+                        {
+                            TryStartExclusiveTurn(wait: false, ref flush);
+                        }
                     }
                     finally
                     {
@@ -1751,6 +1765,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (!flush.Inline)
         {
+            if (!IsOwnedLoopCurrent())
+            {
+                ScheduleFlush();
+            }
+
             return;
         }
 

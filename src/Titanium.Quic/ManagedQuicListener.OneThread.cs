@@ -762,8 +762,8 @@ public sealed partial class ManagedQuicListener
         {
             try
             {
+                // Close the connection. The listener still owns disposal, so a later DisposeAsync is not a double free.
                 tracked.Session.Close(0);
-                tracked.Session.Dispose();
             }
             catch (Exception)
             {
