@@ -33,20 +33,20 @@ internal sealed class QuicFlow
     internal const int ApplicationFlightCap = 256 * 1024;
 
     /// <summary>
-    /// Unsent stream bytes that pause the writer. 256 KiB matches the application flight cap, so a slow reader
-    /// stops the next origin read once one flight is already queued, instead of holding the whole response.
+    /// Unsent stream bytes that pause the writer. Twice the application flight cap, so a 256 KiB response to a fast
+    /// client never waits, while a slow reader still stops the next origin read instead of holding the whole response.
     /// </summary>
-    internal const int StreamSendPauseBytes = 256 * 1024;
+    internal const int StreamSendPauseBytes = 512 * 1024;
 
     /// <summary>Resume a paused stream once unsent bytes fall below half the pause mark, so the wait does not flip on every packet.</summary>
     internal const int StreamSendResumeBytes = StreamSendPauseBytes / 2;
 
     /// <summary>
-    /// Unsent bytes across every stream of one connection. 2 MiB is the advertised receive window: many slow
-    /// streams share that budget instead of 256 KiB times the stream count. Fast responses frame immediately,
+    /// Unsent bytes across every stream of one connection. 4 MiB is twice the advertised receive window: many slow
+    /// streams share that budget instead of the stream mark times the stream count. Fast responses frame immediately,
     /// so this stays well above <see cref="ApplicationFlightCap"/>.
     /// </summary>
-    internal const int ConnectionSendPauseBytes = 2 * 1024 * 1024;
+    internal const int ConnectionSendPauseBytes = 4 * 1024 * 1024;
 
     /// <summary>Resume connection-paused writers once total unsent bytes fall below half the connection pause mark.</summary>
     internal const int ConnectionSendResumeBytes = ConnectionSendPauseBytes / 2;

@@ -22,6 +22,7 @@ public sealed class QuicSendBackpressureTests
     private const int ChunkBytes = 64 * 1024;
 
     private const int PauseBytes = QuicFlow.StreamSendPauseBytes;
+    private const int BetweenMarksBytes = (QuicFlow.StreamSendPauseBytes + QuicFlow.StreamSendResumeBytes) / 2;
 
     [TestMethod]
     [Timeout(20000)]
@@ -254,7 +255,7 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
-    public async Task ALaterWriteCannotOvertakeAParkedWriteAt200KiB()
+    public async Task ALaterWriteCannotOvertakeAParkedWriteBetweenTheMarks()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using Session session = await Session.Open(cancel.Token, streams: 4);
@@ -265,7 +266,7 @@ public sealed class QuicSendBackpressureTests
 
         byte[] got = new byte[total];
         int drained = 0;
-        while (session.Outbound.SendPaused && session.Outbound.UnsentSendBytes > 200 * 1024)
+        while (session.Outbound.SendPaused && session.Outbound.UnsentSendBytes > BetweenMarksBytes)
         {
             int n = await session.Inbound.ReadAsync(got.AsMemory(drained, Math.Min(16 * 1024, total - drained)), cancel.Token);
             Assert.IsTrue(n > 0);
@@ -274,7 +275,7 @@ public sealed class QuicSendBackpressureTests
 
         Assert.IsTrue(session.Outbound.SendPaused, "the first write stayed parked above the resume mark");
         Assert.IsTrue(
-            session.Outbound.UnsentSendBytes <= 200 * 1024 && session.Outbound.UnsentSendBytes > QuicFlow.StreamSendResumeBytes,
+            session.Outbound.UnsentSendBytes <= BetweenMarksBytes && session.Outbound.UnsentSendBytes > QuicFlow.StreamSendResumeBytes,
             "unsent bytes sat between resume and pause: " + session.Outbound.UnsentSendBytes);
 
         byte[] later = Pattern(1024, 99);
