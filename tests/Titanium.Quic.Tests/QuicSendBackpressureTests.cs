@@ -532,6 +532,68 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task ACancelDuringTheResumeCopyDoesNotEndTheWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        const int total = 2 * 1024 * 1024;
+        byte[] expected = Pattern(total, 43);
+        int fired = 0;
+        session.Outbound.AfterDisarmSendPauseForTest = () =>
+        {
+            fired++;
+            session.Outbound.FirePauseCancelForTest(session.Outbound.PauseGenerationForTest);
+        };
+        Task writer = WriteAll(session.Outbound, expected, cancel.Token);
+        byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
+        await writer;
+        Assert.IsTrue(fired > 0, "a resume ran");
+        CollectionAssert.AreEqual(expected, got);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ADisposeDuringAResumeThatReparksEndsTheWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        Task? dispose = null;
+        session.Outbound.AfterDisarmSendPauseForTest = () =>
+        {
+            session.Outbound.AfterDisarmSendPauseForTest = null;
+            session.Client.SessionForTest.ForcePauseOnceForTest();
+            dispose = session.Outbound.DisposeAsync().AsTask();
+        };
+        Task writer = FillUntilPaused(session.Outbound, Pattern(ChunkBytes, 44), 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        Task drain = ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
+        Task ended = await Task.WhenAny(writer, Task.Delay(TimeSpan.FromSeconds(8), cancel.Token));
+        Assert.AreSame(writer, ended, "the write ended instead of waiting forever");
+        Assert.IsNotNull(dispose, "the resume ran");
+        await dispose;
+        Assert.IsFalse(session.Outbound.SendPaused);
+        _ = drain.ContinueWith(static t => t.Exception, TaskScheduler.Default);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AbortingTheReadSideKeepsAParkedWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        const int total = 2 * 1024 * 1024;
+        byte[] expected = Pattern(total, 45);
+        Task writer = WriteAll(session.Outbound, expected, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Outbound.Abort(QuicAbortDirection.Read, 0x100);
+        Assert.IsTrue(session.Outbound.SendPaused, "the write is still parked");
+        byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
+        await writer;
+        CollectionAssert.AreEqual(expected, got);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task AnOldPauseCancelDoesNotFailALaterWait()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
