@@ -1358,7 +1358,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             try
             {
-                if (quicDue)
+                // A close with no due deadline still has to wake parked reads. Open connections with nothing due skip Timeout.
+                bool serve = quicDue || tracked.Session.FastClosed;
+                if (serve)
                 {
                     tracked.Session.Timeout(now, out bool flush, out bool notify);
                     if (flush)
@@ -1376,7 +1378,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     tracked.Session.RequestFlush();
                 }
-                else if (quicDue)
+                else if (serve)
                 {
                     Publish(tracked);
                 }
