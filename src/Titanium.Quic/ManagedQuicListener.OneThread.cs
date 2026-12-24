@@ -32,6 +32,9 @@ public sealed partial class ManagedQuicListener
     internal static OneThreadLoop? LoopForTest(ManagedQuicConnection connection) =>
         connection.SessionForTest.OneThreadLoop as OneThreadLoop;
 
+    /// <summary>Test hook. The loops this listener started, or an empty array.</summary>
+    internal OneThreadLoop[] LoopsForTest => _oneThreadLoops ?? [];
+
     /// <summary>Test hook. Publishes a deadline from the caller thread and wakes the owning loop.</summary>
     internal void ArmOwnedDeadlineForTest(ManagedQuicConnection connection, long utcTicks)
     {
@@ -238,6 +241,21 @@ public sealed partial class ManagedQuicListener
             _running.TrySetResult(true);
         }
 
+        /// <summary>Test hook. Parks the loop until <paramref name="released"/> is set.</summary>
+        internal void HoldForTest(ManualResetEventSlim released)
+        {
+            var entered = new ManualResetEventSlim(false);
+            Post(() =>
+            {
+                entered.Set();
+                released.Wait();
+            });
+            if (!entered.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("The loop did not enter the hold.");
+            }
+        }
+
         internal void Post(Action work)
         {
             ArgumentNullException.ThrowIfNull(work);
@@ -338,6 +356,11 @@ public sealed partial class ManagedQuicListener
 
         private bool TryCreateDescriptors()
         {
+            if (H3OneThreadGate.FailDescriptorsForTest)
+            {
+                return false;
+            }
+
             if (_shard.Transport is not UdpSocketTransport udp)
             {
                 return false;

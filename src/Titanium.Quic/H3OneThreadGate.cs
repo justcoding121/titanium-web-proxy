@@ -54,4 +54,7 @@ internal static class H3OneThreadGate
 
     /// <summary>Test seam. Forces the next loop start to fail so the listener falls back.</summary>
     internal static bool FailStartForTest;
+
+    /// <summary>Test seam. Makes epoll, eventfd, or the socket watch fail during start.</summary>
+    internal static bool FailDescriptorsForTest;
 }
