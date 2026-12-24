@@ -95,6 +95,76 @@ public sealed class QuicCompactSentRecordTests
     }
 
     [TestMethod]
+    public void RingClearMalformedAckAndCapacityStayBounded()
+    {
+        Assert.IsTrue(default(QuicCompactSentRecord).IsEmpty);
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[8]);
+        send.Frame(8);
+        send.RetainRange(0, 1);
+        ring.Add(new QuicCompactSentRecord { Number = 1, StreamId = 0, Buffer = send, Offset = 0, Length = 1 });
+        send.ReleaseRange(0, 1);
+        ring.Clear();
+        Assert.AreEqual(0, ring.Count);
+
+        send.RetainRange(0, 1);
+        send.RetainRange(1, 1);
+        ring.Add(new QuicCompactSentRecord { Number = 1, StreamId = 0, Buffer = send, Offset = 0, Length = 1 });
+        ring.Add(new QuicCompactSentRecord { Number = 10, StreamId = 0, Buffer = send, Offset = 1, Length = 1 });
+        var badGap = new QuicAckRange[2];
+        badGap[0] = new QuicAckRange { Length = 0 };
+        badGap[1] = new QuicAckRange { Gap = 100, Length = 0 };
+        ring.Acknowledge(10, badGap, 2);
+        Assert.AreEqual(1, ring.Count);
+        Assert.IsTrue(ring.TryGet(1, out _));
+        ring.ReleaseAll();
+
+        send.RetainRange(0, 1);
+        send.RetainRange(1, 1);
+        ring.Add(new QuicCompactSentRecord { Number = 1, StreamId = 0, Buffer = send, Offset = 0, Length = 1 });
+        ring.Add(new QuicCompactSentRecord { Number = 10, StreamId = 0, Buffer = send, Offset = 1, Length = 1 });
+        var badLength = new QuicAckRange[2];
+        badLength[0] = new QuicAckRange { Length = 0 };
+        badLength[1] = new QuicAckRange { Gap = 0, Length = 9 };
+        ring.Acknowledge(10, badLength, 2);
+        Assert.AreEqual(1, ring.Count);
+        Assert.IsTrue(ring.TryGet(1, out _));
+        ring.ReleaseAll();
+
+        for (int i = 0; i < QuicCompactSentRing.MaxCapacity; i++)
+        {
+            send.RetainRange(i % 8, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i % 8, Length = 1 });
+        }
+
+        Assert.AreEqual(QuicCompactSentRing.MaxCapacity, ring.Capacity);
+        Assert.ThrowsExactly<InvalidOperationException>(() => ring.Add(new QuicCompactSentRecord { Number = 9999, Buffer = send, Offset = 0, Length = 1 }));
+        ring.ReleaseAll();
+        send.Collect();
+    }
+
+    [TestMethod]
+    public void SendBufferRangeEdgesDoNotThrow()
+    {
+        var empty = new QuicSendBuffer();
+        empty.RetainRange(0, 4);
+        empty.ReleaseRange(0, 4);
+        Span<byte> none = stackalloc byte[4];
+        Assert.AreEqual(0, empty.CopyTo(0, none));
+
+        var send = new QuicSendBuffer();
+        send.Write(Pattern(32));
+        send.Frame(32);
+        send.RetainRange(0, 0);
+        send.ReleaseRange(0, 0);
+        send.RetainRange(8, 0);
+        send.ReleaseRange(8, 0);
+        Assert.AreEqual(0, send.CopyTo(32, none));
+        send.Collect();
+    }
+
+    [TestMethod]
     public void AcknowledgementsInOrderOutOfOrderGapsDuplicatesAndOverlapsReleaseOnce()
     {
         using X509Certificate2 certificate = Certificate();
@@ -203,6 +273,44 @@ public sealed class QuicCompactSentRecordTests
         PumpAcks(server, client, later);
         CollectionAssert.AreEqual(data, server.ReceivedStream);
         Assert.AreEqual(0, client.LiveCompactRecords);
+    }
+
+    [TestMethod]
+    public void ProbeTimeoutResendsAFinalFinThatIsNotTheOldestPacket()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        Assert.IsTrue(client.CompactRingCapacity >= 64);
+        byte[] first = Pattern(3500);
+        Assert.AreEqual(first.Length, client.SendStream(0, first, completeWrites: true));
+        byte[] later = Pattern(800);
+        Assert.AreEqual(later.Length, client.SendStream(4, later));
+        byte[] buffer = new byte[16384];
+        int delivered = 0;
+        int count;
+        while ((count = client.PollTransmit(Now, buffer, out PathInfo path)) > 0)
+        {
+            if (delivered == 0)
+            {
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+
+            delivered++;
+        }
+
+        Assert.IsTrue(delivered > 2, "need a FIN packet that is not the oldest");
+        PumpAcks(server, client);
+        DateTimeOffset laterClock = Now + TimeSpan.FromMilliseconds(400);
+        Assert.IsTrue(client.HandleTimeout(laterClock));
+        PumpData(client, server, laterClock);
+        PumpAcks(server, client, laterClock);
+        PumpData(client, server, laterClock);
+        CollectionAssert.AreEqual(first, server.ReceivedStream);
+        Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
+        Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x"));
     }
 
     [TestMethod]
