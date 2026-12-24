@@ -74,6 +74,10 @@ internal class HttpContinueServer
                 }
 
                 input.AdvanceTo(result.Buffer.End);
+                if (result.IsCompleted)
+                {
+                    return null;
+                }
             }
 
             // Headers are complete. Any body bytes that coalesced with the
@@ -109,6 +113,10 @@ internal class HttpContinueServer
                 }
 
                 input.AdvanceTo(result.Buffer.End);
+                if (result.IsCompleted)
+                {
+                    return null;
+                }
             }
         }
         catch (Exception ex)

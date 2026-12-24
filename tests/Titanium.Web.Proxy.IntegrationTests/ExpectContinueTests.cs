@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -141,5 +142,44 @@ public class ExpectContinueTests
         Assert.IsNotNull(response, "No response to 'expect: 100-continue' request");
         Assert.AreEqual((int)HttpStatusCode.InternalServerError, response.StatusCode);
         Assert.AreEqual(dbzString, response.BodyString);
+    }
+
+    [TestMethod]
+    public async Task HttpContinueServer_ClientDisconnectsMidBody_HandlerCompletes()
+    {
+        using var testSuite = new TestSuite(sharedServer);
+        var server = testSuite.GetServer();
+        var continueServer = new HttpContinueServer { ExpectationResponse = HttpStatusCode.Continue };
+
+        var handlerStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlerCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.HandleTcpRequest(async context =>
+        {
+            handlerStarted.TrySetResult(true);
+            try
+            {
+                await continueServer.HandleRequest(context);
+            }
+            finally
+            {
+                handlerCompleted.TrySetResult(true);
+            }
+        });
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, server.TcpListeningPort);
+        var stream = client.GetStream();
+        var headers = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(headers + "partial"));
+        await stream.FlushAsync();
+
+        await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Let the handler consume the headers and enter ReadBody before disconnecting.
+        await Task.Delay(200);
+        client.Close();
+
+        var completed = await Task.WhenAny(handlerCompleted.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.AreSame(handlerCompleted.Task, completed,
+            "HttpContinueServer handler did not complete after client disconnect (busy-spin in ReadBody).");
     }
 }

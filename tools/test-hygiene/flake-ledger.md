@@ -32,4 +32,3 @@ Each entry is a row in the table below. Keep it sorted by test name.
 
 | test | owner | expires | root_cause |
 | --- | --- | --- | --- |
-| Titanium.Web.Proxy.IntegrationTests.Http2ConnectionBoundAuthDowngradeTests.Http2Stream_OriginNegotiateChallenge_IsResetWithHttp11Required | jehonathant | 2027-01-31 | Test polls diagnostics.IsEmpty (any auth diagnostic) instead of waiting for a Kind==Http11Required report, so an earlier diagnostic ends the 10s wait before the downgrade report is enqueued and FirstOrDefault returns null |
