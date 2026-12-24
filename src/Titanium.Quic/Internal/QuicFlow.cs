@@ -2176,6 +2176,9 @@ internal sealed class QuicSendBuffer
 
     internal const int MidSlab = 4096;
 
+    /// <summary>Adopts shorter than this copy into the tail; longer adopts seal the tail and take the buffer whole.</summary>
+    internal const int AdoptCopyThreshold = 4096;
+
     private readonly List<Block> _blocks = new(16);
 
     private long _framed;
@@ -2263,9 +2266,17 @@ internal sealed class QuicSendBuffer
             Block tail = _blocks[^1];
             if (_end < tail.Start + tail.Capacity)
             {
-                Write(rented.AsSpan(offset, length));
-                ReturnBlock(rented, returner);
-                return;
+                if (length < AdoptCopyThreshold)
+                {
+                    Write(rented.AsSpan(offset, length));
+                    ReturnBlock(rented, returner);
+                    return;
+                }
+
+                // Seal the tail at the bytes it actually holds so the new block starts exactly at End
+                // without overlapping the tail's unused capacity.
+                tail.Capacity = (int)(_end - tail.Start);
+                _blocks[^1] = tail;
             }
         }
 
