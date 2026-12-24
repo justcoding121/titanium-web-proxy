@@ -234,6 +234,90 @@ public sealed class QuicPlaintextSpansTests
     }
 
     [TestMethod]
+    public void AReleasedHeaderBufferIsEntirelyZeroAfterOneHeader()
+    {
+        AssertReleasedHeaderIsZero(headers: 1, firstLength: 8, secondLength: 0);
+    }
+
+    [TestMethod]
+    public void AReleasedHeaderBufferIsEntirelyZeroAfterSeveralHeaders()
+    {
+        AssertReleasedHeaderIsZero(headers: 4, firstLength: 6, secondLength: 0);
+    }
+
+    [TestMethod]
+    public void AReleasedHeaderBufferIsEntirelyZeroAfterALongHeaderThenAShortOne()
+    {
+        AssertReleasedHeaderIsZero(headers: 1, firstLength: 180, secondLength: 12);
+    }
+
+    private static void AssertReleasedHeaderIsZero(int headers, int firstLength, int secondLength)
+    {
+        var cache = new QuicBufferCache();
+        byte[] header = cache.Rent(firstLength);
+        header.AsSpan().Clear();
+        WriteHeaders(header, headers, firstLength, fill: 0xC3);
+
+        QuicPlaintextSpans spans = cache.RentSpans();
+        AttachHeaders(spans, header, headers, firstLength);
+        spans.Release(cache);
+        AssertFullyZero(header, "the first release left plaintext in the pooled header buffer");
+
+        byte[] reused = cache.Rent(firstLength);
+        Assert.AreSame(header, reused, "the slab returned the same header buffer");
+        AssertFullyZero(reused, "a re-rented header buffer was not entirely zero");
+
+        if (secondLength <= 0)
+        {
+            cache.Return(reused);
+            return;
+        }
+
+        WriteHeaders(reused, headers: 1, secondLength, fill: 0x5A);
+        QuicPlaintextSpans again = cache.RentSpans();
+        again.AddHeader(reused, 0, secondLength);
+        again.Release(cache);
+        AssertFullyZero(reused, "a short header after a long one left the earlier prefix uncleared");
+
+        byte[] third = cache.Rent(firstLength);
+        Assert.AreSame(reused, third);
+        AssertFullyZero(third, "the buffer re-rented after the short header was not entirely zero");
+        cache.Return(third);
+    }
+
+    private static void WriteHeaders(byte[] header, int headers, int totalLength, byte fill)
+    {
+        int offset = 0;
+        int each = totalLength / headers;
+        for (int i = 0; i < headers; i++)
+        {
+            int length = i == headers - 1 ? totalLength - offset : each;
+            header.AsSpan(offset, length).Fill(fill);
+            offset += length;
+        }
+    }
+
+    private static void AttachHeaders(QuicPlaintextSpans spans, byte[] header, int headers, int totalLength)
+    {
+        int offset = 0;
+        int each = totalLength / headers;
+        for (int i = 0; i < headers; i++)
+        {
+            int length = i == headers - 1 ? totalLength - offset : each;
+            spans.AddHeader(header, offset, length);
+            offset += length;
+        }
+    }
+
+    private static void AssertFullyZero(byte[] buffer, string message)
+    {
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            Assert.AreEqual(0, buffer[i], message + " at byte " + i);
+        }
+    }
+
+    [TestMethod]
     public void ASpanListGrownPastTheRetainedCapacityIsNotPooled()
     {
         var cache = new QuicBufferCache();
