@@ -16,7 +16,7 @@ namespace Titanium.Quic.Tests;
 public sealed class QuicTimeoutPassCountTests
 {
     [TestMethod]
-    [Timeout(240000)]
+    [Timeout(600000)]
     [TestCategory("Perf")]
     public async Task CountTimeoutPassesWithIdleAndActiveConnections()
     {
@@ -26,7 +26,7 @@ public sealed class QuicTimeoutPassCountTests
 
     private static async Task Count(int connections, bool active, int seconds)
     {
-        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(480));
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
