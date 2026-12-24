@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Text;
+using System.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Models;
@@ -36,6 +37,9 @@ public class H1InlineContentLengthIntMaxTests
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int CloseFd(int fd);
 
+    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int Fcntl(int fd, int cmd, int arg);
+
     /// <summary>
     ///     Creates a connected AF_UNIX socket pair so the plain-leg handoff's real
     ///     <see cref="System.Net.Sockets.Socket" /> wraps a valid descriptor instead of a process descriptor another
@@ -46,6 +50,26 @@ public class H1InlineContentLengthIntMaxTests
         int[] fds = new int[2];
         Assert.AreEqual(0, SocketPair(1, 1, 0, fds), "socketpair(AF_UNIX, SOCK_STREAM) failed");
         return (fds[0], fds[1]);
+    }
+
+    /// <summary>
+    ///     Waits for the handoff's background handler to dispose the client socket, so the descriptor number is free
+    ///     before the next test creates its own socket pair and the OS can reuse it.
+    /// </summary>
+    private static void WaitForFdClosed(int fd, int timeoutMs = 2000)
+    {
+        int deadline = Environment.TickCount + timeoutMs;
+        while (Environment.TickCount < deadline)
+        {
+            if (Fcntl(fd, 1 /* F_GETFD */, 0) < 0)
+            {
+                return;
+            }
+
+            Thread.Sleep(5);
+        }
+
+        CloseFd(fd);
     }
 
     private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
@@ -109,23 +133,32 @@ public class H1InlineContentLengthIntMaxTests
         var (proxy, target) = CreateTarget();
         using (proxy)
         {
-            var kernel = new ScriptedInlineKernel();
-            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(Request));
-            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
-
+            var (clientFd, peerFd) = CreateClientSocketPair();
             try
             {
-                Assert.IsTrue(connection.Register());
-                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
-            }
-            catch (Exception ex)
-            {
-                Assert.Fail($"plain leg threw {ex.GetType().Name}: {ex.Message}");
-            }
+                var kernel = new ScriptedInlineKernel();
+                kernel.EnqueueRecv(clientFd, Encoding.ASCII.GetBytes(Request));
+                var connection = new H1InlineConnection(kernel, proxy, target, clientFd);
 
-            Assert.IsTrue(kernel.DetachCount == 1 || kernel.SentToOrigin.Count == 1,
-                $"a Content-Length above int.MaxValue must hand off or relay, not overflow " +
-                $"(detach={kernel.DetachCount}, sent={kernel.SentToOrigin.Count})");
+                try
+                {
+                    Assert.IsTrue(connection.Register());
+                    connection.OnEvent(clientFd, H1InlineReady.Read);
+                }
+                catch (Exception ex)
+                {
+                    Assert.Fail($"plain leg threw {ex.GetType().Name}: {ex.Message}");
+                }
+
+                Assert.IsTrue(kernel.DetachCount == 1 || kernel.SentToOrigin.Count == 1,
+                    $"a Content-Length above int.MaxValue must hand off or relay, not overflow " +
+                    $"(detach={kernel.DetachCount}, sent={kernel.SentToOrigin.Count})");
+            }
+            finally
+            {
+                CloseFd(peerFd);
+                WaitForFdClosed(clientFd);
+            }
         }
     }
 
@@ -192,6 +225,7 @@ public class H1InlineContentLengthIntMaxTests
             finally
             {
                 CloseFd(peerFd);
+                WaitForFdClosed(clientFd);
             }
         }
     }
@@ -271,6 +305,7 @@ public class H1InlineContentLengthIntMaxTests
             finally
             {
                 CloseFd(peerFd);
+                WaitForFdClosed(clientFd);
             }
         }
     }
