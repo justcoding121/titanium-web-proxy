@@ -39,7 +39,8 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
 
         // The caller has already dropped the connection lock. Resume the accept loop here so a
         // steady request does not take a thread-pool hop. Cancel and failure keep the async path.
-        _core.RunContinuationsAsynchronously = false;
+        // A one-thread loop must not run request handling: HTTP work leaves the loop on the pool.
+        _core.RunContinuationsAsynchronously = H3OneThreadGate.OnLoop;
         _core.SetResult(id);
         return true;
     }

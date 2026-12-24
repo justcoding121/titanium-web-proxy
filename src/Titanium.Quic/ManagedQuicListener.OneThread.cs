@@ -1,0 +1,779 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Quic.UdpOffload;
+
+namespace Titanium.Quic;
+
+public sealed partial class ManagedQuicListener
+{
+    // Datagrams one connection may take in one turn. Today's listener already yields a dedicated poll
+    // thread after 8 packets (ListenerFairnessPackets), and a drain batch is 32. Eight keeps a heavy
+    // connection from consuming a whole wake while still batching acknowledgements for a short flight.
+    internal const int OneThreadDatagramsPerConnection = 8;
+
+    // Posts waiting for one loop. A writer that finds the queue full waits off the loop; the loop never waits.
+    internal const int OneThreadPostCapacity = 1024;
+
+    private OneThreadLoop[]? _oneThreadLoops;
+
+    /// <summary>Test hook. True when this listener is running the one-thread loops.</summary>
+    internal bool OneThreadActiveForTest => _oneThreadLoops is not null;
+
+    /// <summary>Test hook. How many one-thread loops this listener started, or 0.</summary>
+    internal int OneThreadLoopCountForTest => _oneThreadLoops?.Length ?? 0;
+
+    /// <summary>Test hook. The loop that owns <paramref name="connection"/>, or null.</summary>
+    internal static OneThreadLoop? LoopForTest(ManagedQuicConnection connection) =>
+        connection.SessionForTest.OneThreadLoop as OneThreadLoop;
+
+    /// <summary>Test hook. Publishes a deadline from the caller thread and wakes the owning loop.</summary>
+    internal void ArmOwnedDeadlineForTest(ManagedQuicConnection connection, long utcTicks)
+    {
+        connection.SessionForTest.SetNextTimeoutTicksForTest(utcTicks);
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Connection, connection))
+            {
+                NoteNextTimeout(entry.Value, utcTicks);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Test hook. The next FinishOnLoop throws so exception isolation can be observed.</summary>
+    internal static bool ThrowOnNextFinishForTest;
+
+    private bool TryStartOneThreadLoops()
+    {
+        if (!H3OneThreadGate.IsEnabled)
+        {
+            return false;
+        }
+
+        if (H3OneThreadGate.FailStartForTest)
+        {
+            return false;
+        }
+
+        var loops = new OneThreadLoop[_shards.Length];
+        try
+        {
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                if (_shards[i].Transport is not UdpSocketTransport)
+                {
+                    throw new InvalidOperationException("The one-thread loop needs a UDP socket.");
+                }
+
+                loops[i] = new OneThreadLoop(this, _shards[i], i);
+                loops[i].Start();
+            }
+        }
+        catch (Exception)
+        {
+            for (int i = 0; i < loops.Length; i++)
+            {
+                loops[i]?.Stop();
+            }
+
+            return false;
+        }
+
+        _oneThreadLoops = loops;
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            _shards[i].Loop = loops[i].Running;
+        }
+
+        return true;
+    }
+
+    private void StopOneThreadLoops()
+    {
+        OneThreadLoop[]? loops = _oneThreadLoops;
+        if (loops is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < loops.Length; i++)
+        {
+            loops[i].Stop();
+        }
+    }
+
+    private void BindOneThreadLoop(Tracked tracked)
+    {
+        OneThreadLoop[]? loops = _oneThreadLoops;
+        if (loops is null || tracked.Shard is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            if (ReferenceEquals(_shards[i], tracked.Shard))
+            {
+                loops[i].Own(tracked);
+                return;
+            }
+        }
+    }
+
+    private static void WakeOneThreadLoop(Tracked tracked)
+    {
+        if (tracked.Loop is OneThreadLoop loop)
+        {
+            loop.Wake();
+        }
+    }
+
+    /// <summary>
+    /// One dedicated thread: its UDP socket, epoll set, wake event, post queue, and the QUIC timers of
+    /// the connections it accepted. A connection stays on the loop that accepted it.
+    /// </summary>
+    internal sealed class OneThreadLoop
+    {
+        private const int EpollCtlMod = 3;
+
+        private readonly ManagedQuicListener _owner;
+        private readonly UdpShard _shard;
+        private readonly int _index;
+        private readonly ConcurrentQueue<Action> _posts = new();
+        private readonly List<Tracked> _owned = [];
+        private readonly Dictionary<Tracked, int> _turnCount = new();
+        private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
+        private readonly TaskCompletionSource<bool> _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Thread? _thread;
+        private int _epoll = -1;
+        private int _wake = -1;
+        private int _udp = -1;
+        private int _stop;
+        private int _posted;
+        private int _started;
+        private long _lastWaitTimeoutMs = -1;
+        private int _wakeCount;
+        private int _loopThreadId;
+
+        internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
+        {
+            _owner = owner;
+            _shard = shard;
+            _index = index;
+        }
+
+        internal Task Running => _running.Task;
+
+        internal int ThreadIdForTest => Volatile.Read(ref _loopThreadId);
+
+        internal long LastWaitTimeoutMsForTest => Volatile.Read(ref _lastWaitTimeoutMs);
+
+        internal int WakeCountForTest => Volatile.Read(ref _wakeCount);
+
+        internal int OwnedCountForTest
+        {
+            get
+            {
+                lock (_owned)
+                {
+                    return _owned.Count;
+                }
+            }
+        }
+
+        internal bool IsCurrent =>
+            H3OneThreadGate.OnLoop && ReferenceEquals(H3OneThreadGate.CurrentLoop, this);
+
+        internal void Own(Tracked tracked)
+        {
+            tracked.Loop = this;
+            tracked.Session.AttachOneThreadLoop(this);
+            lock (_owned)
+            {
+                if (!_owned.Contains(tracked))
+                {
+                    _owned.Add(tracked);
+                }
+            }
+        }
+
+        internal void Start()
+        {
+            if (!TryCreateDescriptors())
+            {
+                throw new InvalidOperationException("The one-thread loop could not create epoll, eventfd, or the socket watch.");
+            }
+
+            _thread = new Thread(Run)
+            {
+                IsBackground = true,
+                Name = "twp-h3-loop-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            };
+            _thread.Start();
+            if (!_running.Task.Wait(TimeSpan.FromSeconds(5)) || Volatile.Read(ref _started) == 0)
+            {
+                Stop();
+                throw new InvalidOperationException("The one-thread loop did not start.");
+            }
+        }
+
+        internal void Stop()
+        {
+            Interlocked.Exchange(ref _stop, 1);
+            Wake();
+            Thread? thread = _thread;
+            if (thread is not null && thread != Thread.CurrentThread)
+            {
+                thread.Join(TimeSpan.FromSeconds(5));
+            }
+
+            DrainPosts();
+            CloseDescriptors();
+            _running.TrySetResult(true);
+        }
+
+        internal void Post(Action work)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            if (Volatile.Read(ref _stop) != 0)
+            {
+                work();
+                return;
+            }
+
+            SpinWait wait = default;
+            while (Interlocked.Increment(ref _posted) > OneThreadPostCapacity)
+            {
+                Interlocked.Decrement(ref _posted);
+                if (Volatile.Read(ref _stop) != 0)
+                {
+                    work();
+                    return;
+                }
+
+                wait.SpinOnce();
+            }
+
+            _posts.Enqueue(work);
+            Wake();
+        }
+
+        internal ValueTask PostFlush(QuicConnectionSession session, bool wait)
+        {
+            if (!wait)
+            {
+                Post(() => FlushOwned(session));
+                return default;
+            }
+
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(() => CompletePostedFlush(session, done));
+            return new ValueTask(done.Task);
+        }
+
+        internal void FlushPosted(QuicConnectionSession session) => FlushOwned(session);
+
+        private void CompletePostedFlush(QuicConnectionSession session, TaskCompletionSource<bool> done)
+        {
+            try
+            {
+                Task flush = session.FlushOnLoop();
+                if (!flush.IsCompleted)
+                {
+                    flush.ContinueWith(
+                        task => Post(() =>
+                        {
+                            try
+                            {
+                                task.GetAwaiter().GetResult();
+                                done.TrySetResult(true);
+                            }
+                            catch (Exception error)
+                            {
+                                done.TrySetException(error);
+                            }
+                        }),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    return;
+                }
+
+                flush.GetAwaiter().GetResult();
+                done.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                done.TrySetException(error);
+            }
+        }
+
+        internal void Wake()
+        {
+            int wake = Volatile.Read(ref _wake);
+            if (wake < 0)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _wakeCount);
+            ulong one = 1;
+            unsafe
+            {
+                _ = LinuxEpollNative.Write(wake, (byte*)&one, 8);
+            }
+        }
+
+        [Conditional("DEBUG")]
+        internal void AssertOnLoop()
+        {
+            Debug.Assert(IsCurrent, "Only the owning loop thread may touch this connection's QUIC socket, timers, and send.");
+        }
+
+        private bool TryCreateDescriptors()
+        {
+            if (_shard.Transport is not UdpSocketTransport udp)
+            {
+                return false;
+            }
+
+            try
+            {
+                udp.Socket.Blocking = false;
+                _udp = (int)udp.Socket.Handle;
+                _epoll = LinuxEpollNative.EpollCreate(LinuxEpollNative.EpollCloExec);
+                if (_epoll < 0)
+                {
+                    return false;
+                }
+
+                _wake = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
+                if (_wake < 0)
+                {
+                    CloseDescriptors();
+                    return false;
+                }
+
+                if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _udp, (uint)LinuxEpollNative.EpollIn, 0) != 0
+                    || LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _wake, (uint)LinuxEpollNative.EpollIn, 1) != 0)
+                {
+                    CloseDescriptors();
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception)
+            {
+                CloseDescriptors();
+                return false;
+            }
+        }
+
+        private void CloseDescriptors()
+        {
+            int wake = Interlocked.Exchange(ref _wake, -1);
+            if (wake >= 0)
+            {
+                _ = LinuxEpollNative.Close(wake);
+            }
+
+            int epoll = Interlocked.Exchange(ref _epoll, -1);
+            if (epoll >= 0)
+            {
+                _ = LinuxEpollNative.Close(epoll);
+            }
+
+            _udp = -1;
+        }
+
+        private void Run()
+        {
+            H3OneThreadGate.OnLoop = true;
+            H3OneThreadGate.CurrentLoop = this;
+            Volatile.Write(ref _loopThreadId, ThreadFacts.ManagedThreadId);
+            Volatile.Write(ref _started, 1);
+            _running.TrySetResult(true);
+            try
+            {
+                while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
+                {
+                    int timeout = TimeoutMs();
+                    Volatile.Write(ref _lastWaitTimeoutMs, timeout);
+                    int count;
+                    unsafe
+                    {
+                        fixed (byte* pointer = _events)
+                        {
+                            count = LinuxEpollNative.EpollWait(_epoll, pointer, LinuxEpollNative.WaitSlots, timeout);
+                        }
+                    }
+
+                    if (count < 0)
+                    {
+                        continue;
+                    }
+
+                    DrainWake();
+                    DrainPosts();
+                    bool udpReady = count == 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        uint events;
+                        ulong data;
+                        unsafe
+                        {
+                            fixed (byte* pointer = _events)
+                            {
+                                byte* slot = pointer + (i * LinuxEpollNative.EventStride);
+                                events = LinuxEpollNative.ReadEvents(slot);
+                                data = LinuxEpollNative.ReadData(slot);
+                            }
+                        }
+
+                        if (data == 0)
+                        {
+                            udpReady = true;
+                        }
+                        else if (data != 1 && (events & (uint)(LinuxEpollNative.EpollOut | LinuxEpollNative.EpollIn)) != 0)
+                        {
+                            udpReady = true;
+                        }
+                    }
+
+                    if (udpReady)
+                    {
+                        DrainUdp();
+                    }
+
+                    RunTimeouts();
+                    FlushPendingSends();
+                }
+            }
+            finally
+            {
+                DrainPosts();
+                H3OneThreadGate.OnLoop = false;
+                H3OneThreadGate.CurrentLoop = null;
+            }
+        }
+
+        private int TimeoutMs()
+        {
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            long earliest = long.MaxValue;
+            lock (_owned)
+            {
+                for (int i = 0; i < _owned.Count; i++)
+                {
+                    Tracked tracked = _owned[i];
+                    if (tracked.Removed || tracked.Session.IsDisposed)
+                    {
+                        continue;
+                    }
+
+                    long due = tracked.Session.NextTimeoutTicksFast();
+                    if (due != 0 && due < earliest)
+                    {
+                        earliest = due;
+                    }
+
+                    if (!tracked.Connection.HandshakeCompleted)
+                    {
+                        long deadline = tracked.Deadline.UtcTicks;
+                        if (deadline < earliest)
+                        {
+                            earliest = deadline;
+                        }
+                    }
+                }
+            }
+
+            if (earliest == long.MaxValue)
+            {
+                return -1;
+            }
+
+            long delayTicks = earliest - now.UtcTicks;
+            if (delayTicks <= 0)
+            {
+                return 0;
+            }
+
+            long ms = delayTicks / TimeSpan.TicksPerMillisecond;
+            if (ms <= 0)
+            {
+                return 1;
+            }
+
+            return ms > int.MaxValue ? int.MaxValue : (int)ms;
+        }
+
+        private void DrainWake()
+        {
+            int wake = _wake;
+            if (wake < 0)
+            {
+                return;
+            }
+
+            ulong value = 0;
+            unsafe
+            {
+                _ = LinuxEpollNative.Read(wake, (byte*)&value, 8);
+            }
+        }
+
+        private void DrainPosts()
+        {
+            while (_posts.TryDequeue(out Action? work))
+            {
+                Interlocked.Decrement(ref _posted);
+                try
+                {
+                    work();
+                }
+                catch (Exception)
+                {
+                    // A posted callback that faults must not take the loop down.
+                }
+            }
+        }
+
+        private void DrainUdp()
+        {
+            if (_shard.Transport is not UdpSocketTransport udp)
+            {
+                return;
+            }
+
+            _turnCount.Clear();
+            int taken = 0;
+            while (taken < MaxBatch)
+            {
+                // One datagram at a time so a connection that hits the per-turn cap leaves the rest in the
+                // socket. Level-triggered epoll wakes the next turn; neighbours are not held behind the rest.
+                int queued = udp.ReceiveQueued(1);
+                if (queued <= 0)
+                {
+                    break;
+                }
+
+                taken += queued;
+                bool yield = false;
+                try
+                {
+                    yield = AcceptOne(udp.QueuedDatagram(0), udp.QueuedRemote(0));
+                }
+                finally
+                {
+                    udp.ReleaseQueued();
+                }
+
+                if (yield)
+                {
+                    break;
+                }
+            }
+        }
+
+        private bool AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
+        {
+            Tracked? tracked;
+            try
+            {
+                ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote);
+                tracked = pending.IsCompletedSuccessfully
+                    ? pending.Result
+                    : pending.AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+            if (tracked is null)
+            {
+                return false;
+            }
+
+            _turnCount.TryGetValue(tracked, out int seen);
+            seen++;
+            _turnCount[tracked] = seen;
+            FinishOnLoop(tracked);
+            return seen >= OneThreadDatagramsPerConnection;
+        }
+
+        private void FinishOnLoop(Tracked tracked)
+        {
+            AssertOnLoop();
+            try
+            {
+                if (ThrowOnNextFinishForTest)
+                {
+                    ThrowOnNextFinishForTest = false;
+                    throw new InvalidOperationException("test fault");
+                }
+
+                tracked.Session.ReleaseAcknowledgement();
+                FlushOwned(tracked.Session);
+                tracked.Session.NotifyStreams();
+                if (_owner.Expire(tracked))
+                {
+                    FlushOwned(tracked.Session);
+                }
+                else
+                {
+                    _owner.Publish(tracked);
+                }
+            }
+            catch (Exception)
+            {
+                CloseOwned(tracked);
+            }
+        }
+
+        private void FlushOwned(QuicConnectionSession session)
+        {
+            AssertOnLoop();
+            Task flush = session.FlushOnLoop();
+            if (!flush.IsCompleted)
+            {
+                // A send that cannot finish now must not park the loop. The continuation posts the rest back here.
+                flush.ContinueWith(
+                    _ => Post(() => FlushOwned(session)),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                ArmWritable();
+                return;
+            }
+
+            try
+            {
+                flush.GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+                // The session records the failure. The loop stays up.
+            }
+        }
+
+        private void ArmWritable()
+        {
+            if (_epoll < 0 || _udp < 0)
+            {
+                return;
+            }
+
+            _ = LinuxEpollNative.Control(
+                _epoll,
+                EpollCtlMod,
+                _udp,
+                (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollOut),
+                0);
+        }
+
+        private void FlushPendingSends()
+        {
+            lock (_owned)
+            {
+                for (int i = 0; i < _owned.Count; i++)
+                {
+                    Tracked tracked = _owned[i];
+                    if (tracked.Session.IsDisposed)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (tracked.Session.HasPendingTransmitForTest)
+                        {
+                            FlushOwned(tracked.Session);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        CloseOwned(tracked);
+                    }
+                }
+            }
+        }
+
+        private void RunTimeouts()
+        {
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            Tracked[] snapshot;
+            lock (_owned)
+            {
+                snapshot = _owned.ToArray();
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                Tracked tracked = snapshot[i];
+                if (tracked.Session.IsDisposed || tracked.Removed)
+                {
+                    lock (_owned)
+                    {
+                        _owned.Remove(tracked);
+                    }
+
+                    continue;
+                }
+
+                try
+                {
+                    tracked.Session.Timeout(now, out bool flush, out bool notify);
+                    if (flush)
+                    {
+                        FlushOwned(tracked.Session);
+                    }
+
+                    if (notify)
+                    {
+                        tracked.Session.NotifyStreams();
+                    }
+
+                    if (_owner.Expire(tracked))
+                    {
+                        FlushOwned(tracked.Session);
+                    }
+                    else
+                    {
+                        _owner.Publish(tracked);
+                    }
+                }
+                catch (Exception)
+                {
+                    CloseOwned(tracked);
+                }
+            }
+        }
+
+        private void CloseOwned(Tracked tracked)
+        {
+            try
+            {
+                tracked.Session.Close(0);
+                tracked.Session.Dispose();
+            }
+            catch (Exception)
+            {
+                // Closing one connection must not take the loop down.
+            }
+
+            lock (_owned)
+            {
+                _owned.Remove(tracked);
+            }
+        }
+    }
+}

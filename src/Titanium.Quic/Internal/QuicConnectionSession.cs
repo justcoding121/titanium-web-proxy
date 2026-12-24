@@ -112,6 +112,54 @@ internal sealed class QuicConnectionSession : IDisposable
     // listener uses it to keep an O(1) lower bound on the earliest deadline across its connections.
     private Action<long>? _nextTimeoutObserver;
 
+    // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
+    private object? _oneThreadLoop;
+
+    /// <summary>The one-thread loop that owns this session, or null.</summary>
+    internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
+
+    /// <summary>True when the core still has a packet staged.</summary>
+    internal bool HasPendingTransmitForTest
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return !_disposed && _core.HasPendingTransmit();
+            }
+        }
+    }
+
+    internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
+
+    /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
+    internal Task FlushOnLoop() => StartFlush(wait: true).AsTask();
+
+    // Mixed mode: a writer that is not the owning loop posts the send. The inline send of an owned
+    // connection runs only on that loop, including after a request was handed off.
+    private bool TryDeferFlushToLoop(bool wait, out ValueTask posted)
+    {
+        posted = default;
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        if (loop.IsCurrent)
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _offLoopFlushPosts);
+        posted = loop.PostFlush(this, wait);
+        return true;
+    }
+
+    private int _offLoopFlushPosts;
+
+    /// <summary>Test hook. How many flushes were posted to the loop from another thread.</summary>
+    internal int OffLoopFlushPostsForTest => Volatile.Read(ref _offLoopFlushPosts);
+
     // Reads detached by the client wake that is running, woken after the gate drops. Only the client receive loop uses this
     // one, and it is the only thread that runs a wake, so no second caller can be inside it.
     private readonly List<ManagedQuicStream.ReadOp> _directWakes = new(8);
@@ -1725,11 +1773,19 @@ internal sealed class QuicConnectionSession : IDisposable
     // A flush with nothing queued returns before any buffer is rented. When a send is already in flight this only sets the
     // request bit, so a concurrent writer does not rent, stage, or wait. Close and the receive loop wait until the actor has
     // sent what was queued for them.
-    internal ValueTask FlushAsync() => StartFlush(wait: true);
+    internal ValueTask FlushAsync()
+    {
+        if (TryDeferFlushToLoop(wait: true, out ValueTask posted))
+        {
+            return posted;
+        }
+
+        return StartFlush(wait: true);
+    }
 
     // A flush whose wait can be abandoned when the caller's token fires. The actor turn keeps running; only the wait ends.
     internal ValueTask FlushAsync(CancellationToken cancellationToken) =>
-        AwaitFlush(StartFlush(wait: true), cancellationToken);
+        AwaitFlush(FlushAsync(), cancellationToken);
 
     private static ValueTask AwaitFlush(ValueTask flush, CancellationToken cancellationToken) =>
         flush.IsCompleted || !cancellationToken.CanBeCanceled
@@ -1740,10 +1796,23 @@ internal sealed class QuicConnectionSession : IDisposable
     /// Queues a send without waiting. Bytes are already in the connection send buffer; a synchronous socket send finishes
     /// before this returns, and a send that has to wait is finished by the actor after the caller has moved on.
     /// </summary>
-    internal void ScheduleFlush() => ScheduleFlush(runActorInline: false);
+    internal void ScheduleFlush()
+    {
+        if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        ScheduleFlush(runActorInline: false);
+    }
 
     private void ScheduleFlush(bool runActorInline)
     {
+        if (!runActorInline && TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
         ValueTask flush = StartFlush(wait: false, runActorInline);
         if (flush.IsCompletedSuccessfully)
         {
@@ -1766,6 +1835,11 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal void RequestFlush()
     {
+        if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
         // A turn that is already running or queued drains the new work on its own: the in-flight pump re-checks the
         // actor state after its current send completes, and a queued turn runs the drain. Waking the reactor here
         // would only park it on the gate to set a bit, which is the per-flush semaphore round-trip a slow client
@@ -2136,6 +2210,11 @@ internal sealed class QuicConnectionSession : IDisposable
     private void SignalReactor()
     {
         if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return;
+        }
+
+        if (TryDeferFlushToLoop(wait: false, out _))
         {
             return;
         }
