@@ -56,8 +56,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private int _peerStickyAdopts;
 
-    private TaskCompletionSource<ulong>? _peerFallback;
-
     private bool _peerArmedStop;
 
     private Task? _loop;
@@ -333,7 +331,6 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         // Test hook: a stalled worker. See HoldForTest.
         HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
-        bool handled = false;
         lock (_gate)
         {
             if (_disposed)
@@ -350,13 +347,10 @@ internal sealed class QuicConnectionSession : IDisposable
 
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
             PublishNextTimeoutLocked();
-            handled = true;
         }
 
-        if (handled)
-        {
-            FlushPeerAccept();
-        }
+        // Accept is flushed once at the end of the drain pass, after inbound delivery and the
+        // acknowledgement. Flushing here would start request work in the middle of a datagram batch.
     }
 
     // The caller holds _gate.
@@ -446,7 +440,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (work.ClosedEarly)
         {
-            FlushPeerAccept();
+            FlushPeerAccept(resumeInline: true);
             return default;
         }
 
@@ -467,12 +461,10 @@ internal sealed class QuicConnectionSession : IDisposable
             DispatchInbound(wakes);
         }
 
-        // Accept resumes on this thread only after the connection lock is released, and after the
-        // datagram's stream bytes are visible to the reader.
-        FlushPeerAccept();
-
         if (!work.Inline)
         {
+            // Accept resumes after inbound delivery and after this pass has started the acknowledgement flush.
+            FlushPeerAccept(resumeInline: true);
             return work.Idle is null ? default : new ValueTask(work.Idle.Task);
         }
 
@@ -482,10 +474,13 @@ internal sealed class QuicConnectionSession : IDisposable
             // queued turn when work arrived while it was being given up.
             ReturnDrainBuffers(work.Buffer, work.Slices!, 0);
             FinishFlush(work.FlightHeld);
+            FlushPeerAccept(resumeInline: true);
             return default;
         }
 
-        return SendPump(work.Slices!, work.Buffer, work.Count, work.More, work.FlightHeld, wait: true);
+        ValueTask send = SendPump(work.Slices!, work.Buffer, work.Count, work.More, work.FlightHeld, wait: true);
+        FlushPeerAccept(resumeInline: true);
+        return send;
     }
 
     private record struct ClientWakeWork
@@ -4214,7 +4209,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 return new ValueTask<ulong>(_pendingPeer.Dequeue());
             }
 
-            if (_peerWait.IsArmed || _peerFallback is not null)
+            if (_peerWait.IsArmed)
             {
                 throw new InvalidOperationException("A peer stream is already being accepted.");
             }
@@ -4234,7 +4229,7 @@ internal sealed class QuicConnectionSession : IDisposable
     internal int PeerStickyAdopts => _peerStickyAdopts;
 
     /// <summary>Completes the parked accept. Tests use this to start a second wait on the same token.</summary>
-    internal bool CompletePeerAcceptForTest(ulong id)
+    internal bool CompletePeerAcceptForTest(ulong id, bool resumeInline = true)
     {
         lock (_gate)
         {
@@ -4247,7 +4242,7 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerArmedStop = false;
         }
 
-        FlushPeerAccept();
+        FlushPeerAccept(resumeInline);
         return true;
     }
 
@@ -4272,7 +4267,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 return new ValueTask<ulong>(_pendingPeer.Dequeue());
             }
 
-            if (_peerWait.IsArmed || _peerFallback is not null)
+            if (_peerWait.IsArmed)
             {
                 registration.Dispose();
                 throw new InvalidOperationException("A peer stream is already being accepted.");
@@ -4300,23 +4295,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _peerWait.TryCancel(_peerStickyToken);
         }
-    }
-
-    private async ValueTask<ulong> WaitPeerCancelledAsync(TaskCompletionSource<ulong> waiter, CancellationToken cancellationToken)
-    {
-        await using CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
-            static state =>
-            {
-                var pair = (Pair)state!;
-                pair.Session.CancelPeerAccept(pair.Waiter);
-            },
-            new Pair(this, waiter));
-        if (cancellationToken.IsCancellationRequested)
-        {
-            CancelPeerAccept(waiter);
-        }
-
-        return await waiter.Task.ConfigureAwait(false);
     }
 
     private void OnPeerConnectionStop()
@@ -4350,8 +4328,10 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>
     /// Completes a parked accept after <see cref="_gate"/> is released, so the accept loop can resume
     /// on this thread. Extra streams stay queued; the accept loop dequeues them without another wait.
+    /// <paramref name="resumeInline"/> is false on the listener thread, where a certificate callback
+    /// already runs and a request must not start.
     /// </summary>
-    internal void FlushPeerAccept()
+    internal void FlushPeerAccept(bool resumeInline = true)
     {
         ulong id = 0;
         bool have = false;
@@ -4370,11 +4350,13 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        if (_peerWait.TryComplete(id))
+        if (_peerWait.TryComplete(id, resumeInline))
         {
             return;
         }
 
+        // The wait was cancelled or failed after this id was dequeued. Put the id back so a later
+        // accept still sees the stream the peer already opened.
         lock (_gate)
         {
             var rest = new Queue<ulong>();
@@ -4398,30 +4380,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _peerWait.TryFail(PeerClosed());
         }
-
-        TaskCompletionSource<ulong>? waiter = _peerFallback;
-        if (waiter is null)
-        {
-            return;
-        }
-
-        _peerFallback = null;
-        waiter.TrySetException(PeerClosed());
-    }
-
-    private void CancelPeerAccept(TaskCompletionSource<ulong> waiter)
-    {
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_peerFallback, waiter))
-            {
-                return;
-            }
-
-            _peerFallback = null;
-        }
-
-        waiter.TrySetCanceled(_stop.Token);
     }
 
     private QuicException PeerClosed() =>
@@ -4429,13 +4387,6 @@ internal sealed class QuicConnectionSession : IDisposable
             QuicError.ConnectionAborted,
             (long)_core.CloseError,
             "The connection closed with error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + ".");
-
-    private sealed class Pair(QuicConnectionSession session, TaskCompletionSource<ulong> waiter)
-    {
-        internal QuicConnectionSession Session { get; } = session;
-
-        internal TaskCompletionSource<ulong> Waiter { get; } = waiter;
-    }
 
     internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0, ulong maxDatagramFrameSize = 0)
     {

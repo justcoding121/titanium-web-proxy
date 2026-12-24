@@ -16,27 +16,50 @@ namespace Titanium.Quic.Tests;
 public sealed class PeerStreamAcceptResumeTests
 {
     [TestMethod]
-    public async Task SuccessfulAcceptResumesWithoutHoldingTheConnectionLock()
+    public async Task InlineAcceptResumesOnTheCompletingThreadWithoutTheLock()
     {
         await using SessionPair pair = await SessionPair.StartAsync();
         ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
         Assert.IsFalse(wait.IsCompleted);
 
-        bool resumed = false;
+        int resumeThread = 0;
         bool gateHeld = true;
         var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
         wait.GetAwaiter().OnCompleted(() =>
         {
+            resumeThread = Environment.CurrentManagedThreadId;
             gateHeld = pair.Server.SessionForTest.IsGateHeldByCurrentThread;
-            resumed = true;
             done.TrySetResult(wait.GetAwaiter().GetResult());
         });
 
+        int completeThread = Environment.CurrentManagedThreadId;
         Assert.IsTrue(pair.Server.SessionForTest.CompletePeerAcceptForTest(4));
         ulong id = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(4UL, id);
-        Assert.IsTrue(resumed);
+        Assert.AreEqual(completeThread, resumeThread);
         Assert.IsFalse(gateHeld);
+    }
+
+    [TestMethod]
+    public async Task ListenerFlushResumesTheAcceptAsynchronously()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        int resumeThread = 0;
+        var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wait.GetAwaiter().OnCompleted(() =>
+        {
+            resumeThread = Environment.CurrentManagedThreadId;
+            done.TrySetResult(wait.GetAwaiter().GetResult());
+        });
+
+        Assert.IsTrue(pair.Server.SessionForTest.CompletePeerAcceptForTest(8, resumeInline: false));
+        ulong id = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(8UL, id);
+        Assert.AreNotEqual(0, resumeThread);
+        Assert.AreNotEqual(Environment.CurrentManagedThreadId, resumeThread);
     }
 
     [TestMethod]
@@ -84,7 +107,7 @@ public sealed class PeerStreamAcceptResumeTests
     }
 
     [TestMethod]
-    public async Task BlockedAcceptOnOneConnectionDoesNotStopAnother()
+    public async Task BlockedInlineAcceptOnOneConnectionDoesNotStopAnother()
     {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await ListenAsync(certificate);
@@ -97,13 +120,12 @@ public sealed class PeerStreamAcceptResumeTests
 
         var entered = new ManualResetEventSlim(false);
         var release = new ManualResetEventSlim(false);
-        Task blocked = Task.Run(async () =>
+        ValueTask<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token);
+        waitA.GetAwaiter().OnCompleted(() =>
         {
-            ManagedQuicStream inboundA = await serverA.AcceptPeerInitiatedStreamAsync(cancel.Token);
             entered.Set();
             release.Wait(cancel.Token);
-            byte[] sink = new byte[1];
-            _ = await inboundA.ReadAsync(sink, cancel.Token);
+            _ = waitA.GetAwaiter().GetResult();
         });
 
         ManagedQuicStream streamA = await clientA.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -119,7 +141,45 @@ public sealed class PeerStreamAcceptResumeTests
         Assert.AreEqual((byte)'b', got[0]);
 
         release.Set();
-        await blocked.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task ManyStreamsOnOneConnectionDoNotDelayAnotherConnection()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ListenAsync(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        await using ManagedQuicConnection clientA = await ConnectAsync(listener, cancel.Token);
+        await using ManagedQuicConnection serverA = await listener.AcceptConnectionAsync(cancel.Token);
+        await using ManagedQuicConnection clientB = await ConnectAsync(listener, cancel.Token);
+        await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
+
+        var hold = new ManualResetEventSlim(false);
+        var entered = new ManualResetEventSlim(false);
+        ValueTask<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token);
+        waitA.GetAwaiter().OnCompleted(() =>
+        {
+            entered.Set();
+            hold.Wait(cancel.Token);
+            _ = waitA.GetAwaiter().GetResult();
+        });
+
+        for (int i = 0; i < 8; i++)
+        {
+            ManagedQuicStream outbound = await clientA.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await outbound.WriteAsync(new byte[] { (byte)i }, cancel.Token);
+        }
+
+        Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        ManagedQuicStream streamB = await clientB.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await streamB.WriteAsync("b"u8.ToArray(), cancel.Token);
+        ManagedQuicStream inboundB = await serverB.AcceptPeerInitiatedStreamAsync(cancel.Token)
+            .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        byte[] got = new byte[1];
+        Assert.AreEqual(1, await inboundB.ReadAsync(got, cancel.Token));
+        hold.Set();
     }
 
     private static async Task<ManagedQuicListener> ListenAsync(X509Certificate2 certificate) =>
@@ -189,4 +249,3 @@ public sealed class PeerStreamAcceptResumeTests
 }
 
 #pragma warning restore CA1416
-

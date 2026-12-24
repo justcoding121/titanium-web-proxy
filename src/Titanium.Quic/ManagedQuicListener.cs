@@ -1018,16 +1018,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
+            queue.Session.FlushPeerAccept(resumeInline: true);
             return;
         }
 
         if (FlushDrain(queue, batch, taken))
         {
+            queue.Session.FlushPeerAccept(resumeInline: true);
             leave = true;
             return;
         }
 
         DeliverPending(queue);
+        queue.Session.FlushPeerAccept(resumeInline: true);
     }
 
     private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
@@ -1236,6 +1239,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         tracked.Session.ReleaseAcknowledgement();
         tracked.Session.RequestFlush();
         tracked.Session.NotifyStreams();
+        // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
+        // work never starts on that shared thread.
+        tracked.Session.FlushPeerAccept(resumeInline: false);
         if (Expire(tracked))
         {
             tracked.Session.RequestFlush();
