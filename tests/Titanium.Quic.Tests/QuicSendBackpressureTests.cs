@@ -418,6 +418,62 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task CompleteWritesWithoutWaitingStillFollowsAParkedWrite()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 31);
+        int completed = 0;
+        Task? parked = null;
+        while (completed + chunk.Length <= 4 * 1024 * 1024)
+        {
+            Task write = session.Outbound.WriteAsync(chunk, cancel.Token).AsTask();
+            if (!write.IsCompletedSuccessfully)
+            {
+                parked = write;
+                break;
+            }
+
+            await write;
+            completed += chunk.Length;
+        }
+
+        Assert.IsNotNull(parked);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        session.Outbound.CompleteWrites();
+
+        int total = completed + chunk.Length;
+        byte[] got = await ReadExact(session.Inbound, total, cancel.Token);
+        await parked!;
+        CollectionAssert.AreEqual(Pattern(total, 31), got);
+        Assert.AreEqual(0, await session.Inbound.ReadAsync(new byte[1], cancel.Token));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AnUnknownStreamReportsNoUnsentBytes()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        Assert.AreEqual(0, session.Client.SessionForTest.StreamUnsentForTest(1_000_003));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task APausedWriteWithoutACancelTokenStillResumes()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 32);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, CancellationToken.None);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
+        await writer;
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task FinDuringParkDoesNotOvertakeTheWrite()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
