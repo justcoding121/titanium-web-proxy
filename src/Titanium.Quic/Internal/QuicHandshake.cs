@@ -2151,8 +2151,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal readonly bool Riding;
 
         internal readonly bool Unreliable;
+        internal readonly bool Prepared;
+        internal readonly bool KeyPhase;
 
-        internal SealExtras(bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false, bool unreliable = false)
+        internal SealExtras(bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false, bool unreliable = false, bool prepared = false, bool keyPhase = false)
         {
             Probe = probe;
             Path = path;
@@ -2160,6 +2162,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CountCongestion = countCongestion;
             Riding = riding;
             Unreliable = unreliable;
+            Prepared = prepared;
+            KeyPhase = keyPhase;
         }
     }
 
@@ -2341,7 +2345,24 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
-        if (!TryPrepareOneRttSend(kind, ref protector, buffer, out bool keyPhase))
+        bool keyPhase;
+        if (extras.Prepared)
+        {
+            keyPhase = extras.KeyPhase;
+            // The batch snapshot is valid only while this phase can still seal. Crossing the confidentiality
+            // limit mid-batch must rotate keys or close, the same as the per-packet check.
+            if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true } && !_keys.CanSealOneMore()
+                && !TryPrepareOneRttSend(kind, ref protector, buffer, out keyPhase))
+            {
+                return 0;
+            }
+
+            if (_applicationSend is not null)
+            {
+                protector = _applicationSend;
+            }
+        }
+        else if (!TryPrepareOneRttSend(kind, ref protector, buffer, out keyPhase))
         {
             return 0;
         }
@@ -2421,6 +2442,38 @@ internal sealed partial class QuicConnectionCore : IDisposable
         else if (!keys.CanSealOneMore())
         {
             RewindShared(buffer);
+            return false;
+        }
+
+        protector = keys.Send;
+        _applicationSend = protector;
+        keyPhase = keys.SendPhase;
+        return true;
+    }
+
+    // Batch-level key/phase check: the clock, largest-acked, handshake-confirmed and probe-timeout inputs do not
+    // change while one StageReady pass packs a batch of packets, so the check runs once per batch instead of per packet.
+    private bool TryPrepareBatchSend(out QuicPacketProtector protector, out bool keyPhase)
+    {
+        protector = _applicationSend!;
+        keyPhase = false;
+        if (_keys is not { Ready: true })
+        {
+            return true;
+        }
+
+        QuicKeyUpdate keys = _keys;
+        if (!IsClosed)
+        {
+            if (!keys.PrepareSend(NextPacketNumber(QuicPacketKind.OneRtt), _now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.HandshakeConfirmed, _loss.CurrentProbeTimeout(), out ulong limitError))
+            {
+                _aeadLimitClosed = true;
+                MarkClosed(limitError, send: false);
+                return false;
+            }
+        }
+        else if (!keys.CanSealOneMore())
+        {
             return false;
         }
 
@@ -3496,8 +3549,28 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // The stage buffer is the retransmission copy: frames are written straight into it and it is adopted by the sealed
         // packet, so the payload is never copied a second time. It must be a dedicated pooled buffer, never the shared
         // _stageScratch, because it leaves this method as the packet's retransmission copy.
+        // The key/phase check and the congestion-window room do not change while this pass packs its batch of
+        // packets, so they are computed once here instead of once per sealed packet.
+        QuicPacketProtector? batchProtector = null;
+        bool batchKeyPhase = false;
+        if (ready.Count > 0)
+        {
+            if (!TryPrepareBatchSend(out QuicPacketProtector prepared, out batchKeyPhase))
+            {
+                return;
+            }
+
+            batchProtector = prepared;
+        }
+
+        long batchStagingRoom = _loss.StagingRoom();
         byte[] frame = _buffers.Rent(frameRoom);
-        StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held);
+        StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held)
+        {
+            PreparedProtector = batchProtector,
+            PreparedKeyPhase = batchKeyPhase,
+            StagingRoom = batchStagingRoom,
+        };
         try
         {
             if (PackReady(ready, ref cursor))
@@ -3578,6 +3651,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal long Headroom;
         internal long Held;
         internal QuicPlaintextSpans? Spans;
+        internal QuicPacketProtector? PreparedProtector;
+        internal bool PreparedKeyPhase;
+        internal long StagingRoom;
 
         internal StageCursor(byte[] frame, int frameRoom, Span<byte> pendingAck, int ackLength, long held)
         {
@@ -3592,12 +3668,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Held = held;
             Headroom = 0;
             Spans = null;
+            PreparedProtector = null;
+            PreparedKeyPhase = false;
+            StagingRoom = 0;
         }
     }
 
     private bool PackReady(IReadOnlyList<Outgoing> ready, ref StageCursor cursor)
     {
-        cursor.Headroom = _loss.StagingRoom() - cursor.Held - WindowSlack;
+        cursor.Headroom = cursor.StagingRoom - cursor.Held - WindowSlack;
         for (int i = 0; i < ready.Count; i++)
         {
             Outgoing outgoing = ready[i];
@@ -3710,9 +3789,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private int SealCursorPacket(ref StageCursor cursor)
     {
         QuicPlaintextSpans spans = cursor.Spans!;
-        int sealedLength = SealAndStageSpans(QuicPacketKind.OneRtt, _applicationSend!, spans, 0, new SealExtras(countCongestion: true));
+        bool prepared = cursor.PreparedProtector is not null;
+        QuicPacketProtector protector = cursor.PreparedProtector ?? _applicationSend!;
+        int sealedLength = SealAndStageSpans(QuicPacketKind.OneRtt, protector, spans, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase));
         cursor.Spans = null;
         cursor.Frame = null!;
+        if (prepared && _applicationSend is not null)
+        {
+            cursor.PreparedProtector = _applicationSend;
+            cursor.PreparedKeyPhase = SendKeyPhase;
+        }
+
         if (sealedLength > 0)
         {
             cursor.Frame = _buffers.Rent(cursor.FrameRoom);
@@ -3749,7 +3836,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         ConsumeControl(cursor.ControlAt);
         cursor.ControlAt = 0;
-        cursor.Headroom = _loss.StagingRoom() - cursor.Held - WindowSlack;
+        cursor.Headroom = cursor.StagingRoom - cursor.Held - WindowSlack;
         return true;
     }
 

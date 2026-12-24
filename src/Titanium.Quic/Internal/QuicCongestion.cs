@@ -163,6 +163,8 @@ internal sealed class QuicCubic : ICongestionController
 
     private bool _kZero;
 
+    private double _k;
+
     private bool _alphaIsReno;
 
     internal QuicCubic()
@@ -278,6 +280,20 @@ internal sealed class QuicCubic : ICongestionController
         _lastAck = now;
         _cwndEpoch = _cwnd;
         _wEst = _cwnd;
+        _k = ComputeK();
+    }
+
+    // k depends only on the epoch's window and the loss-reduction target, so it is computed once per epoch instead of
+    // once per acknowledged packet (Math.Cbrt was a measurable share of the congestion-control cost).
+    private double ComputeK()
+    {
+        if (_kZero)
+        {
+            return 0;
+        }
+
+        double gap = (_wMax - _cwndEpoch) / QuicNewReno.MaxDatagramSize;
+        return gap > 0 ? Math.Cbrt(gap / CubicC) : 0;
     }
 
     private void Exclude(DateTimeOffset now)
@@ -318,12 +334,7 @@ internal sealed class QuicCubic : ICongestionController
             _alphaIsReno = true;
         }
 
-        double k = 0;
-        if (!_kZero)
-        {
-            double gap = (_wMax - _cwndEpoch) / smss;
-            k = gap > 0 ? Math.Cbrt(gap / CubicC) : 0;
-        }
+        double k = _k;
 
         double wMaxSeg = _wMax / smss;
         // A cube is two multiplies; Math.Pow(x, 3) routes through the libm pow path and was a measurable share of
