@@ -1,0 +1,192 @@
+using System;
+using System.Net;
+using System.Net.Quic;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+#pragma warning disable CA1416 // QuicException and QuicStreamType are the BCL types. The tests run on Windows, Linux, and macOS.
+
+namespace Titanium.Quic.Tests;
+
+[TestClass]
+public sealed class PeerStreamAcceptResumeTests
+{
+    [TestMethod]
+    public async Task SuccessfulAcceptResumesWithoutHoldingTheConnectionLock()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        bool resumed = false;
+        bool gateHeld = true;
+        var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wait.GetAwaiter().OnCompleted(() =>
+        {
+            gateHeld = pair.Server.SessionForTest.IsGateHeldByCurrentThread;
+            resumed = true;
+            done.TrySetResult(wait.GetAwaiter().GetResult());
+        });
+
+        Assert.IsTrue(pair.Server.SessionForTest.CompletePeerAcceptForTest(4));
+        ulong id = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(4UL, id);
+        Assert.IsTrue(resumed);
+        Assert.IsFalse(gateHeld);
+    }
+
+    [TestMethod]
+    public async Task CancelledAcceptStillThrowsAndDoesNotHoldTheLock()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        using var cancel = new CancellationTokenSource();
+        Task<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(cancel.Token).AsTask();
+        Assert.IsFalse(wait.IsCompleted);
+        cancel.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsFalse(pair.Server.SessionForTest.IsGateHeldByCurrentThread);
+    }
+
+    [TestMethod]
+    public async Task ConnectionCloseFailsTheParkedAccept()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        Task<ManagedQuicStream> wait = pair.Server.AcceptPeerInitiatedStreamAsync(CancellationToken.None).AsTask();
+        await Task.Delay(30);
+        pair.Server.SessionForTest.Close(0);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await wait.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [TestMethod]
+    public async Task SeveralStreamsOpenedTogetherAreAcceptedWithoutAStuckWait()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        const int count = 8;
+        for (int i = 0; i < count; i++)
+        {
+            ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await outbound.WriteAsync(new byte[] { (byte)i }, cancel.Token);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            ManagedQuicStream inbound = await pair.Server.AcceptPeerInitiatedStreamAsync(cancel.Token)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            byte[] buf = new byte[1];
+            int n = await inbound.ReadAsync(buf, cancel.Token);
+            Assert.AreEqual(1, n);
+        }
+    }
+
+    [TestMethod]
+    public async Task BlockedAcceptOnOneConnectionDoesNotStopAnother()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ListenAsync(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        await using ManagedQuicConnection clientA = await ConnectAsync(listener, cancel.Token);
+        await using ManagedQuicConnection serverA = await listener.AcceptConnectionAsync(cancel.Token);
+        await using ManagedQuicConnection clientB = await ConnectAsync(listener, cancel.Token);
+        await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
+
+        var entered = new ManualResetEventSlim(false);
+        var release = new ManualResetEventSlim(false);
+        Task blocked = Task.Run(async () =>
+        {
+            ManagedQuicStream inboundA = await serverA.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            entered.Set();
+            release.Wait(cancel.Token);
+            byte[] sink = new byte[1];
+            _ = await inboundA.ReadAsync(sink, cancel.Token);
+        });
+
+        ManagedQuicStream streamA = await clientA.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await streamA.WriteAsync("a"u8.ToArray(), cancel.Token);
+        Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        ManagedQuicStream streamB = await clientB.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await streamB.WriteAsync("b"u8.ToArray(), cancel.Token);
+        ManagedQuicStream inboundB = await serverB.AcceptPeerInitiatedStreamAsync(cancel.Token)
+            .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        byte[] got = new byte[1];
+        Assert.AreEqual(1, await inboundB.ReadAsync(got, cancel.Token));
+        Assert.AreEqual((byte)'b', got[0]);
+
+        release.Set();
+        await blocked.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private static async Task<ManagedQuicListener> ListenAsync(X509Certificate2 certificate) =>
+        await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+
+    private static async Task<ManagedQuicConnection> ConnectAsync(ManagedQuicListener listener, CancellationToken cancellationToken) =>
+        await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+            },
+        }, cancellationToken);
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    }
+
+    private sealed class SessionPair : IAsyncDisposable
+    {
+        private readonly X509Certificate2 _certificate;
+        private readonly ManagedQuicListener _listener;
+
+        private SessionPair(X509Certificate2 certificate, ManagedQuicListener listener, ManagedQuicConnection client, ManagedQuicConnection server)
+        {
+            _certificate = certificate;
+            _listener = listener;
+            Client = client;
+            Server = server;
+        }
+
+        internal ManagedQuicConnection Client { get; }
+
+        internal ManagedQuicConnection Server { get; }
+
+        internal static async Task<SessionPair> StartAsync()
+        {
+            X509Certificate2 certificate = Certificate();
+            ManagedQuicListener listener = await ListenAsync(certificate);
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+            ManagedQuicConnection client = await ConnectAsync(listener, cancel.Token);
+            ManagedQuicConnection server = await accepted;
+            return new SessionPair(certificate, listener, client, server);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Client.DisposeAsync();
+            await Server.DisposeAsync();
+            await _listener.DisposeAsync();
+            _certificate.Dispose();
+        }
+    }
+}
+
+#pragma warning restore CA1416
+
