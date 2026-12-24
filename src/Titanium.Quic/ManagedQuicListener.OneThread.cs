@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Titanium.Quic.UdpOffload;
@@ -170,13 +171,25 @@ public sealed partial class ManagedQuicListener
         {
             double busyMs = _busyTicks * 1000.0 / Stopwatch.Frequency;
             double waitMs = _waitTicks * 1000.0 / Stopwatch.Frequency;
-            Console.Error.WriteLine(
+            string line =
                 "h3-one-thread loop=" + _index
                 + " clients=" + Volatile.Read(ref _clients)
                 + " requests=" + Interlocked.Read(ref _requests)
                 + " origins=" + Volatile.Read(ref _origins)
                 + " busy_ms=" + busyMs.ToString("0.0", CultureInfo.InvariantCulture)
-                + " wait_ms=" + waitMs.ToString("0.0", CultureInfo.InvariantCulture));
+                + " wait_ms=" + waitMs.ToString("0.0", CultureInfo.InvariantCulture);
+            Console.Error.WriteLine(line);
+            try
+            {
+                File.WriteAllText(
+                    "/tmp/h3-one-thread-" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
+                    + "-" + _index.ToString(CultureInfo.InvariantCulture)
+                    + "-" + GetHashCode().ToString(CultureInfo.InvariantCulture) + ".txt",
+                    line + Environment.NewLine);
+            }
+            catch (IOException)
+            {
+            }
         }
 
         private void Wake()

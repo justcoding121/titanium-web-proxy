@@ -25,7 +25,7 @@ internal static class H3OneThreadHttp3
 {
     private static readonly ConcurrentDictionary<ManagedQuicConnection, Conn> Connections = new();
 
-    private static readonly ConcurrentDictionary<int, LoopOrigins> Origins = new();
+    private static readonly ConcurrentDictionary<ManagedQuicListener.OneThreadLoop, LoopOrigins> Origins = new();
 
     private static int _hooked;
 
@@ -78,9 +78,12 @@ internal static class H3OneThreadHttp3
 
     private static void PumpLoop(int index)
     {
-        if (Origins.TryGetValue(index, out LoopOrigins? origins))
+        foreach (KeyValuePair<ManagedQuicListener.OneThreadLoop, LoopOrigins> pair in Origins)
         {
-            origins.Pump();
+            if (pair.Key.Index == index)
+            {
+                pair.Value.Pump();
+            }
         }
     }
 
@@ -195,7 +198,7 @@ internal static class H3OneThreadHttp3
 
         internal ManagedQuicListener.OneThreadLoop Loop => _loop;
 
-        internal LoopOrigins OriginState => Origins.GetOrAdd(_loop.Index, static _ => new LoopOrigins());
+        internal LoopOrigins OriginState => Origins.GetOrAdd(_loop, static _ => new LoopOrigins());
 
         private ManagedQuicStream OpenUni()
         {
@@ -322,6 +325,13 @@ internal static class H3OneThreadHttp3
             catch (Exception ex)
             {
                 Console.Error.WriteLine("h3-one-thread request: " + ex.GetType().Name + " " + ex.Message);
+                try
+                {
+                    System.IO.File.AppendAllText("/tmp/h3-one-thread-fail.txt", ex.GetType().Name + " " + ex.Message + Environment.NewLine);
+                }
+                catch (System.IO.IOException)
+                {
+                }
                 Fail();
                 return true;
             }
