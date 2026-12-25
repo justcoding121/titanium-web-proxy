@@ -156,6 +156,31 @@ public sealed class QuicReceiveRaceTests
 
     [TestMethod]
     [Timeout(10000)]
+    public void ATimerThatFiresWhileItIsBeingSetDoesNotDisableLaterWaits()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<UdpReceived> receive = new(posted.Task);
+        race.TimerChangeForTest = _ =>
+        {
+            race.TimerChangeForTest = null;
+            race.OnTimerForTest();
+        };
+        _ = race.WaitForReceiveAsync(receive, TimeSpan.Zero, CancellationToken.None);
+
+        var changed = new List<long>();
+        race.TimerChangeForTest = deadline => changed.Add(deadline);
+        _ = race.WaitForReceiveAsync(receive, TimeSpan.FromHours(1), CancellationToken.None);
+
+        Assert.IsTrue(changed.Count > 0, "the timer was not moved");
+        Assert.AreEqual(
+            race.WaitDeadlineTicksForTest,
+            changed[changed.Count - 1],
+            "the timer was not moved to the later wait's deadline");
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
     public async Task DataCompletesTheWaitAndLeavesTheReceiveRunnable()
     {
         using var race = new QuicReceiveRace(CancellationToken.None);

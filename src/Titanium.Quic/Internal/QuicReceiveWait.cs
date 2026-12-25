@@ -314,10 +314,16 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
                 return;
             }
 
+            // Publish the deadline before moving the timer so a fire in between leaves it cleared instead of
+            // letting this thread write a past deadline over the zero.
+            Interlocked.Exchange(ref _armedDeadlineTicks, deadline);
             if (_timer.Change(delay, Timeout.InfiniteTimeSpan))
             {
                 TimerChangeForTest?.Invoke(deadline);
-                Volatile.Write(ref _armedDeadlineTicks, deadline);
+            }
+            else
+            {
+                Interlocked.Exchange(ref _armedDeadlineTicks, 0);
             }
         }
     }
@@ -368,6 +374,9 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
                 return;
             }
 
+            // Publish the deadline before moving the timer so a fire in between leaves it cleared instead of
+            // letting this thread write a past deadline over the zero.
+            Interlocked.Exchange(ref _armedDeadlineTicks, waitDeadline);
             if (!_timer.Change(remaining, Timeout.InfiniteTimeSpan))
             {
                 Interlocked.Exchange(ref _armedDeadlineTicks, 0);
@@ -376,10 +385,16 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
             TimerChangeForTest?.Invoke(waitDeadline);
             AfterOnTimerChangeForTest?.Invoke();
-            Interlocked.Exchange(ref _armedDeadlineTicks, waitDeadline);
+            Interlocked.MemoryBarrier();
             long wanted = Volatile.Read(ref _waitDeadlineTicks);
-            if (wanted == long.MaxValue || wanted >= waitDeadline)
+            if (wanted == waitDeadline)
             {
+                return;
+            }
+
+            if (wanted == long.MaxValue)
+            {
+                Interlocked.Exchange(ref _armedDeadlineTicks, 0);
                 return;
             }
 
