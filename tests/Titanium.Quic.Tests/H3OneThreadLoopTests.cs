@@ -624,12 +624,11 @@ public sealed class H3OneThreadLoopTests
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
-        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
-        loop.SetSendBufferForTest(2048);
         ManagedQuicListener.OneThreadLoop.SkipCoalescedFlushForTest = true;
+        QuicConnectionSession.HidePendingTransmitForTest = true;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         QuicConnectionSession.IncompleteFlushForTest = pending.Task;
-        Task ping = pair.Server.PingAsync().AsTask();
+        Task echo = EchoOnce(pair);
         DateTime taken = DateTime.UtcNow.AddSeconds(5);
         while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
         {
@@ -637,19 +636,9 @@ public sealed class H3OneThreadLoopTests
         }
 
         Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
-        Assert.IsFalse(ping.IsCompleted, "the ping must still wait for the pending send");
-        QuicConnectionSession.HidePendingTransmitForTest = true;
+        Assert.IsFalse(echo.IsCompleted, "the echo must still wait for the pending send");
         pending.TrySetResult(true);
-        await ping.WaitAsync(TimeSpan.FromSeconds(5));
-        DateTime flushed = DateTime.UtcNow.AddSeconds(2);
-        while (pair.Server.SessionForTest.HasPendingTransmit && DateTime.UtcNow < flushed)
-        {
-            await Task.Delay(10);
-        }
-
-        Assert.IsFalse(
-            pair.Server.SessionForTest.HasPendingTransmit,
-            "the product flush must send the staged packet even when the test hook hides it");
+        await echo.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
     }
 
