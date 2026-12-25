@@ -23,8 +23,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
 
-    // Consecutive receive failures with no datagram in between before the shard ends instead of spinning.
-    private const int MaxConsecutiveReceiveFailures = 3;
+    // Consecutive unknown receive errors before waiting between receives, and the longest wait.
+    private const int SocketErrorWaitThreshold = 16;
+
+    private const int MaxSocketErrorWaitMilliseconds = 1000;
 
     // Receive buffer for the shared listener socket. The host may clamp the request.
     //
@@ -76,6 +78,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. The next listener receive pass throws before it routes a datagram.</summary>
     internal bool FaultNextPassForTest { get; set; }
+
+    /// <summary>Test hook. The next received datagram throws this exception while it is processed.</summary>
+    internal Exception? NextProcessingExceptionForTest { get; set; }
 
     /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws.</summary>
     internal bool FaultNextCompleteForTest { get; set; }
@@ -437,11 +442,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
                         // read drops a datagram the socket already queued, and that datagram is often the
                         // acknowledgement that would open the congestion window.
-                        carry.SetValue(shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken));
+                        carry.SetValue(PostReceive(shard, buffer, cancellationToken));
                         carry.HasCarried = true;
                     }
 
-                    ListenerStep wait = await WaitListenerAsync(shard, receiveRace, carry.PeekValue(), immediate, cancellationToken).ConfigureAwait(false);
+                    ListenerStep wait;
+                    try
+                    {
+                        wait = await WaitListenerAsync(shard, receiveRace, carry.PeekValue(), immediate, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (!IsStopping && error is SocketException or ObjectDisposedException)
+                    {
+                        throw new ReceiveFault(error);
+                    }
+
                     immediate = wait.Immediate;
                     if (wait.ContinueLoop)
                     {
@@ -451,13 +465,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, carry, touched, cancellationToken).ConfigureAwait(false);
                     immediate = pass.Immediate;
                 }
-                catch (Exception error) when (IsTransientShardFault(error) && !IsStopping)
+                catch (ReceiveFault fault)
                 {
-                    if (++shard.ConsecutiveReceiveFailures >= MaxConsecutiveReceiveFailures)
+                    if (!await HandleReceiveFaultAsync(shard, fault.InnerException!, cancellationToken).ConfigureAwait(false))
                     {
-                        FailShard(error);
                         return;
                     }
+                }
+                catch (Exception error) when (!IsStopping && IsProcessingTransient(error))
+                {
+                    // A disposal or cancellation belonging to one connection while its datagram is processed stays
+                    // with that connection and is never counted as a receive failure.
                 }
             }
         }
@@ -488,13 +506,121 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private static bool IsTransientShardFault(Exception exception) =>
+    private static ValueTask<UdpReceived> PostReceive(UdpShard shard, byte[] buffer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            throw new ReceiveFault(error);
+        }
+    }
+
+    private static bool IsBenignSocketError(SocketError error) =>
+        error is SocketError.ConnectionReset
+            or SocketError.NetworkReset
+            or SocketError.HostUnreachable
+            or SocketError.NetworkUnreachable
+            or SocketError.MessageSize
+            or SocketError.ConnectionRefused;
+
+    private static bool IsProcessingTransient(Exception exception) =>
         exception is SocketException or OperationCanceledException or ObjectDisposedException;
+
+    private bool IsSocketClosed(UdpShard shard) => IsStopping || shard.Transport.IsClosed;
+
+    private async ValueTask<bool> HandleReceiveFaultAsync(UdpShard shard, Exception error, CancellationToken cancellationToken)
+    {
+        if (IsStopping)
+        {
+            return false;
+        }
+
+        if (error is ObjectDisposedException)
+        {
+            FailShard(error);
+            return false;
+        }
+
+        if (error is SocketException socket)
+        {
+            if (IsBenignSocketError(socket.SocketErrorCode))
+            {
+                return true;
+            }
+
+            if (socket.SocketErrorCode is SocketError.NotSocket or SocketError.OperationAborted && IsSocketClosed(shard))
+            {
+                FailShard(error);
+                return false;
+            }
+        }
+
+        shard.SocketErrorSeries++;
+        if (!shard.SocketErrorReported)
+        {
+            shard.SocketErrorReported = true;
+            ReportFault(error);
+        }
+
+        if (shard.SocketErrorSeries >= SocketErrorWaitThreshold)
+        {
+            int exponent = Math.Min(shard.SocketErrorSeries - SocketErrorWaitThreshold, 10);
+            TimeSpan delay = TimeSpan.FromMilliseconds(Math.Min(MaxSocketErrorWaitMilliseconds, 1 << exponent));
+            await WaitBeforeReceiveAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    // Waits before the next receive, serving any QUIC timer that falls due during the wait.
+    private async ValueTask WaitBeforeReceiveAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        DateTimeOffset end = TimeProvider.System.GetUtcNow() + delay;
+        int immediate = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            TimeSpan remaining = end - now;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            TimeSpan timer = NextDelay(now);
+            if (timer <= TimeSpan.Zero && immediate < QuicConnectionSession.MaxImmediateTimeouts)
+            {
+                immediate++;
+                await OnTimeoutAsync(now).ConfigureAwait(false);
+                continue;
+            }
+
+            TimeSpan wait = timer > TimeSpan.Zero ? timer : QuicConnectionSession.StuckTimerRetry;
+            if (wait > remaining)
+            {
+                wait = remaining;
+            }
+
+            await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+            immediate = 0;
+        }
+    }
 
     private void FailShard(Exception error)
     {
         ReportFault(error);
         FailAllWaiters(error);
+    }
+
+    private sealed class ReceiveFault : Exception
+    {
+        internal ReceiveFault(Exception inner)
+            : base(inner.Message, inner)
+        {
+        }
     }
 
     private sealed class ShardCarry
@@ -509,17 +635,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal ValueTask<UdpReceived> PeekValue() => _value;
 
-        internal async ValueTask<UdpReceived> ConsumeAsync(QuicReceiveRace receiveRace, bool useWatch)
+        internal ValueTask<UdpReceived> Consume(QuicReceiveRace receiveRace, bool useWatch)
         {
             ValueTask<UdpReceived> pending = _value;
             _value = default;
             HasCarried = false;
             if (useWatch)
             {
-                return receiveRace.Take();
+                return new ValueTask<UdpReceived>(receiveRace.Take());
             }
 
-            return await pending.ConfigureAwait(false);
+            return pending;
         }
     }
 
@@ -629,8 +755,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
-        UdpReceived received = await carry.ConsumeAsync(receiveRace, useWatch).ConfigureAwait(false);
-        shard.ConsecutiveReceiveFailures = 0;
+        UdpReceived received;
+        try
+        {
+            received = await carry.Consume(receiveRace, useWatch).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            throw new ReceiveFault(error);
+        }
+
+        shard.SocketErrorSeries = 0;
+        shard.SocketErrorReported = false;
+        if (NextProcessingExceptionForTest is { } processingError)
+        {
+            NextProcessingExceptionForTest = null;
+            throw processingError;
+        }
+
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
@@ -714,7 +856,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             drainQueued = true;
             await CompleteBatchAsync(touched).ConfigureAwait(false);
-            ValueTask<UdpReceived> more = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+            ValueTask<UdpReceived> more = PostReceive(shard, buffer, cancellationToken);
             if (!more.IsCompleted)
             {
                 carry.SetValue(more);
@@ -729,8 +871,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 await Task.Yield();
             }
 
-            UdpReceived again = await more.ConfigureAwait(false);
-            shard.ConsecutiveReceiveFailures = 0;
+            UdpReceived again;
+            try
+            {
+                again = await more.ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                throw new ReceiveFault(error);
+            }
+
+            shard.SocketErrorSeries = 0;
+            shard.SocketErrorReported = false;
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ListenerDrained(1);
@@ -2191,7 +2343,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal Task Loop { get; set; } = Task.CompletedTask;
 
-        internal int ConsecutiveReceiveFailures;
+        internal int SocketErrorSeries;
+
+        internal bool SocketErrorReported;
     }
 
     private sealed class Tracked

@@ -6,6 +6,7 @@ using System.Net.Quic;
 using System.Net.Security;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Titanium.Quic.Tests;
@@ -112,6 +113,71 @@ public sealed class QuicListenerDrainTests
         }
     }
 
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task PendingReceiveDoesNotAllocatePerWake()
+    {
+        var transport = new AllocationTransport();
+        ManagedQuicListener listener = ManagedQuicListener.CreateForTest(transport, NoHandshake, TimeSpan.FromSeconds(5));
+        try
+        {
+            const int warmup = 32;
+            const int count = 4000;
+            for (int i = 0; i < warmup; i++)
+            {
+                while (!transport.HasPending)
+                {
+                    Thread.SpinWait(1);
+                }
+
+                transport.Complete(1);
+            }
+
+            while (!transport.HasPending)
+            {
+                Thread.SpinWait(1);
+            }
+
+            long before = GC.GetTotalAllocatedBytes(precise: true);
+            for (int i = 0; i < count; i++)
+            {
+                while (!transport.HasPending)
+                {
+                    Thread.SpinWait(1);
+                }
+
+                transport.Complete(1);
+            }
+
+            while (!transport.HasPending)
+            {
+                Thread.SpinWait(1);
+            }
+
+            long after = GC.GetTotalAllocatedBytes(precise: true);
+            double pendingPerReceive = (after - before) / (double)count;
+
+            transport.ImmediateCount = count - 1;
+            long beforeImmediate = GC.GetTotalAllocatedBytes(precise: true);
+            transport.Complete(1);
+            while (Volatile.Read(ref transport.ImmediateCount) != 0 || !transport.HasPending)
+            {
+                Thread.SpinWait(1);
+            }
+
+            long afterImmediate = GC.GetTotalAllocatedBytes(precise: true);
+            double immediatePerReceive = (afterImmediate - beforeImmediate) / (double)count;
+            double extra = pendingPerReceive - immediatePerReceive;
+            Assert.IsTrue(extra <= 750, "pending receive allocated " + extra.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " extra bytes per wake (pending " + pendingPerReceive.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + ", immediate " + immediatePerReceive.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + ")");
+        }
+        finally
+        {
+            ValueTask dispose = listener.DisposeAsync();
+            transport.Cancel();
+            await dispose;
+        }
+    }
+
     private static byte[] Datagram(int index) => [0x00, (byte)index];
 
     private static ValueTask<ManagedQuicServerConnectionOptions> NoHandshake(
@@ -120,6 +186,82 @@ public sealed class QuicListenerDrainTests
         CancellationToken cancellationToken)
     {
         throw new InvalidOperationException("The drain test sends no handshake.");
+    }
+
+    private sealed class AllocationTransport : IUdpPacketTransport
+    {
+        private readonly ReusableReceiveSource _source = new();
+
+        private int _receiveCalls;
+
+        private volatile bool _hasPending;
+
+        internal int ImmediateCount;
+
+        internal bool HasPending => _hasPending;
+
+        internal int ReceiveCalls => Volatile.Read(ref _receiveCalls);
+
+        public IPEndPoint LocalEndpoint => Local;
+
+        public int MaximumDatagramSize => 1200;
+
+        public bool DatagramPending => false;
+
+        internal void Complete(int length)
+        {
+            _hasPending = false;
+            _source.Complete(new UdpReceived(length, Remote));
+        }
+
+        internal void Cancel() => _source.Cancel(new OperationCanceledException());
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken) =>
+            new(datagram.Length);
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken) =>
+            new(datagrams.Length);
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _receiveCalls);
+            buffer.Span[0] = 0x40;
+            int immediate = Volatile.Read(ref ImmediateCount);
+            if (immediate > 0)
+            {
+                Volatile.Write(ref ImmediateCount, immediate - 1);
+                return new ValueTask<UdpReceived>(new UdpReceived(1, Remote));
+            }
+
+            _hasPending = true;
+            return _source.Next();
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class ReusableReceiveSource : IValueTaskSource<UdpReceived>
+    {
+        private ManualResetValueTaskSourceCore<UdpReceived> _core;
+
+        internal ValueTask<UdpReceived> Next()
+        {
+            _core.Reset();
+            return new ValueTask<UdpReceived>(this, _core.Version);
+        }
+
+        internal void Complete(UdpReceived received) => _core.SetResult(received);
+
+        internal void Cancel(Exception error) => _core.SetException(error);
+
+        public UdpReceived GetResult(short token) => _core.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            _core.OnCompleted(continuation, state, token, flags);
     }
 
     private sealed class ScriptedTransport : IUdpPacketTransport
