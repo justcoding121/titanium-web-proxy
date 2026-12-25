@@ -2984,7 +2984,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             bool eliciting = TakePayload(QuicPacketKind.OneRtt, held[i].Payload);
             if (eliciting && !IsClosed)
             {
-                StageAck(QuicPacketKind.OneRtt);
+                // The packet has already waited for the handshake, so it is acknowledged at once.
+                AcknowledgeEliciting(QuicPacketKind.OneRtt, inOrder: false, newLargest: true);
             }
         }
     }
