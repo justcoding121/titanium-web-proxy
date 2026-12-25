@@ -454,13 +454,29 @@ public sealed class H3OneThreadLoopTests
         RequireLinuxLoop();
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
-        await using Pair pair = await Connect(listener);
-        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await using Pair heavy = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(heavy.Server)!;
+        Pair? light = null;
+        for (int i = 0; i < 16 && light is null; i++)
+        {
+            Pair candidate = await Connect(listener);
+            if (ReferenceEquals(ManagedQuicListener.LoopForTest(candidate.Server), loop))
+            {
+                light = candidate;
+            }
+            else
+            {
+                await candidate.DisposeAsync();
+            }
+        }
+
+        Assert.IsNotNull(light, "a neighbour landed on the same loop");
+        await using Pair neighbour = light;
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
         var receivePending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         QuicConnectionSession.IncompleteFlushForTest = receivePending.Task;
-        Task echo = EchoOnce(pair);
+        Task echo = EchoOnce(heavy);
         await Task.Delay(40);
         hold.Set();
         DateTime deadline = DateTime.UtcNow.AddSeconds(5);
@@ -470,7 +486,7 @@ public sealed class H3OneThreadLoopTests
         }
 
         Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the receive path took the incomplete send");
-        Assert.IsFalse(echo.IsCompleted, "the receive flush waited for the incomplete send");
+        await EchoOnce(neighbour).WaitAsync(TimeSpan.FromSeconds(10));
         receivePending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.IsTrue(listener.OneThreadActiveForTest);
