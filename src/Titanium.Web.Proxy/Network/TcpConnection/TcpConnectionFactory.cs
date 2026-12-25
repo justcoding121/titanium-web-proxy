@@ -1381,7 +1381,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         try
                         {
                             var remote = new IPEndPoint(ipAddress, port);
-                            if (LinuxOriginConnect.ShouldUse(socks))
+                            if (LinuxOriginConnect.ShouldUse(socks, proxyServer.LinuxTransport))
                             {
                                 await LinuxOriginConnect.ConnectAsync(attemptSocket, remote, connectCts.Token)
                                     .ConfigureAwait(false);

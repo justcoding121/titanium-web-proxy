@@ -19,8 +19,10 @@ internal static class LinuxOriginConnect
     /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
     internal static bool FailRegisterForTest;
 
-    internal static bool ShouldUse(bool socks) =>
-        !socks && OperatingSystem.IsLinux();
+    internal static bool ShouldUse(bool socks, LinuxTransportMode mode) =>
+        !socks && OperatingSystem.IsLinux()
+        && mode != LinuxTransportMode.NetworkStream
+        && !LinuxEpollEngine.IsEnvDisabled();
 
     internal static async Task ConnectAsync(Socket socket, EndPoint remote, CancellationToken cancellationToken)
     {

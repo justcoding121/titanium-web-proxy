@@ -44,6 +44,58 @@ public sealed class LinuxOriginConnectTests
     }
 
     [TestMethod]
+    public async Task EpollEnvironmentOptOutSkipsEpollRegistration()
+    {
+        RequireLinux();
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL");
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", "0");
+            await AssertConnectWithoutEpollRegistration(proxy => { });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", previous);
+        }
+    }
+
+    [TestMethod]
+    public async Task NetworkStreamModeSkipsEpollRegistration()
+    {
+        RequireLinux();
+        await AssertConnectWithoutEpollRegistration(proxy =>
+            proxy.LinuxTransport = LinuxTransportMode.NetworkStream);
+    }
+
+    private static async Task AssertConnectWithoutEpollRegistration(Action<ProxyServer> configure)
+    {
+        using var listener = Listen();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        Task<Socket> accepted = listener.AcceptSocketAsync();
+        using var proxy = new ProxyServer(false, false, false);
+        configure(proxy);
+        using var session = TestSessions.Create(proxy);
+        var factory = new TcpConnectionFactory(proxy);
+        try
+        {
+            long before = LinuxEpollEngine.AddCount;
+            using TcpServerConnection? connection = await factory.GetServerConnection(
+                proxy, "127.0.0.1", port, HttpHeader.Version11, isHttps: false, applicationProtocols: null,
+                isConnect: false, session, upStreamEndPoint: null, externalProxy: null, noCache: true,
+                prefetch: false, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.IsNotNull(connection);
+            using Socket peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(peer.Connected);
+            Assert.AreEqual(before, LinuxEpollEngine.AddCount,
+                "The Linux origin connect registered with epoll despite the socket-stream transport.");
+        }
+        finally
+        {
+            factory.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task WaitConnectHonoursACancelledTokenAndADisposedRegistration()
     {
         RequireLinux();
