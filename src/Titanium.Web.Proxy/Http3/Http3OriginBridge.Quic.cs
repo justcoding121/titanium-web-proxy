@@ -1113,6 +1113,14 @@ internal static partial class Http3OriginBridge
 
                     // Terminal on purpose: forced HTTP/3 has no TCP fallback (see the method remarks), and no
                     // unreachable mark is written because the capability cache is not consulted for forced routes.
+                    // Once response bytes reached the client, a second header block is forbidden; let the
+                    // caller abort the client stream instead of answering with a synthetic 502.
+                    if (clientStream is { ResponseStarted: true })
+                    {
+                        clientStream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+                        throw;
+                    }
+
                     fwd.Response = MakeBadGatewayResponse(ex.Message);
                     return false;
                 }

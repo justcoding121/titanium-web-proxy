@@ -51,6 +51,29 @@ public sealed class QuicLossTests
     }
 
     [TestMethod]
+    public void ALossCutsTheWindowFromTheFlightBeforeTheAcknowledgement()
+    {
+        var controller = new QuicCubic();
+        var loss = new QuicLossRecovery(controller);
+        byte[] payload = [0x01];
+        const int packets = 10;
+        for (ulong number = 0; number < packets; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans(payload));
+        }
+
+        // The peer is missing packet 0 only, and one acknowledgement covers all the others.
+        var ranges = new QuicAckRange[1];
+        ranges[0] = new QuicAckRange { Length = packets - 2 };
+        DateTimeOffset now = Now + TimeSpan.FromMilliseconds(5);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, packets - 1, TimeSpan.Zero, ranges, 1, now));
+
+        Assert.AreEqual(1, loss.DeclaredLost);
+        Assert.AreEqual(0L, controller.BytesInFlight);
+        Assert.AreEqual(packets * 1200 * 7 / 10, controller.CongestionWindow);
+    }
+
+    [TestMethod]
     public void PersistentCongestionShrinksTheWindow()
     {
         var controller = new QuicNewReno();
@@ -72,7 +95,8 @@ public sealed class QuicLossTests
 
         Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 5, TimeSpan.Zero, ranges, 1, later));
         Assert.IsTrue(loss.DeclaredLost >= 2);
-        Assert.AreEqual(controller.MinimumWindow, controller.CongestionWindow);
+        // The window falls to the minimum, then the one packet this acknowledgement covers grows it again (RFC 9002 B.5).
+        Assert.AreEqual(controller.MinimumWindow + 1200, controller.CongestionWindow);
     }
 
     [TestMethod]

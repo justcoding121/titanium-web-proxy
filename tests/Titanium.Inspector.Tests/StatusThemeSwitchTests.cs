@@ -59,10 +59,10 @@ public class StatusThemeSwitchTests
         Assert.AreEqual(Color.Parse(hex), brush.Color, $"status {status}");
     }
 
-    private static SolidColorBrush AssertSolid(object? value)
+    private static ISolidColorBrush AssertSolid(object? value)
     {
-        Assert.IsInstanceOfType<SolidColorBrush>(value);
-        return (SolidColorBrush)value!;
+        Assert.IsInstanceOfType<ISolidColorBrush>(value);
+        return (ISolidColorBrush)value!;
     }
 
     private static System.Globalization.CultureInfo Culture() => System.Globalization.CultureInfo.InvariantCulture;
