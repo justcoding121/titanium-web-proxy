@@ -186,6 +186,48 @@ public sealed class PeerStreamAcceptResumeTests
         hold.Set();
     }
 
+    [TestMethod]
+    public async Task CancelledAcceptAfterDequeuePutsTheStreamIdBack()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        using var cancel = new CancellationTokenSource();
+        Task<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(cancel.Token).AsTask();
+        Assert.IsFalse(wait.IsCompleted);
+
+        pair.Server.SessionForTest.AfterPeerAcceptDequeueForTest = () => cancel.Cancel();
+        try
+        {
+            Assert.IsTrue(pair.Server.SessionForTest.CompletePeerAcceptForTest(12));
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                async () => await wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            pair.Server.SessionForTest.AfterPeerAcceptDequeueForTest = null;
+        }
+
+        ulong id = await pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None)
+            .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(12UL, id);
+    }
+
+    [TestMethod]
+    public async Task ClosedWakeStillFlushesAParkedAccept()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+        pair.Server.SessionForTest.Dispose();
+
+        var wakes = new System.Collections.Generic.List<ManagedQuicStream>();
+        byte[]? spare = null;
+        PathInfo path = pair.Server.SessionForTest.CurrentPath();
+        await pair.Server.SessionForTest.HandleClientWake(
+            ReadOnlySpan<byte>.Empty, 0, in path, DateTimeOffset.UtcNow, wakes, ref spare);
+        await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
     private static async Task<ManagedQuicListener> ListenAsync(X509Certificate2 certificate) =>
         await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
@@ -244,9 +286,9 @@ public sealed class PeerStreamAcceptResumeTests
 
         public async ValueTask DisposeAsync()
         {
-            await Client.DisposeAsync();
-            await Server.DisposeAsync();
-            await _listener.DisposeAsync();
+            try { await Client.DisposeAsync(); } catch (ObjectDisposedException) { }
+            try { await Server.DisposeAsync(); } catch (ObjectDisposedException) { }
+            try { await _listener.DisposeAsync(); } catch (ObjectDisposedException) { }
             _certificate.Dispose();
         }
     }
