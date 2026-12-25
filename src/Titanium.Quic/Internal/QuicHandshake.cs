@@ -1998,9 +1998,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (match)
         {
-            if (_client && parsed.StatelessResetToken is byte[] token)
+            if (_client && parsed.StatelessResetToken is byte[] token && _peerSourceId is not null)
             {
-                _ids.RememberResetToken(_originalDestinationId, token);
+                _ids.RememberResetToken(_peerSourceId, token);
             }
 
             return true;
