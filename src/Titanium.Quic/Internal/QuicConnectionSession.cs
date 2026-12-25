@@ -4349,6 +4349,9 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>How many times a new caller token took the reusable accept registration.</summary>
     internal int PeerStickyAdopts => _peerStickyAdopts;
 
+    /// <summary>Test seam that runs after an accept id is dequeued and before the wait is completed.</summary>
+    internal Action? AfterPeerAcceptDequeueForTest { get; set; }
+
     /// <summary>Completes the parked accept. Tests use this to start a second wait on the same token.</summary>
     internal bool CompletePeerAcceptForTest(ulong id, bool resumeInline = true)
     {
@@ -4363,7 +4366,26 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerArmedStop = false;
         }
 
-        FlushPeerAccept(resumeInline);
+        ulong dequeued = 0;
+        bool have = false;
+        lock (_gate)
+        {
+            if (_peerWait.IsArmed && _pendingPeer.Count > 0)
+            {
+                dequeued = _pendingPeer.Dequeue();
+                have = true;
+            }
+        }
+
+        if (have)
+        {
+            AfterPeerAcceptDequeueForTest?.Invoke();
+            if (!_peerWait.TryComplete(dequeued, resumeInline))
+            {
+                RequeuePeerAccept(dequeued);
+            }
+        }
+
         return true;
     }
 
@@ -4478,6 +4500,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
         // The wait was cancelled or failed after this id was dequeued. Put the id back so a later
         // accept still sees the stream the peer already opened.
+        RequeuePeerAccept(id);
+    }
+
+    private void RequeuePeerAccept(ulong id)
+    {
         lock (_gate)
         {
             var rest = new Queue<ulong>();
