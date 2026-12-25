@@ -53,6 +53,14 @@ public sealed partial class ManagedQuicListener
     /// <summary>Test hook. The next FinishOnLoop throws so exception isolation can be observed.</summary>
     internal static bool ThrowOnNextFinishForTest;
 
+    /// <summary>Test hook. The next epoll wait returns this errno instead of calling the kernel. Zero means off.</summary>
+    internal static int FailNextEpollWaitErrnoForTest;
+
+    /// <summary>Test hook. The last loop fault errno, or 0.</summary>
+    internal int LastOneThreadFaultForTest => _oneThreadFault;
+
+    private int _oneThreadFault;
+
     private bool TryStartOneThreadLoops()
     {
         if (!H3OneThreadGate.IsEnabled)
@@ -478,9 +486,22 @@ public sealed partial class ManagedQuicListener
                         }
                     }
 
+                    int forced = Interlocked.Exchange(ref FailNextEpollWaitErrnoForTest, 0);
+                    if (forced != 0)
+                    {
+                        count = -1;
+                    }
+
                     if (count < 0)
                     {
-                        continue;
+                        int errno = forced != 0 ? forced : Marshal.GetLastPInvokeError();
+                        if (errno == LinuxEpollNative.EIntr)
+                        {
+                            continue;
+                        }
+
+                        FailLoop(errno);
+                        break;
                     }
 
                     DrainWake();
@@ -866,6 +887,24 @@ public sealed partial class ManagedQuicListener
                     CloseOwned(tracked);
                 }
             }
+        }
+
+        private void FailLoop(int errno)
+        {
+            Volatile.Write(ref _owner._oneThreadFault, errno);
+            Trace.TraceError("The HTTP/3 one-thread loop stopped after epoll_wait errno " + errno.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+            Tracked[] snapshot;
+            lock (_owned)
+            {
+                snapshot = _owned.ToArray();
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                CloseOwned(snapshot[i]);
+            }
+
+            Interlocked.Exchange(ref _stop, 1);
         }
 
         private void CloseOwned(Tracked tracked)

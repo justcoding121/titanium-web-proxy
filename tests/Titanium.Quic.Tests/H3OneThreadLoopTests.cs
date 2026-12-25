@@ -28,6 +28,7 @@ public sealed class H3OneThreadLoopTests
         H3OneThreadGate.FailStartForTest = false;
         H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
+        ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
     }
 
@@ -232,6 +233,33 @@ public sealed class H3OneThreadLoopTests
         await using Pair second = await Connect(listener);
         await EchoOnce(second);
         Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after one connection faulted");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task EpollWaitFaultEndsTheLoopAndClosesItsConnections()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.FailNextEpollWaitErrnoForTest = 9;
+        ManagedQuicListener.LoopForTest(pair.Server)!.Wake();
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (listener.LastOneThreadFaultForTest == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(9, listener.LastOneThreadFaultForTest, "a non-EINTR epoll wait ends the loop and is reported");
+        try
+        {
+            await pair.Client.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Fail("the closed connection should not answer");
+        }
+        catch (Exception)
+        {
+        }
     }
 
     [TestMethod]
