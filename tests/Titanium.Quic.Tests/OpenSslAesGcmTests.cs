@@ -301,9 +301,9 @@ public sealed unsafe class OpenSslAesGcmTests
         using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
         byte[] payload = [1, 2, 3, 4, 5, 6, 7, 8];
         byte[] packet = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
-        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
-        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
+        FailPacketSealsThroughFake();
         Assert.AreEqual(0, QuicPackets.SealShort(packet, DestinationId, 3, payload, protector));
+        Assert.IsTrue(s_fakeNonceFails > 0);
         CollectionAssert.AreEqual(new byte[packet.Length], packet);
         Assert.IsTrue(protector.SealFailed);
         byte[] again = new byte[packet.Length];
@@ -458,12 +458,12 @@ public sealed unsafe class OpenSslAesGcmTests
     public void ASealFailureDuringTheFirstFlightClosesTheConnection()
     {
         SkipUnlessOpenSsl();
+        FailPacketSealsThroughFake();
         using var client = new QuicConnectionCore();
         client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
-        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
-        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
         byte[] buffer = new byte[16384];
         client.PollTransmit(Now, buffer, out _);
+        Assert.IsTrue(s_fakeNonceFails > 0);
         Assert.IsTrue(client.IsClosed);
         Assert.AreEqual(0x01UL, client.CloseError);
     }
@@ -541,9 +541,9 @@ public sealed unsafe class OpenSslAesGcmTests
         byte[] buffer = new byte[16384];
         int count = server.PollTransmit(Now, buffer, out PathInfo path);
         Assert.IsTrue(count > 0, "server NEW_CONNECTION_ID datagram");
-        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
-        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
+        FailPacketSealsThroughFake();
         client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        Assert.IsTrue(s_fakeNonceFails > 0);
         Assert.IsTrue(client.IsClosed);
         Assert.AreEqual(0x01UL, client.CloseError);
     }
@@ -950,8 +950,33 @@ public sealed unsafe class OpenSslAesGcmTests
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static nint ZeroCtx() => 0;
 
+    private static nint s_realEncryptInit;
+
+    private static int s_fakeNonceFails;
+
+    private static void FailPacketSealsThroughFake()
+    {
+        s_realEncryptInit = (nint)OpenSslAesGcmLibrary.EncryptInit;
+        s_fakeNonceFails = 0;
+        OpenSslAesGcmLibrary.EncryptInit = &FailNonceInit;
+        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailNonceInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int FailEncryptInit(nint ctx, nint cipher, nint engine, byte* key, byte* iv) => 0;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FailNonceInit(nint ctx, nint cipher, nint engine, byte* key, byte* iv)
+    {
+        if (cipher == 0 && key == null && iv != null)
+        {
+            s_fakeNonceFails++;
+            return 0;
+        }
+
+        var real = (delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)s_realEncryptInit;
+        return real(ctx, cipher, engine, key, iv);
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int FailEncryptUpdate(nint ctx, byte* output, int* outLength, byte* input, int length) => 0;
