@@ -413,15 +413,6 @@ public sealed partial class ManagedQuicListener
             }
         }
 
-        /// <summary>Test hook. Shrinks the UDP send buffer so a later flush can stay pending.</summary>
-        internal void SetSendBufferForTest(int bytes)
-        {
-            if (_shard.Transport is UdpSocketTransport udp)
-            {
-                udp.Socket.SendBufferSize = bytes;
-            }
-        }
-
         /// <summary>Test hook. Parks the loop until <paramref name="released"/> is set.</summary>
         internal void HoldForTest(ManualResetEventSlim released)
         {
