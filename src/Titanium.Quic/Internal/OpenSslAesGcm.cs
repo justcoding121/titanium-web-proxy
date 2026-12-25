@@ -13,10 +13,6 @@ namespace Titanium.Quic;
 /// </summary>
 internal sealed unsafe class OpenSslAesGcm : IDisposable
 {
-    private static int _failNextSeal;
-
-    private static long _sealCount;
-
     private static int _liveContexts;
 
     private readonly EvpCipherCtxHandle _ctx;
@@ -27,19 +23,18 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
 
     private int _poisoned;
 
+    private int _seals;
+
     private OpenSslAesGcm(EvpCipherCtxHandle ctx) => _ctx = ctx;
 
-    /// <summary>Successful EVP seals since process start. Used to prove the path ran.</summary>
-    internal static long SealCount => Volatile.Read(ref _sealCount);
+    /// <summary>Successful seals on this instance. Written only while this seal owns the context.</summary>
+    internal int Seals => _seals;
 
     /// <summary>EVP contexts that have been created and not yet freed.</summary>
     internal static int LiveContexts => Volatile.Read(ref _liveContexts);
 
     /// <summary>True when a native failure has stopped this instance from sealing again.</summary>
     internal bool Failed => Volatile.Read(ref _poisoned) != 0;
-
-    /// <summary>Test hook. The next seal fails as if an EVP call returned an error.</summary>
-    internal static void FailNextSealForTest() => Interlocked.Exchange(ref _failNextSeal, 1);
 
     /// <summary>Returns null when the library is unavailable or the key is not 16 bytes.</summary>
     internal static OpenSslAesGcm? TryCreate(ReadOnlySpan<byte> key)
@@ -138,12 +133,6 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                 return false;
             }
 
-            if (Interlocked.Exchange(ref _failNextSeal, 0) != 0)
-            {
-                Poison(ciphertext, tag);
-                return false;
-            }
-
             nint ctx = _ctx.DangerousGetHandle();
             int outl;
             fixed (byte* n = nonce)
@@ -199,7 +188,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                 }
             }
 
-            Interlocked.Increment(ref _sealCount);
+            _seals++;
             return true;
         }
         catch (Exception)

@@ -303,7 +303,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
 
-    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null)
+    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null, IEntropySource? entropy = null)
     {
         _client = true;
         _limitAmplification = false;
@@ -318,7 +318,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         InstallInitial(remoteId, clientSend: true);
         RememberLocalLimits(transportParameters, fromServer: false);
         bool offerEarly = _zeroRtt && fingerprintProfile is null;
-        _engine = new TlsEngine(TlsRole.Client, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
+        _engine = new TlsEngine(TlsRole.Client, entropy: entropy, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
         {
             DatagramTransport = true,
             LocalTransportParameters = transportParameters.ToArray(),
