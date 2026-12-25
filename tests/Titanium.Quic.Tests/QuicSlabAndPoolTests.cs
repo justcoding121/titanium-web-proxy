@@ -130,6 +130,33 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public void SlabKeepsAWholeQueueBurstForReuse()
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        int count = ManagedQuicListener.ShortHeaderQueue.Capacity;
+        var buffers = new byte[count][];
+        for (int i = 0; i < count; i++)
+        {
+            buffers[i] = slab.Rent(1500);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            slab.Return(buffers[i]);
+        }
+
+        Assert.AreEqual(count, slab.PooledCount, "slab dropped buffers from a full queue burst back to the shared pool");
+        var reused = new HashSet<byte[]>();
+        for (int i = 0; i < count; i++)
+        {
+            reused.Add(slab.Rent(1500));
+        }
+
+        Assert.AreEqual(0, slab.PooledCount, "slab still holds buffers after renting a full burst");
+        Assert.AreEqual(count, reused.Count, "a full burst did not come from the slab's own buffers");
+    }
+
+    [TestMethod]
     public void SlabConcurrentRentReturnIsSafe()
     {
         var slab = new ShortHeaderDatagramSlab();

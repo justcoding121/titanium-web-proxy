@@ -2598,14 +2598,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 /// A bounded, thread-safe pool of short-header datagram buffers owned by one connection's queue.
 /// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
 /// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Each class keeps at most
-/// <see cref="MaxPerClass"/> buffers (256 total across all classes), and every buffer is SOH
-/// (at most 65,536 B, no LOH). A rent from an empty class falls back to <see cref="ArrayPool{T}.Shared"/>;
-/// a return to a full class falls back to <see cref="ArrayPool{T}.Shared"/>.
+/// <see cref="MaxPerClass"/> buffers, and every buffer is SOH (at most 65,536 B, no LOH). A rent from an
+/// empty class falls back to <see cref="ArrayPool{T}.Shared"/>; a return to a full class falls back to
+/// <see cref="ArrayPool{T}.Shared"/>. The cap matches the queue capacity, because the queue can reserve that
+/// many datagrams at once and a smaller slab sends every burst above it through the shared pool, which
+/// refills by allocating.
 /// </summary>
 internal sealed class ShortHeaderDatagramSlab
 {
-    // Per-class cap. Four classes * 64 = 256 buffers maximum, so the slab cannot grow unboundedly.
-    internal const int MaxPerClass = 64;
+    // Per-class cap, equal to the queue's datagram capacity (ShortHeaderQueue.Capacity) so a full queue
+    // can always be returned and reused.
+    internal const int MaxPerClass = 512;
 
     internal const int MaxBuffers = MaxPerClass * 4;
 
