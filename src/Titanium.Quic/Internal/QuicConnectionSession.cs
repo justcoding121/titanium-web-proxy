@@ -4476,7 +4476,8 @@ internal sealed class QuicConnectionSession : IDisposable
         bool ready = race.Watching ? race.Ready : carried.IsCompleted;
         if (ready)
         {
-            (immediate, inlineCount) = ApplyReadyClientTimer(timerDue, now, inlineCount);
+            ApplyReadyClientTimer(timerDue, now);
+            immediate = 0;
         }
         else if (timerDue && immediate < MaxImmediateTimeouts)
         {
@@ -4540,7 +4541,8 @@ internal sealed class QuicConnectionSession : IDisposable
         return null;
     }
 
-    private (int Immediate, int InlineCount) ApplyReadyClientTimer(bool timerDue, DateTimeOffset now, int inlineCount)
+    // The flush is only posted, so this thread has not been given back and the count of inline receives goes on.
+    private void ApplyReadyClientTimer(bool timerDue, DateTimeOffset now)
     {
         if (timerDue)
         {
@@ -4550,10 +4552,7 @@ internal sealed class QuicConnectionSession : IDisposable
             // the datagram already copied into the buffer.
             TimeoutOrClose(now);
             RequestFlushOrClose();
-            inlineCount = 0;
         }
-
-        return (0, inlineCount);
     }
 
     private static async Task<ClientLoop> TakeClientDatagramAsync(
