@@ -1483,6 +1483,14 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool PeerResetSeen(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return !_disposed && _core.PeerResetSeen(streamId);
+        }
+    }
+
     // Caller holds _gate.
     internal bool TryGetPeerResetHeld(ulong streamId, long offset, out long applicationError) =>
         _core.TryGetPeerReset(streamId, offset, out applicationError);

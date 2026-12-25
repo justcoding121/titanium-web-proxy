@@ -497,6 +497,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryGetPeerStop(ulong streamId, out long applicationError) =>
         _flow.TryGetPeerStop(streamId, out applicationError);
 
+    internal bool PeerResetSeen(ulong streamId) => _flow.PeerResetSeen(streamId);
+
     internal void NotePeerStopForTest(ulong streamId, long applicationError) =>
         _flow.ForcePeerStopForTest(streamId, applicationError);
 
