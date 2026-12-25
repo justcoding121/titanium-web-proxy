@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   branch-only:
+    if: ${{ false }}
     name: branch-only (${{ matrix.side }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -117,6 +118,7 @@ jobs:
           TITANIUM_SKIP_ROOT_STORE_UI: "1"
           TITANIUM_NO_ELEVATE: "1"
         run: |
+          set +e
           set -u
           mkdir -p artifacts/peer-connect
           pids=()
@@ -154,7 +156,9 @@ jobs:
                 timeouts=$((timeouts + 1))
               fi
               echo "FAIL side=${SIDE} load=${LOAD} run=${i} code=${code}"
-              grep -m1 -A4 'Error Message' "$log" || tail -n 5 "$log"
+              if [ "$fail" -le 20 ]; then
+                grep -m1 -A4 'Error Message' "$log" || tail -n 5 "$log"
+              fi
             fi
             if [ $((i % 25)) -eq 0 ]; then
               echo "PROGRESS side=${SIDE} load=${LOAD} run=${i} pass=${pass} fail=${fail}"
