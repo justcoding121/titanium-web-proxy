@@ -116,13 +116,123 @@ public sealed class QuicPacerTests
             pacer.OnSent(Datagram, now);
         }
 
-        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
-
-        // A whole round trip of idle time refills the bucket, and it stops at the burst allowance rather than banking more.
+        // Real idle time: nothing was refused, then the connection sends nothing for a long gap.
         var later = now + WanRoundTrip * 8;
         Assert.IsTrue(pacer.Allows(later, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
         Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1.0,
             "a long idle refills to one burst and no further");
+    }
+
+    [TestMethod]
+    public void AHeldConnectionKeepsTheCreditItEarnedDuringTheWait()
+    {
+        var pacer = new QuicPacer();
+        var now = Now;
+
+        for (int packet = 0; packet < QuicPacer.BurstPackets; packet++)
+        {
+            Assert.IsTrue(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: true));
+            pacer.OnSent(Datagram, now);
+        }
+
+        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: true),
+            "the burst is spent, so the next packet is held");
+        DateTimeOffset woken = pacer.NextSend!.Value + TimeSpan.FromMilliseconds(20);
+        double rate = QuicPacer.SlowStartGain * WideWindow / WanRoundTrip.TotalSeconds;
+        Assert.IsTrue(pacer.Allows(woken, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: true),
+            "the late wake-up has credit for the packet the bucket withheld");
+        Assert.AreEqual(rate * (woken - now).TotalSeconds, pacer.Tokens, 0.1,
+            "while the bucket held the connection, it earned the full rate for the time it waited");
+        Assert.IsTrue(pacer.Tokens > QuicPacer.BurstPackets * (double)Datagram,
+            "a late wake-up carries more than the idle burst");
+    }
+
+    [TestMethod]
+    public void AHeldConnectionWokenExtremelyLateKeepsAtMostHalfAWindow()
+    {
+        var pacer = new QuicPacer();
+        var now = Now;
+
+        for (int packet = 0; packet < QuicPacer.BurstPackets; packet++)
+        {
+            Assert.IsTrue(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+            pacer.OnSent(Datagram, now);
+        }
+
+        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        var later = now + WanRoundTrip * 8;
+        Assert.IsTrue(pacer.Allows(later, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        Assert.AreEqual(WideWindow / 2.0, pacer.Tokens, 1e-6,
+            "credit earned while held stops at half a window, not at a whole idle burst");
+    }
+
+    [TestMethod]
+    public void AHeldWakeCreditsTheWaitOnceAndASecondGapIsOneBurstAgain()
+    {
+        var pacer = new QuicPacer();
+        var now = Now;
+
+        for (int packet = 0; packet < QuicPacer.BurstPackets; packet++)
+        {
+            Assert.IsTrue(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+            pacer.OnSent(Datagram, now);
+        }
+
+        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        var woken = now + WanRoundTrip * 8;
+        Assert.IsTrue(pacer.Allows(woken, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        Assert.AreEqual(WideWindow / 2.0, pacer.Tokens, 1e-6);
+        pacer.OnSent(Datagram, woken);
+
+        Assert.IsTrue(pacer.Allows(woken + WanRoundTrip * 8, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1e-6,
+            "the held credit counts once; without a new refusal a long gap earns only one burst");
+    }
+
+    [TestMethod]
+    public void ABypassAfterAHoldLeavesOnlyOneBurstForTheNextGap()
+    {
+        var pacer = new QuicPacer();
+        var now = Now;
+
+        for (int packet = 0; packet < QuicPacer.BurstPackets; packet++)
+        {
+            Assert.IsTrue(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+            pacer.OnSent(Datagram, now);
+        }
+
+        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        var bypassAt = now + TimeSpan.FromMilliseconds(1);
+        Assert.IsTrue(pacer.Allows(bypassAt, Datagram, TimeSpan.FromMilliseconds(1), haveSample: true, WideWindow, Minimum, slowStart: false));
+        Assert.IsNull(pacer.NextSend);
+        Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1e-6);
+
+        var later = bypassAt + WanRoundTrip * 8;
+        Assert.IsTrue(pacer.Allows(later, Datagram, WanRoundTrip, haveSample: true, WideWindow, Minimum, slowStart: false));
+        Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1e-6,
+            "a bypass clears the held credit, so the next gap earns only one burst");
+    }
+
+    [TestMethod]
+    public void AHeldWakeOnASmallWindowStillStopsAtTheTenPacketBurst()
+    {
+        const long smallWindow = 12 * Datagram;
+        Assert.IsTrue(QuicPacer.Required(WanRoundTrip, haveSample: true, smallWindow, Minimum),
+            "this window is wide enough for pacing, yet half of it is below ten packets");
+        var pacer = new QuicPacer();
+        var now = Now;
+
+        for (int packet = 0; packet < QuicPacer.BurstPackets; packet++)
+        {
+            Assert.IsTrue(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, smallWindow, Minimum, slowStart: false));
+            pacer.OnSent(Datagram, now);
+        }
+
+        Assert.IsFalse(pacer.Allows(now, Datagram, WanRoundTrip, haveSample: true, smallWindow, Minimum, slowStart: false));
+        var later = now + WanRoundTrip * 8;
+        Assert.IsTrue(pacer.Allows(later, Datagram, WanRoundTrip, haveSample: true, smallWindow, Minimum, slowStart: false));
+        Assert.AreEqual(QuicPacer.BurstPackets * (double)Datagram, pacer.Tokens, 1e-6,
+            "half of a small window is under ten packets, so the credit still stops at the burst allowance");
     }
 
     [TestMethod]

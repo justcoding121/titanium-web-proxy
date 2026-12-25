@@ -171,6 +171,31 @@ public sealed class QuicPacingIntegrationTests
         Assert.IsFalse(client.PathMtuProbeInFlight);
     }
 
+    [TestMethod]
+    public void A256KiBBodyWithTwentyMillisecondLateTimersFinishesQuickly()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        // 25 ms each way is a 50 ms round trip; every connection timer fires 20 ms after its deadline.
+        var sim = new QuicSimulator { Delay = TimeSpan.FromMilliseconds(25) };
+        client.StartClient(WanPath, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        DateTimeOffset time = Now;
+        Assert.IsTrue(RunLate(client, server, sim, WanPath, ref time,
+            static (left, right) => left.HandshakeComplete && right.HandshakeComplete));
+
+        const int bytes = 256 * 1024;
+        Assert.AreEqual(bytes, client.SendStream(0, new byte[bytes]));
+        DateTimeOffset started = time;
+        Assert.IsTrue(RunLate(client, server, sim, WanPath, ref time,
+            static (_, right) => right.ReceivedStreamLength >= 256 * 1024));
+        TimeSpan elapsed = time - started;
+        // Slow start opens the window over four round trips; the late-waking pacer may add no more than three more.
+        Assert.IsTrue(elapsed <= TimeSpan.FromMilliseconds(350),
+            "the 256 KiB body took " + elapsed.TotalMilliseconds + " ms, above 7 round trips of 50 ms");
+    }
+
     /// <summary>The pacing deadline this connection published, when it is still ahead of <paramref name="now" />.</summary>
     private static DateTimeOffset? NextPacingDeadline(QuicConnectionCore core, DateTimeOffset now) =>
         core.NextTimeout() is DateTimeOffset due && due > now && due - now < TimeSpan.FromMilliseconds(500)
@@ -256,6 +281,57 @@ public sealed class QuicPacingIntegrationTests
 
         return false;
     }
+
+    private static bool RunLate(
+        QuicConnectionCore client,
+        QuicConnectionCore server,
+        QuicSimulator sim,
+        in PathInfo path,
+        ref DateTimeOffset time,
+        Func<QuicConnectionCore, QuicConnectionCore, bool> done)
+    {
+        var limit = time + TimeSpan.FromSeconds(30);
+        var buffer = new byte[16384];
+        while (time <= limit)
+        {
+            if (client.IsClosed || server.IsClosed)
+            {
+                return false;
+            }
+
+            for (var round = 0; round < 8; round++)
+            {
+                while (client.PollTransmit(time, buffer, out _) is int clientCount && clientCount > 0)
+                {
+                    sim.Submit(toServer: true, buffer.AsSpan(0, clientCount), time);
+                }
+
+                while (server.PollTransmit(time, buffer, out _) is int serverCount && serverCount > 0)
+                {
+                    sim.Submit(toServer: false, buffer.AsSpan(0, serverCount), time);
+                }
+
+                sim.Deliver(server, toServer: true, time, path);
+                sim.Deliver(client, toServer: false, time, path);
+            }
+
+            if (done(client, server))
+            {
+                return true;
+            }
+
+            DateTimeOffset? jump = Soonest(
+                Soonest(Late(client.NextTimeout()), Late(server.NextTimeout())),
+                sim.NextDelivery());
+            time = jump is DateTimeOffset at && at > time ? at : time + TimeSpan.FromMilliseconds(1);
+            client.HandleTimeout(time);
+            server.HandleTimeout(time);
+        }
+
+        return false;
+    }
+
+    private static DateTimeOffset? Late(DateTimeOffset? due) => due + TimeSpan.FromMilliseconds(20);
 
     private static DateTimeOffset? Soonest(DateTimeOffset? left, DateTimeOffset? right)
     {
