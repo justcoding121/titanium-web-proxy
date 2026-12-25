@@ -630,9 +630,8 @@ public class H1FlatWireRelayTests
             await ssl.WriteAsync(Encoding.ASCII.GetBytes(head));
             await ssl.WriteAsync(payload.AsMemory(0, 8192));
             await ssl.FlushAsync();
-            var started = System.Diagnostics.Stopwatch.StartNew();
-            var early = await ReadHttpResponse(ssl).WaitAsync(TimeSpan.FromMilliseconds(100));
-            Assert.IsTrue(started.ElapsedMilliseconds < 100, $"early response took {started.ElapsedMilliseconds} ms");
+            // The rest of the body is sent only after this read, so the response cannot have waited for it. No time limit is needed.
+            var early = await ReadHttpResponse(ssl).WaitAsync(TimeSpan.FromSeconds(10));
             Assert.AreEqual(200, early.Status);
             Assert.AreEqual("pong", Encoding.ASCII.GetString(early.Body));
 
