@@ -40,6 +40,20 @@ public sealed partial class ManagedQuicListener
     /// <summary>Test hook. The loops this listener started, or an empty array.</summary>
     internal OneThreadLoop[] LoopsForTest => _oneThreadLoops ?? [];
 
+    /// <summary>Test hook. The tracked entry for a live connection, or null.</summary>
+    internal object? TrackedForTest(ManagedQuicConnection connection)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Connection, connection))
+            {
+                return entry.Value;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Test hook. Publishes a deadline from the caller thread and wakes the owning loop.</summary>
     internal void ArmOwnedDeadlineForTest(ManagedQuicConnection connection, long utcTicks)
     {
@@ -432,6 +446,8 @@ public sealed partial class ManagedQuicListener
                 }
             }
 
+            tracked.OnLoop = true;
+
             NoteDeadline(tracked, tracked.Session.NextTimeoutTicksFast());
             if (!tracked.Connection.HandshakeCompleted)
             {
@@ -443,6 +459,11 @@ public sealed partial class ManagedQuicListener
         {
             lock (_deadlineGate)
             {
+                if (!tracked.OnLoop)
+                {
+                    return;
+                }
+
                 if (dueTicks == 0 || (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin))
                 {
                     _deadlineDirty = 1;
@@ -454,6 +475,26 @@ public sealed partial class ManagedQuicListener
                     _cachedMin = dueTicks;
                     _minHolder = tracked;
                     _deadlineDirty = 0;
+                }
+            }
+        }
+
+        // Lock order: _deadlineGate may be held while taking _owned, never the other way around. Removal takes both
+        // in that order, so a concurrent NoteDeadline either sees the connection before removal or ignores it after.
+        private void RemoveOwned(Tracked tracked)
+        {
+            lock (_deadlineGate)
+            {
+                lock (_owned)
+                {
+                    _owned.Remove(tracked);
+                }
+
+                tracked.OnLoop = false;
+                if (ReferenceEquals(_minHolder, tracked))
+                {
+                    _minHolder = null;
+                    _deadlineDirty = 1;
                 }
             }
         }
@@ -505,6 +546,13 @@ public sealed partial class ManagedQuicListener
             FailFlushWaits();
             CloseDescriptors();
             _running.TrySetResult(true);
+        }
+
+        /// <summary>Test hook. Calls the deadline publication path for a tracked connection, live or removed, and wakes the loop as a publisher does.</summary>
+        internal void NoteDeadlineForTest(object tracked, long dueTicks)
+        {
+            NoteDeadline((Tracked)tracked, dueTicks);
+            Wake();
         }
 
         /// <summary>Test hook. Arms UDP EPOLLOUT so a missing disarm can be observed.</summary>
@@ -907,41 +955,38 @@ public sealed partial class ManagedQuicListener
                 {
                     return _cachedMin;
                 }
-            }
 
-            long earliest = long.MaxValue;
-            Tracked? holder = null;
-            lock (_owned)
-            {
-                for (int i = 0; i < _owned.Count; i++)
+                long earliest = long.MaxValue;
+                Tracked? holder = null;
+                lock (_owned)
                 {
-                    Tracked tracked = _owned[i];
-                    if (tracked.Removed || tracked.Session.IsDisposed || tracked.Session.FastClosed)
+                    for (int i = 0; i < _owned.Count; i++)
                     {
-                        continue;
-                    }
-
-                    long due = tracked.Session.NextTimeoutTicksFast();
-                    if (due != 0 && due < earliest)
-                    {
-                        earliest = due;
-                        holder = tracked;
-                    }
-
-                    if (!tracked.Connection.HandshakeCompleted)
-                    {
-                        long deadline = tracked.Deadline.UtcTicks;
-                        if (deadline < earliest)
+                        Tracked tracked = _owned[i];
+                        if (tracked.Removed || tracked.Session.IsDisposed || tracked.Session.FastClosed)
                         {
-                            earliest = deadline;
+                            continue;
+                        }
+
+                        long due = tracked.Session.NextTimeoutTicksFast();
+                        if (due != 0 && due < earliest)
+                        {
+                            earliest = due;
                             holder = tracked;
+                        }
+
+                        if (!tracked.Connection.HandshakeCompleted)
+                        {
+                            long deadline = tracked.Deadline.UtcTicks;
+                            if (deadline < earliest)
+                            {
+                                earliest = deadline;
+                                holder = tracked;
+                            }
                         }
                     }
                 }
-            }
 
-            lock (_deadlineGate)
-            {
                 _cachedMin = earliest;
                 _minHolder = holder;
                 _deadlineDirty = 0;
@@ -1364,11 +1409,7 @@ public sealed partial class ManagedQuicListener
                 Tracked tracked = snapshot[i];
                 if (tracked.Session.IsDisposed || tracked.Removed)
                 {
-                    lock (_owned)
-                    {
-                        _owned.Remove(tracked);
-                    }
-
+                    RemoveOwned(tracked);
                     _owner.Forget(tracked.Key, tracked);
                     continue;
                 }
@@ -1397,11 +1438,7 @@ public sealed partial class ManagedQuicListener
                     if (_owner.Expire(tracked))
                     {
                         MarkDirty(tracked.Session);
-                        lock (_owned)
-                        {
-                            _owned.Remove(tracked);
-                        }
-
+                        RemoveOwned(tracked);
                         _owner.Forget(tracked.Key, tracked);
                     }
                     else
@@ -1452,18 +1489,7 @@ public sealed partial class ManagedQuicListener
                 // Closing one connection must not take the loop down.
             }
 
-            lock (_owned)
-            {
-                _owned.Remove(tracked);
-            }
-
-            lock (_deadlineGate)
-            {
-                if (ReferenceEquals(_minHolder, tracked))
-                {
-                    _deadlineDirty = 1;
-                }
-            }
+            RemoveOwned(tracked);
         }
     }
 }

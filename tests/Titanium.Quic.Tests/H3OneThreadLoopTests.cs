@@ -1121,6 +1121,112 @@ public sealed class H3OneThreadLoopTests
         Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ClosedConnectionsDoNotLeaveAStaleDeadline()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        const int count = 16;
+        var pairs = new Pair[count];
+        for (int i = 0; i < count; i++)
+        {
+            pairs[i] = await Connect(listener);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            await EchoOnce(pairs[i]);
+        }
+
+        await Task.Delay(100);
+        long past = DateTime.UtcNow.AddMilliseconds(-5).Ticks;
+        for (int i = 0; i < count; i++)
+        {
+            listener.ArmOwnedDeadlineForTest(pairs[i].Server, past);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            await pairs[i].DisposeAsync();
+        }
+
+        ManagedQuicListener.OneThreadLoop[] loops = listener.LoopsForTest;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        bool empty = false;
+        while (!empty && DateTime.UtcNow < deadline)
+        {
+            empty = true;
+            for (int i = 0; i < loops.Length; i++)
+            {
+                if (loops[i].OwnedCountForTest != 0)
+                {
+                    empty = false;
+                    break;
+                }
+            }
+
+            if (!empty)
+            {
+                await Task.Delay(10);
+            }
+        }
+
+        Assert.IsTrue(empty, "every loop must own no connection after the close");
+        int[] before = new int[loops.Length];
+        for (int i = 0; i < loops.Length; i++)
+        {
+            before[i] = loops[i].TurnCountForTest;
+        }
+
+        await Task.Delay(300);
+        for (int i = 0; i < loops.Length; i++)
+        {
+            int turns = loops[i].TurnCountForTest - before[i];
+            Assert.IsTrue(
+                turns < 100,
+                "an idle loop must not spin on a removed deadline, loop=" + i + " turns=" + turns + " timeoutMs=" + loops[i].LastWaitTimeoutMsForTest);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LateNoteDeadlineForARemovedConnectionDoesNotSpinTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        try
+        {
+            await EchoOnce(pair);
+            object? tracked = listener.TrackedForTest(pair.Server);
+            Assert.IsNotNull(tracked, "the live connection has a tracked entry");
+            await pair.DisposeAsync();
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (loop.OwnedCountForTest != 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(0, loop.OwnedCountForTest, "the closed connection left the loop");
+            await Task.Delay(50);
+            loop.NoteDeadlineForTest(tracked, DateTime.UtcNow.AddMilliseconds(-5).Ticks);
+            int turns = loop.TurnCountForTest;
+            await Task.Delay(300);
+            int idleTurns = loop.TurnCountForTest - turns;
+            Assert.IsTrue(
+                idleTurns < 100,
+                "a late deadline for a removed connection must not spin the loop, turns=" + idleTurns + " timeoutMs=" + loop.LastWaitTimeoutMsForTest);
+        }
+        finally
+        {
+            await pair.DisposeAsync();
+        }
+    }
+
     private static void RequireLinuxLoop()
     {
         if (!OperatingSystem.IsLinux())

@@ -3031,6 +3031,15 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         private volatile bool _removed;
 
+        private volatile bool _onLoop;
+
+        /// <summary>True while a one-thread loop owns this connection. A deadline noted after that is ignored.</summary>
+        internal bool OnLoop
+        {
+            get => _onLoop;
+            set => _onLoop = value;
+        }
+
         /// <summary>
         /// Atomically claims the single publish/fail transition for this connection. Returns true only for the first
         /// caller, so concurrent shard timer and handshake-completion paths cannot both accept or fail it.
