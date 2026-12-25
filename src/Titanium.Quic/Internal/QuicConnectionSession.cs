@@ -145,6 +145,14 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Marks a coalesced no-wait flush. Returns true when this caller is the one that must wake the loop.</summary>
     internal bool TryMarkLoopFlushPending() => Interlocked.CompareExchange(ref _loopFlushPending, 1, 0) == 0;
 
+    private int _loopDirty;
+
+    /// <summary>Marks this session dirty for the owning loop's end-of-turn flush. Returns true once.</summary>
+    internal bool TryMarkLoopDirty() => Interlocked.CompareExchange(ref _loopDirty, 1, 0) == 0;
+
+    /// <summary>Clears the dirty flag so a later write can mark the session again.</summary>
+    internal void ClearLoopDirty() => Volatile.Write(ref _loopDirty, 0);
+
     /// <summary>Clears the coalesced flush flag so a later writer can post again.</summary>
     internal void ClearLoopFlushPending() => Volatile.Write(ref _loopFlushPending, 0);
 
@@ -154,9 +162,15 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next loop flush on this session returns this task so an incomplete send can be observed.</summary>
     internal Task? IncompleteFlushForTest;
 
+    private int _loopFlushCalls;
+
+    /// <summary>Test hook. How many loop flushes this session was asked to perform.</summary>
+    internal int LoopFlushCountForTest => Volatile.Read(ref _loopFlushCalls);
+
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop()
     {
+        Interlocked.Increment(ref _loopFlushCalls);
         Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
         return pending ?? StartFlush(wait: true).AsTask();
     }
@@ -192,6 +206,23 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     private int _offLoopFlushPosts;
+
+    // On the owning loop, a turn stages every write and acknowledgement and sends once at the end.
+    private bool TryDeferSendToTurnEnd()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        if (!loop.IsCurrent || !loop.DeferSends)
+        {
+            return false;
+        }
+
+        loop.MarkDirty(this);
+        return true;
+    }
 
     /// <summary>Test hook. How many flushes were posted to the loop from another thread.</summary>
     internal int OffLoopFlushPostsForTest => Volatile.Read(ref _offLoopFlushPosts);
@@ -910,6 +941,26 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             return _disposed ? 0 : _core.StreamSendPending(streamId);
+        }
+    }
+
+    internal int StreamSendUnsent(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamSendUnsent(streamId);
+        }
+    }
+
+    /// <summary>Returns owned send buffers after the peer acknowledges them. The owning loop calls this once a turn.</summary>
+    internal void CollectAcknowledgedSends()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.CollectAcknowledgedSends();
+            }
         }
     }
 
@@ -1947,7 +1998,8 @@ internal sealed class QuicConnectionSession : IDisposable
                         }
 
                         // Bytes may be queued on any thread. The send of a loop-owned connection runs on that loop.
-                        if (IsOwnedLoopCurrent())
+                        // During a turn the bytes stay staged until the loop flushes each dirty session once.
+                        if (IsOwnedLoopCurrent() && !TryDeferSendToTurnEnd())
                         {
                             TryStartExclusiveTurn(wait: false, ref flush);
                         }
@@ -2024,6 +2076,11 @@ internal sealed class QuicConnectionSession : IDisposable
             return posted;
         }
 
+        if (TryDeferSendToTurnEnd())
+        {
+            return default;
+        }
+
         return StartFlush(wait: true);
     }
 
@@ -2047,12 +2104,22 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
+        if (TryDeferSendToTurnEnd())
+        {
+            return;
+        }
+
         ScheduleFlush(runActorInline: false);
     }
 
     private void ScheduleFlush(bool runActorInline)
     {
         if (!runActorInline && TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
         {
             return;
         }
@@ -2080,6 +2147,11 @@ internal sealed class QuicConnectionSession : IDisposable
     internal void RequestFlush()
     {
         if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
         {
             return;
         }
