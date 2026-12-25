@@ -602,6 +602,13 @@ internal sealed class Http3Connection
         {
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug(ex, "HTTP/3 handed-off origin relay error on stream {StreamId}", stream.Id);
+            try
+            {
+                stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+            }
+            catch (Exception)
+            {
+            }
         }
         finally
         {
