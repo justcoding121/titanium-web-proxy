@@ -26,6 +26,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong _peerMaxDatagramFrameSize;
 
+    // RFC 9000 sections 18.2 and 19.3: Initial and Handshake ACK Delay uses exponent 3 until the peer's
+    // ack_delay_exponent is known. 1-RTT ACK Delay uses the peer's value. The default is 3.
+    private ulong _peerAckDelayExponent = 3;
+
+    /// <summary>Test hook. The next 1-RTT ACK writes this delay in units, then clears the hook.</summary>
+    internal ulong ForceAckDelayUnitsForTest;
+
     private int _datagramPacketBudget;
 
     internal QuicConnectionCore()
@@ -264,6 +271,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool CorruptNextHandshakePayload { get; set; }
 
+    /// <summary>Test hook. 1 throws before an owned buffer is accepted, 2 after it is accepted.</summary>
+    internal int SendStreamOwnedThrowForTest { get; set; }
+
     internal void UseEarlyData(ITlsSessionCache cache, ITicketProtector tickets, EarlyDataAntiReplay replay, ReadOnlySpan<byte> payload, bool fingerprintProfile)
     {
         if (fingerprintProfile)
@@ -413,14 +423,36 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int SendStreamOwned(ulong streamId, byte[] rented, int offset, int length, bool completeWrites = false, Action<byte[]>? returner = null)
     {
+        bool handled = false;
+        try
+        {
+            return SendStreamOwnedCore(streamId, rented, offset, length, completeWrites, returner, out handled);
+        }
+        catch
+        {
+            if (!handled)
+            {
+                ReturnOwned(rented, returner);
+            }
+
+            throw;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SendStreamOwnedCore(ulong streamId, byte[] rented, int offset, int length, bool completeWrites, Action<byte[]>? returner, out bool handled)
+    {
+        handled = false;
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
+            handled = true;
             ReturnOwned(rented, returner);
             return 0;
         }
 
         if (length <= 0)
         {
+            handled = true;
             ReturnOwned(rented, returner);
             if (completeWrites)
             {
@@ -430,7 +462,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
+        if (SendStreamOwnedThrowForTest == 1)
+        {
+            throw new InvalidOperationException("owned send failed before acceptance");
+        }
+
         int queued = _flow.QueueOwned(streamId, rented, offset, length, out _, finish: completeWrites, returner);
+        handled = true;
+        if (SendStreamOwnedThrowForTest == 2)
+        {
+            throw new InvalidOperationException("owned send failed after acceptance");
+        }
+
         StageReady();
         return queued;
     }
@@ -498,6 +541,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _flow.TryGetPeerStop(streamId, out applicationError);
 
     internal bool PeerResetSeen(ulong streamId) => _flow.PeerResetSeen(streamId);
+
+    internal bool TryGetLocalReset(ulong streamId, out long applicationError) =>
+        _flow.TryGetLocalReset(streamId, out applicationError);
 
     internal void NotePeerStopForTest(ulong streamId, long applicationError) =>
         _flow.ForcePeerStopForTest(streamId, applicationError);
@@ -840,6 +886,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal int StreamSendUnsent(ulong streamId) => _flow.StreamSendUnsent(streamId);
 
     internal void CollectAcknowledgedSends() => _flow.CollectAcknowledgedSends();
+
+    internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);
+
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end) => _flow.SetSendOffsetsForTest(streamId, framed, end);
+
+    internal void SetUnsentForTest(ulong streamId, long unsent) => _flow.SetUnsentForTest(streamId, unsent);
+
+    internal int ConnectionUnsent => _flow.ConnectionUnsent();
+
+    internal int ConnectionUnsentWalk => _flow.ConnectionUnsentWalk();
+
+    internal bool ShouldPauseWrite(ulong streamId, bool resume) => _flow.ShouldPauseWrite(streamId, resume);
 
     internal int ReceivedStreamLength => _flow.ReceivedCount;
 
@@ -1454,7 +1512,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
         long flightBefore = _loss.BytesInFlight;
-        TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
+        int exponent = kind == QuicPacketKind.OneRtt ? (int)_peerAckDelayExponent : 3;
+        TimeSpan delay = DecodeAckDelay(frame.AckDelay, exponent);
         if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
         {
             MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
@@ -1937,6 +1996,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _flow.SetPeer(parsed);
             _peerMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
+            _peerAckDelayExponent = parsed.AckDelayExponent;
             NotePeerIdle(parsed.MaxIdleTimeout);
             if (parsed.MaxUdpPayloadSize <= int.MaxValue)
             {
@@ -3121,6 +3181,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// <summary>True when the path-MTU search has no size left to try.</summary>
     internal bool PathMtuSearchFinished => _mtu.Finished;
 
+    /// <summary>Test hook. Restarts the path-MTU search and stages one probe.</summary>
+    internal bool RestartPathMtuProbeForTest()
+    {
+        _mtu.RestartForTest();
+        return SendPathMtuProbe();
+    }
+
     internal bool SendPathMtuProbe(bool confirm = false)
     {
         if (IsClosed || _applicationSend is null)
@@ -3394,6 +3461,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int count = QuicFrameWriter.Write(in reset, default, frame);
         if (count > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, new SealExtras(probe: true)) > 0)
         {
+            _flow.NoteLocalReset(streamId, errorCode);
             _flow.NoteLocalSendClosed(streamId);
             EmitPendingMaxStreams();
         }
@@ -4237,6 +4305,29 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return QuicFrameWriter.Write(in ack, ranges, frame);
     }
 
+    // ACK Delay is a varint. One unit is 2^exponent microseconds, or 10 << exponent TimeSpan ticks.
+    // A delay near 2^62 overflows that multiply. Cap the units so TimeSpan.FromTicks cannot throw.
+    internal static TimeSpan DecodeAckDelay(ulong units) => DecodeAckDelay(units, 3);
+
+    internal static TimeSpan DecodeAckDelay(ulong units, int exponent)
+    {
+        if ((uint)exponent > 20)
+        {
+            exponent = 3;
+        }
+
+        long ticksPerUnit = 10L << exponent;
+        ulong maxUnits = (ulong)(long.MaxValue / ticksPerUnit);
+        if (units > maxUnits)
+        {
+            units = maxUnits;
+        }
+
+        return TimeSpan.FromTicks((long)units * ticksPerUnit);
+    }
+
+    internal ulong PeerAckDelayExponent => _peerAckDelayExponent;
+
     // The peer's ack_delay_exponent is the default of 3, so one unit is 8 microseconds, or 80 ticks.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ulong AckDelayUnits()
@@ -4244,6 +4335,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (_applicationUnacked == 0 || _applicationLargestAt == default || _now <= _applicationLargestAt)
         {
             return 0;
+        }
+
+        if (ForceAckDelayUnitsForTest != 0)
+        {
+            ulong forced = ForceAckDelayUnitsForTest;
+            ForceAckDelayUnitsForTest = 0;
+            return forced;
         }
 
         long ticks = (_now - _applicationLargestAt).Ticks;

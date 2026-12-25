@@ -37,6 +37,21 @@ internal sealed class QuicPathMtu
     /// <summary>True when no size between the confirmed one and the limit is left to try.</summary>
     internal bool Finished => _probe is null && _limit - _confirmed <= 0;
 
+    /// <summary>Test hook. Starts the search again from the 1200-byte base so a probe can be sent after the search has finished.</summary>
+    internal void RestartForTest()
+    {
+        _confirmed = Base;
+        Ceiling = Base;
+        _probe = null;
+        _confirming = false;
+        _failedSize = 0;
+        _failedCount = 0;
+        if (_limit < Base)
+        {
+            _limit = Base;
+        }
+    }
+
     internal void SetMaximum(int bytes)
     {
         if (bytes < Base)
