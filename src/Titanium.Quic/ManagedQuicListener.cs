@@ -2281,7 +2281,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        await FailShardAsync(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name)).ConfigureAwait(false);
+        try
+        {
+            await FailShardAsync(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name)).ConfigureAwait(false);
+        }
+        catch (Exception cleanupError) when (cleanupError is not OutOfMemoryException)
+        {
+            // Nobody awaits this continuation. Without the report a failed cleanup would go unnoticed.
+            ReportFault(cleanupError);
+        }
     }
 
     private void FailClaimed(Exception error)
