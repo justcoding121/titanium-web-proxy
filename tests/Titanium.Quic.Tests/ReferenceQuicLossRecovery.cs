@@ -242,12 +242,14 @@ internal sealed class ReferenceQuicLossRecovery
             UpdateRtt(ackDelay, now);
         }
 
+        // Losses first, as in RFC 9002 A.7: the controller cuts its window from the bytes in flight, and those must still
+        // hold what this acknowledgement covers. Taken afterwards, a cut leaves almost nothing of the window.
+        DeclareLost(space, now);
         if (acked.Bytes > 0)
         {
             _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow);
         }
 
-        DeclareLost(space, now);
         _ptoCount = 0;
         Arm(now);
         return true;
