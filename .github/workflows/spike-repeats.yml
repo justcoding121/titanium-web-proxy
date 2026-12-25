@@ -1,0 +1,160 @@
+name: spike-repeats
+
+# Throwaway spike: repeat the branch-only proxy tests on both sides and the QUIC peer-connect test 200 times. Never merge this branch.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  branch-only:
+    name: branch-only (${{ matrix.side }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: branch
+            ref: 119298c4f077adcc9a7d3cca4f6ea6c755065ebe
+          - side: develop
+            ref: e8a2a6646331992893b8affa5cd50ea3f0a44687
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Build proxy tests
+        run: |
+          dotnet build tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo
+          dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo
+
+      - name: Run each test 20 times alone
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          set -u
+          mkdir -p artifacts/branch-only
+          run_one() {
+            local name="$1"
+            local project="$2"
+            local settings="$3"
+            local pass=0
+            local fail=0
+            for i in $(seq 1 20); do
+              local log="artifacts/branch-only/${SIDE}-${name}-${i}.log"
+              local args=(test "$project" --configuration Release --no-build --nologo --filter "FullyQualifiedName~${name}")
+              if [ -n "$settings" ]; then
+                args+=(--settings "$settings")
+              fi
+              if TWP_MANAGED_TLS=1 dotnet "${args[@]}" > "$log" 2>&1; then
+                pass=$((pass + 1))
+                rm -f "$log"
+              else
+                fail=$((fail + 1))
+                echo "FAIL side=${SIDE} test=${name} run=${i}"
+                grep -m1 -A4 'Error Message' "$log" || tail -n 5 "$log"
+              fi
+            done
+            echo "RESULT side=${SIDE} test=${name} pass=${pass} fail=${fail} total=20"
+          }
+          run_one "ConcurrentClients_EachGetTheirOwnEchoes" "tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj" ""
+          run_one "TryStart_RefusesAHostThatIsNotDarwin" "tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj" ""
+          run_one "KnownLengthPost_TruncatedBody_IsRejected" "tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj" ""
+          run_one "Http2_Plus_ForwardCleartext_Against_Http1_Origin_Fails_Closed" "tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj" "tests/test.runsettings"
+          run_one "UdpAssociate_UnresolvableDomainTarget_IsDroppedWithoutClosingTheRelay" "tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj" "tests/test.runsettings"
+
+  peer-connect:
+    name: peer-connect (${{ matrix.side }}, ${{ matrix.load }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: branch
+            ref: 119298c4f077adcc9a7d3cca4f6ea6c755065ebe
+            load: normal
+          - side: branch
+            ref: 119298c4f077adcc9a7d3cca4f6ea6c755065ebe
+            load: busy
+          - side: develop
+            ref: e8a2a6646331992893b8affa5cd50ea3f0a44687
+            load: normal
+          - side: develop
+            ref: e8a2a6646331992893b8affa5cd50ea3f0a44687
+            load: busy
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Build QUIC tests
+        run: dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo
+
+      - name: Repeat peer-connect 200 times
+        env:
+          SIDE: ${{ matrix.side }}
+          LOAD: ${{ matrix.load }}
+          TITANIUM_IO_URING: "1"
+          TITANIUM_SKIP_ROOT_STORE_UI: "1"
+          TITANIUM_NO_ELEVATE: "1"
+        run: |
+          set -u
+          mkdir -p artifacts/peer-connect
+          pids=()
+          cleanup() {
+            for pid in "${pids[@]:-}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+          if [ "$LOAD" = "busy" ]; then
+            cores=$(nproc)
+            for i in $(seq 1 "$cores"); do
+              (while :; do :; done) &
+              pids+=("$!")
+            done
+            echo "load: started ${#pids[@]} busy loops on ${cores} cores"
+          fi
+          pass=0
+          fail=0
+          timeouts=0
+          for i in $(seq 1 200); do
+            log="artifacts/peer-connect/${SIDE}-${LOAD}-${i}.log"
+            timeout 90s dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj \
+              --configuration Release --no-build --nologo \
+              --settings tests/test.runsettings \
+              --filter "FullyQualifiedName~QuicListenerPathTests.PeersThatConnectTogetherEachGetTheirOwnConnectionAndAddress" \
+              > "$log" 2>&1
+            code=$?
+            if [ "$code" -eq 0 ]; then
+              pass=$((pass + 1))
+              rm -f "$log"
+            else
+              fail=$((fail + 1))
+              if [ "$code" -eq 124 ]; then
+                timeouts=$((timeouts + 1))
+              fi
+              echo "FAIL side=${SIDE} load=${LOAD} run=${i} code=${code}"
+              grep -m1 -A4 'Error Message' "$log" || tail -n 5 "$log"
+            fi
+            if [ $((i % 25)) -eq 0 ]; then
+              echo "PROGRESS side=${SIDE} load=${LOAD} run=${i} pass=${pass} fail=${fail}"
+            fi
+          done
+          echo "RESULT side=${SIDE} load=${LOAD} pass=${pass} fail=${fail} timeouts=${timeouts} total=200"
