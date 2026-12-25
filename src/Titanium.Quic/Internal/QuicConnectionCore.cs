@@ -345,14 +345,16 @@ internal sealed partial class QuicConnectionCore
         AddReceived(path, datagram.Length);
         _path = path;
         _hasPath = true;
+        bool handshakeCompleteBefore = HandshakeComplete;
         if (_engine is not null && !IsClosed)
         {
             AcceptDatagram(datagram);
         }
 
         // The packet that completes the handshake restarts the idle clock from this moment, so a deadline armed
-        // while the handshake was still open cannot fire on the first tick after completion.
-        if (HandshakeComplete)
+        // while the handshake was still open cannot fire on the first tick after completion. Other datagrams
+        // already re-arm it per processed packet.
+        if (!handshakeCompleteBefore && HandshakeComplete)
         {
             ArmIdle(_now);
         }
