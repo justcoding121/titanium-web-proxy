@@ -79,6 +79,7 @@ internal static partial class Http3RequestStream
             CancellationTokenSource? cts = null;
             CancellationTokenSource? linkedCts = null;
             List<(string Name, string Value)>? headerScratch = null;
+            string? method = null;
 
             try
             {
@@ -100,7 +101,8 @@ internal static partial class Http3RequestStream
                 QpackDecoder.DecodeInto(headersFrame.Payload, qpackContext, headerScratch, authorityCache ?? qpackContext?.AuthorityCache, cancellationToken);
                 headersFrame.ReturnPayload();
                 qpackContext?.EnqueueSectionAck(stream.Id);
-                var (method, scheme, authority, path, protocol) = ExtractPseudoHeaders(headerScratch);
+                var (parsedMethod, scheme, authority, path, protocol) = ExtractPseudoHeaders(headerScratch);
+                method = parsedMethod;
                 var regularHeaders = headerScratch;
 
                 if (method is null || authority is null)
@@ -659,15 +661,8 @@ internal static partial class Http3RequestStream
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Unhandled error on HTTP/3 stream {StreamId}", stream.Id);
-                try
-                {
-                    stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
-                }
-                catch (Exception)
-                {
-                    // already aborted / disposed
-                }
+                await HandleStreamExceptionAsync(
+                    stream, ex, sessionArgs, streamState, qpackContext, method, logger, cancellationToken);
             }
             finally
             {
@@ -696,6 +691,78 @@ internal static partial class Http3RequestStream
 
                 streamOwner?.UnregisterActiveStream(stream.Id);
             }
+        }
+    }
+
+    private static async Task HandleStreamExceptionAsync(
+        Http3QuicStream stream, Exception ex, SessionEventArgs? sessionArgs, Http3StreamState? streamState,
+        QpackContext? qpackContext, string? method, ILogger logger, CancellationToken cancellationToken)
+    {
+        if (!stream.ResponseStarted
+            && !cancellationToken.IsCancellationRequested
+            && !IsQuicAbort(ex))
+        {
+            logger.LogWarning(ex, "HTTP/3 stream {StreamId} origin failure before response", stream.Id);
+            try
+            {
+                Response response;
+                if (sessionArgs != null)
+                {
+                    OriginFailureResponses.Apply(sessionArgs, ex);
+                    response = sessionArgs.HttpClient.Response;
+                }
+                else
+                {
+                    response = OriginFailureResponses.CreateResponse(ex, HttpHeader.Version30);
+                }
+
+                response.RequestMethod = method ?? string.Empty;
+                if (streamState is { RequestClosed: false })
+                {
+                    if (sessionArgs != null)
+                    {
+                        sessionArgs.Http3BufferedBodyReader = null;
+                        sessionArgs.Http3RequestBodyPump = null;
+                    }
+
+                    stream.Abort(QuicAbortDirection.Read, (long)Http3ErrorCode.NoError);
+                    streamState.RequestClosed = true;
+                }
+
+                await SendResponseAsync(stream, response, qpackContext, cancellationToken);
+                qpackContext?.InFlightMinAbsoluteIndex.TryRemove(stream.Id, out _);
+                if (streamState != null)
+                    streamState.ResponseClosed = true;
+                if (stream.CanWrite)
+                    stream.CompleteWrites();
+                return;
+            }
+            catch (Exception writeEx)
+            {
+                // client already gone
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug(writeEx, "HTTP/3 stream {StreamId} failed to send error response", stream.Id);
+                try
+                {
+                    stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+                }
+                catch (Exception)
+                {
+                    // already aborted / disposed
+                }
+
+                return;
+            }
+        }
+
+        logger.LogError(ex, "Unhandled error on HTTP/3 stream {StreamId}", stream.Id);
+        try
+        {
+            stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+        }
+        catch (Exception)
+        {
+            // already aborted / disposed
         }
     }
 
@@ -952,10 +1019,18 @@ internal static partial class Http3RequestStream
                     {
                         if (fwd.InterimQpack != null)
                         {
-                            foreach (var interim in fwd.InterimQpack)
+                            var responseStarted = stream.ResponseStarted;
+                            try
                             {
-                                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, interim, streamToken);
-                                await stream.FlushAsync(streamToken);
+                                foreach (var interim in fwd.InterimQpack)
+                                {
+                                    await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, interim, streamToken);
+                                    await stream.FlushAsync(streamToken);
+                                }
+                            }
+                            finally
+                            {
+                                stream.ResponseStarted = responseStarted;
                             }
                         }
 
@@ -1533,6 +1608,7 @@ internal static partial class Http3RequestStream
     private static async Task SendInterimResponseAsync(
         Http3QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
     {
+        var responseStarted = stream.ResponseStarted;
         var headers = new List<(string, string)> { (":status", StatusCodeString(response.StatusCode)) };
         foreach (var header in response.Headers)
         {
@@ -1551,6 +1627,7 @@ internal static partial class Http3RequestStream
         }
         finally
         {
+            stream.ResponseStarted = responseStarted;
             scratch.Return();
         }
     }
@@ -1758,7 +1835,11 @@ internal static partial class Http3RequestStream
         // 204/304/HEAD may set IsBodyRead with no BodyInternal — never call Body (throws
         // BodyNotFoundException) when BodyAvailable is false.
         byte[]? body;
-        if (response.BodyAvailable)
+        if (response.RequestMethod == "HEAD")
+        {
+            body = Array.Empty<byte>();
+        }
+        else if (response.BodyAvailable)
         {
             body = !response.BodyIsWireEncoded && response.ContentEncoding != null
                 ? response.CompressBodyAndUpdateContentLength()

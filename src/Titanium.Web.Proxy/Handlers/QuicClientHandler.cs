@@ -39,10 +39,14 @@ public partial class ProxyServer
     {
         // A harness child has no test callback. Skip the socket so the TCP proxy still starts.
         // A test host stops the test as inconclusive, and that exception must not be wrapped by the try below.
-        if (QuicListenPolicy.SkipWithoutThrowing)
-            return;
+        // The managed stack binds an explicit loopback UDP socket, not MsQuic's wildcard socket.
+        if (!UseManagedQuicStack || !IsExactLoopback(endPoint.IpAddress))
+        {
+            if (QuicListenPolicy.SkipWithoutThrowing)
+                return;
 
-        QuicListenPolicy.EnsureAllowed();
+            QuicListenPolicy.EnsureAllowed();
+        }
 
         if (!UseManagedQuicStack && !QuicListener.IsSupported)
             throw new PlatformNotSupportedException(
@@ -358,7 +362,7 @@ public partial class ProxyServer
         };
     }
 
-    private async ValueTask<ManagedQuicServerConnectionOptions> GetManagedQuicServerConnectionOptionsAsync(
+    internal async ValueTask<ManagedQuicServerConnectionOptions> GetManagedQuicServerConnectionOptionsAsync(
         IQuicInboundEndPoint endPoint,
         ManagedQuicConnection connection,
         SslClientHelloInfo clientHello,
@@ -423,6 +427,7 @@ public partial class ProxyServer
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
             MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
+            IdleTimeout = endPoint.IdleTimeout,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,

@@ -80,6 +80,8 @@ internal sealed partial class Http2OriginConnection
                     RegisterOpenedStream(streamId, pending);
                     sendFlow.RegisterStream(streamId);
                     opened = true;
+                    if (faulted)
+                        throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
                     var frameHeader = encodeFrameHeader ??= new Http2FrameHeader();
                     frameHeader.StreamId = streamId;
                     var headersEndStream = bufferedBody == null && !enqueueTrailers;

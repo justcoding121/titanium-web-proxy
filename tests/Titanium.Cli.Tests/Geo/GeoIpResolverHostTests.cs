@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.Geo;
+using Titanium.TestKit.Shared;
 
 namespace Titanium.Cli.Tests.Geo;
 
@@ -51,10 +52,20 @@ public class GeoIpResolverHostTests
         {
             try
             {
-                using var client = new HttpClient();
-                await using var stream = await client.GetStreamAsync(TestDatabaseUrl);
-                await using var file = File.Create(path);
-                await stream.CopyToAsync(file);
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+                var bytes = await GeoIpTestDatabaseDownloader.DownloadAsync(client, TestDatabaseUrl);
+                var tempPath = Path.Combine(
+                    Path.GetTempPath(),
+                    "twp-geolite2-country-test." + Guid.NewGuid().ToString("N") + ".tmp");
+                try
+                {
+                    await File.WriteAllBytesAsync(tempPath, bytes);
+                    File.Move(tempPath, path, overwrite: true);
+                }
+                finally
+                {
+                    try { File.Delete(tempPath); } catch (IOException) { }
+                }
             }
             catch (Exception ex)
             {

@@ -38,8 +38,8 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
             return false;
 
         // The caller has already dropped the connection lock. Inline resume keeps a steady request
-        // off the thread pool, including the one-thread loop now that HTTP runs there. Cancel or
-        // failure keep the async path.
+        // off the thread pool, including the one-thread loop now that HTTP runs there. The listener
+        // thread and cancel or failure keep the async path.
         _core.RunContinuationsAsynchronously = !resumeInline;
         _core.SetResult(id);
         return true;

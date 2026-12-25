@@ -876,17 +876,11 @@ internal sealed class H3FlatRequestRunner
                         filled += read;
                         if (filled == frameBytes)
                         {
-                            if (filled >= OwnedRelayWriteThreshold)
-                            {
-                                handedOff = true;
-                                await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
-                                buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
-                                handedOff = false;
-                            }
-                            else
-                            {
-                                await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
-                            }
+                            // A full frame is at least OwnedRelayWriteThreshold, so it always takes the owned-relay path.
+                            handedOff = true;
+                            await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                            buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                            handedOff = false;
 
                             filled = 0;
                         }
@@ -2045,10 +2039,18 @@ internal sealed class H3FlatRequestRunner
                 : ReadOnlyMemory<byte>.Empty;
             if (fwd.InterimQpack != null)
             {
-                foreach (var interim in fwd.InterimQpack)
+                var responseStarted = _stream.ResponseStarted;
+                try
                 {
-                    await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
-                    await _stream.FlushAsync(token).ConfigureAwait(false);
+                    foreach (var interim in fwd.InterimQpack)
+                    {
+                        await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
+                        await _stream.FlushAsync(token).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    _stream.ResponseStarted = responseStarted;
                 }
             }
 

@@ -349,8 +349,14 @@ internal sealed class Http3Connection
         await controlStream.FlushAsync(ct);
     }
 
+    // One drain pass starts at most this many streams inline. A larger burst continues on the
+    // pool so one connection cannot hold the receive thread. Four covers a coalesced handful of
+    // STREAM frames; a single request at a time never reaches the bound.
+    private const int MaxInlineAcceptsPerPass = 4;
+
     private async Task AcceptStreamsAsync(CancellationToken ct)
     {
+        int inlineStarts = 0;
         while (!ct.IsCancellationRequested)
         {
             Http3QuicStream stream;
@@ -389,6 +395,13 @@ internal sealed class Http3Connection
                 _backgroundTasks.Enter();
                 _backgroundTasks.Consume(HandleUnidirectionalStreamAsync(stream, ct));
             }
+
+            inlineStarts++;
+            if (inlineStarts >= MaxInlineAcceptsPerPass)
+            {
+                await Task.Yield();
+                inlineStarts = 0;
+            }
         }
     }
 
@@ -407,6 +420,8 @@ internal sealed class Http3Connection
         {
             try
             {
+                // Unidirectional handlers leave the receive thread the same way request handlers do.
+                await Task.Yield();
                 // Read the unidirectional stream type byte.
                 var streamType = await Http3VarInt.ReadAsync(stream, ct);
                 if (streamType is null) return;
@@ -680,8 +695,9 @@ internal sealed class Http3Connection
 
         try
         {
-            // Interception and session callbacks stay off the receive thread. The accept loop
-            // itself has already handed the stream over and returned to the next wait.
+            // Configurations with interception or session callbacks take this path. The yield
+            // keeps those callbacks off the receive thread after the accept loop has handed
+            // the stream over.
             await Task.Yield();
             await Http3RequestStream.HandleAsync(
                 stream, _connection, _endPoint, _authArgs, _server, _logger, ct,

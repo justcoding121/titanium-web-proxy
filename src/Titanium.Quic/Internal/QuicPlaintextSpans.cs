@@ -9,13 +9,14 @@ namespace Titanium.Quic;
 /// </summary>
 internal readonly struct QuicPlaintextSpan
 {
-    internal QuicPlaintextSpan(byte[] array, int offset, int length, QuicSendBuffer? source, long sourceOffset)
+    internal QuicPlaintextSpan(byte[] array, int offset, int length, QuicSendBuffer? source, long sourceOffset, QuicSendBuffer.Block? owner)
     {
         Array = array;
         Offset = offset;
         Length = length;
         Source = source;
         SourceOffset = sourceOffset;
+        Owner = owner;
     }
 
     /// <summary>Owning array: the header buffer, or a source block's pooled array for a payload span.</summary>
@@ -30,6 +31,9 @@ internal readonly struct QuicPlaintextSpan
 
     /// <summary>Absolute stream offset of the first byte, for source spans only.</summary>
     internal readonly long SourceOffset;
+
+    /// <summary>The source block retained for this span, so release decrements it without a search.</summary>
+    internal readonly QuicSendBuffer.Block? Owner;
 
     internal ReadOnlySpan<byte> AsSpan() => Array.AsSpan(Offset, Length);
 }
@@ -73,14 +77,14 @@ internal sealed class QuicPlaintextSpans
             _headerWritten = end;
         }
 
-        Add(new QuicPlaintextSpan(array, offset, length, null, 0));
+        Add(new QuicPlaintextSpan(array, offset, length, null, 0, null));
     }
 
     /// <summary>Wraps an already-copied contiguous payload as a single-span list, for the non-STREAM send path.</summary>
     internal static QuicPlaintextSpans FromCopy(byte[] copy, int length, bool pooled)
     {
         var spans = new QuicPlaintextSpans { HeaderBuffer = copy, Pooled = pooled, _headerWritten = length };
-        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
+        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0, null));
         return spans;
     }
 
@@ -91,7 +95,7 @@ internal sealed class QuicPlaintextSpans
         spans.HeaderBuffer = copy;
         spans.Pooled = pooled;
         spans._headerWritten = length;
-        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0));
+        spans.Add(new QuicPlaintextSpan(copy, 0, length, null, 0, null));
         return spans;
     }
 
@@ -108,9 +112,8 @@ internal sealed class QuicPlaintextSpans
 
     internal void AddPayload(QuicSendBuffer source, long offset, int length)
     {
-        (byte[] array, int blockOffset) = source.PayloadSpan(offset);
-        Add(new QuicPlaintextSpan(array, blockOffset, length, source, offset));
-        source.Retain(offset, length);
+        (byte[] array, int blockOffset, QuicSendBuffer.Block owner) = source.RetainPayload(offset, length);
+        Add(new QuicPlaintextSpan(array, blockOffset, length, source, offset, owner));
     }
 
     internal ReadOnlySpan<QuicPlaintextSpan> Spans => _spans.AsSpan(0, Count);
@@ -129,10 +132,10 @@ internal sealed class QuicPlaintextSpans
         for (int i = 0; i < Count; i++)
         {
             QuicPlaintextSpan span = _spans[i];
-            QuicSendBuffer? source = span.Source;
-            if (source is not null)
+            QuicSendBuffer.Block? owner = span.Owner;
+            if (owner is not null)
             {
-                source.Release(span.SourceOffset, span.Length);
+                span.Source!.Release(owner);
             }
 
             _spans[i] = default;

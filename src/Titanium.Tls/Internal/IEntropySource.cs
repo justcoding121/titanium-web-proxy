@@ -10,8 +10,5 @@ internal interface IEntropySource
 
 internal sealed class SystemEntropy : IEntropySource
 {
-    public void Fill(Span<byte> destination)
-    {
-        RandomNumberGenerator.Fill(destination);
-    }
+    public void Fill(Span<byte> destination) => RandomNumberGenerator.Fill(destination);
 }

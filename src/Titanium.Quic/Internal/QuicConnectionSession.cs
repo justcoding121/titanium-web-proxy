@@ -56,8 +56,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private int _peerStickyAdopts;
 
-    private TaskCompletionSource<ulong>? _peerFallback;
-
     private bool _peerArmedStop;
 
     private Task? _loop;
@@ -111,6 +109,9 @@ internal sealed class QuicConnectionSession : IDisposable
     // Optional observer told the published next-timeout deadline (UTC ticks, 0 for none) whenever it changes. The
     // listener uses it to keep an O(1) lower bound on the earliest deadline across its connections.
     private Action<long>? _nextTimeoutObserver;
+
+    // Client receive loop only. A server session is covered by the listener timer.
+    private QuicDeadlineWake? _wake;
 
     // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
     private object? _oneThreadLoop;
@@ -292,6 +293,17 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool IdleTimedOut
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _core.IdleTimedOut;
+            }
+        }
+    }
+
     /// <summary>
     /// True once the connection is closed, read without the gate. A read that has seen nothing notified to its stream parks
     /// only when this is false: a connection that died before the stream was opened moves no generation, so parking on it
@@ -317,6 +329,11 @@ internal sealed class QuicConnectionSession : IDisposable
         Volatile.Write(ref _coalesceWrites, 1);
         Volatile.Write(ref _clientFastBidi, 1);
         _loop = RunClientAsync(_stop.Token);
+        long ticks = Volatile.Read(ref _nextTimeoutTicks);
+        if (ticks != 0 && Volatile.Read(ref _disposedFlag) == 0)
+        {
+            EnsureWake().Note(ticks);
+        }
     }
 
     internal bool CoalesceWrites => Volatile.Read(ref _coalesceWrites) != 0;
@@ -346,6 +363,14 @@ internal sealed class QuicConnectionSession : IDisposable
     internal bool PreferReceiveReactor => Volatile.Read(ref _preferReceiveReactor) != 0;
 
     internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
+
+    // 1 while the client loop is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
+    private int _receiveWaitForTest;
+
+    internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
+
+    /// <summary>Test hook. Runs the timer wake callback on the caller's thread.</summary>
+    internal void WakeDueForTest(DateTimeOffset now) => OnWakeDue(now);
 
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
     internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
@@ -407,9 +432,13 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>
     /// Test hook. A datagram for this session waits on this gate before it is handled. A test uses this to make one
-    /// connection's datagram take a long time, so it can prove the listener reads the next datagram meanwhile.
+    /// connection's datagram take a long time, so it can prove the listener reads the next datagram meanwhile, or to
+    /// keep a peer from answering so a loss probe has to leave on its own.
     /// </summary>
     internal SemaphoreSlim? HoldForTest { get; set; }
+
+    /// <summary>Test hook. The next timeout pass throws.</summary>
+    internal bool FaultNextTimeoutForTest { get; set; }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
@@ -525,7 +554,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (work.ClosedEarly)
         {
-            FlushPeerAccept();
+            FlushPeerAccept(resumeInline: true);
             return default;
         }
 
@@ -552,6 +581,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (!work.Inline)
         {
+            // Accept resumes after inbound delivery and after this pass has started the acknowledgement flush.
+            FlushPeerAccept(resumeInline: true);
             return work.Idle is null ? default : new ValueTask(work.Idle.Task);
         }
 
@@ -561,10 +592,13 @@ internal sealed class QuicConnectionSession : IDisposable
             // queued turn when work arrived while it was being given up.
             ReturnDrainBuffers(work.Buffer, work.Slices!, 0);
             FinishFlush(work.FlightHeld);
+            FlushPeerAccept(resumeInline: true);
             return default;
         }
 
-        return SendPump(work.Slices!, work.Buffer, work.Count, work.More, work.FlightHeld, wait: true);
+        ValueTask send = SendPump(work.Slices!, work.Buffer, work.Count, work.More, work.FlightHeld, wait: true);
+        FlushPeerAccept(resumeInline: true);
+        return send;
     }
 
     private record struct ClientWakeWork
@@ -926,6 +960,9 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             bool completed = _core.CompleteHello(certificate, applicationProtocols);
             ObserveHandshake();
+            // The server flight can arm a loss deadline after the last datagram publish. The receive loop
+            // reads the published value, so a deadline that stays only on the core never wakes a silent peer.
+            PublishNextTimeoutLocked();
             return completed;
         }
     }
@@ -943,6 +980,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         flush = false;
         notify = false;
+        if (FaultNextTimeoutForTest)
+        {
+            FaultNextTimeoutForTest = false;
+            throw new InvalidOperationException("injected timeout fault");
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -960,6 +1003,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     // An idle timeout and a stateless reset both land here. The loop's next pass sees the flag and wakes every
                     // parked read through NotifyStreams, which is where a close is published to them without the gate.
                     Volatile.Write(ref _alive, 0);
+                    FailPeerWaiter();
                 }
             }
 
@@ -1009,6 +1053,86 @@ internal sealed class QuicConnectionSession : IDisposable
 
         Volatile.Write(ref _nextTimeoutTicks, ticks);
         Volatile.Read(ref _nextTimeoutObserver)?.Invoke(ticks);
+        if (ticks != 0 && _loop is not null && Volatile.Read(ref _disposedFlag) == 0)
+        {
+            EnsureWake().Note(ticks);
+        }
+    }
+
+    private QuicDeadlineWake EnsureWake()
+    {
+        QuicDeadlineWake? wake = Volatile.Read(ref _wake);
+        if (wake is not null)
+        {
+            return wake;
+        }
+
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return ClosedWake;
+        }
+
+        var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
+        QuicDeadlineWake? winner = Interlocked.CompareExchange(ref _wake, created, null);
+        if (winner is null)
+        {
+            if (Volatile.Read(ref _disposedFlag) != 0)
+            {
+                created.Dispose();
+            }
+
+            return created;
+        }
+
+        created.Dispose();
+        return winner;
+    }
+
+    private static readonly QuicDeadlineWake ClosedWake = CreateClosedWake();
+
+    private static QuicDeadlineWake CreateClosedWake()
+    {
+        var wake = new QuicDeadlineWake(static () => long.MaxValue, static _ => { });
+        wake.Dispose();
+        return wake;
+    }
+
+    private long EarliestWakeTicks()
+    {
+        long ticks = Volatile.Read(ref _nextTimeoutTicks);
+        return ticks == 0 ? long.MaxValue : ticks;
+    }
+
+    private void OnWakeDue(DateTimeOffset now)
+    {
+        // The receive loop may be parked in TakeClientDatagramAsync. Timeout takes the same gate that loop uses, and
+        // RequestFlush only posts the send, so this callback can run beside that wait.
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Timeout(now, out bool flush, out bool notify);
+            if (flush)
+            {
+                RequestFlush();
+            }
+
+            if (notify)
+            {
+                NotifyStreams(resumeInline: false);
+            }
+
+            FlushPeerAccept(resumeInline: false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // The receive loop closes a live connection on the same fault. The timer thread must not end the process.
+            FaultIfAlive(_stop.Token);
+            NotifyStreams(resumeInline: false);
+        }
     }
 
     // The listener attaches an observer so it can keep an O(1) lower bound on the earliest deadline across its
@@ -1471,6 +1595,19 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.SetLocalMaxDatagramFrameSize(size);
+        }
+    }
+
+    internal void SetLocalIdleTimeout(ulong milliseconds)
+    {
+        lock (_gate)
+        {
+            // ArmIdle leaves the deadline unset while the core clock is still default. The listener applies the
+            // timeout from the certificate callback, after datagrams have already set that clock; observe now so a
+            // callback that races the first datagram still arms a real deadline.
+            _core.ObserveTime(TimeProvider.System.GetUtcNow());
+            _core.SetLocalIdleTimeout(milliseconds);
+            PublishNextTimeoutLocked();
         }
     }
 
@@ -1939,7 +2076,12 @@ internal sealed class QuicConnectionSession : IDisposable
         catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
         {
             // The receive loop queued this send and does not await it. Shutdown cancels or closes the
-            // socket; an exception that leaves this pool item takes the process down.
+            // socket; a send error is left for loss recovery. An exception that leaves this pool item takes the process down.
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            FaultIfAlive(_stop.Token);
+            NotifyStreams();
         }
     }
 
@@ -3272,7 +3414,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// reads parked until <see cref="FinishDeferredBulk"/>; small reads and every other stream are still listed immediately.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void NotifyStreams(List<ManagedQuicStream>? deferBulk = null)
+    internal void NotifyStreams(List<ManagedQuicStream>? deferBulk = null, bool resumeInline = true)
     {
         List<ManagedQuicStream>? targets = Interlocked.Exchange(ref _wakeTargets, null);
         List<ulong>? wake = Interlocked.Exchange(ref _wakeIds, null);
@@ -3284,8 +3426,8 @@ internal sealed class QuicConnectionSession : IDisposable
         wake.Clear();
         try
         {
-            CollectInbound(deferBulk, targets, direct, wake);
-            PublishInbound(targets, direct);
+            CollectInbound(deferBulk, targets, direct, wake, resumeInline);
+            PublishInbound(targets, direct, resumeInline);
         }
         finally
         {
@@ -3321,7 +3463,8 @@ internal sealed class QuicConnectionSession : IDisposable
         List<ManagedQuicStream>? deferBulk,
         List<ManagedQuicStream> notify,
         List<ManagedQuicStream.ReadOp> direct,
-        List<ulong>? wakeIds = null)
+        List<ulong>? wakeIds = null,
+        bool resumeInline = true)
     {
         // The spare slab is claimed, not read: a listener notifies from more than one socket thread, and two callers
         // sharing one slab would hand the same bytes to two streams. A caller that finds it taken rents its own.
@@ -3354,7 +3497,7 @@ internal sealed class QuicConnectionSession : IDisposable
             LastWakeCount = notify.Count;
             if (bulkDone is not null)
             {
-                CompleteBulk(bulkDone, bulkExtended);
+                CompleteBulk(bulkDone, bulkExtended, resumeInline);
             }
         }
         finally
@@ -3594,11 +3737,11 @@ internal sealed class QuicConnectionSession : IDisposable
         return false;
     }
 
-    private void CompleteBulk(List<BulkDone> done, bool extended)
+    private void CompleteBulk(List<BulkDone> done, bool extended, bool resumeInline = true)
     {
         for (int i = 0; i < done.Count; i++)
         {
-            done[i].Operation.CompleteFromDelivery(done[i].Count);
+            done[i].Operation.CompleteFromDelivery(done[i].Count, resumeInline);
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReaderNotify();
@@ -3611,18 +3754,18 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct)
+    internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct, bool resumeInline = true)
     {
         // A pre-pulled read already has its bytes in the destination, so it is completed on this thread instead of
         // queueing a pool item to run Step. The continuation is still published asynchronously.
         for (int i = 0; i < direct.Count; i++)
         {
-            direct[i].CompletePrePulled();
+            direct[i].CompletePrePulled(resumeInline);
         }
 
         if (notify.Count > 0)
         {
-            DispatchInbound(notify);
+            DispatchInbound(notify, resumeInline);
         }
     }
 
@@ -3680,6 +3823,7 @@ internal sealed class QuicConnectionSession : IDisposable
             wakes[i].Wake();
         }
 
+        Volatile.Read(ref _wake)?.Dispose();
         _peerStickyReg.Dispose();
         _stop.Cancel();
         _peerStopRegistration.Dispose();
@@ -3821,7 +3965,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private const int MaxReceiveBatch = 32;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void DispatchInbound(List<ManagedQuicStream> streams)
+    private void DispatchInbound(List<ManagedQuicStream> streams, bool resumeInline = true)
     {
         List<ManagedQuicStream.ReadOp>? deferred = null;
         try
@@ -3830,7 +3974,7 @@ internal sealed class QuicConnectionSession : IDisposable
             {
                 for (int i = 0; i < streams.Count; i++)
                 {
-                    streams[i].Notify(ref deferred);
+                    streams[i].Notify(ref deferred, resumeInline);
                 }
             }
         }
@@ -4038,6 +4182,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     ValueTask<UdpReceived> pending = carried;
                     MarkReceiveConsumed(ref hasCarried);
                     ClientLoop taken = await TakeClientDatagramAsync(race, pending, inlineCount, cancellationToken).ConfigureAwait(false);
+                    Volatile.Write(ref _receiveWaitForTest, 0);
                     immediate = taken.Immediate;
                     inlineCount = taken.InlineCount;
                     carried = taken.Carried;
@@ -4142,15 +4287,26 @@ internal sealed class QuicConnectionSession : IDisposable
             ready = false;
         }
 
+        if (!ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, raceFor is null ? 1 : 2);
+        }
+
         if (raceFor is TimeSpan raceDelay
             && !ready
             && !await race.WaitForReceiveAsync(carried, raceDelay, cancellationToken).ConfigureAwait(false)
             && !race.Ready
             && !_transport.DatagramPending)
         {
+            Volatile.Write(ref _receiveWaitForTest, 0);
             Timeout(TimeProvider.System.GetUtcNow());
             await FlushAsync(cancellationToken).ConfigureAwait(false);
             return new ClientLoop(true, immediate, inlineCount, carried, true);
+        }
+
+        if (raceFor is not null || ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, 0);
         }
 
         return new ClientLoop(false, immediate, inlineCount, carried, true);
@@ -4248,6 +4404,8 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
+        // Same stall seam as Handle: a test can keep this client from answering a datagram it has already read.
+        HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
         // The datagram that woke this wait, then whatever is already buffered behind it, are one batch under one lock.
         // The acknowledgement is released at the end of that lock, before the flush and before the next receive is posted,
         // so a batch never holds it into the next wake. Releasing after every datagram, and draining before the handshake
@@ -4357,7 +4515,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 return new ValueTask<ulong>(_pendingPeer.Dequeue());
             }
 
-            if (_peerWait.IsArmed || _peerFallback is not null)
+            if (_peerWait.IsArmed)
             {
                 throw new InvalidOperationException("A peer stream is already being accepted.");
             }
@@ -4376,8 +4534,11 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>How many times a new caller token took the reusable accept registration.</summary>
     internal int PeerStickyAdopts => _peerStickyAdopts;
 
+    /// <summary>Test seam that runs after an accept id is dequeued and before the wait is completed.</summary>
+    internal Action? AfterPeerAcceptDequeueForTest { get; set; }
+
     /// <summary>Completes the parked accept. Tests use this to start a second wait on the same token.</summary>
-    internal bool CompletePeerAcceptForTest(ulong id)
+    internal bool CompletePeerAcceptForTest(ulong id, bool resumeInline = true)
     {
         lock (_gate)
         {
@@ -4390,7 +4551,26 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerArmedStop = false;
         }
 
-        FlushPeerAccept(resumeInline: true);
+        ulong dequeued = 0;
+        bool have = false;
+        lock (_gate)
+        {
+            if (_peerWait.IsArmed && _pendingPeer.Count > 0)
+            {
+                dequeued = _pendingPeer.Dequeue();
+                have = true;
+            }
+        }
+
+        if (have)
+        {
+            AfterPeerAcceptDequeueForTest?.Invoke();
+            if (!_peerWait.TryComplete(dequeued, resumeInline))
+            {
+                RequeuePeerAccept(dequeued);
+            }
+        }
+
         return true;
     }
 
@@ -4415,7 +4595,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 return new ValueTask<ulong>(_pendingPeer.Dequeue());
             }
 
-            if (_peerWait.IsArmed || _peerFallback is not null)
+            if (_peerWait.IsArmed)
             {
                 registration.Dispose();
                 throw new InvalidOperationException("A peer stream is already being accepted.");
@@ -4443,23 +4623,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _peerWait.TryCancel(_peerStickyToken);
         }
-    }
-
-    private async ValueTask<ulong> WaitPeerCancelledAsync(TaskCompletionSource<ulong> waiter, CancellationToken cancellationToken)
-    {
-        await using CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
-            static state =>
-            {
-                var pair = (Pair)state!;
-                pair.Session.CancelPeerAccept(pair.Waiter);
-            },
-            new Pair(this, waiter));
-        if (cancellationToken.IsCancellationRequested)
-        {
-            CancelPeerAccept(waiter);
-        }
-
-        return await waiter.Task.ConfigureAwait(false);
     }
 
     private void OnPeerConnectionStop()
@@ -4493,6 +4656,8 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>
     /// Completes a parked accept after <see cref="_gate"/> is released, so the accept loop can resume
     /// on this thread. Extra streams stay queued; the accept loop dequeues them without another wait.
+    /// <paramref name="resumeInline"/> is false on the listener thread, where a certificate callback
+    /// already runs and a request must not start.
     /// </summary>
     internal void FlushPeerAccept(bool resumeInline = true)
     {
@@ -4518,6 +4683,14 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
+        // The wait was cancelled or failed after this id was dequeued. Put the id back so a later
+        // accept still sees the stream the peer already opened.
+        RequeuePeerAccept(id);
+    }
+
+    private void RequeuePeerAccept(ulong id)
+    {
+
         lock (_gate)
         {
             var rest = new Queue<ulong>();
@@ -4541,30 +4714,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _peerWait.TryFail(PeerClosed());
         }
-
-        TaskCompletionSource<ulong>? waiter = _peerFallback;
-        if (waiter is null)
-        {
-            return;
-        }
-
-        _peerFallback = null;
-        waiter.TrySetException(PeerClosed());
-    }
-
-    private void CancelPeerAccept(TaskCompletionSource<ulong> waiter)
-    {
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_peerFallback, waiter))
-            {
-                return;
-            }
-
-            _peerFallback = null;
-        }
-
-        waiter.TrySetCanceled(_stop.Token);
     }
 
     private QuicException PeerClosed() =>
@@ -4572,13 +4721,6 @@ internal sealed class QuicConnectionSession : IDisposable
             QuicError.ConnectionAborted,
             (long)_core.CloseError,
             "The connection closed with error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + ".");
-
-    private sealed class Pair(QuicConnectionSession session, TaskCompletionSource<ulong> waiter)
-    {
-        internal QuicConnectionSession Session { get; } = session;
-
-        internal TaskCompletionSource<ulong> Waiter { get; } = waiter;
-    }
 
     internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0, ulong maxDatagramFrameSize = 0)
     {

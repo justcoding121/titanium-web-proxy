@@ -233,7 +233,10 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         _core.Reset();
         short version = _core.Version;
         int id = Interlocked.Increment(ref _waitSerial);
-        Volatile.Write(ref _activeWait, id);
+        // A full fence, paired with the one in Hook.Invoke. The parked wait is published and the ready flag is read after it;
+        // the completion sets the flag and then looks for a parked wait. With a plain release store the read can pass the
+        // write, both sides miss each other, and a wait without a timer sleeps for good while its datagram is ready.
+        Interlocked.Exchange(ref _activeWait, id);
         Arm(delay);
         if (Volatile.Read(ref _activeWait) != id || Ready || cancellationToken.IsCancellationRequested)
         {
@@ -264,6 +267,13 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         if (delay < TimeSpan.Zero)
         {
             delay = TimeSpan.Zero;
+        }
+
+        // Timer.Change rejects a due time above 4294967294 ms. A clamped idle deadline can sit further out than that.
+        TimeSpan timerDueMax = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        if (delay > timerDueMax)
+        {
+            delay = timerDueMax;
         }
 
         long now = Stopwatch.GetTimestamp();
@@ -342,14 +352,23 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
                 return;
             }
 
-            Volatile.Write(ref _race._dataReady, 1);
-            _race.Signal(data: true);
+            // A full fence, paired with the one in Park.
+            Interlocked.Exchange(ref _race._dataReady, 1);
+            int id = Volatile.Read(ref _race._activeWait);
+            // The loop can see the flag, take this receive, and park for the next one before this line. That wait is not this
+            // receive's to end: ended early it leaves the loop waiting for a datagram without its timer. Take moves the generation
+            // before a new wait is published, so a wait read here that belongs to the next receive always shows the move.
+            if (generation == Volatile.Read(ref _race._liveGeneration))
+            {
+                _race.Complete(id, data: true);
+            }
         }
     }
 
-    private void Signal(bool data)
+    private void Signal(bool data) => Complete(Volatile.Read(ref _activeWait), data);
+
+    private void Complete(int id, bool data)
     {
-        int id = Volatile.Read(ref _activeWait);
         if (id == 0 || Interlocked.CompareExchange(ref _activeWait, 0, id) != id)
         {
             return;

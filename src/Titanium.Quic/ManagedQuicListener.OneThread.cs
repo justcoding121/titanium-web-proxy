@@ -31,9 +31,6 @@ public sealed partial class ManagedQuicListener
     /// <summary>Test hook. How many one-thread loops this listener started, or 0.</summary>
     internal int OneThreadLoopCountForTest => _oneThreadLoops?.Length ?? 0;
 
-    /// <summary>Test hook. How many connections the listener still maps.</summary>
-    internal int ConnectionCountForTest => _connections.Count;
-
     /// <summary>Test hook. The loop that owns <paramref name="connection"/>, or null.</summary>
     internal static OneThreadLoop? LoopForTest(ManagedQuicConnection connection) =>
         connection.SessionForTest.OneThreadLoop as OneThreadLoop;

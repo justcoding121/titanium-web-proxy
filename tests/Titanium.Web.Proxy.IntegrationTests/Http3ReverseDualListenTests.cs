@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
 
@@ -130,6 +131,36 @@ public class Http3ReverseDualListenTests
         }
     }
 
+    private const int MaxUdpPortAttempts = 64;
+
+    private static (Socket Udp4, Socket Udp6, int Port) HoldUdpPort()
+    {
+        Exception? lastBindFailure = null;
+        for (var attempt = 0; attempt < MaxUdpPortAttempts; attempt++)
+        {
+            using var pair = LoopbackPortPair.Bind();
+            Socket? udp6 = null;
+            try
+            {
+                udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+                udp6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, pair.Port));
+                var udp4 = pair.DetachUdp();
+                return (udp4, udp6, pair.Port);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AccessDenied
+                                                 or SocketError.AddressAlreadyInUse)
+            {
+                lastBindFailure = ex;
+                udp6?.Dispose();
+            }
+        }
+
+        Assert.Fail(
+            $"Could not hold a loopback UDP port for dual-listen after {MaxUdpPortAttempts} candidates."
+            + (lastBindFailure is null ? string.Empty : " Last error: " + lastBindFailure.Message));
+        throw new InvalidOperationException();
+    }
+
     [TestMethod]
     [Timeout(60_000)]
     public void DualListen_StepsOffAUdpPortTheTcpAllocatorReissues()
@@ -138,22 +169,19 @@ public class Http3ReverseDualListenTests
 
         // Close a port-0 TCP listener, then hold that UDP port. Windows often gives the
         // same port to the next bind(0). Dual-listen must leave it and still start.
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var blocked = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-
-        using var udp4 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        using var udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
-        udp4.Bind(new IPEndPoint(IPAddress.Loopback, blocked));
-        udp6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, blocked));
-
-        var forwardPort = new Uri(sharedServer.ListeningHttpUrl).Port;
-        var endPoint = NewDualListenEndPoint(forwardPort);
-        using var proxy = CreateDualListenProxy(endPoint);
-        Assert.AreNotEqual(0, endPoint.Port);
-        Assert.AreNotEqual(blocked, endPoint.Port, "dual-listen stayed on the UDP port held by this test");
-        Assert.IsTrue(proxy.ProxyRunning);
+        // Windows can also forbid for UDP a number that is free for TCP (UDP exclusion
+        // range, WSAEACCES); advance to another port when that happens.
+        var (udp4, udp6, blocked) = HoldUdpPort();
+        using (udp4)
+        using (udp6)
+        {
+            var forwardPort = new Uri(sharedServer.ListeningHttpUrl).Port;
+            var endPoint = NewDualListenEndPoint(forwardPort);
+            using var proxy = CreateDualListenProxy(endPoint);
+            Assert.AreNotEqual(0, endPoint.Port);
+            Assert.AreNotEqual(blocked, endPoint.Port, "dual-listen stayed on the UDP port held by this test");
+            Assert.IsTrue(proxy.ProxyRunning);
+        }
     }
 
     /// <summary>
