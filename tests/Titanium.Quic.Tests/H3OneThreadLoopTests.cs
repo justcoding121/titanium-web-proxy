@@ -139,6 +139,7 @@ public sealed class H3OneThreadLoopTests
             Assert.IsTrue(text.Contains("turns=", StringComparison.Ordinal), text);
             Assert.IsTrue(text.Contains("epollWait=", StringComparison.Ordinal), text);
             Assert.IsTrue(text.Contains("recv=", StringComparison.Ordinal), text);
+            Assert.IsTrue(text.Contains("send=", StringComparison.Ordinal), text);
         }
         finally
         {

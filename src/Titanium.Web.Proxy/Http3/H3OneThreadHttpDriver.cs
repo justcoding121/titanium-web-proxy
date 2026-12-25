@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -33,7 +34,9 @@ internal sealed class H3OneThreadHttpDriver
     internal static long LoopCompletions;
     internal static long HandoffsBeforeWrite;
     internal static long HandoffsAfterHead;
+    internal static readonly ConcurrentDictionary<string, long> HandoffReasons = new(StringComparer.Ordinal);
     internal static ManagedQuicListener.OneThreadLoop? LoopForTest;
+    private static Timer? _countTimer;
 
     internal static int OriginCtlCountForTest => LoopForTest?.OriginCtlCountForTest ?? -1;
 
@@ -46,6 +49,10 @@ internal sealed class H3OneThreadHttpDriver
     static H3OneThreadHttpDriver()
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) => DumpHttpCounts();
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
+        {
+            _countTimer = new Timer(_ => DumpHttpCounts(), null, 200, 200);
+        }
     }
 
     internal static void DumpHttpCounts()
@@ -56,12 +63,17 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        File.AppendAllText(
-            path,
-            "loop=" + LoopCompletions.ToString(CultureInfo.InvariantCulture)
-            + " beforeWrite=" + HandoffsBeforeWrite.ToString(CultureInfo.InvariantCulture)
-            + " afterHead=" + HandoffsAfterHead.ToString(CultureInfo.InvariantCulture)
-            + Environment.NewLine);
+        var text = new System.Text.StringBuilder();
+        text.Append("loop=").Append(LoopCompletions.ToString(CultureInfo.InvariantCulture))
+            .Append(" beforeWrite=").Append(HandoffsBeforeWrite.ToString(CultureInfo.InvariantCulture))
+            .Append(" afterHead=").Append(HandoffsAfterHead.ToString(CultureInfo.InvariantCulture));
+        foreach (KeyValuePair<string, long> reason in HandoffReasons)
+        {
+            text.Append(' ').Append(reason.Key).Append('=').Append(reason.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        text.AppendLine();
+        File.WriteAllText(path + ".http", text.ToString());
     }
 
     private readonly Http3Connection _connection;
@@ -193,7 +205,7 @@ internal sealed class H3OneThreadHttpDriver
         {
             if (_filled == 0)
             {
-                HandoffBeforeWrite(null);
+                HandoffBeforeWrite(null, "empty-stream");
                 return;
             }
 
@@ -254,7 +266,7 @@ internal sealed class H3OneThreadHttpDriver
                 _stream.Unread(scratch.AsSpan(0, count));
                 if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
                 {
-                    HandoffBeforeWrite(null);
+                    HandoffBeforeWrite(null, "request-end-unparsed");
                     return;
                 }
 
@@ -265,7 +277,7 @@ internal sealed class H3OneThreadHttpDriver
                     _headers = null;
                 }
 
-                HandoffBeforeWrite(frame);
+                HandoffBeforeWrite(frame, "request-end-extra-frame");
                 return;
             }
 
@@ -291,7 +303,7 @@ internal sealed class H3OneThreadHttpDriver
 
         if (type != Http3FrameType.Headers)
         {
-            HandoffBeforeWrite(CopyFrame(type, header, (int)length));
+            HandoffBeforeWrite(CopyFrame(type, header, (int)length), "first-frame-not-headers");
             return true;
         }
 
@@ -339,7 +351,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 Http3RequestStream.ReturnHeaderList(_headers);
                 _headers = null;
-                HandoffBeforeWrite(CopyFrame(type, header, (int)length));
+                HandoffBeforeWrite(CopyFrame(type, header, (int)length), "qpack-decode-failed");
                 return;
             }
         }
@@ -384,7 +396,7 @@ internal sealed class H3OneThreadHttpDriver
             var frame = CopyFrame(type, header, (int)length);
             Http3RequestStream.ReturnHeaderList(_headers);
             _headers = null;
-            HandoffBeforeWrite(frame);
+            HandoffBeforeWrite(frame, "not-loop-get");
             return;
         }
 
@@ -399,7 +411,7 @@ internal sealed class H3OneThreadHttpDriver
             var frame = CopyFrame(type, header, (int)length);
             Http3RequestStream.ReturnHeaderList(_headers);
             _headers = null;
-            HandoffBeforeWrite(frame);
+            HandoffBeforeWrite(frame, "https-origin");
             return;
         }
 
@@ -600,7 +612,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (_origin.Stream.IsClosed)
                 {
-                    HandoffAfterHead();
+                    HandoffAfterHead("origin-closed-before-head");
                 }
 
                 return;
@@ -666,7 +678,7 @@ internal sealed class H3OneThreadHttpDriver
             || (mayHaveBody && contentLength < 0)
             || close && mayHaveBody && contentLength < 0)
         {
-            HandoffAfterHead();
+            HandoffAfterHead("chunked-or-unknown-length");
             return;
         }
 
@@ -674,7 +686,7 @@ internal sealed class H3OneThreadHttpDriver
         var statusTask = _origin.Stream.ReadResponseStatus(_token);
         if (!statusTask.IsCompletedSuccessfully)
         {
-            HandoffAfterHead();
+            HandoffAfterHead("status-read-incomplete");
             return;
         }
 
@@ -764,7 +776,7 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
-    private void HandoffBeforeWrite(Http3Frame? frame)
+    private void HandoffBeforeWrite(Http3Frame? frame, string reason)
     {
         if (Interlocked.Exchange(ref _settled, 1) != 0)
         {
@@ -772,6 +784,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         Interlocked.Increment(ref HandoffsBeforeWrite);
+        HandoffReasons.AddOrUpdate(reason, 1, static (_, n) => n + 1);
         ReleaseBuffers();
         var headers = _headers;
         _headers = null;
@@ -783,7 +796,7 @@ internal sealed class H3OneThreadHttpDriver
         _connection.HandoffRequest(_stream, frame, _token);
     }
 
-    private void HandoffAfterHead()
+    private void HandoffAfterHead(string reason)
     {
         if (Interlocked.Exchange(ref _settled, 1) != 0)
         {
@@ -791,6 +804,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         Interlocked.Increment(ref HandoffsAfterHead);
+        HandoffReasons.AddOrUpdate(reason, 1, static (_, n) => n + 1);
         UnwatchOrigin();
         var origin = _origin;
         _origin = null;
