@@ -297,11 +297,11 @@ public partial class ConfigReloadTests
         try
         {
             _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
-            RunCommand.ResetInheritedSighupIgnore();
+            Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
             Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
 
             _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
-            RunCommand.ResetInheritedSighupIgnore();
+            Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
             Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
         }
         finally
@@ -331,7 +331,7 @@ public partial class ConfigReloadTests
             }))
             {
                 var before = SighupProbe.Capture();
-                RunCommand.ResetInheritedSighupIgnore();
+                Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
                 var after = SighupProbe.Capture();
                 SighupProbe.AssertSameAction(before, after);
                 Assert.AreEqual(0, SighupProbe.Kill(Environment.ProcessId, 1));

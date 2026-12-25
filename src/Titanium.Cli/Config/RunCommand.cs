@@ -28,11 +28,12 @@ using Titanium.Web.Proxy.Plugins;
 using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Scripting;
 using Titanium.Web.Proxy.Transforms;
+using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Udp;
 
 namespace Titanium.Cli.Config;
 
-internal static partial class RunCommand
+internal static class RunCommand
 {
     private const string DefaultBindHost = "0.0.0.0";
 
@@ -1408,8 +1409,8 @@ internal static partial class RunCommand
                 }
                 if (onReload is not null)
                 {
-                    // Reset an inherited ignore (nohup) right before registration; see ResetInheritedSighupIgnore.
-                    ResetInheritedSighupIgnore();
+                    // Reset an inherited ignore (nohup) right before registration; see InheritedSighup.
+                    InheritedSighup.ResetIgnore();
                     sigHup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
                     {
                         // Cancel default terminate-on-HUP so reload can complete.
@@ -1517,39 +1518,6 @@ internal static partial class RunCommand
         }
     }
 #pragma warning restore CA1068
-
-    private const int SighupSignalNumber = 1;
-    private const int SigactionBufferSize = 256;
-    private static readonly IntPtr SigIgnHandler = new(1);
-    private static readonly IntPtr SigDflHandler = IntPtr.Zero;
-
-    /// <summary>
-    ///     nohup starts the process with SIGHUP ignored, and <see cref="PosixSignalRegistration" /> keeps an inherited
-    ///     ignore without reporting failure. Read the current action without changing it via sigaction(SIGHUP, NULL, oldact)
-    ///     and reset only an inherited SIG_IGN to SIG_DFL so the reload handler can be installed; any other disposition,
-    ///     including a handler installed with signal flags and a mask, is left untouched. Call immediately before the
-    ///     SIGHUP registration. From the reset until the registration succeeds SIGHUP has its default terminate action;
-    ///     if the registration throws, that default action stays in effect and a later SIGHUP terminates the process.
-    /// </summary>
-    internal static unsafe void ResetInheritedSighupIgnore()
-    {
-        if (OperatingSystem.IsWindows()) return;
-
-        byte* buffer = stackalloc byte[SigactionBufferSize];
-        new Span<byte>(buffer, SigactionBufferSize).Clear();
-        if (Sigaction(SighupSignalNumber, null, buffer) != 0)
-            return;
-
-        // sa_handler is the first field of struct sigaction on Linux (glibc and musl) and macOS.
-        if (*(IntPtr*)buffer == SigIgnHandler)
-            _ = Signal(SighupSignalNumber, SigDflHandler);
-    }
-
-    [LibraryImport("libc", EntryPoint = "sigaction", SetLastError = true)]
-    private static unsafe partial int Sigaction(int signum, void* act, byte* oldact);
-
-    [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
-    private static partial IntPtr Signal(int signum, IntPtr handler);
 
     /// <summary>
     ///     Warns when the inspection (MITM) root is expired or within 30 days of expiry.

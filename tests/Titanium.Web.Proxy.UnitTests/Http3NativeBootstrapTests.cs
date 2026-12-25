@@ -38,11 +38,11 @@ public class Http3NativeBootstrapTests
         try
         {
             _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
-            Http3NativeBootstrap.ResetInheritedSighupIgnore();
+            InheritedSighup.ResetIgnore();
             Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
 
             _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
-            Http3NativeBootstrap.ResetInheritedSighupIgnore();
+            InheritedSighup.ResetIgnore();
             Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
         }
         finally
@@ -72,7 +72,7 @@ public class Http3NativeBootstrapTests
             }))
             {
                 var before = SighupProbe.Capture();
-                Http3NativeBootstrap.ResetInheritedSighupIgnore();
+                InheritedSighup.ResetIgnore();
                 var after = SighupProbe.Capture();
                 SighupProbe.AssertSameAction(before, after);
                 Assert.AreEqual(0, SighupProbe.Kill(Environment.ProcessId, 1));

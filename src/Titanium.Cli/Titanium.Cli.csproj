@@ -22,6 +22,7 @@
     <InternalsVisibleTo Include="Titanium.E2E.Tests" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="..\Titanium.Web.Proxy\Http3\InheritedSighup.cs" Link="Config\InheritedSighup.cs" />
     <ProjectReference Include="..\Titanium.Web.Proxy\Titanium.Web.Proxy.csproj" />
     <ProjectReference Include="..\Titanium.Web.Proxy.Abstractions\Titanium.Web.Proxy.Abstractions.csproj" />
     <ProjectReference Include="..\Titanium.Web.Proxy.Configuration\Titanium.Web.Proxy.Configuration.csproj" />
