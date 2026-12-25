@@ -47,7 +47,8 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(1, loss.DeclaredLost);
         Assert.AreEqual(2, loss.InFlight);
         Assert.AreEqual(1, loss.Pending.Count);
-        Assert.AreEqual(6600L, controller.CongestionWindow);
+        // RFC 9002 A.7: the loss halves the window first, and a packet sent before the recovery started does not grow it.
+        Assert.AreEqual(6000L, controller.CongestionWindow);
 
         var pmtu = new QuicLossRecovery(new QuicNewReno());
         pmtu.OnPacketSent(QuicPacketKind.OneRtt, 0, 1200, Now, QuicPlaintextSpans.FromCopy([9], 1, pooled: false), pmtu: true);
@@ -273,7 +274,8 @@ public sealed class QuicLossEdgeTests
         Assert.IsTrue(wide.OnAck(QuicPacketKind.OneRtt, 69, TimeSpan.Zero, ranges, 2, Now));
         Assert.AreEqual(0, wide.InFlight);
         Assert.AreEqual(1, wide.DeclaredLost);
-        Assert.AreEqual(6034L, grown.CongestionWindow);
+        // The 69 acknowledged bytes were sent before the recovery started, so they do not grow the window.
+        Assert.AreEqual(6000L, grown.CongestionWindow);
     }
 
     [TestMethod]
