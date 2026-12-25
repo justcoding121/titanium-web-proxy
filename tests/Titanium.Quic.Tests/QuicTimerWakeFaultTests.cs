@@ -32,7 +32,7 @@ public sealed class QuicTimerWakeFaultTests
 
         await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
         await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
-        await WaitUntilParked(listener, cancel.Token);
+        await WaitUntilParked(listener, serverA.SessionForTest, serverB.SessionForTest, cancel.Token);
 
         var holdA = new SemaphoreSlim(0, 1);
         var holdB = new SemaphoreSlim(0, 1);
@@ -77,7 +77,7 @@ public sealed class QuicTimerWakeFaultTests
 
     [TestMethod]
     [Timeout(20000)]
-    public async Task AClientSendFaultClosesThatConnection()
+    public async Task AClientSendFaultLeavesTheConnectionOpenForLossRecovery()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using X509Certificate2 certificate = Certificate();
@@ -86,6 +86,7 @@ public sealed class QuicTimerWakeFaultTests
         await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
         await Handshake(client, server, cancel.Token);
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
         await WaitUntilQuiet(client.SessionForTest, cancel.Token);
         await WaitUntilParkedClient(client.SessionForTest, cancel.Token);
 
@@ -93,23 +94,17 @@ public sealed class QuicTimerWakeFaultTests
         server.SessionForTest.HoldForTest = hold;
         try
         {
-            client.SessionForTest.FaultNextSendForTest = true;
+            client.SessionForTest.FailNextSendForTest();
             try
             {
                 await outbound.WriteAsync(new byte[] { 2 }, cancel.Token);
             }
             catch (Exception exception) when (exception is SocketException or QuicException or System.IO.IOException)
             {
-                // The write may observe the close. The connection must still report it.
+                // An awaited flush may observe the send error. The connection stays open.
             }
 
-            DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
-            while (!client.SessionForTest.FastClosed && DateTimeOffset.UtcNow < limit)
-            {
-                await Task.Delay(20, cancel.Token);
-            }
-
-            Assert.IsTrue(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+            Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
         }
         finally
         {
@@ -117,6 +112,11 @@ public sealed class QuicTimerWakeFaultTests
             hold.Release();
             hold.Dispose();
         }
+
+        byte[] got = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(got, cancel.Token));
+        Assert.AreEqual(2, got[0]);
+        Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
     }
 
     [TestMethod]
@@ -149,7 +149,7 @@ public sealed class QuicTimerWakeFaultTests
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(5);
         while (DateTimeOffset.UtcNow < limit)
         {
-            if (session.NextTimeout() is null)
+            if (session.NextTimeout() is null && session.NextTimeoutTicksFast() == 0)
             {
                 return;
             }
@@ -157,15 +157,27 @@ public sealed class QuicTimerWakeFaultTests
             await Task.Delay(20, cancellationToken);
         }
 
-        throw new AssertFailedException("The connection did not go quiet. next=" + (session.NextTimeout()?.ToString("o") ?? "none"));
+        throw new AssertFailedException(
+            "The connection did not go quiet. next="
+            + (session.NextTimeout()?.ToString("o") ?? "none")
+            + " ticks=" + session.NextTimeoutTicksFast());
     }
 
-    private static async Task WaitUntilParked(ManagedQuicListener listener, CancellationToken cancellationToken)
+    private static async Task WaitUntilParked(
+        ManagedQuicListener listener,
+        QuicConnectionSession serverA,
+        QuicConnectionSession serverB,
+        CancellationToken cancellationToken)
     {
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
         while (DateTimeOffset.UtcNow < limit)
         {
-            if (listener.ReceiveWaitForTest == 1)
+            // 1 or 2 both mean a shard is inside a receive wait. Linux shards share this field, and a wait armed
+            // for a deadline that has already cleared stays 2 until that wait ends.
+            int wait = listener.ReceiveWaitForTest;
+            if ((wait == 1 || wait == 2)
+                && serverA.NextTimeoutTicksFast() == 0
+                && serverB.NextTimeoutTicksFast() == 0)
             {
                 return;
             }
@@ -173,7 +185,11 @@ public sealed class QuicTimerWakeFaultTests
             await Task.Delay(10, cancellationToken);
         }
 
-        throw new AssertFailedException("The listener was not parked. wait=" + listener.ReceiveWaitForTest);
+        throw new AssertFailedException(
+            "The listener was not parked. wait=" + listener.ReceiveWaitForTest
+            + " delay=" + listener.NextDelayForTest(DateTimeOffset.UtcNow)
+            + " ticksA=" + serverA.NextTimeoutTicksFast()
+            + " ticksB=" + serverB.NextTimeoutTicksFast());
     }
 
     private static async Task WaitUntilParkedClient(QuicConnectionSession session, CancellationToken cancellationToken)
@@ -181,7 +197,8 @@ public sealed class QuicTimerWakeFaultTests
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
         while (DateTimeOffset.UtcNow < limit)
         {
-            if (session.ReceiveWaitForTest == 1)
+            int wait = session.ReceiveWaitForTest;
+            if ((wait == 1 || wait == 2) && session.NextTimeoutTicksFast() == 0)
             {
                 return;
             }
@@ -189,7 +206,9 @@ public sealed class QuicTimerWakeFaultTests
             await Task.Delay(10, cancellationToken);
         }
 
-        throw new AssertFailedException("The client loop was not parked. wait=" + session.ReceiveWaitForTest);
+        throw new AssertFailedException(
+            "The client loop was not parked. wait=" + session.ReceiveWaitForTest
+            + " ticks=" + session.NextTimeoutTicksFast());
     }
 
     private static Task<ManagedQuicListener> Listen(X509Certificate2 certificate, CancellationToken cancellationToken) =>

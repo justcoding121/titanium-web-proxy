@@ -41,6 +41,8 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
 
     private readonly bool _ownsSocket;
 
+    private int _failNextSend;
+
     private IoUringUdpTransport(Socket socket, LinuxIoUringUdpPort port, bool ownsSocket)
     {
         _socket = socket;
@@ -121,6 +123,8 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
         }
     }
 
+    public void FailNextSendForTest() => Volatile.Write(ref _failNextSend, 1);
+
     public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         return SendBatchAsync(new ReadOnlyMemory<ReadOnlyMemory<byte>>(new[] { datagram }), destination, cancellationToken);
@@ -128,6 +132,11 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
 
     public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
+        if (Interlocked.Exchange(ref _failNextSend, 0) != 0)
+        {
+            throw new SocketException((int)SocketError.NetworkUnreachable);
+        }
+
         if (datagrams.Length == 0)
         {
             return new ValueTask<int>(0);

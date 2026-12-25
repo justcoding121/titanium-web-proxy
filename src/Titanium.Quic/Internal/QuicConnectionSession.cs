@@ -350,8 +350,8 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next timeout pass throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
-    /// <summary>Test hook. The next send throws <see cref="SocketException"/>.</summary>
-    internal bool FaultNextSendForTest { get; set; }
+    /// <summary>Test hook. The next transport send throws <see cref="SocketException"/>.</summary>
+    internal void FailNextSendForTest() => _transport.FailNextSendForTest();
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
@@ -1886,16 +1886,12 @@ internal sealed class QuicConnectionSession : IDisposable
             // item. One posted flush is one pool item, not two.
             ScheduleFlush(runActorInline: true);
         }
-        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException)
+        catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
         {
             // The receive loop queued this send and does not await it. Shutdown cancels or closes the
-            // socket; an exception that leaves this pool item takes the process down.
+            // socket; a send error is left for loss recovery. An exception that leaves this pool item takes the process down.
         }
-        catch (SocketException)
-        {
-            FaultIfAlive(_stop.Token);
-        }
-        catch (Exception)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
             FaultIfAlive(_stop.Token);
         }
@@ -2609,11 +2605,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
             ReturnDrainBuffers(buffer, slices, cursor.High);
             FailFlush(cursor.FlightHeld, error!);
-            if (error is SocketException)
-            {
-                FaultIfAlive(_stop.Token);
-            }
-
             throw error!;
         }
 
@@ -2782,12 +2773,6 @@ internal sealed class QuicConnectionSession : IDisposable
             QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
 #endif
             Interlocked.Add(ref _datagramsSent, count);
-            if (FaultNextSendForTest)
-            {
-                FaultNextSendForTest = false;
-                throw new SocketException((int)SocketError.NetworkUnreachable);
-            }
-
             send = count == 1
                 ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
                 : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);

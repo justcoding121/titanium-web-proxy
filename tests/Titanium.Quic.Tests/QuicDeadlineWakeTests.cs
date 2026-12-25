@@ -54,10 +54,11 @@ public sealed class QuicDeadlineWakeTests
         int fires = 0;
         using var wake = new QuicDeadlineWake(() => earliest, _ => Interlocked.Increment(ref fires));
         wake.Note(earliest);
-        await Task.Delay(5);
+        // Move the deadline before the first arm can fire. A sleep here raced the 20 ms timer on a loaded runner.
         earliest = DateTimeOffset.UtcNow.AddSeconds(3).UtcTicks;
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(2);
-        while (wake.ArmedForTicks == long.MaxValue && DateTimeOffset.UtcNow < limit)
+        long later = DateTimeOffset.UtcNow.AddSeconds(1).UtcTicks;
+        while (wake.ArmedForTicks < later && DateTimeOffset.UtcNow < limit)
         {
             await Task.Delay(10);
         }

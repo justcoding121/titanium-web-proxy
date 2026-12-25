@@ -1339,6 +1339,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
+        // Test counters: one increment per timeout pass, not per packet.
         Interlocked.Increment(ref _timeoutPasses);
         bool quicDue = EarliestWakeTicks() <= now.UtcTicks;
         if (!quicDue)
@@ -1480,6 +1481,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         // Several shards already call this at the same time on Linux. Timeout takes the session gate, and RequestFlush
         // only posts the send, so a timer callback beside the Windows or macOS receive loop is the same exclusion.
+        // Test counter: one increment per wake callback, which is one timeout pass.
         Interlocked.Increment(ref _wakeTimeoutPasses);
         try
         {
