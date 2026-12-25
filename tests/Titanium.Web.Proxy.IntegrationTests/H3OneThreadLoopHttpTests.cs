@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
@@ -361,6 +362,42 @@ public sealed class H3OneThreadLoopHttpTests
 
         Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= before + 20, Counters("the GETs must finish on the loop"));
         Assert.AreEqual(0, Volatile.Read(ref raised), "an empty origin socket is not an exception");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task BurstsOfRequestsOnOneConnection_StayOnTheLoop()
+    {
+        const int burst = 16;
+        const int rounds = 50;
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        async Task SendBurst()
+        {
+            var responses = await Task.WhenAll(Enumerable.Range(0, burst)
+                .Select(_ => client.SendAsync("GET", Authority(origin.Port), "/get")));
+            foreach (var response in responses)
+            {
+                Assert.AreEqual("ok-get", response.TextBody);
+            }
+        }
+
+        // Origin dials finish on the pool and post back, so open the origin connections first.
+        for (int i = 0; i < 5; i++)
+        {
+            await SendBurst();
+        }
+
+        await Task.Delay(100);
+        int posts = H3OneThreadHttpDriver.LoopPostedTotalForTest;
+        for (int i = 0; i < rounds; i++)
+        {
+            await SendBurst();
+        }
+
+        int postDelta = H3OneThreadHttpDriver.LoopPostedTotalForTest - posts;
+        Assert.IsTrue(postDelta <= burst * rounds / 20, $"posts={postDelta} for {burst * rounds} requests");
     }
 
     [TestMethod]
