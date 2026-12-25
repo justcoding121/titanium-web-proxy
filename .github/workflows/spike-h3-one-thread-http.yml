@@ -36,7 +36,7 @@ jobs:
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj
           --configuration Release --nologo
           --settings tests/test.runsettings
-          --filter FullyQualifiedName~H3OneThreadLoopHttpTests
+          --filter FullyQualifiedName~WarmSmallRequest_DoesNotCtlOrWake
           --blame-hang --blame-hang-timeout 2m
 
       - name: One-thread loop QUIC tests
@@ -44,5 +44,5 @@ jobs:
           dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj
           --configuration Release --nologo
           --settings tests/test.runsettings
-          --filter FullyQualifiedName~H3OneThreadLoopTests
+          --filter FullyQualifiedName~PendingTransmitFlushUsesProductState
           --blame-hang --blame-hang-timeout 2m

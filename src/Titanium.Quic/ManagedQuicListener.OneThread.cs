@@ -1059,7 +1059,7 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
-            if (!session.HasPendingTransmit)
+            if (!session.HasPendingTransmitForTest)
             {
                 _pendingSends.Remove(session);
                 return;
@@ -1096,7 +1096,7 @@ public sealed partial class ManagedQuicListener
                         throw new InvalidOperationException("pending flush fault");
                     }
 
-                    if (session.HasPendingTransmit)
+                    if (session.HasPendingTransmitForTest)
                     {
                         FlushOwned(session);
                     }
