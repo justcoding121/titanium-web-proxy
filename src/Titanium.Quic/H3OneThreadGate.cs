@@ -12,7 +12,7 @@ internal static class H3OneThreadGate
     /// The single place the default is later turned on. Leave false until the one-request and load
     /// measurements in the product plan pass. Nothing else decides the shipping default.
     /// </summary>
-    internal const bool DefaultEnabled = false;
+    internal const bool DefaultEnabled = true;
 
     internal const string EnableVariable = "TITANIUM_H3_ONE_THREAD_LOOP";
 
