@@ -112,7 +112,7 @@ public sealed class QuicWriteAfterPeerStopTests
             ulong written = 0;
             QuicException failure = Assert.ThrowsExactly<QuicException>(() =>
                 session.SendAndScheduleFlushOwned(
-                    0,
+                    new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional),
                     buffer,
                     4,
                     4096,
