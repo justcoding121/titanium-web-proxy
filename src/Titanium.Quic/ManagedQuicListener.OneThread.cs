@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -122,11 +124,56 @@ public sealed partial class ManagedQuicListener
         }
 
         H3OneThreadGate.LoopCount = 0;
+        DumpLoopCounts(loops);
 
         for (int i = 0; i < loops.Length; i++)
         {
             loops[i].Stop();
         }
+    }
+
+    private static void DumpLoopCounts(OneThreadLoop[] loops)
+    {
+        string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        int turns = 0;
+        int waits = 0;
+        long waitTicks = 0;
+        int ctl = 0;
+        int originCtl = 0;
+        int wakes = 0;
+        int recv = 0;
+        int posts = 0;
+        int offThread = 0;
+        for (int i = 0; i < loops.Length; i++)
+        {
+            turns += loops[i].TurnCountForTest;
+            waits += loops[i].EpollWaitCountForTest;
+            waitTicks += loops[i].EpollWaitTicksForTest;
+            ctl += loops[i].EpollCtlCountForTest;
+            originCtl += loops[i].OriginCtlCountForTest;
+            wakes += loops[i].WakeCountForTest;
+            recv += loops[i].RecvCountForTest;
+            posts += loops[i].PostedTotalForTest;
+            offThread += loops[i].OffThreadPostsForTest;
+        }
+
+        string text = "turns=" + turns.ToString(CultureInfo.InvariantCulture)
+            + " epollWait=" + waits.ToString(CultureInfo.InvariantCulture)
+            + " epollWaitMs=" + (waitTicks / TimeSpan.TicksPerMillisecond).ToString(CultureInfo.InvariantCulture)
+            + " epollCtl=" + ctl.ToString(CultureInfo.InvariantCulture)
+            + " originCtl=" + originCtl.ToString(CultureInfo.InvariantCulture)
+            + " eventfd=" + wakes.ToString(CultureInfo.InvariantCulture)
+            + " recv=" + recv.ToString(CultureInfo.InvariantCulture)
+            + " posts=" + posts.ToString(CultureInfo.InvariantCulture)
+            + " offThreadPosts=" + offThread.ToString(CultureInfo.InvariantCulture)
+            + " tp=" + ThreadPool.CompletedWorkItemCount.ToString(CultureInfo.InvariantCulture)
+            + Environment.NewLine;
+        File.AppendAllText(path, text);
     }
 
     private void BindOneThreadLoop(Tracked tracked)
@@ -196,6 +243,12 @@ public sealed partial class ManagedQuicListener
         private int _timeoutWalks;
         private int _originCtl;
         private int _wakePending;
+        private int _epollWaits;
+        private long _epollWaitTicks;
+        private int _epollCtl;
+        private int _recv;
+        private int _postedTotal;
+        private int _offThreadPosts;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -219,6 +272,18 @@ public sealed partial class ManagedQuicListener
         internal int OriginCtlCountForTest => Volatile.Read(ref _originCtl);
 
         internal int PostedCountForTest => Volatile.Read(ref _posted);
+
+        internal int EpollWaitCountForTest => Volatile.Read(ref _epollWaits);
+
+        internal long EpollWaitTicksForTest => Volatile.Read(ref _epollWaitTicks);
+
+        internal int EpollCtlCountForTest => Volatile.Read(ref _epollCtl);
+
+        internal int RecvCountForTest => Volatile.Read(ref _recv);
+
+        internal int PostedTotalForTest => Volatile.Read(ref _postedTotal);
+
+        internal int OffThreadPostsForTest => Volatile.Read(ref _offThreadPosts);
 
         internal int OwnedCountForTest
         {
@@ -253,9 +318,11 @@ public sealed partial class ManagedQuicListener
             _origins[fd] = onReady;
             uint events = OriginEvents(write: false);
             Interlocked.Increment(ref _originCtl);
+            Interlocked.Increment(ref _epollCtl);
             if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, events, (ulong)fd) != 0)
             {
                 Interlocked.Increment(ref _originCtl);
+                Interlocked.Increment(ref _epollCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, events, (ulong)fd);
             }
         }
@@ -282,6 +349,7 @@ public sealed partial class ManagedQuicListener
             }
 
             Interlocked.Increment(ref _originCtl);
+            Interlocked.Increment(ref _epollCtl);
             _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, OriginEvents(write), (ulong)fd);
         }
 
@@ -292,6 +360,7 @@ public sealed partial class ManagedQuicListener
             if (_epoll >= 0 && fd > 1)
             {
                 Interlocked.Increment(ref _originCtl);
+                Interlocked.Increment(ref _epollCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlDel, fd, 0, 0);
             }
         }
@@ -436,6 +505,7 @@ public sealed partial class ManagedQuicListener
                 // The loop never waits on its own queue. A full queue still accepts work from this thread.
                 _posts.Enqueue(work);
                 Interlocked.Increment(ref _posted);
+                Interlocked.Increment(ref _postedTotal);
                 return;
             }
 
@@ -457,6 +527,8 @@ public sealed partial class ManagedQuicListener
                 {
                     _posts.Enqueue(work);
                     Interlocked.Increment(ref _posted);
+                    Interlocked.Increment(ref _postedTotal);
+                    Interlocked.Increment(ref _offThreadPosts);
                 }
             }
 
@@ -586,6 +658,7 @@ public sealed partial class ManagedQuicListener
                     return false;
                 }
 
+                Interlocked.Add(ref _epollCtl, 2);
                 if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _udp, (uint)LinuxEpollNative.EpollIn, 0) != 0
                     || LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, _wake, (uint)LinuxEpollNative.EpollIn, 1) != 0)
                 {
@@ -640,6 +713,7 @@ public sealed partial class ManagedQuicListener
 
                     Volatile.Write(ref _lastWaitTimeoutMs, timeout);
                     int count;
+                    long waitStarted = Stopwatch.GetTimestamp();
                     unsafe
                     {
                         fixed (byte* pointer = _events)
@@ -647,6 +721,9 @@ public sealed partial class ManagedQuicListener
                             count = LinuxEpollNative.EpollWait(_epoll, pointer, LinuxEpollNative.WaitSlots, timeout);
                         }
                     }
+
+                    Interlocked.Increment(ref _epollWaits);
+                    Interlocked.Add(ref _epollWaitTicks, Stopwatch.GetElapsedTime(waitStarted).Ticks);
 
                     int forced = Interlocked.Exchange(ref FailNextEpollWaitErrnoForTest, 0);
                     if (forced != 0)
@@ -897,6 +974,7 @@ public sealed partial class ManagedQuicListener
                     break;
                 }
 
+                Interlocked.Add(ref _recv, queued);
                 taken += queued;
                 bool yield = false;
                 try
@@ -1018,6 +1096,7 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            Interlocked.Increment(ref _epollCtl);
             _ = LinuxEpollNative.Control(
                 _epoll,
                 EpollCtlMod,
@@ -1042,6 +1121,7 @@ public sealed partial class ManagedQuicListener
                 }
             }
 
+            Interlocked.Increment(ref _epollCtl);
             _ = LinuxEpollNative.Control(
                 _epoll,
                 EpollCtlMod,
