@@ -1023,9 +1023,9 @@ public sealed class QuicListenerFaultContainmentTests
         }
 
         using X509Certificate2 certificate = Certificate();
-        using IUdpPacketTransport innerA = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        using IUdpPacketTransport innerA = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0, reusePort: true);
         IPEndPoint shared = new(IPAddress.Loopback, innerA.LocalEndpoint.Port);
-        using IUdpPacketTransport innerB = UdpTransports.Open(shared, 0);
+        using IUdpPacketTransport innerB = UdpTransports.Open(shared, 0, reusePort: true);
         var faultA = new UdpTransportFaultException(
             "injected shard A death",
             new InvalidOperationException("injected shard A fault"));
