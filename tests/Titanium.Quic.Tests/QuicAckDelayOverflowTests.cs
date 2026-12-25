@@ -31,6 +31,12 @@ public sealed class QuicAckDelayOverflowTests
     }
 
     [TestMethod]
+    public void AnInvalidAckDelayExponentFallsBackToThree()
+    {
+        Assert.AreEqual(TimeSpan.FromTicks(80), QuicConnectionCore.DecodeAckDelay(1, 21));
+    }
+
+    [TestMethod]
     public void AHugeAckDelayWithExponentTwentyDoesNotOverflowTimeSpan()
     {
         TimeSpan delay = QuicConnectionCore.DecodeAckDelay((1UL << 62) - 1, 20);

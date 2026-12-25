@@ -162,6 +162,7 @@ public sealed class QuicListenerFaultContainmentTests
 
         firstServer.SessionForTest.FaultNextTimeoutForTest = true;
         await WaitClosed(firstServer, cancel.Token);
+        Assert.IsFalse(firstServer.SessionForTest.FaultNextTimeoutForTest, "the timeout fault hook was not cleared");
         Assert.IsTrue(firstServer.SessionForTest.IsClosed, "the timeout fault left the connection open");
         await PingAsync(secondClient, cancel.Token);
         Assert.IsFalse(secondServer.SessionForTest.IsClosed, "the other client closed after the timeout fault");
@@ -188,6 +189,8 @@ public sealed class QuicListenerFaultContainmentTests
         {
             server.SessionForTest.NextReleaseExceptionForTest = new ObjectDisposedException("release");
             listener.TryReleaseForTest(server);
+            Assert.IsNull(server.SessionForTest.NextReleaseExceptionForTest, "the release fault hook was not cleared");
+            Assert.IsFalse(server.SessionForTest.FaultNextReleaseForTest, "the release fault hook stayed set");
             return Task.CompletedTask;
         });
 
@@ -213,6 +216,8 @@ public sealed class QuicListenerFaultContainmentTests
         await using ManagedQuicConnection secondServer = await acceptSecond;
         firstServer.SessionForTest.ForceClosingForTest = true;
         firstServer.SessionForTest.NextTimeoutExceptionForTest = new ObjectDisposedException("timeout");
+        Assert.IsTrue(firstServer.SessionForTest.ForceClosingForTest, "the closing test hook was not set");
+        Assert.IsNotNull(firstServer.SessionForTest.NextTimeoutExceptionForTest, "the timeout fault hook was not set");
         await listener.TickTimeoutsForTest();
         Assert.IsFalse(firstServer.SessionForTest.IsClosed, "a closing timeout disposed fault closed the session as a fault");
         await PingAsync(secondClient, cancel.Token);
@@ -342,6 +347,7 @@ public sealed class QuicListenerFaultContainmentTests
         firstClient.SessionForTest.ForceClosingForTest = true;
         firstClient.SessionForTest.NextPostedFlushExceptionForTest = new SocketException();
         firstClient.SessionForTest.PostedFlushForTest();
+        Assert.IsNull(firstClient.SessionForTest.NextPostedFlushExceptionForTest, "the posted-flush fault hook was not cleared");
         Assert.IsFalse(firstClient.SessionForTest.IsClosed, "a closing posted-flush socket fault closed the session as a fault");
         await PingAsync(secondClient, cancel.Token);
         Assert.IsFalse(secondServer.SessionForTest.IsClosed, "the other client closed after the quiet posted-flush fault");
@@ -452,8 +458,11 @@ public sealed class QuicListenerFaultContainmentTests
         await using ManagedQuicConnection firstServer = await acceptFirst;
         firstServer.SessionForTest.FaultNextCloseForTest = true;
         firstServer.SessionForTest.FaultNextHandleForTest = true;
+        Assert.IsNull(firstServer.SessionForTest.NextHandleExceptionForTest, "the handle exception hook was set unexpectedly");
         await PingAsync(firstClient, cancel.Token);
         await WaitClosed(firstServer, cancel.Token);
+        Assert.IsFalse(firstServer.SessionForTest.FaultNextCloseForTest, "the close fault hook was not cleared");
+        Assert.IsFalse(firstServer.SessionForTest.FaultNextHandleForTest, "the handle fault hook was not cleared");
         await AssertNewClientConnects(listener, cancel.Token);
     }
 
@@ -469,6 +478,7 @@ public sealed class QuicListenerFaultContainmentTests
         client.SessionForTest.FaultNextFlushForTest = true;
         client.SessionForTest.RequestFlush();
         await WaitClosed(client, cancel.Token);
+        Assert.IsFalse(client.SessionForTest.FaultNextFlushForTest, "the flush fault hook was not cleared");
         Assert.IsTrue(client.SessionForTest.IsClosed, "the client flush fault left the session open");
         await AssertNewClientConnects(listener, cancel.Token);
         await server.CloseAsync(0, cancel.Token);
@@ -516,6 +526,13 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
+    public void EmptyShardListIsRejected()
+    {
+        using X509Certificate2 certificate = Certificate();
+        Assert.ThrowsExactly<ArgumentException>(() => ListenOver(Array.Empty<IUdpPacketTransport>(), certificate));
+    }
+
+    [TestMethod]
     [Timeout(20000)]
     public async Task AFailedShardLeavesNoArmedTimer()
     {
@@ -526,6 +543,10 @@ public sealed class QuicListenerFaultContainmentTests
             new InvalidOperationException("injected poller fault"));
         var transport = new FaultingReceiveTransport(inner, int.MaxValue, exception: fault);
         await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        Assert.IsFalse(listener.WakeClosedForTest, "a live shard reported its timer closed");
+        Assert.IsFalse(listener.WakeCreatedForTest, "a timer was created before any deadline");
+        listener.ArmWakeForTest(0);
+        Assert.IsFalse(listener.WakeCreatedForTest, "a zero deadline armed a timer");
         listener.ArmWakeForTest(DateTimeOffset.UtcNow.AddSeconds(16).UtcTicks);
         Assert.IsTrue(listener.WakeCreatedForTest, "the timer was not created before the shard failed");
         Assert.IsTrue(listener.WakeArmedForTest > DateTimeOffset.UtcNow.UtcTicks, "the timer was not armed before the shard failed");
@@ -536,6 +557,25 @@ public sealed class QuicListenerFaultContainmentTests
             async () => await pending.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
         Assert.IsTrue(listener.WakeClosedForTest, "the failed shard left its timer open");
         Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, "the failed shard left its timer armed");
+    }
+
+    [TestMethod]
+    public async Task ATimeoutExceptionHookThrowsTheInjectedException()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+        var expected = new InvalidOperationException("injected timeout exception");
+        server.SessionForTest.NextTimeoutExceptionForTest = expected;
+        InvalidOperationException actual = Assert.ThrowsExactly<InvalidOperationException>(
+            () => server.SessionForTest.Timeout(DateTimeOffset.UtcNow));
+        Assert.AreSame(expected, actual, "the timeout hook did not throw the injected exception");
+        Assert.IsNull(server.SessionForTest.NextTimeoutExceptionForTest, "the timeout exception hook was not cleared");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
     }
 
     [TestMethod]
