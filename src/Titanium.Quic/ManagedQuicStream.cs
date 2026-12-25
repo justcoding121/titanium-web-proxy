@@ -2230,7 +2230,8 @@ public sealed class ManagedQuicStream : Stream
     {
         get
         {
-            if (PeerStoppedSending || Volatile.Read(ref _writeAborted) != 0 || PeerResetPending)
+            if (PeerStoppedSending || Volatile.Read(ref _writeAborted) != 0 || PeerResetPending
+                || _session.PeerResetSeen((ulong)Id))
             {
                 return true;
             }
