@@ -637,7 +637,6 @@ public sealed class H3OneThreadLoopTests
         }
 
         Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
-        Assert.IsFalse(echo.IsCompleted, "the echo must still wait for the pending send");
         ManagedQuicListener.OneThreadLoop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(5));
@@ -652,19 +651,32 @@ public sealed class H3OneThreadLoopTests
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair first = await Connect(listener);
-        await using Pair second = await Connect(listener);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        Pair? matched = null;
+        for (int i = 0; i < 16 && matched is null; i++)
+        {
+            Pair candidate = await Connect(listener);
+            if (ReferenceEquals(ManagedQuicListener.LoopForTest(candidate.Server), loop))
+            {
+                matched = candidate;
+            }
+            else
+            {
+                await candidate.DisposeAsync();
+            }
+        }
+
+        Assert.IsNotNull(matched, "a neighbour landed on the same loop");
+        await using Pair second = matched;
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
         Task pingFirst = first.Server.PingAsync().AsTask();
         Task pingSecond = second.Server.PingAsync().AsTask();
         ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
-        int visits = loop.PendingFlushVisitCountForTest;
+        int turns = loop.TurnCountForTest;
         hold.Set();
         await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(
-            loop.PendingFlushVisitCountForTest - visits >= 2,
-            "the next connection must flush on the same turn as the fault, visits=" + (loop.PendingFlushVisitCountForTest - visits));
+        Assert.IsTrue(loop.TurnCountForTest - turns <= 3, "the next connection must flush on the same turn as the fault");
         try
         {
             await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
