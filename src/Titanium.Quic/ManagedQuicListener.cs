@@ -28,6 +28,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private const int MaxSocketErrorWaitMilliseconds = 1000;
 
+    private const int MaxBenignSocketErrorWaitMilliseconds = 100;
+
     // Receive buffer for the shared listener socket. The host may clamp the request.
     //
     // This stays at 4 MiB because the flow-control window depends on it: QuicFlow.ReceiveWindowBytes advertises a 2 MiB
@@ -99,6 +101,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. The next <see cref="StartServer"/> throws this exception.</summary>
     internal Exception? NextStartServerExceptionForTest { get; set; }
+
+    /// <summary>True once every shard has died and accepts can no longer succeed.</summary>
+    internal bool HasFailed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _shardFailure is not null;
+            }
+        }
+    }
 
     /// <summary>Test hook. The next new server connection throws this exception on its first handled datagram.</summary>
     internal Exception? NextHandshakeExceptionForTest { get; set; }
@@ -178,7 +192,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             for (int i = 0; i < shards.Length; i++)
             {
-                shards[i].Transport.Dispose();
+                DisposeShardTransport(shards[i]);
             }
 
             throw;
@@ -412,7 +426,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         for (int i = 0; i < _shards.Length; i++)
         {
-            _shards[i].Transport.Dispose();
+            DisposeShardTransport(_shards[i]);
         }
 
         for (int i = 0; i < _shards.Length; i++)
@@ -591,13 +605,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return false;
         }
 
+        bool benign = error is SocketException benignSocket && IsBenignSocketError(benignSocket.SocketErrorCode);
         if (error is SocketException socket)
         {
-            if (IsBenignSocketError(socket.SocketErrorCode))
-            {
-                return true;
-            }
-
             if (socket.SocketErrorCode is SocketError.NotSocket or SocketError.OperationAborted && IsSocketClosed(shard))
             {
                 FailShard(shard, error);
@@ -606,7 +616,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         shard.SocketErrorSeries++;
-        if (!shard.SocketErrorReported)
+        if (!benign && !shard.SocketErrorReported)
         {
             shard.SocketErrorReported = true;
             ReportFault(error);
@@ -615,7 +625,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (shard.SocketErrorSeries >= SocketErrorWaitThreshold)
         {
             int exponent = Math.Min(shard.SocketErrorSeries - SocketErrorWaitThreshold, 10);
-            TimeSpan delay = TimeSpan.FromMilliseconds(Math.Min(MaxSocketErrorWaitMilliseconds, 1 << exponent));
+            int cap = benign ? MaxBenignSocketErrorWaitMilliseconds : MaxSocketErrorWaitMilliseconds;
+            TimeSpan delay = TimeSpan.FromMilliseconds(Math.Min(cap, 1 << exponent));
             await WaitBeforeReceiveAsync(delay, cancellationToken).ConfigureAwait(false);
         }
 
@@ -688,13 +699,37 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
+        var deadSessions = new List<QuicConnectionSession>();
         foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
             Tracked tracked = entry.Value;
             if (ReferenceEquals(tracked.Shard, shard))
             {
+                deadSessions.Add(tracked.Session);
                 Contain(tracked, error, force: true);
             }
+        }
+
+        for (int i = 0; i < deadSessions.Count; i++)
+        {
+            try
+            {
+                deadSessions[i].StopSendingForTransportClose().GetAwaiter().GetResult();
+            }
+            catch (Exception stopError) when (ShouldCloseFault(stopError))
+            {
+                // The session is already closed; its pending send finished or was cancelled.
+            }
+        }
+
+        DisposeShardTransport(shard);
+    }
+
+    private static void DisposeShardTransport(UdpShard shard)
+    {
+        if (Interlocked.Exchange(ref shard.TransportDisposed, 1) == 0)
+        {
+            shard.Transport.Dispose();
         }
     }
 
@@ -2670,6 +2705,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal int WakeClosed;
 
         internal int Died;
+
+        internal int TransportDisposed;
     }
 
     private sealed class Tracked
