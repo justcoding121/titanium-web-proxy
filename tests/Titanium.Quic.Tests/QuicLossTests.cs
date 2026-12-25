@@ -100,6 +100,181 @@ public sealed class QuicLossTests
     }
 
     [TestMethod]
+    public void AnAcknowledgedAckOnlyPacketDoesNotLoseEarlierData()
+    {
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 1; number <= 10; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans([0x01]));
+        }
+
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 20, 0, Now, null);
+        var ranges = new QuicAckRange[2];
+        ranges[0] = new QuicAckRange { Length = 0 };
+        ranges[1] = new QuicAckRange { Gap = 17, Length = 0 };
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 20, TimeSpan.Zero, ranges, 2, Now));
+        Assert.AreEqual(0, loss.DeclaredLost);
+        Assert.AreEqual(9, loss.InFlight);
+    }
+
+    [TestMethod]
+    public void DataSentAfterAnAckOnlyPacketIsNotLostByItsHigherNumber()
+    {
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 20, 0, Now, null);
+        for (ulong number = 1; number <= 10; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans([0x01]));
+        }
+
+        var ranges = new QuicAckRange[2];
+        ranges[0] = new QuicAckRange { Length = 0 };
+        ranges[1] = new QuicAckRange { Gap = 13, Length = 4 };
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 20, TimeSpan.Zero, ranges, 2, Now));
+        Assert.AreEqual(0, loss.DeclaredLost);
+        Assert.AreEqual(5, loss.InFlight);
+    }
+
+    [TestMethod]
+    public void ARealGapDeclaresTheMissingPacketsLostExactlyOnce()
+    {
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 1; number <= 10; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans([0x01]));
+        }
+
+        var ranges = new QuicAckRange[2];
+        ranges[0] = new QuicAckRange { Length = 5 };
+        ranges[1] = new QuicAckRange { Gap = 2, Length = 0 };
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 10, TimeSpan.Zero, ranges, 2, Now));
+        Assert.AreEqual(3, loss.DeclaredLost);
+        Assert.AreEqual(0, loss.InFlight);
+        Assert.AreEqual(3, loss.Pending.Count);
+
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 10, TimeSpan.Zero, ranges, 2, Now));
+        Assert.AreEqual(3, loss.DeclaredLost);
+    }
+
+    [TestMethod]
+    public void ThePacketThresholdCountsLaterSendOrder()
+    {
+        var two = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 1; number <= 4; number++)
+        {
+            two.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans([0x01]));
+        }
+
+        var twoRanges = new QuicAckRange[1];
+        twoRanges[0] = new QuicAckRange { Length = 1 };
+        Assert.IsTrue(two.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, twoRanges, 1, Now));
+        Assert.AreEqual(0, two.DeclaredLost);
+
+        var three = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 1; number <= 4; number++)
+        {
+            three.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, Spans([0x01]));
+        }
+
+        var threeRanges = new QuicAckRange[1];
+        threeRanges[0] = new QuicAckRange { Length = 2 };
+        Assert.IsTrue(three.OnAck(QuicPacketKind.OneRtt, 4, TimeSpan.Zero, threeRanges, 1, Now));
+        Assert.AreEqual(1, three.DeclaredLost);
+    }
+
+    [TestMethod]
+    public void ALostPacketFollowedOnlyByAnAckOnlyPacketIsStillFound()
+    {
+        var timed = new QuicLossRecovery(new QuicNewReno());
+        timed.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, Spans([0x01]));
+        timed.OnPacketSent(QuicPacketKind.OneRtt, 2, 1200, Now, Spans([0x01]));
+        timed.OnPacketSent(QuicPacketKind.OneRtt, 20, 0, Now, null);
+        var ranges = new QuicAckRange[2];
+        ranges[0] = new QuicAckRange { Length = 0 };
+        ranges[1] = new QuicAckRange { Gap = 17, Length = 0 };
+        Assert.IsTrue(timed.OnAck(QuicPacketKind.OneRtt, 20, TimeSpan.Zero, ranges, 2, Now + TimeSpan.FromSeconds(1)));
+        Assert.AreEqual(1, timed.DeclaredLost);
+
+        var probed = new QuicLossRecovery(new QuicNewReno());
+        probed.OnPacketSent(QuicPacketKind.OneRtt, 1, 1200, Now, Spans([0x01]));
+        probed.OnPacketSent(QuicPacketKind.OneRtt, 20, 0, Now, null);
+        probed.OnTimeout(Now + TimeSpan.FromSeconds(1));
+        Assert.AreEqual(1, probed.Pending.Count);
+    }
+
+    [TestMethod]
+    public void StagedDataAfterAnAckOnlyPacketIsNotLostByTheAcknowledgedHighNumber()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 80; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count > 0)
+            {
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+
+            count = server.PollTransmit(Now, buffer, out path);
+            if (count > 0)
+            {
+                client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsTrue(server.HandshakeComplete);
+
+        const ulong First = 1000;
+        ulong next = First;
+        int prefill = 0;
+        while (client.BytesInFlight + 1200 <= client.CongestionWindow)
+        {
+            Assert.IsTrue(TransmitStage.Send(client, Path, new byte[1200], track: true, kind: QuicPacketKind.OneRtt, number: next++, payload: Spans([0x01])));
+            Assert.IsTrue(client.PollTransmit(Now, buffer, out _) > 0);
+            prefill++;
+        }
+
+        Assert.IsTrue(prefill >= 4);
+        const int NewData = 8;
+        for (int i = 0; i < NewData; i++)
+        {
+            Assert.IsTrue(TransmitStage.Send(client, Path, new byte[1200], track: true, kind: QuicPacketKind.OneRtt, number: next++, payload: Spans([0x01])));
+        }
+
+        ulong ackOnly = next++;
+        Assert.IsTrue(TransmitStage.Send(client, Path, new byte[40], track: true, kind: QuicPacketKind.OneRtt, number: ackOnly, payload: Spans([0x01]), exempt: true));
+        Assert.AreEqual(40, client.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(ackOnly, client.LastSentApplication);
+
+        var prefillAck = new QuicAckRange[2];
+        prefillAck[0] = new QuicAckRange { Length = 0 };
+        prefillAck[1] = new QuicAckRange { Gap = ackOnly - (First + (ulong)prefill - 1) - 2, Length = (ulong)prefill - 1 };
+        Acknowledge(client, ackOnly, prefillAck, Now);
+
+        for (int i = 0; i < NewData; i++)
+        {
+            Assert.IsTrue(client.PollTransmit(Now, buffer, out _) > 0);
+        }
+
+        Assert.AreEqual(NewData * 1200L, client.BytesInFlight);
+        long windowBefore = client.CongestionWindow;
+        ulong firstData = ackOnly - NewData;
+        var dataAck = new QuicAckRange[2];
+        dataAck[0] = new QuicAckRange { Length = 0 };
+        dataAck[1] = new QuicAckRange { Gap = ackOnly - (firstData + 2) - 2, Length = 2 };
+        Acknowledge(client, ackOnly, dataAck, Now);
+
+        Assert.AreEqual(0, client.DeclaredLost);
+        Assert.AreEqual((NewData - 3) * 1200L, client.BytesInFlight);
+        Assert.IsTrue(client.CongestionWindow >= windowBefore, "the high acknowledgement cut the congestion window");
+    }
+
+    [TestMethod]
     public void AnAckOfAnUnsentPacketCloses()
     {
         using X509Certificate2 certificate = Certificate();
@@ -128,6 +303,22 @@ public sealed class QuicLossTests
 
 
     private static QuicPlaintextSpans Spans(byte[] payload) => QuicPlaintextSpans.FromCopy(payload, payload.Length, pooled: false);
+
+    private static void Acknowledge(QuicConnectionCore core, ulong largest, QuicAckRange[] ranges, DateTimeOffset now)
+    {
+        Span<byte> frame = stackalloc byte[128];
+        var ack = new QuicFrame
+        {
+            Kind = QuicFrameKind.Ack,
+            LargestAcknowledged = largest,
+            AckRangeCount = ranges.Length,
+        };
+        int written = QuicFrameWriter.Write(in ack, ranges, frame);
+        Assert.IsTrue(written > 0);
+        core.ObserveTime(now);
+        core.InjectApplicationPayload(frame[..written]);
+    }
+
     private static TimeSpan ProbeTimeout()
     {
         long rtt = QuicLossRecovery.InitialRtt.Ticks;

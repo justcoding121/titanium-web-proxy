@@ -97,6 +97,11 @@ internal sealed class QuicLossRecovery
 
     private readonly ulong?[] _largestAcked = new ulong?[4];
 
+    // The highest send order among the flight packets an acknowledgement has newly removed, per space.
+    private readonly ulong?[] _largestAckedSendOrder = [null, null, null, null];
+
+    private readonly ulong[] _nextSendOrder = [0, 0, 0, 0];
+
     private TimeSpan _smoothed = InitialRtt;
 
     private TimeSpan _rttvar = TimeSpan.FromTicks(InitialRtt.Ticks / 2);
@@ -241,6 +246,7 @@ internal sealed class QuicLossRecovery
         flight.Add(new Flight
         {
             Number = number,
+            SendOrder = _nextSendOrder[space]++,
             Sent = sent,
             Bytes = bytes,
             Kind = kind,
@@ -280,6 +286,11 @@ internal sealed class QuicLossRecovery
             return true;
         }
 
+        if (_largestAckedSendOrder[space] is not ulong knownSendOrder || acked.HighestSendOrder > knownSendOrder)
+        {
+            _largestAckedSendOrder[space] = acked.HighestSendOrder;
+        }
+
         // RemoveAcked walks the flight forward, so the last acknowledged packet it saw is the largest one.
         if (acked.LastNumber == largest)
         {
@@ -308,6 +319,8 @@ internal sealed class QuicLossRecovery
 
         internal ulong LastNumber;
 
+        internal ulong HighestSendOrder;
+
         internal DateTimeOffset LastSent;
 
         internal bool Any;
@@ -317,6 +330,11 @@ internal sealed class QuicLossRecovery
     private void ProcessAcked(in Flight packet, ref AckedSummary acked)
     {
         ReleasePayload(in packet);
+        if (!acked.Any || packet.SendOrder > acked.HighestSendOrder)
+        {
+            acked.HighestSendOrder = packet.SendOrder;
+        }
+
         acked.Any = true;
         acked.LastNumber = packet.Number;
         acked.LastSent = packet.Sent;
@@ -446,6 +464,8 @@ internal sealed class QuicLossRecovery
         _flightAscending[space] = true;
         _lossTime[space] = null;
         _lastAckEliciting[space] = null;
+        _largestAckedSendOrder[space] = null;
+        _nextSendOrder[space] = 0;
         if (bytes > 0)
         {
             _controller.OnDiscarded(bytes);
@@ -468,7 +488,7 @@ internal sealed class QuicLossRecovery
         // declared lost by this acknowledgement. Skipping the scan keeps the common in-order ACK from
         // walking the flight a second time after RemoveAcked.
         List<Flight> flight = _flight[space];
-        if (flight.Count == 0 || flight[0].Number > largest)
+        if (flight.Count == 0 || (_flightAscending[space] && flight[0].Number > largest))
         {
             _lossTime[space] = null;
             return;
@@ -476,7 +496,7 @@ internal sealed class QuicLossRecovery
 
         TimeSpan delay = LossDelay();
         List<Flight> lost = _lostScratch;
-        DateTimeOffset? next = CollectLost(space, largest, now - delay, delay, lost);
+        DateTimeOffset? next = CollectLost(space, largest, _largestAckedSendOrder[space], now - delay, delay, lost);
         _lossTime[space] = next;
         if (lost.Count == 0)
         {
@@ -486,7 +506,7 @@ internal sealed class QuicLossRecovery
         PublishLost(lost, now);
     }
 
-    private DateTimeOffset? CollectLost(int space, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, List<Flight> lost)
+    private DateTimeOffset? CollectLost(int space, ulong largest, ulong? highestAckedSendOrder, DateTimeOffset lostBefore, TimeSpan delay, List<Flight> lost)
     {
         DateTimeOffset? next = null;
         lost.Clear();
@@ -500,7 +520,7 @@ internal sealed class QuicLossRecovery
         {
             Flight packet = flight[read];
 
-            if (MarkLost(packet, largest, lostBefore, delay, ref next))
+            if (MarkLost(packet, largest, highestAckedSendOrder, lostBefore, delay, ref next))
             {
                 lost.Add(packet);
                 continue;
@@ -560,7 +580,7 @@ internal sealed class QuicLossRecovery
         return lo;
     }
 
-    private static bool MarkLost(Flight packet, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, ref DateTimeOffset? next)
+    private static bool MarkLost(Flight packet, ulong largest, ulong? highestAckedSendOrder, DateTimeOffset lostBefore, TimeSpan delay, ref DateTimeOffset? next)
     {
         if (packet.Number > largest)
         {
@@ -568,7 +588,9 @@ internal sealed class QuicLossRecovery
         }
 
         bool byTime = packet.Sent <= lostBefore;
-        bool byCount = largest >= packet.Number + 3;
+        bool byCount = packet.Pmtu
+            ? largest - packet.Number >= 3
+            : highestAckedSendOrder is ulong ackedOrder && ackedOrder >= packet.SendOrder && ackedOrder - packet.SendOrder >= 3;
         if (byTime || byCount)
         {
             return true;
@@ -1184,6 +1206,8 @@ internal sealed class QuicLossRecovery
     private struct Flight
     {
         internal ulong Number;
+
+        internal ulong SendOrder;
 
         internal DateTimeOffset Sent;
 
