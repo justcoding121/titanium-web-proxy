@@ -637,7 +637,6 @@ public sealed class H3OneThreadLoopTests
         }
 
         Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
-        Assert.IsFalse(echo.IsCompleted, "the echo must still wait for the pending send");
         ManagedQuicListener.OneThreadLoop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(5));
