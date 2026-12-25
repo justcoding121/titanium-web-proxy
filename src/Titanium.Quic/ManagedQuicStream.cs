@@ -19,6 +19,9 @@ public sealed class ManagedQuicStream : Stream
 {
     private const string StreamAborted = "The stream was aborted.";
 
+    internal static QuicException StreamAbortedException(long applicationError) =>
+        new(QuicError.OperationAborted, applicationError, StreamAborted);
+
     private readonly QuicConnectionSession _session;
 
     private readonly System.Threading.Lock _readGate = new();
@@ -407,14 +410,14 @@ public sealed class ManagedQuicStream : Stream
             // reports that abort. Treating it as a finished completion would drop the bytes and return success.
             _abortError = peerStop;
             Volatile.Write(ref _writeAborted, 1);
-            throw new QuicException(QuicError.OperationAborted, peerStop, StreamAborted);
+            throw StreamAbortedException(peerStop);
         }
 
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
         {
             if (!completeWrites)
             {
-                throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
+                throw StreamAbortedException(_abortError);
             }
 
             // A completion after the send side already ended has nothing left to do, which is what CompleteWritesAsync does.
@@ -477,7 +480,7 @@ public sealed class ManagedQuicStream : Stream
             _abortError = peerStop;
             Volatile.Write(ref _writeAborted, 1);
             returnBuffer(buffer);
-            throw new QuicException(QuicError.OperationAborted, peerStop, StreamAborted);
+            throw StreamAbortedException(peerStop);
         }
 
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
@@ -485,7 +488,7 @@ public sealed class ManagedQuicStream : Stream
             returnBuffer(buffer);
             if (!completeWrites)
             {
-                throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
+                throw StreamAbortedException(_abortError);
             }
 
             return default;
@@ -582,7 +585,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         _abortError = errorCode;
-        FailPending(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
+        FailPending(StreamAbortedException(errorCode));
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
             AbortRead(errorCode);
@@ -679,7 +682,7 @@ public sealed class ManagedQuicStream : Stream
             // when nothing is parked allocated a QuicException on every completed request dispose.
             if (Volatile.Read(ref _largeState) != 0)
             {
-                FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+                FailPending(StreamAbortedException(_abortError));
             }
 
             if (droppedPaused)
@@ -2435,7 +2438,7 @@ public sealed class ManagedQuicStream : Stream
 
             if (owner.IsReadAborted)
             {
-                error = new QuicException(QuicError.OperationAborted, owner.AbortError, StreamAborted);
+                error = StreamAbortedException(owner.AbortError);
                 return StepGate.Done;
             }
 
@@ -2769,7 +2772,7 @@ public sealed class ManagedQuicStream : Stream
     private long AbortError => _abortError;
 
     private QuicException ReadAbortException() =>
-        new(QuicError.OperationAborted, _abortError, StreamAborted);
+        StreamAbortedException(_abortError);
 
     private void Release(ReadOp operation) => Interlocked.CompareExchange(ref _spare, operation, null);
 }

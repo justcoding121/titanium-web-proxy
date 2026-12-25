@@ -1174,6 +1174,29 @@ internal sealed class QuicFlow
         return true;
     }
 
+    internal void NoteLocalReset(ulong streamId, long applicationError)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return;
+        }
+
+        stream.LocalReset = true;
+        stream.LocalResetError = applicationError;
+    }
+
+    internal bool TryGetLocalReset(ulong streamId, out long applicationError)
+    {
+        applicationError = 0;
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || !stream.LocalReset)
+        {
+            return false;
+        }
+
+        applicationError = stream.LocalResetError;
+        return true;
+    }
+
     /// <summary>
     /// Drops anything not yet framed and closes the send side. The returned final size is every byte the
     /// application already queued, which is the size a <c>RESET_STREAM</c> must advertise: the peer may
@@ -2090,6 +2113,8 @@ internal sealed class QuicFlow
             StopError = 0;
             FinishRequested = false;
             LocalSendClosed = false;
+            LocalReset = false;
+            LocalResetError = 0;
             Retired = false;
             CreditReturned = false;
             PeerFinished = false;
@@ -2188,6 +2213,11 @@ internal sealed class QuicFlow
         internal bool FinishRequested;
 
         internal bool LocalSendClosed;
+
+        internal bool LocalReset;
+
+        /// <summary>Application error of a locally sent RESET_STREAM. Zero until this endpoint resets the send side.</summary>
+        internal long LocalResetError;
 
         internal bool Retired;
 
