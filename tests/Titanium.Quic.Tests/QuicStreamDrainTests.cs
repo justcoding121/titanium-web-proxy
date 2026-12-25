@@ -236,6 +236,59 @@ public sealed class QuicStreamDrainTests
         session.RetireStream(stream);
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ATimerWakeDoesNotResumeABulkReadOnTheCallingThread()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        core.StartServer(ServerId, certificate, Parameters(1 << 20));
+        Inject(core, 0, new byte[1024]);
+        using var session = Session(core);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+        stream.InlineBulkReadContinuation = true;
+
+        byte[] buffer = new byte[2048];
+        ValueTask<int> read = stream.ReadAsync(buffer);
+        Assert.IsFalse(read.IsCompleted, "the bulk read parks until the connection notifies");
+
+        int continuationThread = -1;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        read.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() =>
+        {
+            continuationThread = Environment.CurrentManagedThreadId;
+            try
+            {
+                _ = read.ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+            }
+
+            done.TrySetResult(true);
+        });
+
+        int wakeThread = -1;
+        var wake = new Thread(() =>
+        {
+            wakeThread = Environment.CurrentManagedThreadId;
+            session.Close(0);
+            session.WakeDueForTest(DateTimeOffset.UtcNow);
+        })
+        {
+            IsBackground = true,
+        };
+        wake.Start();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreNotEqual(
+            wakeThread,
+            continuationThread,
+            "the timer wake must not run the bulk read continuation on its calling thread");
+        session.RetireStream(stream);
+    }
+
     private static QuicConnectionSession Session(QuicConnectionCore core)
     {
         var transport = new NullTransport();

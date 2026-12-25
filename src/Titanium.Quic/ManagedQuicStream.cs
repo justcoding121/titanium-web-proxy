@@ -617,7 +617,7 @@ public sealed class ManagedQuicStream : Stream
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Notify(ref List<ReadOp>? deferredInline)
+    internal void Notify(ref List<ReadOp>? deferredInline, bool resumeInline = true)
     {
         ReadOp? first;
         List<ReadOp>? more;
@@ -637,12 +637,12 @@ public sealed class ManagedQuicStream : Stream
         // A read that did not opt in resumes on the pool, so its code never runs on the thread that called
         // Notify. An opted-in bulk read publishes its continuation inline, but the caller defers that publish
         // until after the dispatch lock is released so the origin write never runs under it.
-        first?.WakeDeferred(ref deferredInline);
+        first?.WakeDeferred(ref deferredInline, resumeInline);
         if (more is not null)
         {
             for (int i = 0; i < more.Count; i++)
             {
-                more[i].WakeDeferred(ref deferredInline);
+                more[i].WakeDeferred(ref deferredInline, resumeInline);
             }
         }
 
@@ -1737,11 +1737,11 @@ public sealed class ManagedQuicStream : Stream
 
         internal void ArmPeerReset(Exception error) => _deliveryError = error;
 
-        internal void CompleteFromDelivery(int count)
+        internal void CompleteFromDelivery(int count, bool resumeInline = true)
         {
             Exception? error = _deliveryError;
             _deliveryError = null;
-            Finish(count, error, _inlineContinuation);
+            Finish(count, error, _inlineContinuation && resumeInline);
         }
 
         internal void FailFromDelivery(Exception error) => Finish(0, error);
@@ -1790,7 +1790,7 @@ public sealed class ManagedQuicStream : Stream
         // Wakes a read from Notify, which runs under the connection's dispatch lock. An opted-in inline
         // continuation is collected here and published by the caller after that lock is released, so the
         // origin write never runs under the dispatch lock.
-        internal void WakeDeferred(ref List<ReadOp>? deferredInline)
+        internal void WakeDeferred(ref List<ReadOp>? deferredInline, bool resumeInline = true)
         {
 #if QUIC_TRACE
             QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
@@ -1802,7 +1802,7 @@ public sealed class ManagedQuicStream : Stream
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
             {
-                if (_inlineContinuation)
+                if (_inlineContinuation && resumeInline)
                 {
                     deferredInline ??= new List<ReadOp>(1);
                     Finish(result, error, inlineContinuation: true, deferredInline);
@@ -1817,7 +1817,7 @@ public sealed class ManagedQuicStream : Stream
         // Completes a read whose bytes the connection already copied into its destination (a pre-pull), on the
         // thread that delivered them, instead of queueing a separate pool item to run Step. An opted-in bulk
         // read publishes its continuation inline on this thread; every other read keeps the asynchronous publish.
-        internal void CompletePrePulled()
+        internal void CompletePrePulled(bool resumeInline = true)
         {
             if (QuicPathCounters.Enabled)
             {
@@ -1826,7 +1826,7 @@ public sealed class ManagedQuicStream : Stream
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
             {
-                Finish(result, error, _inlineContinuation);
+                Finish(result, error, _inlineContinuation && resumeInline);
             }
         }
 
