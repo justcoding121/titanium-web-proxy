@@ -127,8 +127,8 @@ jobs:
             ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
           Write-Host "expected tests: $($expected -join ', ')"
 
-          # Other HTTP/3 integration tests run beside the repeat loop as load.
-          $loadFilter = 'FullyQualifiedName~Http3&FullyQualifiedName!~Http3BridgeTests.'
+          # Other integration tests run beside the repeat loop as load.
+          $loadFilter = 'FullyQualifiedName!~Http3BridgeTests.&TestCategory!=Slow'
           $loadLog = Join-Path $root 'load.log'
           $loadArgs = @(
             'test', $project,
@@ -165,10 +165,8 @@ jobs:
                 [xml]$x = Get-Content -Raw -LiteralPath $trx
                 foreach ($r in @($x.TestRun.Results.UnitTestResult)) {
                   $full = [string]$r.testName
-                  if ($full -match 'Http3BridgeTests\.') {
-                    $short = $full.Substring($full.LastIndexOf('.') + 1)
-                    if ($short) { $outcomes[$short] = [string]$r.outcome }
-                  }
+                  $short = $full.Substring($full.LastIndexOf('.') + 1)
+                  if ($short) { $outcomes[$short] = [string]$r.outcome }
                 }
               }
               catch {
