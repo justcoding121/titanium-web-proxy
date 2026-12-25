@@ -307,7 +307,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
 
-    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null)
+    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null, IEntropySource? entropy = null)
     {
         _client = true;
         _limitAmplification = false;
@@ -322,7 +322,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         InstallInitial(remoteId, clientSend: true);
         RememberLocalLimits(transportParameters, fromServer: false);
         bool offerEarly = _zeroRtt && fingerprintProfile is null;
-        _engine = new TlsEngine(TlsRole.Client, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
+        _engine = new TlsEngine(TlsRole.Client, entropy: entropy, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
         {
             DatagramTransport = true,
             LocalTransportParameters = transportParameters.ToArray(),
@@ -1653,6 +1653,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (written == 0)
         {
             _buffers.Return(buffer);
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
+            }
+
             return;
         }
 
@@ -2423,6 +2428,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
             if (buffer.Shared)
             {
                 RewindFlight(buffer.FlightAt);
+            }
+
+            // A native seal failure zeros the packet and poisons the protector. The packet number is not
+            // advanced, so a retry would reuse the nonce. Close instead of sealing again.
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
             }
 
             return 0;
