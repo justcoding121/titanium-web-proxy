@@ -68,26 +68,17 @@ public sealed class QuicAckDelayOverflowTests
 
     private static async Task ConnectWithExponent(ulong exponent)
     {
-        ulong previous = QuicConnectionSession.AckDelayExponentForTest;
-        QuicConnectionSession.AckDelayExponentForTest = exponent;
-        try
-        {
-            using X509Certificate2 certificate = Certificate();
-            await using ManagedQuicListener listener = await Listen(certificate);
-            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-            await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
-            await using ManagedQuicConnection server = await accept;
-            Assert.AreEqual(exponent, server.SessionForTest.PeerAckDelayExponent);
-            await client.PingAsync(cancel.Token);
-            Assert.IsFalse(server.SessionForTest.IsClosed);
-            await client.CloseAsync(0, cancel.Token);
-            await server.CloseAsync(0, cancel.Token);
-        }
-        finally
-        {
-            QuicConnectionSession.AckDelayExponentForTest = previous;
-        }
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token, exponent);
+        await using ManagedQuicConnection server = await accept;
+        Assert.AreEqual(exponent, server.SessionForTest.PeerAckDelayExponent);
+        await client.PingAsync(cancel.Token);
+        Assert.IsFalse(server.SessionForTest.IsClosed);
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
     }
 
     private static ValueTask<ManagedQuicListener> Listen(X509Certificate2 certificate) =>
@@ -100,11 +91,12 @@ public sealed class QuicAckDelayOverflowTests
             }),
         });
 
-    private static ValueTask<ManagedQuicConnection> Connect(IPEndPoint remote, CancellationToken cancellationToken) =>
+    private static ValueTask<ManagedQuicConnection> Connect(IPEndPoint remote, CancellationToken cancellationToken, ulong ackDelayExponent = 3) =>
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = remote,
             HandshakeTimeout = TimeSpan.FromSeconds(5),
+            AckDelayExponentForTest = ackDelayExponent,
             ClientAuthenticationOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = "localhost",

@@ -35,6 +35,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private readonly bool _ownsTransport;
 
+    private QuicSessionTestFaults? _faults;
+
     private readonly CancellationTokenSource _stop = new();
 
     private readonly TaskCompletionSource<bool> _handshake = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -212,10 +214,14 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal bool IsClosing => ForceClosingForTest || _disposed || IsClosed || _stop.IsCancellationRequested;
+    internal bool IsClosing => Volatile.Read(ref _faults)?.ForceClosing == true || _disposed || IsClosed || _stop.IsCancellationRequested;
 
     /// <summary>Test hook. Treats this session as closing without disposing it.</summary>
-    internal bool ForceClosingForTest { get; set; }
+    internal bool ForceClosingForTest
+    {
+        get => Volatile.Read(ref _faults)?.ForceClosing ?? false;
+        set => Faults.ForceClosing = value;
+    }
     /// <summary>
     /// True once the connection is closed, read without the gate. A read that has seen nothing notified to its stream parks
     /// only when this is false: a connection that died before the stream was opened moves no generation, so parking on it
@@ -352,76 +358,135 @@ internal sealed class QuicConnectionSession : IDisposable
     /// connection's datagram take a long time, so it can prove the listener reads the next datagram meanwhile, or to
     /// keep a peer from answering so a loss probe has to leave on its own.
     /// </summary>
-    internal SemaphoreSlim? HoldForTest { get; set; }
+    internal SemaphoreSlim? HoldForTest
+    {
+        get => Volatile.Read(ref _faults)?.Hold;
+        set => Faults.Hold = value;
+    }
 
     /// <summary>Test hook. The next <see cref="Handle"/> throws, so a listener test can fault one connection.</summary>
-    internal bool FaultNextHandleForTest { get; set; }
+    internal bool FaultNextHandleForTest
+    {
+        get => Volatile.Read(ref _faults)?.FaultNextHandle ?? false;
+        set => Faults.FaultNextHandle = value;
+    }
 
     /// <summary>Test hook. The next <see cref="Handle"/> throws this exception.</summary>
-    internal Exception? NextHandleExceptionForTest { get; set; }
+    internal Exception? NextHandleExceptionForTest
+    {
+        get => Volatile.Read(ref _faults)?.NextHandleException;
+        set => Faults.NextHandleException = value;
+    }
 
     /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws.</summary>
-    internal bool FaultNextTimeoutForTest { get; set; }
+    internal bool FaultNextTimeoutForTest
+    {
+        get => Volatile.Read(ref _faults)?.FaultNextTimeout ?? false;
+        set => Faults.FaultNextTimeout = value;
+    }
 
     /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws this exception.</summary>
-    internal Exception? NextTimeoutExceptionForTest { get; set; }
+    internal Exception? NextTimeoutExceptionForTest
+    {
+        get => Volatile.Read(ref _faults)?.NextTimeoutException;
+        set => Faults.NextTimeoutException = value;
+    }
 
     /// <summary>Test hook. The next <see cref="ReleaseAcknowledgement"/> throws.</summary>
-    internal bool FaultNextReleaseForTest { get; set; }
+    internal bool FaultNextReleaseForTest
+    {
+        get => Volatile.Read(ref _faults)?.FaultNextRelease ?? false;
+        set => Faults.FaultNextRelease = value;
+    }
 
     /// <summary>Test hook. The next <see cref="ReleaseAcknowledgement"/> throws this exception.</summary>
-    internal Exception? NextReleaseExceptionForTest { get; set; }
+    internal Exception? NextReleaseExceptionForTest
+    {
+        get => Volatile.Read(ref _faults)?.NextReleaseException;
+        set => Faults.NextReleaseException = value;
+    }
 
     /// <summary>Test hook. The next <see cref="StartFlush"/> throws.</summary>
-    internal bool FaultNextFlushForTest { get; set; }
+    internal bool FaultNextFlushForTest
+    {
+        get => Volatile.Read(ref _faults)?.FaultNextFlush ?? false;
+        set => Faults.FaultNextFlush = value;
+    }
 
     /// <summary>Test hook. The next <see cref="PostedFlush"/> throws this exception.</summary>
-    internal Exception? NextPostedFlushExceptionForTest { get; set; }
-
-    private Exception? _nextSendExceptionForTest;
-
-    private int _sendFaultsForTest;
-
-    private int _nextSendExceptionMinCountForTest = 1;
-
-    /// <summary>Test hook. The next socket send fails with this exception.</summary>
-    internal Exception? NextSendExceptionForTest
+    internal Exception? NextPostedFlushExceptionForTest
     {
-        get => Volatile.Read(ref _nextSendExceptionForTest);
-        set => Volatile.Write(ref _nextSendExceptionForTest, value);
+        get => Volatile.Read(ref _faults)?.NextPostedFlushException;
+        set => Faults.NextPostedFlushException = value;
     }
-
-    /// <summary>Test hook. The next socket send fails only when it carries at least this many datagrams.</summary>
-    internal int NextSendExceptionMinCountForTest
-    {
-        get => Volatile.Read(ref _nextSendExceptionMinCountForTest);
-        set => Volatile.Write(ref _nextSendExceptionMinCountForTest, value);
-    }
-
-    internal int SendFaultsForTest => Volatile.Read(ref _sendFaultsForTest);
 
     /// <summary>Test hook. The next <see cref="Close"/> throws.</summary>
-    internal bool FaultNextCloseForTest { get; set; }
+    internal bool FaultNextCloseForTest
+    {
+        get => Volatile.Read(ref _faults)?.FaultNextClose ?? false;
+        set => Faults.FaultNextClose = value;
+    }
 
-    /// <summary>Test hook. The client advertises this <c>ack_delay_exponent</c>.</summary>
-    internal static ulong AckDelayExponentForTest { get; set; } = 3;
+    private QuicSessionTestFaults Faults
+    {
+        get
+        {
+            QuicSessionTestFaults? faults = Volatile.Read(ref _faults);
+            if (faults is not null)
+            {
+                return faults;
+            }
+
+            var created = new QuicSessionTestFaults();
+            return Interlocked.CompareExchange(ref _faults, created, null) ?? created;
+        }
+    }
+
+    private sealed class QuicSessionTestFaults
+    {
+        internal SemaphoreSlim? Hold;
+
+        internal bool FaultNextHandle;
+
+        internal Exception? NextHandleException;
+
+        internal bool FaultNextTimeout;
+
+        internal Exception? NextTimeoutException;
+
+        internal bool FaultNextRelease;
+
+        internal Exception? NextReleaseException;
+
+        internal bool FaultNextFlush;
+
+        internal Exception? NextPostedFlushException;
+
+        internal bool FaultNextClose;
+
+        internal bool ForceClosing;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
-        // Test hook: a stalled worker. See HoldForTest.
-        HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
-        if (NextHandleExceptionForTest is { } handleError)
+        if (Volatile.Read(ref _faults) is { } faults)
         {
-            NextHandleExceptionForTest = null;
-            throw handleError;
+            // Test hook: a stalled worker. See HoldForTest.
+            faults.Hold?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+            if (faults.NextHandleException is { } handleError)
+            {
+                faults.NextHandleException = null;
+                throw handleError;
+            }
+
+            if (faults.FaultNextHandle)
+            {
+                faults.FaultNextHandle = false;
+                throw new InvalidOperationException("injected handle fault");
+            }
         }
 
-        if (FaultNextHandleForTest)
-        {
-            FaultNextHandleForTest = false;
-            throw new InvalidOperationException("injected handle fault");
-        }
         lock (_gate)
         {
             if (_disposed)
@@ -871,17 +936,20 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void ReleaseAcknowledgement()
     {
-        if (NextReleaseExceptionForTest is { } releaseFault)
+        if (Volatile.Read(ref _faults) is { } faults)
         {
-            NextReleaseExceptionForTest = null;
-            FaultNextReleaseForTest = false;
-            throw releaseFault;
-        }
+            if (faults.NextReleaseException is { } releaseFault)
+            {
+                faults.NextReleaseException = null;
+                faults.FaultNextRelease = false;
+                throw releaseFault;
+            }
 
-        if (FaultNextReleaseForTest)
-        {
-            FaultNextReleaseForTest = false;
-            throw new InvalidOperationException("injected release fault");
+            if (faults.FaultNextRelease)
+            {
+                faults.FaultNextRelease = false;
+                throw new InvalidOperationException("injected release fault");
+            }
         }
 
         lock (_gate)
@@ -954,17 +1022,20 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         flush = false;
         notify = false;
-        if (NextTimeoutExceptionForTest is { } timeoutFault)
+        if (Volatile.Read(ref _faults) is { } faults)
         {
-            NextTimeoutExceptionForTest = null;
-            FaultNextTimeoutForTest = false;
-            throw timeoutFault;
-        }
+            if (faults.NextTimeoutException is { } timeoutFault)
+            {
+                faults.NextTimeoutException = null;
+                faults.FaultNextTimeout = false;
+                throw timeoutFault;
+            }
 
-        if (FaultNextTimeoutForTest)
-        {
-            FaultNextTimeoutForTest = false;
-            throw new InvalidOperationException("injected timeout fault");
+            if (faults.FaultNextTimeout)
+            {
+                faults.FaultNextTimeout = false;
+                throw new InvalidOperationException("injected timeout fault");
+            }
         }
 
         lock (_gate)
@@ -1147,9 +1218,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void Close(long errorCode)
     {
-        if (FaultNextCloseForTest)
+        if (Volatile.Read(ref _faults) is { } faults && faults.FaultNextClose)
         {
-            FaultNextCloseForTest = false;
+            faults.FaultNextClose = false;
             throw new InvalidOperationException("injected close fault");
         }
 
@@ -2005,9 +2076,9 @@ internal sealed class QuicConnectionSession : IDisposable
         Interlocked.Exchange(ref _flushPosted, 0);
         try
         {
-            if (NextPostedFlushExceptionForTest is { } injected)
+            if (Volatile.Read(ref _faults) is { } faults && faults.NextPostedFlushException is { } injected)
             {
-                NextPostedFlushExceptionForTest = null;
+                faults.NextPostedFlushException = null;
                 throw injected;
             }
 
@@ -2037,9 +2108,9 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ValueTask StartFlush(bool wait, bool runActorInline = false)
     {
-        if (FaultNextFlushForTest)
+        if (Volatile.Read(ref _faults) is { } faults && faults.FaultNextFlush)
         {
-            FaultNextFlushForTest = false;
+            faults.FaultNextFlush = false;
             return ValueTask.FromException(new InvalidOperationException("injected flush fault"));
         }
 
@@ -2910,15 +2981,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool TryTransmit(ReadOnlyMemory<byte>[] slices, int count, out ValueTask<int> send, out Exception? error)
     {
-        if (count >= Volatile.Read(ref _nextSendExceptionMinCountForTest)
-            && Interlocked.Exchange(ref _nextSendExceptionForTest, null) is { } sendFault)
-        {
-            Interlocked.Increment(ref _sendFaultsForTest);
-            send = default;
-            error = sendFault;
-            return false;
-        }
-
         try
         {
 #if QUIC_TRACE

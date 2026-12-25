@@ -107,6 +107,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
 
+    private bool _shardFailureRecorded;
+
+    private Exception? _shardFailure;
+
     private readonly bool _injected;
 
     private readonly bool _enableEarlyData;
@@ -133,8 +137,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 Task loop = RunShardAsync(shards[i], _stop.Token);
                 shards[i].Loop = loop;
                 _ = loop.ContinueWith(
-                    static (task, state) => ((ManagedQuicListener)state!).OnShardLoopFaulted(task),
-                    this,
+                    static (task, state) =>
+                    {
+                        var pair = ((ManagedQuicListener Listener, UdpShard Shard))state!;
+                        pair.Listener.OnShardLoopFaulted(pair.Shard, task);
+                    },
+                    (this, shards[i]),
                     CancellationToken.None,
                     TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
@@ -285,7 +293,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ManagedQuicConnectionOptionsCallback callback,
         TimeSpan handshakeTimeout)
     {
-        return new ManagedQuicListener([new UdpShard(transport, ReceiveReactorPool.Shared)], callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
+        return CreateForTest([transport], callback, handshakeTimeout);
+    }
+
+    internal static ManagedQuicListener CreateForTest(
+        IUdpPacketTransport[] transports,
+        ManagedQuicConnectionOptionsCallback callback,
+        TimeSpan handshakeTimeout)
+    {
+        ArgumentNullException.ThrowIfNull(transports);
+        if (transports.Length == 0)
+        {
+            throw new ArgumentException("A listener needs at least one transport.", nameof(transports));
+        }
+
+        var shards = new UdpShard[transports.Length];
+        for (int i = 0; i < transports.Length; i++)
+        {
+            shards[i] = new UdpShard(transports[i], ReceiveReactorPool.Shared);
+        }
+
+        return new ManagedQuicListener(shards, callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
     }
 
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
@@ -329,6 +357,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         TaskCompletionSource<ManagedQuicConnection> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
+            if (_shardFailure is { } failure)
+            {
+                throw failure;
+            }
+
             if (_ready.Count > 0)
             {
                 return _ready.Dequeue();
@@ -623,11 +656,59 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private void FailShard(UdpShard shard, Exception error)
+    private void FailShard(UdpShard shard, Exception error, Exception? acceptError = null)
     {
+        if (IsStopping || Interlocked.Exchange(ref shard.Died, 1) != 0)
+        {
+            return;
+        }
+
         CloseShardWake(shard);
         ReportFault(error);
-        FailAllWaiters(error);
+
+        TaskCompletionSource<ManagedQuicConnection>[]? waiters = null;
+        Exception? failure = null;
+        lock (_gate)
+        {
+            if (!_shardFailureRecorded && AllShardsDead())
+            {
+                _shardFailureRecorded = true;
+                _shardFailure = acceptError ?? error;
+                failure = _shardFailure;
+                waiters = _waiters.ToArray();
+                _waiters.Clear();
+            }
+        }
+
+        if (waiters is not null && failure is not null)
+        {
+            for (int i = 0; i < waiters.Length; i++)
+            {
+                waiters[i].TrySetException(failure);
+            }
+        }
+
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            Tracked tracked = entry.Value;
+            if (ReferenceEquals(tracked.Shard, shard))
+            {
+                Contain(tracked, error, force: true);
+            }
+        }
+    }
+
+    private bool AllShardsDead()
+    {
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            if (Volatile.Read(ref _shards[i].Died) == 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void CloseShardWake(UdpShard shard)
@@ -1618,7 +1699,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
-        var session = new QuicConnectionSession(core, shard.Transport, LocalEndPoint, remote, ownsTransport: false);
+        var session = new QuicConnectionSession(core, shard.Transport, shard.Transport.LocalEndpoint, remote, ownsTransport: false);
         var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
         // A server response sends on the writer that produced it. Packing several responses into one actor
@@ -2014,14 +2095,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ReportFault(exception);
     }
 
-    private void Contain(Tracked tracked, Exception exception)
+    private void Contain(Tracked tracked, Exception exception, bool force = false)
     {
-        if (exception is SocketException)
+        if (!force && exception is SocketException)
         {
             return;
         }
 
-        if (IsQuietClose(tracked, exception))
+        if (!force && IsQuietClose(tracked, exception))
         {
             Forget(tracked.Key, tracked);
             return;
@@ -2116,7 +2197,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicEventSource.Log.ConnectionFault(FormatFault(exception));
     }
 
-    private void OnShardLoopFaulted(Task loop)
+    private void OnShardLoopFaulted(UdpShard shard, Task loop)
     {
         Exception? error = loop.Exception?.InnerException ?? loop.Exception;
         if (error is null || IsStopping)
@@ -2124,8 +2205,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        ReportFault(error);
-        FailAllWaiters(error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
+        FailShard(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
     }
 
     private void FailClaimed(Exception error)
@@ -2137,21 +2217,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         waiter?.TrySetException(error);
-    }
-
-    private void FailAllWaiters(Exception error)
-    {
-        TaskCompletionSource<ManagedQuicConnection>[] waiters;
-        lock (_gate)
-        {
-            waiters = _waiters.ToArray();
-            _waiters.Clear();
-        }
-
-        for (int i = 0; i < waiters.Length; i++)
-        {
-            waiters[i].TrySetException(error);
-        }
     }
 
     private static X509Certificate2 Certificate(ManagedQuicServerConnectionOptions options)
@@ -2603,6 +2668,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal QuicDeadlineWake? Wake;
 
         internal int WakeClosed;
+
+        internal int Died;
     }
 
     private sealed class Tracked
