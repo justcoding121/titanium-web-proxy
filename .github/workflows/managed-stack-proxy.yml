@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   proxy-suites:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -70,3 +71,190 @@ jobs:
             echo
             echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  h3-bridge-repeat:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [0, 1]
+    env:
+      TITANIUM_ALLOW_WILDCARD_BIND_TESTS: 1
+      TITANIUM_SKIP_ROOT_STORE_UI: 1
+      TITANIUM_NO_ELEVATE: 1
+      TITANIUM_REQUIRE_QUIC: "1"
+      TWP_MANAGED_TLS: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      - name: Assert in-box MsQuic (Windows)
+        shell: pwsh
+        run: |
+          if (-not [System.Net.Quic.QuicListener]::IsSupported) {
+            throw 'QuicListener.IsSupported is false on windows-latest (expected in-box MsQuic)'
+          }
+
+      - name: Restore and build integration tests
+        run: |
+          dotnet restore tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
+          dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --no-restore --warnaserror
+
+      - name: Repeat Http3BridgeTests 30 times with parallel load
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $project = 'tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj'
+          $settings = 'tests/integration-shard.runsettings'
+          $prefix = 'Titanium.Web.Proxy.IntegrationTests.Http3BridgeTests'
+          $classFilter = "FullyQualifiedName~$prefix."
+          $root = Join-Path $PWD 'blame-hang'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+
+          $source = Get-Content -Raw 'tests/Titanium.Web.Proxy.IntegrationTests/Http3BridgeTests.cs'
+          $expected = [regex]::Matches($source, '\[TestMethod\][\s\S]*?public\s+async\s+Task\s+(\w+)') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          Write-Host "expected tests: $($expected -join ', ')"
+
+          # Other HTTP/3 integration tests run beside the repeat loop as load.
+          $loadFilter = 'FullyQualifiedName~Http3&FullyQualifiedName!~Http3BridgeTests.'
+          $loadLog = Join-Path $root 'load.log'
+          $loadArgs = @(
+            'test', $project,
+            '--configuration', 'Release',
+            '--no-build', '--no-restore',
+            '--settings', $settings,
+            '--filter', $loadFilter,
+            '--logger', 'console;verbosity=minimal'
+          )
+          $load = Start-Process -FilePath 'dotnet' -ArgumentList $loadArgs -PassThru `
+            -RedirectStandardOutput $loadLog -RedirectStandardError "$loadLog.err"
+          Write-Host "load: pid=$($load.Id) filter=$loadFilter"
+
+          function Invoke-TestRun([string]$testFilter, [string]$runDir, [string]$tag) {
+            $trx = Join-Path $runDir "$tag.trx"
+            $log = Join-Path $runDir "$tag.log"
+            $argsList = @(
+              'test', $project,
+              '--configuration', 'Release',
+              '--no-build', '--no-restore',
+              '--settings', $settings,
+              '--filter', $testFilter,
+              '--blame-hang', '--blame-hang-timeout', '30s',
+              '--blame-hang-dump-type', 'full',
+              '--results-directory', $runDir,
+              '--logger', "trx;LogFileName=$tag.trx",
+              '--logger', 'console;verbosity=normal'
+            )
+            & dotnet @argsList *> $log
+            $exit = $LASTEXITCODE
+            $outcomes = @{}
+            if (Test-Path -LiteralPath $trx) {
+              try {
+                [xml]$x = Get-Content -Raw -LiteralPath $trx
+                foreach ($r in @($x.TestRun.Results.UnitTestResult)) {
+                  $full = [string]$r.testName
+                  if ($full -match 'Http3BridgeTests\.') {
+                    $short = $full.Substring($full.LastIndexOf('.') + 1)
+                    if ($short) { $outcomes[$short] = [string]$r.outcome }
+                  }
+                }
+              }
+              catch {
+                Write-Host "  TRX parse failed: $($_.Exception.Message)"
+              }
+            }
+            $text = ''
+            if (Test-Path -LiteralPath $log) { $text = Get-Content -Raw -LiteralPath $log }
+            $hang = $null
+            if ($text -match 'The test running when the crash occurred:\s*\r?\n\s*(?<name>\S+)') {
+              $hang = $Matches['name'] -replace '^.*\.', ''
+            }
+            if ($exit -ne 0) {
+              Write-Host ("  tag={0} exit={1} hang={2}" -f $tag, $exit, $hang)
+              Get-ChildItem -LiteralPath $runDir -Recurse -File -Include *.dmp,Sequence_*.xml -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host ("  artifact: " + $_.FullName) }
+            }
+            return [pscustomobject]@{ Exit = $exit; Outcomes = $outcomes; Hang = $hang }
+          }
+
+          $stats = @{}
+          foreach ($name in $expected) {
+            $stats[$name] = @{ Passed = 0; Failed = 0; Hang = 0; Other = 0 }
+          }
+          $abnormal = 0
+          try {
+            for ($i = 1; $i -le 30; $i++) {
+              $runDir = Join-Path $root ("repeat-{0:d2}" -f $i)
+              New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+              $results = @{}
+              $pending = @($expected)
+              $tag = 'repeat'
+              while ($pending.Count -gt 0) {
+                if ($pending.Count -eq $expected.Count) {
+                  $filter = $classFilter
+                }
+                else {
+                  $filter = ($pending | ForEach-Object { "FullyQualifiedName=$prefix.$_" }) -join '|'
+                }
+                $run = Invoke-TestRun $filter $runDir $tag
+                foreach ($kv in $run.Outcomes.GetEnumerator()) { $results[$kv.Key] = $kv.Value }
+                if ($run.Hang) { $results[$run.Hang] = 'Hang' }
+                $before = $pending.Count
+                $pending = @($pending | Where-Object { -not $results.ContainsKey($_) })
+                if ($run.Exit -ne 0) { $abnormal++ }
+                if ($pending.Count -eq $before) {
+                  foreach ($p in $pending) { $results[$p] = 'Other' }
+                  break
+                }
+                $tag = 'remaining'
+              }
+              Write-Host ("repeat {0:d2}: " -f $i) -NoNewline
+              foreach ($name in $expected) {
+                $status = 'Other'
+                if ($results.ContainsKey($name)) {
+                  switch ($results[$name].ToLowerInvariant()) {
+                    'passed' { $status = 'Passed' }
+                    'failed' { $status = 'Failed' }
+                    'hang' { $status = 'Hang' }
+                    default { $status = 'Other' }
+                  }
+                }
+                $stats[$name][$status]++
+                Write-Host ("{0}={1} " -f $name, $status) -NoNewline
+              }
+              Write-Host ''
+            }
+          }
+          finally {
+            if ($load -and -not $load.HasExited) {
+              try { Stop-Process -Id $load.Id -Force } catch {}
+            }
+          }
+
+          Write-Host '=== PASS/FAIL/HANG per test ==='
+          foreach ($name in $expected) {
+            $s = $stats[$name]
+            Write-Host ("{0}: passed={1} failed={2} hang={3} other={4}" -f $name, $s.Passed, $s.Failed, $s.Hang, $s.Other)
+          }
+          if ($abnormal -gt 0) { exit 1 }
+
+      - name: Upload hang dumps and test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-bridge-hang-${{ matrix.repeat }}
+          path: blame-hang
+          if-no-files-found: warn
+          retention-days: 7
