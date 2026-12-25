@@ -18,6 +18,137 @@ public sealed class QuicStageWindowTests
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
 
     [TestMethod]
+    public void ALargeBodyWithAWindowNotAMultipleOfThePacketSizeFillsEveryPacketButTheLast()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var controller = new FixedWindowController { Window = 12000 };
+        using var client = new QuicConnectionCore(controller);
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Settle(client, server, Now);
+        controller.Window = 5000;
+        int packetSize = client.PathMtu;
+        byte[] body = new byte[50000];
+        Random.Shared.NextBytes(body);
+        Assert.AreEqual(body.Length, client.SendStream(4, body));
+
+        var sizes = new List<int>();
+        int rounds = Transfer(client, server, body.Length, controller, sizes);
+        Assert.IsTrue(rounds is > 0 and < 200, "rounds " + rounds);
+        Assert.IsTrue(sizes.Count > 2, "packets " + sizes.Count);
+        for (int i = 0; i < sizes.Count - 1; i++)
+        {
+            Assert.AreEqual(packetSize, sizes[i], "packet " + i + " of " + sizes.Count + " was " + sizes[i]);
+        }
+
+        Assert.IsTrue(sizes[^1] < packetSize, "the last packet carries the short tail, was " + sizes[^1]);
+        Assert.AreEqual(body.Length, server.ReceivedStreamLength);
+    }
+
+    [TestMethod]
+    public void ATailThatFitsTheRemainingRoomIsSentAtOnce()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var controller = new FixedWindowController { Window = 12000 };
+        using var client = new QuicConnectionCore(controller);
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Settle(client, server, Now);
+        controller.Window = 5000;
+        int packetSize = client.PathMtu;
+
+        byte[] body = new byte[1173 + (3 * 1171) + 50];
+        Random.Shared.NextBytes(body);
+        Assert.AreEqual(body.Length, client.SendStream(4, body));
+
+        List<Datagram> flight = Drain(client, Now);
+        Assert.AreEqual(5, flight.Count, "the tail rode the same flight");
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.AreEqual(packetSize, flight[i].Bytes.Length, "packet " + i);
+        }
+
+        Assert.IsTrue(flight[4].Bytes.Length < packetSize, "the tail is the only short packet");
+        Assert.IsTrue(client.BytesInFlight <= controller.CongestionWindow,
+            "bytes in flight " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow);
+        Deliver(server, flight, Now);
+        Assert.AreEqual(body.Length, server.ReceivedStreamLength);
+        CollectionAssert.AreEqual(body, server.ReceivedStream);
+    }
+
+    [TestMethod]
+    public void AWindowSmallerThanOnePacketStillMakesProgress()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var controller = new FixedWindowController { Window = 12000 };
+        using var client = new QuicConnectionCore(controller);
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Settle(client, server, Now);
+        controller.Window = 900;
+        byte[] body = new byte[3000];
+        Random.Shared.NextBytes(body);
+        Assert.AreEqual(body.Length, client.SendStream(4, body));
+
+        var sizes = new List<int>();
+        int rounds = Transfer(client, server, body.Length, controller, sizes);
+        Assert.IsTrue(rounds is > 1 and < 200, "rounds " + rounds);
+        Assert.IsTrue(sizes.Count > 1, "packets " + sizes.Count);
+        Assert.IsTrue(sizes.TrueForAll(size => size <= controller.CongestionWindow),
+            "every packet stays inside the smaller window");
+        Assert.AreEqual(body.Length, server.ReceivedStreamLength);
+        CollectionAssert.AreEqual(body, server.ReceivedStream);
+    }
+
+    [TestMethod]
+    public void AnAcknowledgementStagesTheRestAfterNoRoom()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var controller = new FixedWindowController { Window = 12000 };
+        using var client = new QuicConnectionCore(controller);
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Settle(client, server, Now);
+        controller.Window = 5000;
+        int packetSize = client.PathMtu;
+        byte[] body = new byte[8000];
+        Random.Shared.NextBytes(body);
+        Assert.AreEqual(body.Length, client.SendStream(4, body));
+
+        List<Datagram> flight = Drain(client, Now);
+        Assert.AreEqual(4, flight.Count, "the window holds four full packets");
+        foreach (Datagram datagram in flight)
+        {
+            Assert.AreEqual(packetSize, datagram.Bytes.Length, "no short packet before the acknowledgement");
+        }
+
+        Assert.IsTrue(client.BytesInFlight <= controller.CongestionWindow,
+            "bytes in flight " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow);
+        Assert.AreEqual(0, Drain(client, Now).Count, "the rest waits for room");
+        Assert.IsTrue(client.ConnectionUnsent > 0, "the rest is still queued");
+
+        Deliver(server, flight, Now);
+        if (server.AckDeadline is DateTimeOffset due)
+        {
+            server.SendDueAcknowledgement(due);
+        }
+
+        List<Datagram> acks = Drain(server, Now);
+        Assert.IsTrue(acks.Count > 0, "the peer acknowledged the flight");
+        Deliver(client, acks, Now);
+        Assert.IsTrue(client.BytesInFlight <= controller.CongestionWindow,
+            "bytes in flight after the acknowledgement " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow);
+
+        List<Datagram> rest = Drain(client, Now);
+        Assert.IsTrue(rest.Count > 0, "the acknowledgement stages the rest");
+        Deliver(server, rest, Now);
+        Assert.AreEqual(body.Length, server.ReceivedStreamLength);
+        CollectionAssert.AreEqual(body, server.ReceivedStream);
+        Assert.IsTrue(client.BytesInFlight <= controller.CongestionWindow,
+            "bytes in flight at the end " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow);
+    }
+
+    [TestMethod]
     [DataRow(20000)]
     [DataRow(60000)]
     public void AFullWindowLeavesNoSealedPacketBehind(int bodyLength)
@@ -153,6 +284,107 @@ public sealed class QuicStageWindowTests
         byte[] buffer = new byte[512];
         int written = QuicTransportParametersCodec.Write(parameters, buffer);
         return buffer[..written];
+    }
+
+    private static int Transfer(QuicConnectionCore client, QuicConnectionCore server, int bodyLength, FixedWindowController controller, List<int> sizes)
+    {
+        int rounds = 0;
+        while (server.ReceivedStreamLength < bodyLength && rounds < 200)
+        {
+            DateTimeOffset now = Now.AddMilliseconds(rounds * 10);
+            List<Datagram> flight = Drain(client, now);
+            Assert.IsTrue(
+                client.BytesInFlight <= controller.CongestionWindow,
+                "client flight " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow + " in round " + rounds);
+            foreach (Datagram datagram in flight)
+            {
+                sizes.Add(datagram.Bytes.Length);
+            }
+
+            Deliver(server, flight, now);
+            if (server.AckDeadline is DateTimeOffset due)
+            {
+                server.SendDueAcknowledgement(due);
+            }
+
+            List<Datagram> acks = Drain(server, now);
+            Deliver(client, acks, now);
+            Assert.IsTrue(
+                client.BytesInFlight <= controller.CongestionWindow,
+                "client flight after acknowledgement " + client.BytesInFlight + " exceeded the window " + controller.CongestionWindow + " in round " + rounds);
+            Assert.IsTrue(
+                server.BytesInFlight <= server.CongestionWindow,
+                "server flight " + server.BytesInFlight + " exceeded the window " + server.CongestionWindow + " in round " + rounds);
+            rounds++;
+        }
+
+        return rounds;
+    }
+
+    private static void Settle(QuicConnectionCore left, QuicConnectionCore right, DateTimeOffset now)
+    {
+        for (int i = 0; i < 16; i++)
+        {
+            bool moved = false;
+            if (left.AckDeadline is DateTimeOffset leftDue)
+            {
+                left.SendDueAcknowledgement(leftDue);
+            }
+
+            List<Datagram> leftFlight = Drain(left, now);
+            if (leftFlight.Count > 0)
+            {
+                moved = true;
+                Deliver(right, leftFlight, now);
+            }
+
+            if (right.AckDeadline is DateTimeOffset rightDue)
+            {
+                right.SendDueAcknowledgement(rightDue);
+            }
+
+            List<Datagram> rightFlight = Drain(right, now);
+            if (rightFlight.Count > 0)
+            {
+                moved = true;
+                Deliver(left, rightFlight, now);
+            }
+
+            if (!moved && left.BytesInFlight == 0 && right.BytesInFlight == 0)
+            {
+                break;
+            }
+        }
+    }
+
+    private sealed class FixedWindowController : ICongestionController
+    {
+        internal long Window { get; set; } = 12000;
+
+        public long CongestionWindow => Window;
+
+        public long BytesInFlight { get; private set; }
+
+        public long MinimumWindow => Window;
+
+        public bool InSlowStart => true;
+
+        public void OnSent(int bytes) => BytesInFlight += bytes;
+
+        public void OnAcked(int bytes, DateTimeOffset sent, DateTimeOffset now, bool grow) => Subtract(bytes);
+
+        public void OnLost(int bytes, DateTimeOffset sent, DateTimeOffset now, bool persistentCongestion) => Subtract(bytes);
+
+        public void OnDiscarded(int bytes) => Subtract(bytes);
+
+        private void Subtract(int bytes)
+        {
+            BytesInFlight -= bytes;
+            if (BytesInFlight < 0)
+            {
+                BytesInFlight = 0;
+            }
+        }
     }
 
     private static X509Certificate2 Certificate()

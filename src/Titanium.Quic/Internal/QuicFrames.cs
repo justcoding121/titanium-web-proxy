@@ -591,6 +591,9 @@ internal static class QuicFrameWriter
         return at + frame.Data.Length;
     }
 
+    internal static int StreamHeaderSize(ulong streamId, ulong offset, int dataLength) =>
+        1 + QuicVarInt.Size(streamId) + (offset == 0 ? 0 : QuicVarInt.Size(offset)) + QuicVarInt.Size((ulong)dataLength);
+
     /// <summary>
     /// Writes only the STREAM frame header (type, stream id, offset, length) and returns its length. The payload is not
     /// copied: the send path records it as a separate span over the stream's pooled block.

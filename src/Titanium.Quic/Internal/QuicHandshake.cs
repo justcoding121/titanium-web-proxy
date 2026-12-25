@@ -3718,12 +3718,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         long batchStagingRoom = _loss.StagingRoom();
+        long readyBytes = 0;
+        long readyHeaders = 0;
+        for (int i = 0; i < ready.Count; i++)
+        {
+            readyBytes += ready[i].Length;
+            readyHeaders += ready[i].HeaderBytes();
+        }
+
         byte[] frame = _buffers.Rent(frameRoom);
         StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held)
         {
             PreparedProtector = batchProtector,
             PreparedKeyPhase = batchKeyPhase,
             StagingRoom = batchStagingRoom,
+            ReadyBytes = readyBytes,
+            ReadyHeaders = readyHeaders,
         };
         try
         {
@@ -3804,6 +3814,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal int ControlAt;
         internal long Headroom;
         internal long Held;
+        internal long ReadyBytes;
+        internal long ReadyHeaders;
         internal QuicPlaintextSpans? Spans;
         internal QuicPacketProtector? PreparedProtector;
         internal bool PreparedKeyPhase;
@@ -3821,6 +3833,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ControlAt = 0;
             Held = held;
             Headroom = 0;
+            ReadyBytes = 0;
+            ReadyHeaders = 0;
             Spans = null;
             PreparedProtector = null;
             PreparedKeyPhase = false;
@@ -3862,20 +3876,57 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
+        int blockEnd = outgoing.UntilBlockEnd(at);
+        int segment = (int)Math.Min(blockEnd, end - at);
         // The window bounds the whole packet, so what the packet already holds counts against it as well.
-        long room = Math.Min(cursor.FrameRoom, cursor.Headroom) - cursor.PacketAt - header;
-
-        if (room <= 0)
+        long limit = Math.Min(cursor.FrameRoom, cursor.Headroom) - cursor.PacketAt;
+        if (limit - header <= 0)
         {
             return SealAndRestart(ref cursor);
         }
 
-        int chunk = (int)Math.Min(Math.Min(room, end - at), outgoing.UntilBlockEnd(at));
+        int chunk = (int)Math.Min(Math.Min(limit - header, end - at), blockEnd);
+        int baseHeader = header - 2;
+        int bestHeader = baseHeader + QuicVarInt.Size((ulong)chunk);
+        int bestTotal = bestHeader + chunk;
+        for (int lengthSize = 1; lengthSize <= 2; lengthSize++)
+        {
+            int candidateHeader = baseHeader + lengthSize;
+            long candidateRoom = limit - candidateHeader;
+            if (candidateRoom <= 0)
+            {
+                continue;
+            }
+
+            int candidateChunk = (int)Math.Min(Math.Min(candidateRoom, end - at), blockEnd);
+            if (candidateChunk <= 0 || QuicVarInt.Size((ulong)candidateChunk) != lengthSize)
+            {
+                continue;
+            }
+
+            int total = candidateHeader + candidateChunk;
+            if (total > bestTotal)
+            {
+                bestTotal = total;
+                chunk = candidateChunk;
+            }
+        }
         bool lastByte = at + chunk == end && LastOutgoing(ready, index) && _flow.FinishPending(outgoing.StreamId);
         if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, ref cursor))
         {
             ReturnUnsent(ready, index, at);
             return false;
+        }
+
+        cursor.ReadyBytes -= chunk;
+        long headerBefore = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, segment);
+        if (chunk == segment)
+        {
+            cursor.ReadyHeaders -= headerBefore;
+        }
+        else
+        {
+            cursor.ReadyHeaders += QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)(at + chunk), segment - chunk) - headerBefore;
         }
 
         if (lastByte)
@@ -3904,6 +3955,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             ReturnUnsent(ready, index, at);
             return false;
+        }
+
+        if (cursor.Headroom < cursor.FrameRoom)
+        {
+            int prefix = cursor.AckLength + Math.Min(_controlLength, cursor.FrameRoom - cursor.AckLength);
+            bool dataFits = prefix + cursor.ReadyBytes + cursor.ReadyHeaders <= cursor.Headroom;
+            bool idle = _loss.BytesInFlight == 0 && _stagedCount == 0;
+            if (!dataFits && !idle)
+            {
+                ReturnUnsent(ready, index, at);
+                return false;
+            }
         }
 
         cursor.Spans = _buffers.RentSpans();
