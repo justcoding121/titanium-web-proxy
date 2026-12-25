@@ -114,7 +114,7 @@ jobs:
             --results-directory "artifacts/managed-quic-${{ matrix.os }}" --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # The proxy unit job is Windows-only, so the Linux epoll and io_uring streams never reach the
+      # The proxy unit job is Windows-only, so the Linux epoll, origin connect and io_uring code never reaches the
       # coverage merge unless this leg runs them. Epoll tests cast the transport, so they stay off
       # the io_uring switch; the io_uring tests run with it on.
       - name: Linux transport coverage
@@ -123,7 +123,7 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release `
             --settings tests/test.runsettings `
-            --filter "FullyQualifiedName~LinuxEpoll" `
+            --filter "FullyQualifiedName~LinuxEpoll|FullyQualifiedName~LinuxOriginConnect" `
             --logger "trx;LogFileName=linux-epoll.trx" `
             --results-directory "artifacts/linux-epoll" --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
