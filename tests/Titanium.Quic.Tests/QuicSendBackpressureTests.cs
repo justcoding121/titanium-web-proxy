@@ -1,8 +1,10 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. These tests do not start the platform QUIC stack.
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -891,6 +893,245 @@ public sealed class QuicSendBackpressureTests
         await ReadExact(session.Inbound, 4 * 1024 * 1024, cancel.Token);
         await writer;
         await WaitUntil(() => session.Client.SessionForTest.ConnectionUnsentWalkForTest == 0, cancel.Token);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AClientThatNeverAcknowledgesCannotTakeTheWholeOriginResponse()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using X509Certificate2 certificate = CertificateFactory();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        listener.AdvertisedBidirectionalStreams = 4;
+        await using var relay = new AckHoldingRelay(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = relay.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+            },
+        }, cancel.Token).AsTask();
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1 }, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] request = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(request, cancel.Token));
+
+        // The managed client advertises 2 MiB connection and stream receive windows. From here on no client
+        // datagram reaches the server, so not one acknowledgement arrives while the relay drains the origin.
+        relay.HoldClientToServer = true;
+        const int relayChunk = 16 * 1024;
+        const long originBytes = 64L * 1024 * 1024;
+        var state = new RelayProgress();
+        using var writerCts = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        Task writer = Task.Run(async () =>
+        {
+            byte[] buffer = new byte[relayChunk];
+            while (state.Completed < originBytes)
+            {
+                int want = (int)Math.Min(relayChunk, originBytes - state.Completed);
+                Volatile.Write(ref state.Taken, state.Completed + want);
+                Task write = inbound.WriteAsync(buffer.AsMemory(0, want), writerCts.Token).AsTask();
+                if (!write.IsCompletedSuccessfully)
+                {
+                    Task first = await Task.WhenAny(write, Task.Delay(500, writerCts.Token));
+                    if (first != write && Volatile.Read(ref state.Parked) == 0)
+                    {
+                        Volatile.Write(ref state.Parked, 1);
+                        Volatile.Write(ref state.TakenAtPark, Volatile.Read(ref state.Taken));
+                        Volatile.Write(ref state.CompletedAtPark, state.Completed);
+                    }
+                }
+
+                await write;
+                state.Completed += want;
+                Volatile.Write(ref state.CompletedBytes, state.Completed);
+            }
+        }, writerCts.Token);
+
+        await WaitUntil(
+            () => Volatile.Read(ref state.Parked) != 0 || Volatile.Read(ref state.CompletedBytes) >= originBytes,
+            cancel.Token);
+        Assert.IsTrue(
+            Volatile.Read(ref state.Parked) != 0,
+            "the relay took all " + Volatile.Read(ref state.CompletedBytes) + " origin bytes with no acknowledgement");
+        long taken = Volatile.Read(ref state.TakenAtPark);
+        long completedAtPark = Volatile.Read(ref state.CompletedAtPark);
+        Assert.IsTrue(
+            taken <= QuicFlow.StreamSendPauseBytes + (2 * relayChunk),
+            "the relay took " + taken + " origin bytes while no acknowledgement arrived; the pause mark is "
+            + QuicFlow.StreamSendPauseBytes);
+        Assert.IsTrue(completedAtPark < originBytes, "the whole response was accepted without one acknowledgement");
+
+        await WaitUntil(() => relay.HeldDatagramCount > 0, cancel.Token);
+        Task reader = Task.Run(async () =>
+        {
+            byte[] sink = new byte[relayChunk];
+            try
+            {
+                while (await outbound.ReadAsync(sink, writerCts.Token) > 0)
+                {
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, writerCts.Token);
+        relay.ReleaseClientToServer();
+        await WaitUntil(
+            () => Volatile.Read(ref state.CompletedBytes) >= completedAtPark + relayChunk,
+            cancel.Token);
+
+        writerCts.Cancel();
+        try
+        {
+            await Task.WhenAll(writer, reader);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        await outbound.DisposeAsync();
+        await inbound.DisposeAsync();
+    }
+
+    private sealed class RelayProgress
+    {
+        public long Completed;
+        public long CompletedBytes;
+        public long Taken;
+        public long TakenAtPark;
+        public long CompletedAtPark;
+        public int Parked;
+    }
+
+    private sealed class AckHoldingRelay : IAsyncDisposable
+    {
+        private readonly Socket _clientFacing;
+        private readonly Socket _serverFacing;
+        private readonly IPEndPoint _serverEndpoint;
+        private readonly CancellationTokenSource _cts;
+        private readonly Task _toServer;
+        private readonly Task _toClient;
+        private readonly List<byte[]> _held = new();
+        private IPEndPoint? _clientEndpoint;
+        private int _holdClientToServer;
+        private int _heldDatagramCount;
+
+        public AckHoldingRelay(IPEndPoint serverEndpoint, CancellationToken cancellationToken)
+        {
+            _serverEndpoint = serverEndpoint;
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _clientFacing = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            _clientFacing.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _serverFacing = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            _serverFacing.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _toServer = Task.Run(ForwardToServerAsync);
+            _toClient = Task.Run(ForwardToClientAsync);
+        }
+
+        public IPEndPoint LocalEndPoint => (IPEndPoint)_clientFacing.LocalEndPoint!;
+
+        public bool HoldClientToServer
+        {
+            set => Volatile.Write(ref _holdClientToServer, value ? 1 : 0);
+        }
+
+        public int HeldDatagramCount => Volatile.Read(ref _heldDatagramCount);
+
+        public void ReleaseClientToServer()
+        {
+            Volatile.Write(ref _holdClientToServer, 0);
+            List<byte[]> pending;
+            lock (_held)
+            {
+                pending = [.. _held];
+                _held.Clear();
+                Volatile.Write(ref _heldDatagramCount, 0);
+            }
+
+            for (int i = 0; i < pending.Count; i++)
+            {
+                _serverFacing.SendTo(pending[i], SocketFlags.None, _serverEndpoint);
+            }
+        }
+
+        private async Task ForwardToServerAsync()
+        {
+            byte[] buffer = new byte[65536];
+            EndPoint any = new IPEndPoint(IPAddress.Any, 0);
+            try
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    SocketReceiveFromResult received = await _clientFacing
+                        .ReceiveFromAsync(buffer, SocketFlags.None, any, _cts.Token).ConfigureAwait(false);
+                    _clientEndpoint = (IPEndPoint)received.RemoteEndPoint;
+                    byte[] datagram = buffer.AsSpan(0, received.ReceivedBytes).ToArray();
+                    if (Volatile.Read(ref _holdClientToServer) != 0)
+                    {
+                        lock (_held)
+                        {
+                            _held.Add(datagram);
+                            Volatile.Write(ref _heldDatagramCount, _held.Count);
+                        }
+
+                        continue;
+                    }
+
+                    await _serverFacing.SendToAsync(
+                        datagram, SocketFlags.None, _serverEndpoint, _cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+            }
+        }
+
+        private async Task ForwardToClientAsync()
+        {
+            byte[] buffer = new byte[65536];
+            EndPoint any = new IPEndPoint(IPAddress.Any, 0);
+            try
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    SocketReceiveFromResult received = await _serverFacing
+                        .ReceiveFromAsync(buffer, SocketFlags.None, any, _cts.Token).ConfigureAwait(false);
+                    IPEndPoint? client = _clientEndpoint;
+                    if (client is null)
+                    {
+                        continue;
+                    }
+
+                    await _clientFacing.SendToAsync(
+                        buffer.AsMemory(0, received.ReceivedBytes), SocketFlags.None, client, _cts.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _clientFacing.Dispose();
+            _serverFacing.Dispose();
+            try
+            {
+                await Task.WhenAll(_toServer, _toClient).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+
+            _cts.Dispose();
+        }
     }
 
     private static async Task FillUntilPaused(ManagedQuicStream stream, byte[] chunk, int cap, CancellationToken cancellationToken)
