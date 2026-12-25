@@ -275,12 +275,8 @@ public sealed class H3OneThreadLoopTests
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair first = await Connect(listener);
-        await using Pair second = await Connect(listener);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
-        if (!ReferenceEquals(loop, ManagedQuicListener.LoopForTest(second.Server)))
-        {
-            Assert.Inconclusive("the two connections landed on different loops");
-        }
+        await using Pair second = await ConnectOnLoop(listener, loop);
 
         await Task.Delay(50);
         int wakesBefore = loop.WakeCountForTest;
@@ -1401,6 +1397,22 @@ public sealed class H3OneThreadLoopTests
         {
             await pair.DisposeAsync();
         }
+    }
+
+    private static async Task<Pair> ConnectOnLoop(ManagedQuicListener listener, ManagedQuicListener.OneThreadLoop loop)
+    {
+        for (int attempt = 0; attempt < 200; attempt++)
+        {
+            Pair pair = await Connect(listener);
+            if (ReferenceEquals(loop, ManagedQuicListener.LoopForTest(pair.Server)))
+            {
+                return pair;
+            }
+
+            await pair.DisposeAsync();
+        }
+
+        throw new AssertFailedException("No connection landed on the wanted loop.");
     }
 
     private static void RequireLinuxLoop()
