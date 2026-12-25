@@ -331,6 +331,105 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task PooledOriginResetSeenOnSend_DoesNotBreakTheSlowRequest() =>
+        await AssertPooledOriginResetMatchesLoopOff("/large-reset", "x-pad", new string('p', 40_000));
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PooledOriginResetSeenOnFirstRead_DoesNotBreakTheSlowRequest() =>
+        await AssertPooledOriginResetMatchesLoopOff("/reset-on-request", "x-pad", "q");
+
+    private static async Task AssertPooledOriginResetMatchesLoopOff(string resetPath, string headerName, string headerValue)
+    {
+        var baseline = await RunPooledOriginResetScenario(loopOn: false, resetPath, headerName, headerValue);
+        var loop = await RunPooledOriginResetScenario(loopOn: true, resetPath, headerName, headerValue);
+        Assert.IsTrue(baseline.SlowCompleted, "baseline loop off: slow response must finish");
+        Assert.IsTrue(loop.SlowCompleted, "loop on: slow response must finish");
+        Assert.AreEqual(new string('s', 4096), loop.SlowBody);
+        Assert.AreEqual(baseline.SlowBody, loop.SlowBody);
+        Assert.AreEqual(baseline.NewGetStatus, loop.NewGetStatus, loop.NewGetError ?? baseline.NewGetError);
+        Assert.AreEqual(baseline.NewGetError, loop.NewGetError);
+    }
+
+    private static async Task<(bool SlowCompleted, string SlowBody, int? NewGetStatus, string? NewGetError)> RunPooledOriginResetScenario(
+        bool loopOn, string resetPath, string headerName, string headerValue)
+    {
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP");
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : null);
+        try
+        {
+            await using var origin = CleartextOrigin.Start();
+            using var started = StartProxy(origin.Port);
+            await using var client = await Connect(started.Port);
+
+            // Two concurrent requests leave two pooled origin connections on the same target.
+            var warm = await Task.WhenAll(
+                client.SendAsync("GET", Authority(origin.Port), "/get"),
+                client.SendAsync("GET", Authority(origin.Port), "/get"));
+            Assert.AreEqual("ok-get", warm[0].TextBody);
+            Assert.AreEqual("ok-get", warm[1].TextBody);
+            Assert.IsTrue(origin.Accepts >= 2, "two concurrent requests must establish two origin connections");
+
+            var slowTask = ReadSlowAsync(client, origin.Port);
+            Assert.IsTrue(origin.WaitSlowWaiting(TimeSpan.FromSeconds(5)), "the slow origin response must start");
+
+            int? newGetStatus = null;
+            string? newGetError = null;
+            try
+            {
+                var response = await client.SendAsync(
+                    "GET", Authority(origin.Port), resetPath,
+                    extraRequestHeaders: new[] { (headerName, headerValue) });
+                newGetStatus = response.StatusCode;
+            }
+            catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+            {
+                newGetError = ex.GetType().Name;
+            }
+
+            origin.ReleaseSlow();
+            var slowBody = await slowTask;
+            return (slowBody != null, slowBody ?? string.Empty, newGetStatus, newGetError);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", previous);
+        }
+    }
+
+    private static async Task<string?> ReadSlowAsync(QuicHttp3Client client, int originPort)
+    {
+        try
+        {
+            await using var stream = await client.StartGetAsync(Authority(originPort), "/slow-data");
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+            var body = new StringBuilder();
+            while (true)
+            {
+                var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+                if (next == null)
+                {
+                    break;
+                }
+
+                body.Append(Encoding.ASCII.GetString(next));
+                if (body.Length >= 4096)
+                {
+                    break;
+                }
+            }
+
+            return body.Length == 4096 ? body.ToString() : null;
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+            return null;
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task WarmSmallRequests_RaiseNoSocketExceptionOnTheLoop()
     {
         await using var origin = CleartextOrigin.Start();
@@ -781,6 +880,8 @@ public sealed class H3OneThreadLoopHttpTests
         private int _floodBytesWritten;
         private int _holdRestWaiting;
         private readonly ManualResetEventSlim _holdRest = new(false);
+        private readonly ManualResetEventSlim _slowWaiting = new(false);
+        private readonly ManualResetEventSlim _releaseSlow = new(false);
 
         private CleartextOrigin(TcpListener listener, bool closeAfterFirst)
         {
@@ -802,6 +903,10 @@ public sealed class H3OneThreadLoopHttpTests
 
         internal void ReleaseHoldRest() => _holdRest.Set();
 
+        internal bool WaitSlowWaiting(TimeSpan timeout) => _slowWaiting.Wait(timeout);
+
+        internal void ReleaseSlow() => _releaseSlow.Set();
+
         internal static CleartextOrigin Start(bool closeAfterFirst = false)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -813,10 +918,13 @@ public sealed class H3OneThreadLoopHttpTests
         {
             _cts.Cancel();
             _holdRest.Set();
+            _releaseSlow.Set();
             _listener.Stop();
             await Task.Yield();
             _cts.Dispose();
             _holdRest.Dispose();
+            _slowWaiting.Dispose();
+            _releaseSlow.Dispose();
         }
 
         private async Task AcceptLoop()
@@ -966,6 +1074,23 @@ public sealed class H3OneThreadLoopHttpTests
                         var body = new byte[131072];
                         await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
                         await stream.WriteAsync(body, _cts.Token);
+                        return;
+                    }
+                    else if (text.Contains(" /slow-data ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[4096];
+                        Array.Fill(body, (byte)'s');
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n");
+                        await stream.WriteAsync(body.AsMemory(0, 1024), _cts.Token);
+                        await stream.FlushAsync(_cts.Token);
+                        _slowWaiting.Set();
+                        _releaseSlow.Wait(_cts.Token);
+                        await stream.WriteAsync(body.AsMemory(1024), _cts.Token);
+                    }
+                    else if (text.Contains(" /large-reset ", StringComparison.Ordinal)
+                        || text.Contains(" /reset-on-request ", StringComparison.Ordinal))
+                    {
+                        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
                         return;
                     }
                     else if (text.Contains(" /flood ", StringComparison.Ordinal))

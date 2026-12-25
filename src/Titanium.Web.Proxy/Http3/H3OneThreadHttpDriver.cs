@@ -687,6 +687,11 @@ internal sealed class H3OneThreadHttpDriver
                 return;
             }
 
+            if (error == SocketError.Interrupted)
+            {
+                continue;
+            }
+
             if (error != SocketError.Success || read == 0)
             {
                 stream.MarkTransportClosed();
