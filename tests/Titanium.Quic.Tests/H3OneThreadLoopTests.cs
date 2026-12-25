@@ -29,6 +29,7 @@ public sealed class H3OneThreadLoopTests
         H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
         ManagedQuicListener.ThrowOnNextPendingFlushForTest = false;
+        ManagedQuicListener.OneThreadLoop.SkipCoalescedFlushForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
         QuicConnectionSession.HidePendingTransmitForTest = false;
@@ -54,29 +55,47 @@ public sealed class H3OneThreadLoopTests
     [Timeout(30000)]
     public async Task SwitchOffKeepsTodaysListener()
     {
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
-        using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate);
-        Assert.IsFalse(listener.OneThreadActiveForTest, "the switch is off, so today's receive loops run");
-        Assert.AreEqual(ManagedQuicListener.ShardCountForTest, listener.OneThreadLoopCountForTest == 0
-            ? ManagedQuicListener.ShardCountForTest
-            : listener.OneThreadLoopCountForTest);
-        await EchoOnce(listener);
+        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+        try
+        {
+            using X509Certificate2 certificate = Certificate();
+            await using ManagedQuicListener listener = await Listen(certificate);
+            Assert.IsFalse(listener.OneThreadActiveForTest, "the switch is off, so today's receive loops run");
+            Assert.AreEqual(ManagedQuicListener.ShardCountForTest, listener.OneThreadLoopCountForTest == 0
+                ? ManagedQuicListener.ShardCountForTest
+                : listener.OneThreadLoopCountForTest);
+            await EchoOnce(listener);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+        }
     }
 
     [TestMethod]
     [Timeout(30000)]
     public async Task SwitchOffShardCountMatchesToday()
     {
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
-        int before = ManagedQuicListener.ShardCountForTest;
-        using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate);
-        Assert.IsFalse(listener.OneThreadActiveForTest);
-        Assert.AreEqual(before, ManagedQuicListener.ShardCountForTest);
-        if (!OperatingSystem.IsLinux())
+        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+        try
         {
-            Assert.AreEqual(1, before);
+            int before = ManagedQuicListener.ShardCountForTest;
+            using X509Certificate2 certificate = Certificate();
+            await using ManagedQuicListener listener = await Listen(certificate);
+            Assert.IsFalse(listener.OneThreadActiveForTest);
+            Assert.AreEqual(before, ManagedQuicListener.ShardCountForTest);
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.AreEqual(1, before);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
         }
     }
 
@@ -557,7 +576,7 @@ public sealed class H3OneThreadLoopTests
         RequireLinuxLoop();
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
-        var pairs = new Pair[8];
+        var pairs = new Pair[32];
         for (int i = 0; i < pairs.Length; i++)
         {
             pairs[i] = await Connect(listener);
@@ -566,6 +585,17 @@ public sealed class H3OneThreadLoopTests
         try
         {
             ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+            int owned = loop.OwnedCountForTest;
+            for (int i = 1; i < listener.LoopsForTest.Length; i++)
+            {
+                if (listener.LoopsForTest[i].OwnedCountForTest > owned)
+                {
+                    loop = listener.LoopsForTest[i];
+                    owned = loop.OwnedCountForTest;
+                }
+            }
+
+            Assert.IsTrue(owned >= 2, "the idle walk needs several connections on one loop, owned=" + owned);
             await Task.Delay(80);
             int walks = loop.TimeoutWalkCountForTest;
             int turns = loop.TurnCountForTest;
@@ -573,8 +603,8 @@ public sealed class H3OneThreadLoopTests
             int walkDelta = loop.TimeoutWalkCountForTest - walks;
             int turnDelta = Math.Max(1, loop.TurnCountForTest - turns);
             Assert.IsTrue(
-                walkDelta * 2 <= turnDelta * pairs.Length,
-                "an idle turn must not take every session gate, walks=" + walkDelta + " turns=" + turnDelta);
+                walkDelta <= turnDelta,
+                "an idle turn must not take every session gate, walks=" + walkDelta + " turns=" + turnDelta + " owned=" + owned);
         }
         finally
         {
@@ -594,8 +624,23 @@ public sealed class H3OneThreadLoopTests
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        loop.SetSendBufferForTest(2048);
+        ManagedQuicListener.OneThreadLoop.SkipCoalescedFlushForTest = true;
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        Task ping = pair.Server.PingAsync().AsTask();
+        DateTime taken = DateTime.UtcNow.AddSeconds(5);
+        while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
+        Assert.IsFalse(ping.IsCompleted, "the ping must still wait for the pending send");
         QuicConnectionSession.HidePendingTransmitForTest = true;
-        await pair.Server.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        pending.TrySetResult(true);
+        await ping.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
     }
 
@@ -617,7 +662,7 @@ public sealed class H3OneThreadLoopTests
         int turns = loop.TurnCountForTest;
         hold.Set();
         await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(loop.TurnCountForTest - turns <= 3, "the next connection must flush on the same turn as the fault");
+        Assert.IsTrue(loop.TurnCountForTest - turns <= 2, "the next connection must flush on the same turn as the fault");
         try
         {
             await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
@@ -692,6 +737,7 @@ public sealed class H3OneThreadLoopTests
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        loop.ArmWritableForTest();
         await Task.Delay(50);
         int turns = loop.TurnCountForTest;
         await Task.Delay(250);
