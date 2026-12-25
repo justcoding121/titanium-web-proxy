@@ -134,7 +134,7 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     /// <summary>Test hook. When true, <see cref="HasPendingTransmitForTest"/> reports no staged packet.</summary>
-    internal static bool HidePendingTransmitForTest;
+    internal bool HidePendingTransmitForTest;
 
     /// <summary>Test hook. Same as <see cref="HasPendingTransmit"/> unless a test hides the staged packet.</summary>
     internal bool HasPendingTransmitForTest => !HidePendingTransmitForTest && HasPendingTransmit;
@@ -150,8 +150,8 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>True when a no-wait flush is waiting for the owning loop.</summary>
     internal bool LoopFlushPending => Volatile.Read(ref _loopFlushPending) != 0;
 
-    /// <summary>Test hook. The next loop flush returns this task so an incomplete send can be observed.</summary>
-    internal static Task? IncompleteFlushForTest;
+    /// <summary>Test hook. The next loop flush on this session returns this task so an incomplete send can be observed.</summary>
+    internal Task? IncompleteFlushForTest;
 
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop()
