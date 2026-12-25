@@ -76,7 +76,11 @@ public sealed class H3OneThreadLoopHttpTests
         var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
         Assert.AreEqual(200, response.StatusCode, response.TextBody);
         Assert.AreEqual("ok-get", response.TextBody);
-        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, "GET with a known length must finish on the loop");
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.LoopCompletions > before,
+            "GET with a known length must finish on the loop loop=" + H3OneThreadHttpDriver.LoopCompletions
+                + " beforeWrite=" + H3OneThreadHttpDriver.HandoffsBeforeWrite
+                + " afterHead=" + H3OneThreadHttpDriver.HandoffsAfterHead);
         Assert.AreEqual(0, H3OneThreadHttpDriver.HandoffsAfterHead);
     }
 
