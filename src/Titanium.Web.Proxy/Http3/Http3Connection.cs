@@ -396,6 +396,13 @@ internal sealed class Http3Connection
                 _backgroundTasks.Consume(HandleUnidirectionalStreamAsync(stream, ct));
             }
 
+            // On the loop's own thread this drain ends by itself: no datagram is read while it runs, so only streams
+            // that already arrived are left. Moving to the pool there would post every later stream back to the loop.
+            if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop { IsCurrent: true })
+            {
+                continue;
+            }
+
             inlineStarts++;
             if (inlineStarts >= MaxInlineAcceptsPerPass)
             {
