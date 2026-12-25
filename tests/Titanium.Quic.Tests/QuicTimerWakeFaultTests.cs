@@ -84,6 +84,102 @@ public sealed class QuicTimerWakeFaultTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task ATimeoutFaultOnOneConnectionStillServesTheOtherDeadline()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using X509Certificate2 certificate = Certificate();
+        var listened = ListenWithTransport(certificate);
+        await using ManagedQuicListener listener = listened.Listener;
+        FaultOnceTransport listenerTransport = listened.Transport;
+        await using ManagedQuicConnection clientA = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection serverA = await listener.AcceptConnectionAsync(cancel.Token);
+        await using ManagedQuicConnection clientB = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
+        ManagedQuicStream inboundA = await Handshake(clientA, serverA, cancel.Token);
+        ManagedQuicStream inboundB = await Handshake(clientB, serverB, cancel.Token);
+        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(clientA.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(clientB.SessionForTest, cancel.Token);
+        DateTimeOffset parkLimit = DateTimeOffset.UtcNow.AddSeconds(3);
+        while ((listener.ReceiveWaitForTest != 1
+                || serverA.SessionForTest.NextTimeoutTicksFast() != 0
+                || serverB.SessionForTest.NextTimeoutTicksFast() != 0)
+            && DateTimeOffset.UtcNow < parkLimit)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.AreEqual(1, listener.ReceiveWaitForTest, "the listener loop was not waiting without a deadline");
+        Assert.AreEqual(0, serverA.SessionForTest.NextTimeoutTicksFast());
+        Assert.AreEqual(0, serverB.SessionForTest.NextTimeoutTicksFast());
+
+        var holdA = new SemaphoreSlim(0, 1);
+        var holdB = new SemaphoreSlim(0, 1);
+        clientA.SessionForTest.HoldForTest = holdA;
+        clientB.SessionForTest.HoldForTest = holdB;
+        try
+        {
+            IPEndPoint destinationA = clientA.LocalEndPoint;
+            IPEndPoint destinationB = clientB.LocalEndPoint;
+            int sentBeforeA = listenerTransport.DatagramsSentTo(destinationA);
+            int sentBeforeB = listenerTransport.DatagramsSentTo(destinationB);
+            serverA.SessionForTest.FaultNextTimeoutForTest = true;
+            await inboundA.WriteAsync(new byte[] { 2 }, cancel.Token);
+            await inboundB.WriteAsync(new byte[] { 2 }, cancel.Token);
+            DateTimeOffset waitDue = DateTimeOffset.UtcNow.AddSeconds(2);
+            DateTimeOffset? dueA = serverA.SessionForTest.NextTimeout();
+            DateTimeOffset? dueB = serverB.SessionForTest.NextTimeout();
+            while ((dueA is null || dueB is null) && DateTimeOffset.UtcNow < waitDue)
+            {
+                await Task.Delay(2, cancel.Token);
+                dueA = serverA.SessionForTest.NextTimeout();
+                dueB = serverB.SessionForTest.NextTimeout();
+            }
+
+            Assert.IsTrue(dueA is DateTimeOffset, "the first connection did not arm a deadline");
+            Assert.IsTrue(dueB is DateTimeOffset, "the second connection did not arm a deadline");
+            DateTimeOffset dueNowB = dueB!.Value;
+            DateTimeOffset waitSend = DateTimeOffset.UtcNow.AddSeconds(2);
+            while ((listenerTransport.DatagramsSentTo(destinationA) <= sentBeforeA
+                    || listenerTransport.DatagramsSentTo(destinationB) <= sentBeforeB)
+                && DateTimeOffset.UtcNow < waitSend)
+            {
+                await Task.Delay(2, cancel.Token);
+            }
+
+            Assert.IsTrue(listenerTransport.DatagramsSentTo(destinationA) > sentBeforeA, "the first connection did not send its write");
+            Assert.IsTrue(listenerTransport.DatagramsSentTo(destinationB) > sentBeforeB, "the second connection did not send its write");
+            int sentB = listenerTransport.DatagramsSentTo(destinationB);
+            DateTimeOffset limit = dueNowB + TimeSpan.FromSeconds(2);
+            while (listenerTransport.DatagramsSentTo(destinationB) <= sentB && DateTimeOffset.UtcNow < limit)
+            {
+                await Task.Delay(5, cancel.Token);
+            }
+
+            Assert.IsTrue(
+                listenerTransport.DatagramsSentTo(destinationB) > sentB,
+                "the second connection's deadline was not served on time (due " + dueNowB.ToString("o") + ")");
+            DateTimeOffset? dueBAfter = serverB.SessionForTest.NextTimeout();
+            Assert.IsTrue(
+                dueBAfter is DateTimeOffset && dueBAfter.Value > dueNowB + TimeSpan.FromMilliseconds(50),
+                "the second connection's timer did not run (before " + dueNowB.ToString("o") + ", after " + (dueBAfter?.ToString("o") ?? "none") + ")");
+            Assert.IsTrue(serverA.SessionForTest.FastClosed, serverA.SessionForTest.CloseDiagnostics());
+            Assert.IsFalse(serverB.SessionForTest.FastClosed, serverB.SessionForTest.CloseDiagnostics());
+        }
+        finally
+        {
+            clientA.SessionForTest.HoldForTest = null;
+            clientB.SessionForTest.HoldForTest = null;
+            holdA.Release();
+            holdB.Release();
+            holdA.Dispose();
+            holdB.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task AClientSendFaultLeavesTheConnectionOpenForLossRecovery()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
