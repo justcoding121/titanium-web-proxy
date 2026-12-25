@@ -32,15 +32,15 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
         return new ValueTask<ulong>(this, _core.Version);
     }
 
-    internal bool TryComplete(ulong id)
+    internal bool TryComplete(ulong id, bool resumeInline = true)
     {
         if (Interlocked.Exchange(ref _armed, 0) == 0)
             return false;
 
-        // The caller has already dropped the connection lock. Resume the accept loop here so a
-        // steady request does not take a thread-pool hop. Cancel and failure keep the async path.
-        // A one-thread loop must not run request handling: HTTP work leaves the loop on the pool.
-        _core.RunContinuationsAsynchronously = H3OneThreadGate.OnLoop;
+        // The caller has already dropped the connection lock. Inline resume keeps a steady request
+        // off the thread pool. The listener thread, the one-thread loop until step 3, and cancel or
+        // failure keep the async path.
+        _core.RunContinuationsAsynchronously = !resumeInline || H3OneThreadGate.OnLoop;
         _core.SetResult(id);
         return true;
     }
