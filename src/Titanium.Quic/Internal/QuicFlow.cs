@@ -30,7 +30,7 @@ internal sealed class QuicFlow
     // receive slots), and the congestion window remains the real governor.
     // A 4 MiB cap was measured on the h3-h1c-lossy row on a local Apple Silicon macOS runner and rejected: it put 55 rps against 403-511 rps for
     // this 256 KiB cap on the same host, because a wide flight on a dropping path is a deeper queue to drop.
-    internal const int ApplicationFlightCap = 256 * 1024;
+    internal const int ApplicationFlightCap = 64 * 1024;
 
     /// <summary>
     /// Unsent stream bytes that pause the writer. Twice the application flight cap, so a 256 KiB response to a fast
