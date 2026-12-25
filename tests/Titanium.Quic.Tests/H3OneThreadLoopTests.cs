@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -112,6 +113,41 @@ public sealed class H3OneThreadLoopTests
         Assert.AreNotEqual(loop.ThreadIdForTest, Environment.CurrentManagedThreadId, "the test thread is not the loop");
         Assert.AreNotEqual(loop.ThreadIdForTest, callbackThread, "the certificate callback does not run on the loop");
         await EchoOnce(pair);
+        Assert.IsTrue(loop.EpollWaitCountForTest > 0, "the owning loop waited in epoll");
+        Assert.IsTrue(loop.RecvCountForTest > 0, "the owning loop received a datagram");
+        Assert.IsTrue(loop.EpollCtlCountForTest > 0, "the owning loop registered its sockets");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LoopCountsAreWrittenWhenTheListenerStops()
+    {
+        RequireLinuxLoop();
+        string path = Path.Combine(Path.GetTempPath(), "h3-loop-counts-" + Guid.NewGuid().ToString("N") + ".txt");
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", path);
+        try
+        {
+            using X509Certificate2 certificate = Certificate();
+            await using (ManagedQuicListener listener = await Listen(certificate))
+            {
+                await using Pair pair = await Connect(listener);
+                await EchoOnce(pair);
+            }
+
+            string text = File.ReadAllText(path);
+            Assert.IsTrue(text.Contains("turns=", StringComparison.Ordinal), text);
+            Assert.IsTrue(text.Contains("epollWait=", StringComparison.Ordinal), text);
+            Assert.IsTrue(text.Contains("recv=", StringComparison.Ordinal), text);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", previous);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
     }
 
     [TestMethod]

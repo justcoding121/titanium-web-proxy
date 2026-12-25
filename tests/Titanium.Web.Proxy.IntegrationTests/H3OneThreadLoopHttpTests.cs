@@ -2,6 +2,7 @@
 #pragma warning disable TWP001
 
 using System;
+using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
@@ -82,6 +83,27 @@ public sealed class H3OneThreadLoopHttpTests
                 + " beforeWrite=" + H3OneThreadHttpDriver.HandoffsBeforeWrite
                 + " afterHead=" + H3OneThreadHttpDriver.HandoffsAfterHead);
         Assert.AreEqual(0, H3OneThreadHttpDriver.HandoffsAfterHead);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopEpollWaitCountForTest > 0, "the loop waited in epoll");
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopRecvCountForTest > 0, "the loop received a datagram");
+        string path = Path.Combine(Path.GetTempPath(), "h3-http-counts-" + Guid.NewGuid().ToString("N") + ".txt");
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", null);
+        H3OneThreadHttpDriver.DumpHttpCounts();
+        Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", path);
+        try
+        {
+            H3OneThreadHttpDriver.DumpHttpCounts();
+            string text = File.ReadAllText(path);
+            Assert.IsTrue(text.Contains("loop=", StringComparison.Ordinal), text);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", previous);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
     }
 
     [TestMethod]
