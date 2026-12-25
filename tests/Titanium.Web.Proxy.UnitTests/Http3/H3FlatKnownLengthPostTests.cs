@@ -529,6 +529,75 @@ public sealed class H3FlatKnownLengthPostTests
         }
     }
 
+    [TestMethod]
+    public async Task KnownLengthPost_LargeKnownLengthOriginResponse_IsRelayedToClient()
+    {
+        var body = new string('R', 200 * 1024);
+        await using var origin = new Origin(
+            $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, origin.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{origin.Port}"),
+                (":path", "/large-response"),
+                ("content-length", "7"));
+            await request.WriteAsync(Frame(0x0, "payload"u8.ToArray()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(7, origin.ReceivedBodyBytes);
+            Assert.AreEqual(1, completions, "the streamed POST must stay on the flat path");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual(body, await ReadBodyAsync(response));
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task KnownLengthPost_TruncatedLargeKnownLengthOriginResponse_RelaysPartialBodyAndClosesOrigin()
+    {
+        var body = new string('R', 200 * 1024);
+        var partial = body.Substring(0, 100 * 1024);
+        await using var origin = new Origin(
+            $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{partial}");
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, origin.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request,
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{origin.Port}"),
+                (":path", "/truncated-large-response"),
+                ("content-length", "7"));
+            await request.WriteAsync(Frame(0x0, "payload"u8.ToArray()));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(7, origin.ReceivedBodyBytes);
+            Assert.AreEqual(1, completions, "the streamed POST must stay on the flat path");
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            Assert.AreEqual(partial, await ReadBodyAsync(response));
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
     private static async Task<string> ReadBodyAsync(byte[] response)
     {
         using var stream = new MemoryStream(response);
