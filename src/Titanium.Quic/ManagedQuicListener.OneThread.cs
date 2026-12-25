@@ -98,6 +98,7 @@ public sealed partial class ManagedQuicListener
         }
 
         _oneThreadLoops = loops;
+        H3OneThreadGate.LoopCount = loops.Length;
         for (int i = 0; i < _shards.Length; i++)
         {
             _shards[i].Loop = loops[i].Running;
@@ -113,6 +114,8 @@ public sealed partial class ManagedQuicListener
         {
             return;
         }
+
+        H3OneThreadGate.LoopCount = 0;
 
         for (int i = 0; i < loops.Length; i++)
         {
@@ -153,6 +156,7 @@ public sealed partial class ManagedQuicListener
     internal sealed class OneThreadLoop
     {
         private const int EpollCtlMod = 3;
+        private const int EpollCtlDel = 2;
 
         private readonly ManagedQuicListener _owner;
         private readonly UdpShard _shard;
@@ -162,6 +166,7 @@ public sealed partial class ManagedQuicListener
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
+        private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
         private Tracked? _minHolder;
@@ -205,6 +210,38 @@ public sealed partial class ManagedQuicListener
                 {
                     return _owned.Count;
                 }
+            }
+        }
+
+        internal int Index => _index;
+
+        internal int OriginWatchCountForTest => _origins.Count;
+
+        /// <summary>Registers an origin socket on this loop. Only the loop thread may call this.</summary>
+        internal void WatchOrigin(int fd, Action<uint> onReady)
+        {
+            ArgumentNullException.ThrowIfNull(onReady);
+            if (_epoll < 0 || fd <= 1)
+            {
+                return;
+            }
+
+            _origins[fd] = onReady;
+            uint events = (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
+                | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup);
+            if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, events, (ulong)fd) != 0)
+            {
+                _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, events, (ulong)fd);
+            }
+        }
+
+        /// <summary>Removes an origin socket from this loop so today's relay can read it.</summary>
+        internal void UnwatchOrigin(int fd)
+        {
+            _origins.Remove(fd);
+            if (_epoll >= 0 && fd > 1)
+            {
+                _ = LinuxEpollNative.Control(_epoll, EpollCtlDel, fd, 0, 0);
             }
         }
 
@@ -557,6 +594,10 @@ public sealed partial class ManagedQuicListener
                         {
                             udpReady = true;
                         }
+                        else if (data != 1 && _origins.TryGetValue((int)data, out Action<uint>? originReady))
+                        {
+                            originReady(events);
+                        }
                         else if (data != 1 && (events & (uint)(LinuxEpollNative.EpollOut | LinuxEpollNative.EpollIn)) != 0)
                         {
                             udpReady = true;
@@ -766,8 +807,8 @@ public sealed partial class ManagedQuicListener
 
             foreach (Tracked tracked in _turnCount.Keys)
             {
-                // Step 2 still keeps HTTP off the loop. Accept resumes asynchronously until step 3.
-                tracked.Session.FlushPeerAccept(resumeInline: false);
+                // HTTP runs on this loop. Accept resumes here so DispatchBidirectional stays on the loop thread.
+                tracked.Session.FlushPeerAccept(resumeInline: true);
             }
         }
 
@@ -963,6 +1004,12 @@ public sealed partial class ManagedQuicListener
             for (int i = 0; i < snapshot.Length; i++)
             {
                 CloseOwned(snapshot[i]);
+            }
+
+            int[] originFds = [.. _origins.Keys];
+            for (int i = 0; i < originFds.Length; i++)
+            {
+                UnwatchOrigin(originFds[i]);
             }
 
             Interlocked.Exchange(ref _stop, 1);
