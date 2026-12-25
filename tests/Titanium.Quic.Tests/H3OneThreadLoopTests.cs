@@ -260,8 +260,11 @@ public sealed class H3OneThreadLoopTests
 
         int wakes = loop.WakeCountForTest - wakesBefore;
         Assert.IsTrue(wakes < 5, "a deadline that moves later needs no wake, wakes=" + wakes);
+        // Wakes that arrive before the loop has run are merged, so let it run before the next one is counted.
+        await Task.Delay(200);
+        int settled = loop.WakeCountForTest;
         loop.NoteDeadlineForTest(tracked, DateTime.UtcNow.AddMilliseconds(100).Ticks);
-        Assert.IsTrue(loop.WakeCountForTest > wakesBefore + wakes, "an earlier deadline wakes the loop");
+        Assert.IsTrue(loop.WakeCountForTest > settled, "an earlier deadline wakes the loop");
     }
 
     [TestMethod]
