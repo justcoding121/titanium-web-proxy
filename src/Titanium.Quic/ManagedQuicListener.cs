@@ -1477,16 +1477,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
+            queue.Session.FlushPeerAccept(resumeInline: true);
             return;
         }
 
         if (FlushDrain(queue, batch, taken))
         {
+            queue.Session.FlushPeerAccept(resumeInline: true);
             leave = true;
             return;
         }
 
         DeliverPending(queue);
+        queue.Session.FlushPeerAccept(resumeInline: true);
     }
 
     private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
@@ -1740,7 +1743,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             tracked.Session.ReleaseAcknowledgement();
             tracked.Session.RequestFlush();
-            tracked.Session.NotifyStreams();
+            tracked.Session.NotifyStreams(resumeInline: false);
+            // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
+            // work never starts on that shared thread.
+            tracked.Session.FlushPeerAccept(resumeInline: false);
             if (Expire(tracked))
             {
                 tracked.Session.RequestFlush();
@@ -1882,8 +1888,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     if (notify)
                     {
-                        tracked.Session.NotifyStreams();
+                        tracked.Session.NotifyStreams(resumeInline: false);
                     }
+
+                    tracked.Session.FlushPeerAccept(resumeInline: false);
                 }
 
                 // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
@@ -2254,7 +2262,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         try
         {
-            session.NotifyStreams();
+            session.NotifyStreams(resumeInline: false);
         }
         catch (Exception notifyError) when (ShouldCloseFault(notifyError))
         {
@@ -2736,6 +2744,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    internal Task TimeoutTickForTest(DateTimeOffset now) => OnTimeoutAsync(now);
 
     internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
     {

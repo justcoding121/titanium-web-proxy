@@ -42,6 +42,10 @@ With the QUIC flag off, SOCKS5 UDP ASSOCIATE and CONNECT-UDP keep relaying. Tran
 
 An accepted connection on an injected listener runs `Http3Connection`. `TitaniumHttpHandler` speaks HTTP/3 on its own managed connection. Explicit and reverse HTTP/3 listeners can use this stack or the platform QUIC listener; see [HTTP/3](HTTP-3).
 
+## Packet sealing
+
+On Linux, AES-128-GCM packet sealing uses the system `libcrypto.so.3` when that library loads, reports OpenSSL 3 or later, exports the needed symbols, and passes a known-answer check. The library is not packaged. If any of those checks fail, sealing stays on the managed cipher and nothing throws at load time. Windows and macOS keep the managed cipher. Set `TITANIUM_OPENSSL_AESGCM` to `0`, `false`, `off`, or `no` to keep the managed cipher on Linux as well. Opening, AES-256-GCM, ChaCha20-Poly1305, header protection, and FIPS mode are unchanged. The ClientHello, the offered cipher list, and the transport parameters do not depend on whether this path is used.
+
 ## FIPS
 
 `FipsEnvironment.IsEnabled` is true when Windows `FipsAlgorithmPolicy` is 1 or Linux `/proc/sys/crypto/fips_enabled` reads `1`. It is false on macOS. While that is true and neither `AllowManagedStackUnderFips` nor `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1` is set, `ProxyServer.Start` turns both managed flags off and continues on the platform stacks. A config file that explicitly sets `managedStack`, `managedTls`, or `managedQuic` to true under FIPS without that override is still rejected by validation. `TlsStream` and `TitaniumHttpHandler` throw `NotSupportedException` unless `AllowManagedStackUnderFips` is set or that same variable is `1`. The override keeps the managed stacks and forces `TlsAlgorithmPolicy.FipsApprovedOnly`. This library is not a FIPS-validated module. Fingerprint fidelity is reduced under that policy.
