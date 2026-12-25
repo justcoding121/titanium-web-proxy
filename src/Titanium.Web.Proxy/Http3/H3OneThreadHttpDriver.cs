@@ -53,6 +53,8 @@ internal sealed class H3OneThreadHttpDriver
 
     internal static int LoopPostedTotalForTest => LoopForTest?.PostedTotalForTest ?? -1;
 
+    internal static int LoopOffThreadPostsForTest => LoopForTest?.OffThreadPostsForTest ?? -1;
+
     internal static int LoopSendCountForTest => LinuxUdp.SendCount;
 
     internal static void ResetLoopSendCountForTest() => LinuxUdp.SendCount = 0;

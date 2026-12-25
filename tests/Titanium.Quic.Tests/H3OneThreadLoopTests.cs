@@ -225,7 +225,7 @@ public sealed class H3OneThreadLoopTests
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
-        await Task.Delay(50);
+        await WaitUntilNoTimerIsNear(loop);
         int wakesBefore = loop.WakeCountForTest;
         long due = DateTime.UtcNow.AddMilliseconds(200).Ticks;
         listener.ArmOwnedDeadlineForTest(pair.Server, due);
@@ -278,7 +278,7 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
         await using Pair second = await ConnectOnLoop(listener, loop);
 
-        await Task.Delay(50);
+        await WaitUntilNoTimerIsNear(loop);
         int wakesBefore = loop.WakeCountForTest;
         listener.ArmOwnedDeadlineForTest(second.Server, DateTime.UtcNow.AddMilliseconds(200).Ticks);
         var until = DateTime.UtcNow.AddSeconds(2);
@@ -1413,6 +1413,22 @@ public sealed class H3OneThreadLoopTests
         }
 
         throw new AssertFailedException("No connection landed on the wanted loop.");
+    }
+
+    /// <summary>A new connection still has short timers. Only a deadline earlier than all of them has to wake the loop.</summary>
+    private static async Task WaitUntilNoTimerIsNear(ManagedQuicListener.OneThreadLoop loop)
+    {
+        for (int i = 0; i < 500; i++)
+        {
+            if (loop.RecomputeDeadlineForTest() > DateTime.UtcNow.AddMilliseconds(600).Ticks)
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.Fail("The loop still has a timer that is due within 600 ms.");
     }
 
     private static void RequireLinuxLoop()
