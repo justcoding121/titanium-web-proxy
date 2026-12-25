@@ -4531,6 +4531,11 @@ internal sealed class QuicConnectionSession : IDisposable
             _core.Dispose();
         }
 
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        {
+            loop.Wake();
+        }
+
         _stop.Dispose();
     }
 
