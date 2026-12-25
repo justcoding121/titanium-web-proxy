@@ -531,15 +531,16 @@ public sealed unsafe class OpenSslAesGcmTests
         server.StartServer(ServerId, certificate, Parameters(false));
         Pump(client, server);
         Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
+        Assert.IsTrue(server.HandshakeComplete, "server handshake close {0}", server.CloseError);
         Drain(client);
         Drain(server);
         client.SendStreamByte(0x2A);
         Assert.IsTrue(client.StagedLiveForTest >= 1, "a staged packet");
-        OpenSslAesGcm.FailNextSealForTest();
         server.IssueConnectionId(retirePriorTo: 1);
         byte[] buffer = new byte[16384];
         int count = server.PollTransmit(Now, buffer, out PathInfo path);
         Assert.IsTrue(count > 0, "server NEW_CONNECTION_ID datagram");
+        OpenSslAesGcm.FailNextSealForTest();
         client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
         Assert.IsTrue(client.IsClosed);
         Assert.AreEqual(0x01UL, client.CloseError);
