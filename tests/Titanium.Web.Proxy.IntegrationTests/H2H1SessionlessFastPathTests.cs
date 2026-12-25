@@ -248,6 +248,9 @@ public class H2H1SessionlessFastPathTests
         var before = H2H1SessionlessFastPath.FastRequests;
         const int connections = 16;
         const int perConnection = 200;
+        // Every request may need its own origin connection. Windows queues about 200 connections that are not yet accepted
+        // and refuses the rest, which the proxy correctly answers with 502. 16 x 8 stays below that queue.
+        const int inFlight = 8;
         Errors = 0;
         FirstError = null;
         var tasks = new Task[connections];
@@ -258,11 +261,13 @@ public class H2H1SessionlessFastPathTests
             {
                 using var client = CreateMultiplexClient(90);
                 var url = "https://127.0.0.1:" + port + "/keep";
-                var batch = new Task[perConnection];
-                for (var i = 0; i < perConnection; i++)
-                    batch[i] = ExchangeAsync(client, url);
-
-                await Task.WhenAll(batch);
+                for (var start = 0; start < perConnection; start += inFlight)
+                {
+                    var batch = new Task[Math.Min(inFlight, perConnection - start)];
+                    for (var i = 0; i < batch.Length; i++)
+                        batch[i] = ExchangeAsync(client, url);
+                    await Task.WhenAll(batch);
+                }
             });
         }
 
