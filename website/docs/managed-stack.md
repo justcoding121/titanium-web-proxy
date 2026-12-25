@@ -18,6 +18,10 @@ The libraries are prepared in this repository as `0.1.0-preview.1`. They are not
 
 `samples/TlsStreamEcho` authenticates a loopback client and server and echoes two bytes. `samples/QuicEcho` does the same on one QUIC stream. Both listen on `127.0.0.1` with an ephemeral port.
 
+## Packet sealing
+
+On Linux, `Titanium.Quic` seals AES-128-GCM packets with the system `libcrypto.so.3` when that library is present and usable. The library is not packaged. A missing, old, or failing library falls back to the managed cipher. Windows and macOS keep the managed cipher. `TITANIUM_OPENSSL_AESGCM=0` turns the system library off.
+
 ## FIPS
 
 These libraries are not a FIPS-validated module. While FIPS mode is on, `TlsStream` and `TitaniumHttpHandler` throw unless `AllowManagedStackUnderFips` is set or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`.

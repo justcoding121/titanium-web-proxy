@@ -19,14 +19,23 @@ internal static class LinuxOriginConnect
     /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
     internal static bool FailRegisterForTest;
 
-    internal static bool ShouldUse(bool socks) =>
-        !socks && OperatingSystem.IsLinux();
+    internal static bool ShouldUse(bool socks, LinuxTransportMode mode) =>
+        !socks && OperatingSystem.IsLinux()
+        && mode != LinuxTransportMode.NetworkStream
+        && !LinuxEpollEngine.IsEnvDisabled()
+        && LinuxEpollEngine.CanStart();
 
     internal static async Task ConnectAsync(Socket socket, EndPoint remote, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(socket);
         ArgumentNullException.ThrowIfNull(remote);
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (!ShouldUse(false, LinuxTransportMode.Auto))
+        {
+            await socket.ConnectAsync(remote, cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         bool restoreBlocking = socket.Blocking;
         socket.Blocking = false;
@@ -108,15 +117,17 @@ internal static class LinuxOriginConnect
 
     private static async Task WaitWithoutEngineAsync(Socket socket, CancellationToken cancellationToken)
     {
+        int delayMs = 1;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (socket.Poll(50_000, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError))
+            if (socket.Poll(0, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError))
             {
                 return;
             }
 
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            delayMs = Math.Min(delayMs * 2, 10);
         }
     }
 

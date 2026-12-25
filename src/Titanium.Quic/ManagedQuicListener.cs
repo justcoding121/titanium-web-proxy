@@ -63,6 +63,18 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private volatile bool _deadlineDirty;
 
+    // Created on the first published deadline of a socket listener. An injected listener is driven by DriveAsync and never gets one.
+    private QuicDeadlineWake? _wake;
+
+    // Set before sessions are disposed so a late deadline cannot create a timer nobody owns.
+    private int _wakeClosed;
+
+    private long _timeoutPasses;
+
+    private long _timeoutPassesNothingDue;
+
+    private long _wakeTimeoutPasses;
+
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
@@ -229,6 +241,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
     internal static int ShardCountForTest => ShardCount();
 
+    /// <summary>Test hook. How many connections this listener still tracks.</summary>
+    internal int ConnectionCountForTest => _connections.Count;
+
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
     /// The listener does not open a socket.
@@ -348,6 +363,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     {
         await _stop.CancelAsync().ConfigureAwait(false);
         StopOneThreadLoops();
+        Volatile.Write(ref _wakeClosed, 1);
+        Volatile.Read(ref _wake)?.Dispose();
         for (int i = 0; i < _shards.Length; i++)
         {
             _shards[i].Transport.Dispose();
@@ -538,15 +555,22 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
         // already queued, and the acknowledgement in it is what opens the congestion window. race is set only on
         // the not-ready branches above, so a second ready check would always be false here.
+        if (!ready)
+        {
+            Volatile.Write(ref shard.ReceiveWaitForTest, race is null ? 1 : 2);
+        }
+
         if (race is TimeSpan delay
             && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
             && !receiveRace.Ready
             && !shard.Transport.DatagramPending)
         {
+            Volatile.Write(ref shard.ReceiveWaitForTest, 0);
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
             return new ListenerStep(true, immediate, carried, true);
         }
 
+        Volatile.Write(ref shard.ReceiveWaitForTest, race is null && !ready ? 1 : 0);
         return new ListenerStep(false, immediate, carried, true);
     }
 
@@ -572,6 +596,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         UdpReceived received = useWatch
             ? receiveRace.Take()
             : await pending.ConfigureAwait(false);
+        Volatile.Write(ref shard.ReceiveWaitForTest, 0);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
@@ -1374,7 +1399,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     {
         tracked.Session.ReleaseAcknowledgement();
         tracked.Session.RequestFlush();
-        tracked.Session.NotifyStreams();
+        tracked.Session.NotifyStreams(resumeInline: false);
         // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
         // work never starts on that shared thread.
         tracked.Session.FlushPeerAccept(resumeInline: false);
@@ -1445,6 +1470,16 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.SetLocalMaxDatagramFrameSize((ulong)chosen.MaxDatagramFrameSize);
             }
 
+            if (!QuicIdleTimeout.TryMilliseconds(chosen.IdleTimeout, out ulong idleMs))
+            {
+                throw new ArgumentOutOfRangeException(nameof(tracked), "The idle timeout is negative.");
+            }
+
+            if (idleMs != 0)
+            {
+                tracked.Session.SetLocalIdleTimeout(idleMs);
+            }
+
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {
                 Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));
@@ -1460,6 +1495,14 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that frees it can only be read by this loop. RequestFlush runs the send on the pool.
     private Task OnTimeoutAsync(DateTimeOffset now)
     {
+        // Test counters: one increment per timeout pass, not per packet.
+        Interlocked.Increment(ref _timeoutPasses);
+        bool quicDue = EarliestWakeTicks() <= now.UtcTicks;
+        if (!quicDue)
+        {
+            Interlocked.Increment(ref _timeoutPassesNothingDue);
+        }
+
         // The connection map is concurrent, so the tick walks it without copying a snapshot array or taking the gate.
         foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
@@ -1470,24 +1513,46 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 continue;
             }
 
-            tracked.Session.Timeout(now, out bool flush, out bool notify);
-            if (flush)
+            try
             {
-                tracked.Session.RequestFlush();
-            }
+                // A close with no due deadline still has to wake parked reads. Open connections with nothing due skip Timeout.
+                bool serve = quicDue || tracked.Session.FastClosed;
+                if (serve)
+                {
+                    tracked.Session.Timeout(now, out bool flush, out bool notify);
+                    if (flush)
+                    {
+                        tracked.Session.RequestFlush();
+                    }
 
-            if (notify)
-            {
-                tracked.Session.NotifyStreams();
-            }
+                    if (notify)
+                    {
+                        tracked.Session.NotifyStreams(resumeInline: false);
+                    }
 
-            if (Expire(tracked))
-            {
-                tracked.Session.RequestFlush();
+                    tracked.Session.FlushPeerAccept(resumeInline: false);
+                }
+
+                // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
+                // datagram arrives to retire the map entry. Drop it on the tick that closed it.
+                if (tracked.Session.IdleTimedOut)
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
+
+                if (Expire(tracked))
+                {
+                    tracked.Session.RequestFlush();
+                }
+                else if (serve)
+                {
+                    Publish(tracked);
+                }
             }
-            else
+            catch (Exception exception) when (ShouldCloseFault(exception))
             {
-                Publish(tracked);
+                CloseFaultedConnection(tracked, exception);
             }
         }
 
@@ -1529,22 +1594,136 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 {
                     earlier.NoteDeadline(tracked, dueTicks);
                 }
-
-                return;
             }
-
-            // A loop already inside epoll_wait computed its timeout from the previous deadline. An earlier
-            // deadline published by another thread has to wake that wait, or the timer never runs.
-            WakeOneThreadLoop(tracked);
-            if (tracked.Loop is OneThreadLoop loop)
+            else
             {
-                loop.NoteDeadline(tracked, dueTicks);
+                // A loop already inside epoll_wait computed its timeout from the previous deadline. An earlier
+                // deadline published by another thread has to wake that wait, or the timer never runs.
+                WakeOneThreadLoop(tracked);
+                if (tracked.Loop is OneThreadLoop loop)
+                {
+                    loop.NoteDeadline(tracked, dueTicks);
+                }
+
+                if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+                {
+                    _deadlineDirty = true;
+                }
             }
 
-            if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+        }
+
+        // A deadline that disappeared, or moved later, leaves the one-shot timer alone. It fires, sees the real earliest
+        // time, and either arms for that or stays off. An injected listener has no receive loop to miss the arm.
+        if (dueTicks != 0 && !_injected && Volatile.Read(ref _wakeClosed) == 0)
+        {
+            EnsureWake().Note(dueTicks);
+        }
+    }
+
+    private QuicDeadlineWake EnsureWake()
+    {
+        QuicDeadlineWake? wake = Volatile.Read(ref _wake);
+        if (wake is not null)
+        {
+            return wake;
+        }
+
+        if (Volatile.Read(ref _wakeClosed) != 0)
+        {
+            return ClosedWake;
+        }
+
+        var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
+        QuicDeadlineWake? winner = Interlocked.CompareExchange(ref _wake, created, null);
+        if (winner is null)
+        {
+            if (Volatile.Read(ref _wakeClosed) != 0)
             {
-                _deadlineDirty = true;
+                created.Dispose();
             }
+
+            return created;
+        }
+
+        created.Dispose();
+        return winner;
+    }
+
+    private static readonly QuicDeadlineWake ClosedWake = CreateClosedWake();
+
+    private static QuicDeadlineWake CreateClosedWake()
+    {
+        var wake = new QuicDeadlineWake(static () => long.MaxValue, static _ => { });
+        wake.Dispose();
+        return wake;
+    }
+
+    private long EarliestWakeTicks()
+    {
+        long earliest = _deadlineDirty ? RecomputeEarliestDeadline() : Volatile.Read(ref _cachedMin);
+        return earliest;
+    }
+
+    private void OnWakeDue(DateTimeOffset now)
+    {
+        // Several shards already call this at the same time on Linux. Timeout takes the session gate, and RequestFlush
+        // only posts the send, so a timer callback beside the Windows or macOS receive loop is the same exclusion.
+        // Test counter: one increment per wake callback, which is one timeout pass.
+        Interlocked.Increment(ref _wakeTimeoutPasses);
+        try
+        {
+            OnTimeoutAsync(now).GetAwaiter().GetResult();
+        }
+        catch (Exception exception) when (ShouldCloseFault(exception))
+        {
+            // Per-connection faults are closed inside the pass. Anything else still must not leave this thread.
+        }
+    }
+
+    private static bool ShouldCloseFault(Exception exception) =>
+        exception is not OutOfMemoryException;
+
+    private void CloseFaultedConnection(Tracked tracked, Exception exception)
+    {
+        try
+        {
+            if (!tracked.Session.IsDisposed)
+            {
+                tracked.Session.Close(QuicConnectionSession.QuicTransportFault);
+            }
+        }
+        catch (Exception closeError) when (ShouldCloseFault(closeError))
+        {
+            // Closing after a fault is best-effort. The listener still forgets the connection.
+        }
+
+        try
+        {
+            if (!tracked.Session.IsDisposed)
+            {
+                tracked.Session.RequestFlush();
+            }
+        }
+        catch (Exception flushError) when (ShouldCloseFault(flushError))
+        {
+            // A faulted connection does not have to flush; a parked write still observes the close.
+        }
+
+        try
+        {
+            tracked.Session.NotifyStreams(resumeInline: false);
+        }
+        catch (Exception notifyError) when (ShouldCloseFault(notifyError))
+        {
+            // The connection is already being forgotten; a wake failure must not escape the timeout pass.
+        }
+
+        tracked.Queue?.Close();
+        Forget(tracked.Key, tracked);
+        if (!tracked.Connection.HandshakeCompleted)
+        {
+            Fail(tracked, new QuicException(QuicError.InternalError, null, exception.GetType().Name));
         }
     }
 
@@ -1861,6 +2040,50 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    // 1 while a shard is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
+    internal int ReceiveWaitForTest
+    {
+        get
+        {
+            bool parked = false;
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                int wait = Volatile.Read(ref _shards[i].ReceiveWaitForTest);
+                if (wait == 2)
+                {
+                    return 2;
+                }
+
+                if (wait == 1)
+                {
+                    parked = true;
+                }
+            }
+
+            return parked ? 1 : 0;
+        }
+    }
+
+    internal long TimeoutPassesForTest => Volatile.Read(ref _timeoutPasses);
+
+    internal long TimeoutPassesNothingDueForTest => Volatile.Read(ref _timeoutPassesNothingDue);
+
+    internal long WakeTimeoutPassesForTest => Volatile.Read(ref _wakeTimeoutPasses);
+
+    internal bool WakeClosedForTest => Volatile.Read(ref _wakeClosed) != 0;
+
+    internal bool WakeCreatedForTest => Volatile.Read(ref _wake) is not null;
+
+    internal long WakeArmedForTest => Volatile.Read(ref _wake)?.ArmedForTicks ?? long.MaxValue;
+
+    internal void ArmWakeForTest(long dueTicks)
+    {
+        if (dueTicks != 0 && !_injected && Volatile.Read(ref _wakeClosed) == 0)
+        {
+            EnsureWake().Note(dueTicks);
+        }
+    }
+
     internal bool DeadlineDirtyForTest
     {
         get
@@ -1871,6 +2094,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    internal Task TimeoutTickForTest(DateTimeOffset now) => OnTimeoutAsync(now);
 
     internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
     {
@@ -1896,6 +2121,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         internal IUdpPacketTransport Transport { get; }
 
         internal ReceiveReactorPool Reactor { get; }
+
+        internal int ReceiveWaitForTest;
 
         internal Task Loop { get; set; } = Task.CompletedTask;
     }

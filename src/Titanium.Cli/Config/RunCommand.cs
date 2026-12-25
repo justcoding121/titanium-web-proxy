@@ -28,6 +28,7 @@ using Titanium.Web.Proxy.Plugins;
 using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Scripting;
 using Titanium.Web.Proxy.Transforms;
+using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Udp;
 
 namespace Titanium.Cli.Config;
@@ -1408,6 +1409,8 @@ internal static class RunCommand
                 }
                 if (onReload is not null)
                 {
+                    // Reset an inherited ignore (nohup) right before registration; see InheritedSighup.
+                    InheritedSighup.ResetIgnore();
                     sigHup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
                     {
                         // Cancel default terminate-on-HUP so reload can complete.

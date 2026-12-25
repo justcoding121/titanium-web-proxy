@@ -1,5 +1,7 @@
 using System;
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Titanium.Quic.Tests;
@@ -224,24 +226,10 @@ public sealed class QuicConnectionCoreEdgeTests
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);
         var remote = new IPEndPoint(IPAddress.Loopback, 10);
-        var core = new QuicConnectionCore();
-        byte[] id = QuicConnectionSession.NewConnectionId();
-        var parameters = new QuicTransportParameters
-        {
-            InitialSourceConnectionId = id,
-            InitialMaxData = 1 << 20,
-            InitialMaxStreamDataBidiLocal = 1 << 20,
-            InitialMaxStreamDataBidiRemote = 1 << 20,
-            InitialMaxStreamDataUni = 1 << 20,
-            InitialMaxStreamsBidi = 4,
-            InitialMaxStreamsUni = 4,
-            MaxIdleTimeout = 1,
-        };
-        byte[] encoded = new byte[512];
-        int written = QuicTransportParametersCodec.Write(parameters, encoded);
-        core.StartClient(QuicConnectionSession.PathOf(local, remote), id, id, encoded.AsSpan(0, written));
+        using X509Certificate2 certificate = Certificate();
+        using var core = HandshakeClient(certificate, idleTimeoutMs: 1);
         var buffer = new byte[8192];
-        Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
+        Assert.IsTrue(core.HandshakeComplete);
         Assert.IsFalse(core.IdleTimedOut);
         Assert.IsTrue(core.HandleTimeout(Now.AddHours(1)));
         Assert.IsTrue(core.IdleTimedOut);
@@ -255,5 +243,44 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.IsTrue(loss.PollTransmit(Now, buffer, out _) > 0);
         Assert.IsTrue(loss.HandleTimeout(Now.AddHours(1)));
         Assert.IsFalse(loss.IdleTimedOut);
+    }
+
+    private static QuicConnectionCore HandshakeClient(X509Certificate2 certificate, ulong idleTimeoutMs)
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        PathInfo path = QuicConnectionSession.PathOf(local, remote);
+        byte[] clientId = QuicConnectionSession.NewConnectionId();
+        byte[] serverId = QuicConnectionSession.NewConnectionId();
+        var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), serverName: "localhost");
+        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: idleTimeoutMs));
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 80; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo txPath);
+            if (count > 0)
+            {
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), txPath);
+            }
+
+            count = server.PollTransmit(Now, buffer, out txPath);
+            if (count > 0)
+            {
+                client.HandleDatagram(Now, buffer.AsSpan(0, count), txPath);
+            }
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsTrue(server.HandshakeComplete);
+        return client;
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
     }
 }

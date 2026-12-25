@@ -47,6 +47,7 @@ internal sealed partial class Http2OriginConnection
         pending.Prepare(head.IsHead, clientClose: head.CloseAfter);
         var streamId = 0;
         var opened = false;
+        var registeredFailed = false;
         var gateHeld = false;
         SemaphoreSlim? gate = null;
         byte[]? heldBody = null;
@@ -72,6 +73,8 @@ internal sealed partial class Http2OriginConnection
                 RegisterDirect(streamId, pending);
                 sendFlow.RegisterStream(streamId);
                 opened = true;
+                if (faulted)
+                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
                 frameHeader.StreamId = streamId;
                 Http2Helper.EnqueueDirectRequest(originSettings, frameHeader, frameHeaderBuffer, streamId, headersEnd,
                     Writer, message, head, https, authorityFallback);
@@ -129,17 +132,22 @@ internal sealed partial class Http2OriginConnection
         catch
         {
             if (opened)
+            {
                 ReleaseDirect(streamId);
+                registeredFailed = true;
+            }
+
             pending.Fail(new IOException("The direct HTTP/2 origin exchange failed."));
             throw;
         }
         finally
         {
-            if (heldBody != null)
+            if (heldBody != null && !registeredFailed)
                 ArrayPool<byte>.Shared.Return(heldBody);
             if (gateHeld)
                 gate!.Release();
-            pending.Return();
+            if (!registeredFailed)
+                pending.Return();
             ReleaseLease();
         }
     }

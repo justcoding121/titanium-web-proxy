@@ -4,6 +4,8 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -47,15 +49,57 @@ public sealed class QuicTimeoutWorkTests
     [TestMethod]
     public async Task AnIdleTimeoutCloseReportsANotify()
     {
-        using var core = new QuicConnectionCore();
+        using X509Certificate2 certificate = Certificate();
+        using var core = HandshakeClient(certificate, idleTimeoutMs: 1);
         var transport = new CountingTransport();
-        using var session = NewClientSession(core, transport, idleTimeoutMs: 1);
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
         await session.FlushAsync();
 
         session.Timeout(DateTimeOffset.UtcNow.AddHours(1), out bool flush, out bool notify);
         Assert.IsTrue(notify, "a closed connection must wake its parked readers");
         Assert.IsFalse(flush, "an idle timeout stages no packet");
         Assert.IsTrue(session.IsClosed);
+    }
+
+    [TestMethod]
+    public async Task AnIdleTimeoutCloseFailsAParkedPeerAcceptOffTheGate()
+    {
+        // The idle timeout applies only after the handshake (RFC 9000 section 10.1).
+        using X509Certificate2 certificate = Certificate();
+        using var core = HandshakeClient(certificate, idleTimeoutMs: 1);
+        var transport = new CountingTransport();
+        using var session = new QuicConnectionSession(core, transport, new IPEndPoint(IPAddress.Loopback, 9), new IPEndPoint(IPAddress.Loopback, 10), ownsTransport: false);
+        await session.FlushAsync();
+        ValueTask<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        int resumeThread = 0;
+        bool gateHeld = true;
+        var done = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wait.GetAwaiter().OnCompleted(() =>
+        {
+            resumeThread = Environment.CurrentManagedThreadId;
+            gateHeld = session.IsGateHeldByCurrentThread;
+            try
+            {
+                _ = wait.GetAwaiter().GetResult();
+                done.TrySetResult(null);
+            }
+            catch (Exception error)
+            {
+                done.TrySetResult(error);
+            }
+        });
+
+        int callerThread = Environment.CurrentManagedThreadId;
+        session.Timeout(DateTimeOffset.UtcNow.AddHours(1));
+        Exception? error = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsInstanceOfType<QuicException>(error);
+        Assert.IsFalse(gateHeld, "the failed accept must not resume under the connection gate");
+        Assert.AreNotEqual(callerThread, resumeThread, "the failed accept must resume asynchronously");
     }
 
     [TestMethod]
@@ -315,6 +359,45 @@ public sealed class QuicTimeoutWorkTests
             QuicConnectionSession.NewConnectionId(),
             QuicConnectionSession.Parameters(client: true, localId, idleTimeoutMs: idleTimeoutMs));
         return session;
+    }
+
+    private static QuicConnectionCore HandshakeClient(X509Certificate2 certificate, ulong idleTimeoutMs)
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        PathInfo path = QuicConnectionSession.PathOf(local, remote);
+        byte[] clientId = QuicConnectionSession.NewConnectionId();
+        byte[] serverId = QuicConnectionSession.NewConnectionId();
+        var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), serverName: "localhost");
+        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: idleTimeoutMs));
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 80; i++)
+        {
+            int count = client.PollTransmit(now, buffer, out PathInfo txPath);
+            if (count > 0)
+            {
+                server.HandleDatagram(now, buffer.AsSpan(0, count), txPath);
+            }
+
+            count = server.PollTransmit(now, buffer, out txPath);
+            if (count > 0)
+            {
+                client.HandleDatagram(now, buffer.AsSpan(0, count), txPath);
+            }
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        return client;
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
     }
 
     private sealed class CountingTransport : IUdpPacketTransport

@@ -588,7 +588,8 @@ public sealed partial class CliProcessHarness : IDisposable
         bool verbose = false,
         bool serviceMode = false,
         string? serviceName = null,
-        bool watch = false)
+        bool watch = false,
+        bool ignoreInheritedSighup = false)
     {
         if (_process is not null)
         {
@@ -618,7 +619,24 @@ public sealed partial class CliProcessHarness : IDisposable
             }
         }
 
-        _process = StartProcess(ResolveFileName(), BuildArgList(args.ToArray()), env);
+        if (ignoreInheritedSighup && !OperatingSystem.IsWindows())
+        {
+            // Same disposition nohup creates: sh ignores SIGHUP and exec keeps the ignore across the CLI.
+            var shellArgs = new List<string>
+            {
+                "-c",
+                "trap '' HUP; exec \"$@\"",
+                "titanium-run",
+                ResolveFileName(),
+            };
+            shellArgs.AddRange(BuildArgList(args.ToArray()));
+            _process = StartProcess("/bin/sh", shellArgs.ToArray(), env);
+        }
+        else
+        {
+            _process = StartProcess(ResolveFileName(), BuildArgList(args.ToArray()), env);
+        }
+
         await WaitForOutputAsync("Titanium proxy running", TimeSpan.FromSeconds(45));
         if (!OperatingSystem.IsWindows())
         {
