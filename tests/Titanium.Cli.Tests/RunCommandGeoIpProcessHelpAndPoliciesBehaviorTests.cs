@@ -133,7 +133,7 @@ public class RunCommandGeoIpProcessHelpAndPoliciesBehaviorTests
             }
         });
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -210,7 +210,7 @@ public class RunCommandGeoIpProcessHelpAndPoliciesBehaviorTests
                 preStopDelaySeconds: 1
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
