@@ -671,7 +671,7 @@ public partial class ProxyServer
                                     args.ForwardHttpsPort, http2ConnectHost, http2ConnectPort, originIsHttps);
                                 var connection = await AdoptRetainedConnectionAsync(prefetchConnectionTask,
                                     expectedCacheKey,
-                                    originIsHttps ? SslExtensions.Http2ProtocolAsList : null);
+                                    originIsHttps ? SslExtensions.Http2ProtocolAsList : null, sessionForCacheKey);
                                 prefetchConnectionTask = null;
 
                                 connection ??= (await TcpConnectionFactory.GetServerConnection(this, httpsHostName,
@@ -1049,7 +1049,7 @@ public partial class ProxyServer
         var expectedCacheKey = GetHttp2ConnectionCacheKey(negotiationSession, remoteHostName, remotePort,
             http2ConnectHost, http2ConnectPort, originIsHttps);
         var connection = await AdoptRetainedConnectionAsync(negotiation.RetainedConnectionTask, expectedCacheKey,
-            originIsHttps ? SslExtensions.Http2ProtocolAsList : null);
+            originIsHttps ? SslExtensions.Http2ProtocolAsList : null, negotiationSession);
 
         connection ??= (await TcpConnectionFactory.GetServerConnection(this, remoteHostName, remotePort,
             HttpHeader.Version20, originIsHttps,

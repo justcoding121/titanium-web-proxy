@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net.Security;
 using Titanium.Tls;
+using Titanium.Web.Proxy.Exceptions;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
@@ -87,6 +88,11 @@ internal static class WebTransportOrigin
             }
 
             return new WebTransportOriginSession(tcp, stream);
+        }
+        catch (ProxyTimeoutException ex) when (ex.Kind == ProxyTimeoutKind.Connect)
+        {
+            tcp.Dispose();
+            throw;
         }
         catch (Exception)
         {

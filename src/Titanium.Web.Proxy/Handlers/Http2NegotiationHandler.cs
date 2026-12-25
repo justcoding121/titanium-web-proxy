@@ -443,7 +443,7 @@ public partial class ProxyServer
     /// </summary>
     private async Task<TcpServerConnection?> AdoptRetainedConnectionAsync(
         Task<TcpServerConnection?>? retainedConnectionTask, string expectedCacheKey,
-        List<SslApplicationProtocol>? expectedApplicationProtocols)
+        List<SslApplicationProtocol>? expectedApplicationProtocols, SessionEventArgsBase? sessionArgs)
     {
         if (retainedConnectionTask == null) return null;
 
@@ -457,6 +457,12 @@ public partial class ProxyServer
             ProxyDiagnostics.ReportCaught(logger,
                 "Http2Negotiation retained connection HostNotFound; opening a fresh connection", e);
             return null;
+        }
+        catch (ProxyTimeoutException timeoutEx) when (
+            timeoutEx.Kind == ProxyTimeoutKind.Connect &&
+            !ConnectHandshakeBudget.ShouldRetryConnectWithRequestLimit(this, sessionArgs, timeoutEx))
+        {
+            throw;
         }
         catch (Exception adoptEx)
         {

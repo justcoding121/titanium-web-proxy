@@ -576,7 +576,19 @@ public partial class ProxyServer
                     {
                         // Reuse the connection already established for the pre-200 reachability check
                         // instead of dialing the origin a second time.
-                        connection = await prefetchConnectionTask;
+                        try
+                        {
+                            connection = await prefetchConnectionTask;
+                        }
+                        catch (ProxyTimeoutException timeoutEx) when (
+                            ConnectHandshakeBudget.ShouldRetryConnectWithRequestLimit(this, connectArgs,
+                                timeoutEx))
+                        {
+                            ProxyDiagnostics.ReportCaught(logger,
+                                "ExplicitClientHandler prefetch connect timed out under a shorter limit; " +
+                                "retrying with the request connect limit", timeoutEx);
+                        }
+
                         prefetchConnectionTask = null;
                     }
 
@@ -726,7 +738,7 @@ public partial class ProxyServer
                     var expectedCacheKey = GetHttp2ConnectionCacheKey(connectArgs, sessionConnectHost,
                         sessionConnectPort, null, null);
                     var connection = await AdoptRetainedConnectionAsync(prefetchConnectionTask, expectedCacheKey,
-                        SslExtensions.Http2ProtocolAsList);
+                        SslExtensions.Http2ProtocolAsList, connectArgs);
                     prefetchConnectionTask = null;
 
                     connection ??= (await TcpConnectionFactory.GetServerConnection(this, connectArgs,

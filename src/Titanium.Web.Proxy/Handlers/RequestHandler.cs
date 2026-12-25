@@ -601,6 +601,14 @@ public partial class ProxyServer
                                 {
                                     connection = await prefetchTask;
                                 }
+                                catch (ProxyTimeoutException timeoutEx) when (
+                                    ConnectHandshakeBudget.ShouldRetryConnectWithRequestLimit(this, args,
+                                        timeoutEx))
+                                {
+                                    ProxyDiagnostics.ReportCaught(logger,
+                                        "RequestHandler prefetch connect timed out under a shorter limit; " +
+                                        "retrying with the request connect limit", timeoutEx);
+                                }
                                 catch (SocketException e)
                                 {
                                     if (e.SocketErrorCode != SocketError.HostNotFound)

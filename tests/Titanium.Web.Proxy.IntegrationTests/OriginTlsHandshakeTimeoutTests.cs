@@ -287,14 +287,78 @@ public class OriginTlsHandshakeTimeoutTests
     {
         using var origin = new SilentTlsOrigin();
         var elapsed = Stopwatch.StartNew();
-        var session = await WebTransportOrigin.OpenHttp11Async("127.0.0.1", origin.Port, true, "/",
-            CancellationToken.None, managedTls, tlsOptions: null, connectTimeout: TimeSpan.FromSeconds(1));
+        var exception = await Assert.ThrowsExceptionAsync<ProxyTimeoutException>(() =>
+            WebTransportOrigin.OpenHttp11Async("127.0.0.1", origin.Port, true, "/",
+                CancellationToken.None, managedTls, tlsOptions: null, connectTimeout: TimeSpan.FromSeconds(1)));
         elapsed.Stop();
 
-        Assert.IsNull(session);
+        Assert.AreEqual(ProxyTimeoutKind.Connect, exception.Kind);
         Assert.IsTrue(elapsed.Elapsed < TimeSpan.FromSeconds(5), $"{elapsed.Elapsed}");
         Assert.IsTrue(await origin.WaitForAnyClosedAsync(TimeSpan.FromSeconds(3)),
             "the WebTransport origin socket must be closed when the handshake budget expires");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(0L, true, DisplayName = "Managed Unlimited")]
+    [DataRow(0L, false, DisplayName = "Platform Unlimited")]
+    [DataRow(10000L, true, DisplayName = "Managed Longer")]
+    [DataRow(10000L, false, DisplayName = "Platform Longer")]
+    public async Task Prefetch_TimesOutUnderServerDefault_RequestLongerOrUnlimitedLimitRetriesAndSucceeds(
+        long milliseconds, bool managedTls)
+    {
+        using var origin = new DelayedTlsOrigin(TimeSpan.FromMilliseconds(1500));
+        using var proxy = new OwnedProxy(managedTls, enableHttp2: false, enablePrefetch: true, connectTimeoutSeconds: 1,
+            configure: p => p.BeforeRequest += (_, e) =>
+            {
+                e.ConnectTimeout = TimeSpan.FromMilliseconds(milliseconds);
+                return Task.CompletedTask;
+            });
+        using var client = TestHelper.GetHttpClient(proxy.Port);
+        client.Timeout = TimeSpan.FromSeconds(12);
+
+        using var response = await client.GetAsync($"https://127.0.0.1:{origin.Port}/longer");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body + " | origin error: " + origin.LastError);
+        Assert.AreEqual("ok", body);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(1000L, DisplayName = "Same")]
+    [DataRow(500L, DisplayName = "Shorter")]
+    public async Task Prefetch_TimesOutUnderServerDefault_RequestSameOrShorterLimitFailsWithoutSecondAttempt(
+        long milliseconds)
+    {
+        using var origin = new DelayedTlsOrigin(TimeSpan.FromMilliseconds(1500));
+        using var proxy = new OwnedProxy(false, enableHttp2: false, enablePrefetch: true, connectTimeoutSeconds: 1,
+            configure: p => p.BeforeRequest += (_, e) =>
+            {
+                e.ConnectTimeout = TimeSpan.FromMilliseconds(milliseconds);
+                return Task.CompletedTask;
+            });
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"CONNECT 127.0.0.1:{origin.Port} HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"));
+        var headers = await ReadHeadersAsync(stream, TimeSpan.FromSeconds(5));
+        Assert.IsTrue(headers.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), headers);
+
+        var tlsClient = new SslStream(stream, leaveInnerStreamOpen: false, (_, _, _, _) => true);
+        await tlsClient.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "127.0.0.1"
+        });
+        Assert.IsTrue(await WaitForConditionAsync(() => origin.Accepted >= 1, TimeSpan.FromSeconds(3)),
+            "the prefetch must reach the origin before the request");
+        await tlsClient.WriteAsync(Encoding.ASCII.GetBytes(
+            $"GET /same-or-shorter HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\nConnection: close\r\n\r\n"));
+        var responseHeaders = await ReadHeadersAsync(tlsClient, TimeSpan.FromSeconds(8));
+
+        Assert.IsTrue(responseHeaders.StartsWith("HTTP/1.1 504", StringComparison.Ordinal), responseHeaders);
+        Assert.AreEqual(1, origin.Accepted, "no second origin connection should be opened");
     }
 
     [TestMethod]
@@ -889,8 +953,11 @@ public class OriginTlsHandshakeTimeoutTests
         private readonly CancellationTokenSource cts = new();
         private readonly TimeSpan delay;
         private readonly X509Certificate2 certificate = TestCertificateAuthority.ServerCertificate;
+        private int accepted;
 
         internal Exception? LastError { get; private set; }
+
+        internal int Accepted => Volatile.Read(ref accepted);
 
         internal DelayedTlsOrigin(TimeSpan delay)
         {
@@ -908,6 +975,7 @@ public class OriginTlsHandshakeTimeoutTests
                 while (!cts.IsCancellationRequested)
                 {
                     var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    Interlocked.Increment(ref accepted);
                     _ = Task.Run(() => ServeAsync(client));
                 }
             }

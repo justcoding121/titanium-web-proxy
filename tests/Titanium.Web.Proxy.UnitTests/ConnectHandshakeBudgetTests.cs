@@ -164,6 +164,32 @@ public class ConnectHandshakeBudgetTests
         Assert.AreEqual(timeout, exception.ConfiguredTimeout);
     }
 
+    [TestMethod]
+    [Timeout(10_000)]
+    public async Task AwaitHandshake_ExpiryAfterTaskSucceeded_ReturnsResultWithoutClosing()
+    {
+        using var budget = new ConnectHandshakeBudget(CancellationToken.None, null);
+        budget.WaitOverride = static (_, _) => Task.FromCanceled(new CancellationToken(true));
+        budget.Expire();
+        var closed = 0;
+
+        var result = await ConnectHandshakeBudget.AwaitHandshakeAsync(Task.FromResult(42), budget,
+            () => Interlocked.Increment(ref closed), "host", 443, null, "no limit");
+
+        Assert.AreEqual(42, result);
+        Assert.AreEqual(0, closed, "a successful handshake must not close its transport");
+
+        using var plainBudget = new ConnectHandshakeBudget(CancellationToken.None, null);
+        plainBudget.WaitOverride = static (_, _) => Task.FromCanceled(new CancellationToken(true));
+        plainBudget.Expire();
+        var plainClosed = 0;
+
+        await ConnectHandshakeBudget.AwaitHandshakeAsync(Task.CompletedTask, plainBudget,
+            () => Interlocked.Increment(ref plainClosed), "host", 443, null, "no limit");
+
+        Assert.AreEqual(0, plainClosed, "a successful handshake must not close its transport");
+    }
+
     private static SessionEventArgs MakeSession(ProxyServer proxy)
     {
         var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false);

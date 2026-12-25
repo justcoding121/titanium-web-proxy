@@ -156,7 +156,10 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     ///     <see langword="null" /> uses the server default; <see cref="TimeSpan.Zero" /> or negative
     ///     disables the connect timeout. Set in <c>BeforeRequest</c> to speed up or slow down the
     ///     TCP connect race and the subsequent origin TLS handshake, upstream proxy TLS handshake,
-    ///     and upstream proxy <c>CONNECT</c> answer for this individual request.
+    ///     and upstream proxy <c>CONNECT</c> answer for this individual request. A prefetched origin
+    ///     connection opened before <c>BeforeRequest</c> uses the server default: if it times out under
+    ///     that limit while this override is longer or unlimited, the request opens a new connection
+    ///     with this limit instead of failing; with the same or a shorter limit the timeout stands.
     /// </summary>
     public TimeSpan? ConnectTimeout { get; set; }
 

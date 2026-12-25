@@ -36,6 +36,21 @@ internal sealed class ConnectHandshakeBudget : IDisposable
 
     internal CancellationToken Token => _cts.Token;
 
+    internal Func<Task, CancellationToken, Task>? WaitOverride { get; set; }
+
+    internal void Expire()
+    {
+        var cancel = false;
+        lock (_gate)
+        {
+            if (_disposed || _expired) return;
+            _expired = true;
+            cancel = true;
+        }
+
+        if (cancel) CancelSafely();
+    }
+
     internal bool Expired
     {
         get
@@ -115,6 +130,15 @@ internal sealed class ConnectHandshakeBudget : IDisposable
         return (configured, FormatTimeout(raw));
     }
 
+    internal static bool ShouldRetryConnectWithRequestLimit(ProxyServer proxyServer,
+        SessionEventArgsBase? sessionArgs, ProxyTimeoutException timeoutException)
+    {
+        if (timeoutException.Kind != ProxyTimeoutKind.Connect) return false;
+        if (timeoutException.ConfiguredTimeout is not { } used || used <= TimeSpan.Zero) return false;
+        var requestLimit = ResolveTimeout(proxyServer, sessionArgs).Configured;
+        return requestLimit is null || requestLimit > used;
+    }
+
     internal static string FormatTimeout(TimeSpan? timeout)
     {
         if (timeout is not { } value || value <= TimeSpan.Zero) return "no limit";
@@ -141,10 +165,13 @@ internal sealed class ConnectHandshakeBudget : IDisposable
     {
         try
         {
-            await task.WaitAsync(budget.Token).ConfigureAwait(false);
+            await (budget.WaitOverride?.Invoke(task, budget.Token) ?? task.WaitAsync(budget.Token))
+                .ConfigureAwait(false);
         }
         catch (Exception) when (budget.Expired)
         {
+            if (task.IsCompletedSuccessfully) return;
+
             try
             {
                 closeTransport();
