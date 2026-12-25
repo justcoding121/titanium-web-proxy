@@ -38,6 +38,9 @@ internal interface IHttp3QuicConnection
     ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken);
 
     ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken);
+
+    /// <summary>The one-thread loop that owns this connection, or null when the switch is off.</summary>
+    object? OneThreadLoop { get; }
 }
 
 /// <summary>RFC 9221 frame size advertised by inbound managed QUIC listeners.</summary>
@@ -424,6 +427,8 @@ internal sealed class PlatformHttp3Connection : IHttp3QuicConnection
 
     public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) =>
         _connection.CloseAsync(errorCode, cancellationToken);
+
+    public object? OneThreadLoop => null;
 }
 
 /// <summary><see cref="ManagedQuicConnection" /> behind <see cref="IHttp3QuicConnection" />.</summary>
@@ -473,5 +478,7 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
 
     public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) =>
         _connection.CloseAsync(errorCode, cancellationToken);
+
+    public object? OneThreadLoop => _connection.OneThreadLoop;
 }
 #pragma warning restore CA1416

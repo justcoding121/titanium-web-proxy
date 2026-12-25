@@ -374,7 +374,15 @@ internal sealed class Http3Connection
             // (including its finally Exit) must not run before the counter is incremented.
             if (stream.Type == QuicStreamType.Bidirectional)
             {
-                DispatchBidirectional(stream, ct);
+                if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop loop
+                    && !loop.IsCurrent)
+                {
+                    loop.Post(() => DispatchBidirectional(stream, ct));
+                }
+                else
+                {
+                    DispatchBidirectional(stream, ct);
+                }
             }
             else
             {
