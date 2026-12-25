@@ -342,6 +342,7 @@ public sealed class ManagedQuicListenerEdgeTests
         ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromSeconds(10));
         using (var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
         {
+            udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             udp.Connect(listener.LocalEndPoint);
             udp.Send(new byte[] { 0x40, 0x01 });
             udp.Send(new byte[] { 0xC0 });
