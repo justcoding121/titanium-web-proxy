@@ -1,0 +1,37 @@
+# Throwaway hosted run of the one-thread loop HTTP tests. Not a product gate.
+name: spike-h3-one-thread-http
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loop-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TITANIUM_SKIP_ROOT_STORE_UI: "1"
+      TITANIUM_NO_ELEVATE: "1"
+      TITANIUM_H3_ONE_THREAD_LOOP: "1"
+      TITANIUM_REQUIRE_QUIC: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Ensure MsQuic
+        uses: ./.github/actions/ensure-msquic
+
+      - name: One-thread loop HTTP tests
+        run: >
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj
+          --configuration Release --nologo
+          --settings tests/test.runsettings
+          --filter FullyQualifiedName~H3OneThreadLoopHttpTests
+          --blame-hang --blame-hang-timeout 2m
