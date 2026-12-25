@@ -151,10 +151,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 Task loop = RunShardAsync(shards[i], _stop.Token);
                 shards[i].Loop = loop;
                 _ = loop.ContinueWith(
-                    static (task, state) =>
+                    static async (task, state) =>
                     {
                         var pair = ((ManagedQuicListener Listener, UdpShard Shard))state!;
-                        pair.Listener.OnShardLoopFaulted(pair.Shard, task);
+                        await pair.Listener.OnShardLoopFaultedAsync(pair.Shard, task).ConfigureAwait(false);
                     },
                     (this, shards[i]),
                     CancellationToken.None,
@@ -595,13 +595,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if (error is UdpTransportFaultException)
         {
-            FailShard(shard, error);
+            await FailShardAsync(shard, error).ConfigureAwait(false);
             return false;
         }
 
         if (error is ObjectDisposedException && IsSocketClosed(shard))
         {
-            FailShard(shard, error);
+            await FailShardAsync(shard, error).ConfigureAwait(false);
             return false;
         }
 
@@ -610,7 +610,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             if (socket.SocketErrorCode is SocketError.NotSocket or SocketError.OperationAborted && IsSocketClosed(shard))
             {
-                FailShard(shard, error);
+                await FailShardAsync(shard, error).ConfigureAwait(false);
                 return false;
             }
         }
@@ -667,7 +667,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private void FailShard(UdpShard shard, Exception error, Exception? acceptError = null)
+    private static readonly TimeSpan TransportCloseWait = TimeSpan.FromSeconds(1);
+
+    private async Task FailShardAsync(UdpShard shard, Exception error, Exception? acceptError = null)
     {
         if (IsStopping || Interlocked.Exchange(ref shard.Died, 1) != 0)
         {
@@ -710,19 +712,58 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
-        for (int i = 0; i < deadSessions.Count; i++)
+        if (deadSessions.Count > 0)
         {
-            try
+            var waits = new List<Task>(deadSessions.Count);
+            for (int i = 0; i < deadSessions.Count; i++)
             {
-                deadSessions[i].StopSendingForTransportClose().GetAwaiter().GetResult();
+                try
+                {
+                    waits.Add(deadSessions[i].WaitForSendIdle());
+                }
+                catch (Exception waitError) when (ShouldCloseFault(waitError))
+                {
+                    // The session is already closed; nothing is left to wait for.
+                }
             }
-            catch (Exception stopError) when (ShouldCloseFault(stopError))
+
+            if (waits.Count > 0)
             {
-                // The session is already closed; its pending send finished or was cancelled.
+                await WaitForSendsAsync(waits, TransportCloseWait).ConfigureAwait(false);
+            }
+
+            for (int i = 0; i < deadSessions.Count; i++)
+            {
+                deadSessions[i].StopSendingForTransportClose();
             }
         }
 
         DisposeShardTransport(shard);
+    }
+
+    private static async Task WaitForSendsAsync(List<Task> waits, TimeSpan timeout)
+    {
+        Task all = Task.WhenAll(waits);
+        Task finished = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+        if (finished == all)
+        {
+            try
+            {
+                await all.ConfigureAwait(false);
+            }
+            catch (Exception waitError) when (ShouldCloseFault(waitError))
+            {
+                // The session is already closed; its pending send finished or was cancelled.
+            }
+
+            return;
+        }
+
+        _ = all.ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static void DisposeShardTransport(UdpShard shard)
@@ -2232,7 +2273,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicEventSource.Log.ConnectionFault(FormatFault(exception));
     }
 
-    private void OnShardLoopFaulted(UdpShard shard, Task loop)
+    private async Task OnShardLoopFaultedAsync(UdpShard shard, Task loop)
     {
         Exception? error = loop.Exception?.InnerException ?? loop.Exception;
         if (error is null || IsStopping)
@@ -2240,7 +2281,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        FailShard(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name));
+        await FailShardAsync(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name)).ConfigureAwait(false);
     }
 
     private void FailClaimed(Exception error)

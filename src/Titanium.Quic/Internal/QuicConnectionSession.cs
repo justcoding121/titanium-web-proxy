@@ -3965,17 +3965,40 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal Task StopSendingForTransportClose()
+    internal Task WaitForSendIdle()
     {
         Task? wait = null;
+        bool schedule = false;
         lock (_gate)
         {
-            _transportStopped = true;
+            if (!_disposed
+                && Volatile.Read(ref _actorState) == ActorIdle
+                && (HasDirty || _core.HasPendingTransmit())
+                && Interlocked.CompareExchange(ref _actorState, ActorScheduled, ActorIdle) == ActorIdle)
+            {
+                schedule = true;
+            }
+
             if (Volatile.Read(ref _actorState) != ActorIdle)
             {
                 _flushIdle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 wait = _flushIdle.Task;
             }
+        }
+
+        if (schedule)
+        {
+            RescheduleActor();
+        }
+
+        return wait ?? Task.CompletedTask;
+    }
+
+    internal void StopSendingForTransportClose()
+    {
+        lock (_gate)
+        {
+            _transportStopped = true;
         }
 
         try
@@ -3986,8 +4009,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             // The session was already disposed.
         }
-
-        return wait ?? Task.CompletedTask;
     }
 
     internal async Task StopAsync()
