@@ -160,6 +160,9 @@ internal sealed class QuicLossRecovery
 
     internal TimeSpan SmoothedRtt => _smoothed;
 
+    /// <summary>The smallest round-trip sample seen, which describes the path without the load of either endpoint.</summary>
+    internal TimeSpan MinRtt => _minRtt;
+
     /// <summary>True once an acknowledgement has produced a round-trip sample. Send pacing has no rate before that.</summary>
     internal bool HasRoundTripSample => _hasSample;
 
