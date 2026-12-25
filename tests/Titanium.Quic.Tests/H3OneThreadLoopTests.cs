@@ -676,7 +676,8 @@ public sealed class H3OneThreadLoopTests
         int turns = loop.TurnCountForTest;
         hold.Set();
         await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(loop.TurnCountForTest - turns <= 3, "the next connection must flush on the same turn as the fault");
+        int turnDelta = loop.TurnCountForTest - turns;
+        Assert.IsTrue(turnDelta <= 1, "the next connection must flush on the same turn as the fault, turns=" + turnDelta);
         try
         {
             await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
