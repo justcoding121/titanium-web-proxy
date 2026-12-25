@@ -194,6 +194,8 @@ public sealed partial class ManagedQuicListener
         private int _turns;
         private int _udpOutArmed;
         private int _timeoutWalks;
+        private int _originCtl;
+        private int _wakePending;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -213,6 +215,8 @@ public sealed partial class ManagedQuicListener
         internal int TurnCountForTest => Volatile.Read(ref _turns);
 
         internal int TimeoutWalkCountForTest => Volatile.Read(ref _timeoutWalks);
+
+        internal int OriginCtlCountForTest => Volatile.Read(ref _originCtl);
 
         internal int PostedCountForTest => Volatile.Read(ref _posted);
 
@@ -240,13 +244,45 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            if (_origins.ContainsKey(fd))
+            {
+                _origins[fd] = onReady;
+                return;
+            }
+
             _origins[fd] = onReady;
-            uint events = (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
-                | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup);
+            uint events = OriginEvents(write: false);
+            Interlocked.Increment(ref _originCtl);
             if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, events, (ulong)fd) != 0)
             {
+                Interlocked.Increment(ref _originCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, events, (ulong)fd);
             }
+        }
+
+        /// <summary>Changes the origin handler without touching epoll when the socket is already registered.</summary>
+        internal void SetOriginHandler(int fd, Action<uint> onReady)
+        {
+            ArgumentNullException.ThrowIfNull(onReady);
+            if (_origins.ContainsKey(fd))
+            {
+                _origins[fd] = onReady;
+                return;
+            }
+
+            WatchOrigin(fd, onReady);
+        }
+
+        /// <summary>Asks for origin EPOLLOUT only after a send would block, or drops it when the send finishes.</summary>
+        internal void ModifyOrigin(int fd, bool write)
+        {
+            if (_epoll < 0 || fd <= 1 || !_origins.ContainsKey(fd))
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _originCtl);
+            _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, OriginEvents(write), (ulong)fd);
         }
 
         /// <summary>Removes an origin socket from this loop so today's relay can read it.</summary>
@@ -255,8 +291,21 @@ public sealed partial class ManagedQuicListener
             _origins.Remove(fd);
             if (_epoll >= 0 && fd > 1)
             {
+                Interlocked.Increment(ref _originCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlDel, fd, 0, 0);
             }
+        }
+
+        private static uint OriginEvents(bool write)
+        {
+            uint events = (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
+                | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup) | LinuxEpollNative.EpollEt;
+            if (write)
+            {
+                events |= (uint)LinuxEpollNative.EpollOut;
+            }
+
+            return events;
         }
 
         internal bool IsCurrent =>
@@ -372,7 +421,6 @@ public sealed partial class ManagedQuicListener
                 // The loop never waits on its own queue. A full queue still accepts work from this thread.
                 _posts.Enqueue(work);
                 Interlocked.Increment(ref _posted);
-                Wake();
                 return;
             }
 
@@ -470,6 +518,11 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            if (Interlocked.Exchange(ref _wakePending, 1) != 0)
+            {
+                return;
+            }
+
             Interlocked.Increment(ref _wakeCount);
             ulong one = 1;
             unsafe
@@ -558,7 +611,13 @@ public sealed partial class ManagedQuicListener
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
                     Interlocked.Increment(ref _turns);
+                    DrainPosts();
                     int timeout = TimeoutMs();
+                    if (!_posts.IsEmpty)
+                    {
+                        timeout = 0;
+                    }
+
                     Volatile.Write(ref _lastWaitTimeoutMs, timeout);
                     int count;
                     unsafe
@@ -588,6 +647,7 @@ public sealed partial class ManagedQuicListener
                     }
 
                     DrainWake();
+                    Volatile.Write(ref _wakePending, 0);
                     DrainPosts();
                     DrainCoalescedFlushes();
                     bool udpReady = count == 0;
@@ -627,6 +687,8 @@ public sealed partial class ManagedQuicListener
                     RunTimeouts();
                     FlushPendingSends();
                     DisarmWritableIfIdle();
+                    DrainPosts();
+                    DrainCoalescedFlushes();
                 }
             }
             finally
