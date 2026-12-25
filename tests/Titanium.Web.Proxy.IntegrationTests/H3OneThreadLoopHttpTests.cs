@@ -390,14 +390,15 @@ public sealed class H3OneThreadLoopHttpTests
         }
 
         await Task.Delay(100);
-        int posts = H3OneThreadHttpDriver.LoopPostedTotalForTest;
+        int dials = origin.Accepts;
+        int posts = H3OneThreadHttpDriver.LoopOffThreadPostsForTest;
         for (int i = 0; i < rounds; i++)
         {
             await SendBurst();
         }
 
-        int postDelta = H3OneThreadHttpDriver.LoopPostedTotalForTest - posts;
-        Assert.IsTrue(postDelta <= burst * rounds / 20, $"posts={postDelta} for {burst * rounds} requests");
+        int postDelta = H3OneThreadHttpDriver.LoopOffThreadPostsForTest - posts;
+        Assert.IsTrue(postDelta <= burst * rounds / 20, $"posts={postDelta} for {burst * rounds} requests, origin dials={origin.Accepts - dials}");
     }
 
     [TestMethod]
