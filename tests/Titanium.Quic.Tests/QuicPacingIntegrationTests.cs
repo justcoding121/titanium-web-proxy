@@ -191,9 +191,9 @@ public sealed class QuicPacingIntegrationTests
         Assert.IsTrue(RunLate(client, server, sim, WanPath, ref time,
             static (_, right) => right.ReceivedStreamLength >= 256 * 1024));
         TimeSpan elapsed = time - started;
-        // Slow start opens the window over four round trips; the late-waking pacer may add no more than three more.
-        Assert.IsTrue(elapsed <= TimeSpan.FromMilliseconds(350),
-            "the 256 KiB body took " + elapsed.TotalMilliseconds + " ms, above 7 round trips of 50 ms");
+        // Simulated time, so this is exact: 271 ms. A pacer that drops the credit of a late wake-up needs 321 ms.
+        Assert.IsTrue(elapsed <= TimeSpan.FromMilliseconds(300),
+            "the 256 KiB body took " + elapsed.TotalMilliseconds + " ms, above 6 round trips of 50 ms");
     }
 
     /// <summary>The pacing deadline this connection published, when it is still ahead of <paramref name="now" />.</summary>
