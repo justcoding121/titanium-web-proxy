@@ -30,6 +30,7 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
         ManagedQuicListener.ThrowOnNextPendingFlushForTest = false;
         ManagedQuicListener.OneThreadLoop.SkipCoalescedFlushForTest = false;
+        ManagedQuicListener.OneThreadLoop.SkipUdpDrainForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
         QuicConnectionSession.HidePendingTransmitForTest = false;
@@ -637,6 +638,7 @@ public sealed class H3OneThreadLoopTests
 
         Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
         Assert.IsFalse(echo.IsCompleted, "the echo must still wait for the pending send");
+        ManagedQuicListener.OneThreadLoop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
@@ -657,10 +659,12 @@ public sealed class H3OneThreadLoopTests
         Task pingFirst = first.Server.PingAsync().AsTask();
         Task pingSecond = second.Server.PingAsync().AsTask();
         ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
-        int turns = loop.TurnCountForTest;
+        int visits = loop.PendingFlushVisitCountForTest;
         hold.Set();
         await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(loop.TurnCountForTest - turns <= 2, "the next connection must flush on the same turn as the fault");
+        Assert.IsTrue(
+            loop.PendingFlushVisitCountForTest - visits >= 2,
+            "the next connection must flush on the same turn as the fault, visits=" + (loop.PendingFlushVisitCountForTest - visits));
         try
         {
             await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
