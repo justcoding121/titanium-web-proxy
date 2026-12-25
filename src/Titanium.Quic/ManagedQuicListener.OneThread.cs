@@ -796,7 +796,7 @@ public sealed partial class ManagedQuicListener
                     DisarmWritableIfIdle();
                     DrainPosts();
                     DrainCoalescedFlushes();
-                    if (_index == 0 && (_turns & 31) == 0)
+                    if ((_turns & 31) == 0)
                     {
                         _owner.DumpLoopCountsNow();
                     }
