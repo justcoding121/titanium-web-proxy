@@ -843,23 +843,51 @@ public sealed class H3OneThreadLoopTests
 
         Assert.IsNotNull(matched, "a neighbour landed on the same loop");
         await using Pair second = matched;
+        QuicConnectionSession firstSession = first.Server.SessionForTest;
+        QuicConnectionSession secondSession = second.Server.SessionForTest;
+        DateTime quiet = DateTime.UtcNow.AddSeconds(5);
+        while (loop.LastWaitTimeoutMsForTest >= 0 && DateTime.UtcNow < quiet)
+        {
+            await Task.Delay(10);
+        }
+
+        var firstFlush = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondFlush = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
-        Task pingFirst = first.Server.PingAsync().AsTask();
-        Task pingSecond = second.Server.PingAsync().AsTask();
-        ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
-        int turns = loop.TurnCountForTest;
+        int beforeFirst = firstSession.LastFlushTurnForTest;
+        int beforeSecond = secondSession.LastFlushTurnForTest;
+        loop.Post(() => loop.AddPausedWriter(() =>
+        {
+            firstSession.IncompleteFlushForTest = firstFlush.Task;
+            secondSession.IncompleteFlushForTest = secondFlush.Task;
+            ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
+            firstSession.ClearLoopDirty();
+            secondSession.ClearLoopDirty();
+            loop.MarkDirty(firstSession);
+            loop.MarkDirty(secondSession);
+        }));
         hold.Set();
-        await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
-        int turnDelta = loop.TurnCountForTest - turns;
-        Assert.IsTrue(turnDelta <= 3, "the next connection must flush on the same turn as the fault, turns=" + turnDelta);
-        try
+        DateTime flushDeadline = DateTime.UtcNow.AddSeconds(5);
+        while ((firstSession.LastFlushTurnForTest == beforeFirst || secondSession.LastFlushTurnForTest == beforeSecond)
+            && DateTime.UtcNow < flushDeadline)
         {
-            await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(10);
         }
-        catch (Exception)
+
+        int faultTurn = firstSession.LastFlushTurnForTest;
+        Assert.IsTrue(faultTurn > beforeFirst, "the loop took the staged flush");
+        Assert.AreEqual(faultTurn, secondSession.LastFlushTurnForTest, "both connections staged in the same turn");
+        flushDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (secondSession.LastFlushTurnForTest == faultTurn && DateTime.UtcNow < flushDeadline)
         {
+            await Task.Delay(10);
         }
+
+        Assert.AreEqual(
+            faultTurn + 1,
+            secondSession.LastFlushTurnForTest,
+            "the next connection must flush in the pass that faults, first=" + faultTurn + " second=" + secondSession.LastFlushTurnForTest);
     }
 
     [TestMethod]

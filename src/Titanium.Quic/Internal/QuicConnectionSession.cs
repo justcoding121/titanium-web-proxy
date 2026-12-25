@@ -176,13 +176,22 @@ internal sealed class QuicConnectionSession : IDisposable
     internal Task? IncompleteFlushForTest;
 
     private int _loopFlushCalls;
+    private int _lastFlushTurn;
 
     /// <summary>Test hook. How many loop flushes this session was asked to perform.</summary>
     internal int LoopFlushCountForTest => Volatile.Read(ref _loopFlushCalls);
 
+    /// <summary>Test hook. The turn of the owning loop that last flushed this session.</summary>
+    internal int LastFlushTurnForTest => Volatile.Read(ref _lastFlushTurn);
+
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop()
     {
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        {
+            Volatile.Write(ref _lastFlushTurn, loop.TurnCountForTest);
+        }
+
         Interlocked.Increment(ref _loopFlushCalls);
         Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
         return pending ?? StartFlush(wait: true).AsTask();
