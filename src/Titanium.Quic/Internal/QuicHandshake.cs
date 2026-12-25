@@ -260,6 +260,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool CorruptNextHandshakePayload { get; set; }
 
+    /// <summary>Test hook. 1 throws before an owned buffer is accepted, 2 after it is accepted.</summary>
+    internal int SendStreamOwnedThrowForTest { get; set; }
+
     internal void UseEarlyData(ITlsSessionCache cache, ITicketProtector tickets, EarlyDataAntiReplay replay, ReadOnlySpan<byte> payload, bool fingerprintProfile)
     {
         if (fingerprintProfile)
@@ -409,15 +412,37 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int SendStreamOwned(ulong streamId, byte[] rented, int offset, int length, bool completeWrites = false, Action<byte[]>? returner = null)
     {
+        bool handled = false;
+        try
+        {
+            return SendStreamOwnedCore(streamId, rented, offset, length, completeWrites, returner, out handled);
+        }
+        catch
+        {
+            if (!handled)
+            {
+                ReturnOwned(rented, returner);
+            }
+
+            throw;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SendStreamOwnedCore(ulong streamId, byte[] rented, int offset, int length, bool completeWrites, Action<byte[]>? returner, out bool handled)
+    {
+        handled = false;
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
             ReturnOwned(rented, returner);
+            handled = true;
             return 0;
         }
 
         if (length <= 0)
         {
             ReturnOwned(rented, returner);
+            handled = true;
             if (completeWrites)
             {
                 FinishStream(streamId);
@@ -426,7 +451,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
+        if (SendStreamOwnedThrowForTest == 1)
+        {
+            throw new InvalidOperationException("owned send failed before acceptance");
+        }
+
         int queued = _flow.QueueOwned(streamId, rented, offset, length, out _, finish: completeWrites, returner);
+        handled = true;
+        if (SendStreamOwnedThrowForTest == 2)
+        {
+            throw new InvalidOperationException("owned send failed after acceptance");
+        }
+
         StageReady();
         return queued;
     }

@@ -577,6 +577,112 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task AnAbortDuringAResumeEndsTheWriteWithTheAbortError()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 81);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        int aborted = 0;
+        session.Outbound.AfterDisarmSendPauseForTest = () =>
+        {
+            session.Outbound.AfterDisarmSendPauseForTest = null;
+            aborted++;
+            session.Outbound.Abort(QuicAbortDirection.Write, 0x2A);
+        };
+        Task drain = DrainUntilEndOrReset(session.Inbound, cancel.Token);
+
+        QuicException error = await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
+        Assert.IsTrue(aborted > 0, "the resume ran and was aborted");
+        Assert.AreEqual(QuicError.OperationAborted, error.QuicError, error.Message);
+        Assert.AreEqual(0x2A, error.ApplicationErrorCode, "the write failed with the abort error");
+        Assert.IsFalse(session.Outbound.SendPaused);
+        _ = drain.ContinueWith(static t => t.Exception, TaskScheduler.Default);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task DisposingAPausedStreamResetsInsteadOfFinishing()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 82);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        await session.Outbound.DisposeAsync();
+        await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
+
+        bool reset = await WaitUntilOrTimeout(
+            () => session.Server.SessionForTest.CoreForTest.TryGetPeerReset((ulong)session.Inbound.Id, long.MaxValue, out _),
+            TimeSpan.FromSeconds(5),
+            cancel.Token);
+        Assert.IsTrue(reset, "disposing a paused write reset the stream instead of sending a normal end");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task APausedStreamIsNotPooledUntilItsWaitIsRead()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 83);
+        session.Client.SessionForTest.SetHoldSendResumeForTest(true);
+        ValueTask parked = default;
+        int sent = 0;
+        while (sent + chunk.Length <= 4 * 1024 * 1024)
+        {
+            ValueTask write = session.Outbound.WriteAsync(chunk, cancel.Token);
+            if (!write.IsCompletedSuccessfully)
+            {
+                parked = write;
+                break;
+            }
+
+            write.GetAwaiter().GetResult();
+            sent += chunk.Length;
+        }
+
+        Assert.IsFalse(parked.IsCompleted, "the write parked without its wait being read");
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        await session.Outbound.DisposeAsync();
+        Assert.AreEqual(
+            0,
+            session.Client.PooledStreamShells,
+            "a stream with an unread pause wait stayed out of the pool");
+        await Assert.ThrowsExceptionAsync<QuicException>(async () => await parked);
+        Assert.AreEqual(0, session.Client.PooledStreamShells);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AStreamDisposedDuringAResumeStaysOutOfThePool()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 84);
+        Task writer = FillUntilPaused(session.Outbound, chunk, 4 * 1024 * 1024, cancel.Token);
+        await WaitUntil(() => session.Outbound.SendPaused, cancel.Token);
+        int pooledWhileResuming = -1;
+        session.Outbound.AfterDisarmSendPauseForTest = () =>
+        {
+            session.Outbound.AfterDisarmSendPauseForTest = null;
+            session.Outbound.Dispose();
+            pooledWhileResuming = session.Client.PooledStreamShells;
+        };
+        Task drain = DrainUntilEndOrReset(session.Inbound, cancel.Token);
+        await Assert.ThrowsExceptionAsync<QuicException>(() => writer);
+        Assert.IsTrue(pooledWhileResuming >= 0, "the resume ran");
+        Assert.AreEqual(
+            0,
+            pooledWhileResuming,
+            "a stream disposed while being resumed stayed out of the pool");
+        _ = drain.ContinueWith(static t => t.Exception, TaskScheduler.Default);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task ADisposeDuringAResumeThatReparksEndsTheWrite()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -1589,6 +1695,37 @@ public sealed class QuicSendBackpressureTests
 
         Assert.AreEqual(length, filled);
         return got;
+    }
+
+    private static async Task<bool> ReadUntilResetOrEnd(ManagedQuicStream stream, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[16 * 1024];
+        while (true)
+        {
+            try
+            {
+                int count = await stream.ReadAsync(buffer, cancellationToken);
+                if (count == 0)
+                {
+                    return false;
+                }
+            }
+            catch (QuicException)
+            {
+                return true;
+            }
+        }
+    }
+
+    private static async Task DrainUntilEndOrReset(ManagedQuicStream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ReadUntilResetOrEnd(stream, cancellationToken);
+        }
+        catch (Exception error) when (error is OperationCanceledException or QuicException)
+        {
+        }
     }
 
     private static async Task WaitUntil(Func<bool> condition, CancellationToken cancellationToken)

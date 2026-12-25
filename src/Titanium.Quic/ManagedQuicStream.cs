@@ -187,7 +187,9 @@ public sealed class ManagedQuicStream : Stream
     internal bool ForceWriteDirectForTest;
 
     /// <summary>Test hook. The generation of the current or most recent send-pause wait.</summary>
-    internal int PauseGenerationForTest => Volatile.Read(ref _pauseGeneration);
+    internal int PauseGenerationForTest => PauseGeneration;
+
+    internal int PauseGeneration => Volatile.Read(ref _pauseGeneration);
 
     /// <summary>Test hook. Invokes the pause-cancel path for <paramref name="generation"/>.</summary>
     internal void FirePauseCancelForTest(int generation) => CancelSendPause(generation);
@@ -224,10 +226,27 @@ public sealed class ManagedQuicStream : Stream
         return _session.IsStreamReadClosed((ulong)Id, _offset);
     }
 
+    /// <summary>Throws when this stream no longer accepts send bytes. Called with the connection gate held.</summary>
+    internal void ThrowIfSendClosed()
+    {
+        if (_writesCompleted
+            || Volatile.Read(ref _writeAborted) != 0
+            || Volatile.Read(ref _disposed)
+            || Volatile.Read(ref _sendClosed) != 0)
+        {
+            throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
+        }
+    }
+
     /// <summary>True when a completed client bidirectional shell can return to the connection pool.</summary>
     internal bool TryScrubForPool()
     {
         if (_parked is not null || _parkedMore is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0 || _sendPause is { IsBusy: true } || Volatile.Read(ref _finAfterPause) != 0 || _finWait is not null)
         {
             return false;
         }
@@ -250,6 +269,8 @@ public sealed class ManagedQuicStream : Stream
     internal void Rebind(long id, QuicStreamType type)
     {
         ReleaseReadAhead();
+        ClearPauseRegistration();
+        ClearFinRegistration();
         _stageLen = 0;
         _stageFin = 0;
         Volatile.Write(ref _stageGate, 0);
@@ -258,6 +279,17 @@ public sealed class ManagedQuicStream : Stream
         _largeReturnBuffer = null;
         _largeReturner = null;
         Volatile.Write(ref _largeState, 0);
+        Volatile.Write(ref _sendPaused, 0);
+        _sendPause = null;
+        _pausedWrite = default;
+        _pausedFin = 0;
+        _pausedToken = default;
+        _pausedOwnedBuffer = null;
+        _pausedOwnedOffset = 0;
+        _pausedReturner = null;
+        _finAfterPause = 0;
+        _finWait = null;
+        Interlocked.Increment(ref _pauseGeneration);
         Id = id;
         Type = type;
         _generation = 0;
@@ -635,7 +667,13 @@ public sealed class ManagedQuicStream : Stream
     {
         if (disposing && !_disposed)
         {
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
+            bool droppedPaused = Volatile.Read(ref _sendPaused) != 0;
+            if (droppedPaused)
+            {
+                Volatile.Write(ref _writeAborted, 1);
+            }
+
             // FailPending only signals a large write that is still parked. Building the exception
             // when nothing is parked allocated a QuicException on every completed request dispose.
             if (Volatile.Read(ref _largeState) != 0)
@@ -643,7 +681,7 @@ public sealed class ManagedQuicStream : Stream
                 FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             }
 
-            if (Volatile.Read(ref _sendPaused) != 0)
+            if (droppedPaused)
             {
                 FailSendPause(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             }
@@ -1512,10 +1550,10 @@ public sealed class ManagedQuicStream : Stream
     {
         if (ownedBuffer is not null)
         {
-            return _session.SendAndScheduleFlushOwned((ulong)Id, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
+            return _session.SendAndScheduleFlushOwned(this, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
         }
 
-        return _session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
+        return _session.SendAndScheduleFlush(this, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
     }
 
     private bool TryStageSmall(ReadOnlySpan<byte> data, bool fin)
@@ -1925,9 +1963,11 @@ public sealed class ManagedQuicStream : Stream
         }
     }
 
-    internal void TryResumeSendPause()
+    internal void TryResumeSendPause() => TryResumeSendPause(Volatile.Read(ref _pauseGeneration));
+
+    internal void TryResumeSendPause(int generation)
     {
-        if (Volatile.Read(ref _sendPaused) != 1)
+        if (generation != Volatile.Read(ref _pauseGeneration) || Volatile.Read(ref _sendPaused) != 1)
         {
             return;
         }
@@ -1996,8 +2036,15 @@ public sealed class ManagedQuicStream : Stream
         }
     }
 
-    internal void FailSendPause(Exception error)
+    internal void FailSendPause(Exception error) => FailSendPause(error, Volatile.Read(ref _pauseGeneration));
+
+    internal void FailSendPause(Exception error, int generation)
     {
+        if (generation != Volatile.Read(ref _pauseGeneration))
+        {
+            return;
+        }
+
         // State 2 is a resume that is copying the caller's buffer. It owns the wait: ending the wait here would hand
         // the buffer back during the copy. If that resume parks again, RecheckSendPause sees the reason for this call.
         if (Interlocked.CompareExchange(ref _sendPaused, 3, 1) != 1)
@@ -2133,6 +2180,8 @@ public sealed class ManagedQuicStream : Stream
         private int _busy;
 
         internal SendPause(ManagedQuicStream owner) => _owner = owner;
+
+        internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
         internal bool TryBegin(out ValueTask pending)
         {

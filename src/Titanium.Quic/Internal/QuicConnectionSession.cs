@@ -1311,12 +1311,18 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal QuicConnectionCore CoreForTest => _core;
+
+    internal Action? AfterResumeSendPauseCopyForTest;
+
     internal void ForcePauseOnceForTest() => Volatile.Write(ref _forcePauseOnce, true);
 
     /// <summary>Test hook. True while a parked write must stay parked even after unsent bytes drain.</summary>
     internal bool HoldSendResumeForTest => Volatile.Read(ref _holdSendResume);
 
     /// <summary>Test hook. Holds or releases parked writes. Releasing resumes any writer whose marks already allow it.</summary>
+    internal void SetHoldSendResumeWithoutResumeForTest(bool hold) => Volatile.Write(ref _holdSendResume, hold);
+
     internal void SetHoldSendResumeForTest(bool hold)
     {
         Volatile.Write(ref _holdSendResume, hold);
@@ -1396,6 +1402,19 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    private readonly struct SendPauseEntry
+    {
+        internal SendPauseEntry(ManagedQuicStream stream, int generation)
+        {
+            Stream = stream;
+            Generation = generation;
+        }
+
+        internal ManagedQuicStream Stream { get; }
+
+        internal int Generation { get; }
+    }
+
     /// <summary>
     /// Wakes writers whose unsent bytes have drained. Completions run after <see cref="_gate"/> is released, and
     /// each wait publishes its continuation asynchronously so the relay never runs under the connection lock.
@@ -1407,7 +1426,9 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        ManagedQuicStream[] batch;
+        ManagedQuicStream? single = null;
+        int singleGeneration = 0;
+        SendPauseEntry[]? batch = null;
         bool closed;
         lock (_gate)
         {
@@ -1418,10 +1439,19 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             closed = _disposed || _core.IsClosed;
-            batch = new ManagedQuicStream[count];
-            for (int i = 0; i < count; i++)
+            if (count == 1)
             {
-                batch[i] = _sendPauses[i];
+                single = _sendPauses[0];
+                singleGeneration = single.PauseGeneration;
+            }
+            else
+            {
+                batch = new SendPauseEntry[count];
+                for (int i = 0; i < count; i++)
+                {
+                    ManagedQuicStream stream = _sendPauses[i];
+                    batch[i] = new SendPauseEntry(stream, stream.PauseGeneration);
+                }
             }
 
             if (closed)
@@ -1434,15 +1464,31 @@ internal sealed class QuicConnectionSession : IDisposable
         Exception? closedError = closed
             ? new QuicException(QuicError.ConnectionAborted, null, "The connection closed.")
             : null;
-        for (int i = 0; i < batch.Length; i++)
+        AfterResumeSendPauseCopyForTest?.Invoke();
+        if (single is not null)
         {
             if (closedError is not null)
             {
-                batch[i].FailSendPause(closedError);
+                single.FailSendPause(closedError, singleGeneration);
             }
             else
             {
-                batch[i].TryResumeSendPause();
+                single.TryResumeSendPause(singleGeneration);
+            }
+
+            return;
+        }
+
+        for (int i = 0; i < batch!.Length; i++)
+        {
+            SendPauseEntry entry = batch[i];
+            if (closedError is not null)
+            {
+                entry.Stream.FailSendPause(closedError, entry.Generation);
+            }
+            else
+            {
+                entry.Stream.TryResumeSendPause(entry.Generation);
             }
         }
     }
@@ -1776,6 +1822,18 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool SendAndScheduleFlush(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
     {
+        return SendAndScheduleFlush(null, streamId, data, completeWrites, ref writesCompleted, ref written);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool SendAndScheduleFlush(ManagedQuicStream stream, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
+    {
+        return SendAndScheduleFlush(stream, (ulong)stream.Id, data, completeWrites, ref writesCompleted, ref written);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool SendAndScheduleFlush(ManagedQuicStream? stream, ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
+    {
         byte[]? owned = null;
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
@@ -1785,7 +1843,7 @@ internal sealed class QuicConnectionSession : IDisposable
             ownedLength = data.Length;
         }
 
-        return SendAndScheduleFlushCore(streamId, data, owned, 0, ownedLength, completeWrites, null, ref writesCompleted, ref written);
+        return SendAndScheduleFlushCore(stream, streamId, data, owned, 0, ownedLength, completeWrites, null, ref writesCompleted, ref written);
     }
 
     /// <summary>
@@ -1794,13 +1852,13 @@ internal sealed class QuicConnectionSession : IDisposable
     /// Returns false when the write must park; ownership of <paramref name="buffer"/> then stays with the caller.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool SendAndScheduleFlushOwned(ulong streamId, byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, ref bool writesCompleted, ref ulong written)
+    internal bool SendAndScheduleFlushOwned(ManagedQuicStream stream, byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, ref bool writesCompleted, ref ulong written)
     {
-        return SendAndScheduleFlushCore(streamId, default, buffer, offset, length, completeWrites, returnBuffer, ref writesCompleted, ref written);
+        return SendAndScheduleFlushCore(stream, (ulong)stream.Id, default, buffer, offset, length, completeWrites, returnBuffer, ref writesCompleted, ref written);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool SendAndScheduleFlushCore(ulong streamId, ReadOnlySpan<byte> data, byte[]? owned, int ownedOffset, int ownedLength, bool completeWrites, Action<byte[]>? returnBuffer, ref bool writesCompleted, ref ulong written)
+    private bool SendAndScheduleFlushCore(ManagedQuicStream? stream, ulong streamId, ReadOnlySpan<byte> data, byte[]? owned, int ownedOffset, int ownedLength, bool completeWrites, Action<byte[]>? returnBuffer, ref bool writesCompleted, ref ulong written)
     {
         ExclusiveFlush flush = default;
         WriteSignal[]? writeSignals = null;
@@ -1825,6 +1883,8 @@ internal sealed class QuicConnectionSession : IDisposable
                                 : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
                             throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
                         }
+
+                        stream?.ThrowIfSendClosed();
 
                         if (Volatile.Read(ref _forcePauseOnce))
                         {

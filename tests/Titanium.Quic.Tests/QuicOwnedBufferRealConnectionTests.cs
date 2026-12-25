@@ -156,6 +156,38 @@ public sealed class QuicOwnedBufferRealConnectionTests
         }
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AnOwnedSendThatThrowsBeforeAcceptanceReturnsTheBufferOnce()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        listener.AdvertisedBidirectionalStreams = 4;
+        await using ManagedQuicConnection client = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+
+        int returned = 0;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(8192);
+        client.SessionForTest.CoreForTest.SendStreamOwnedThrowForTest = 1;
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(async () =>
+            await outbound.WriteOwnedAsync(
+                rented,
+                0,
+                8192,
+                completeWrites: false,
+                buffer =>
+                {
+                    Interlocked.Increment(ref returned);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                },
+                cancel.Token));
+        client.SessionForTest.CoreForTest.SendStreamOwnedThrowForTest = 0;
+        Assert.AreEqual(1, Volatile.Read(ref returned), "a send that threw before acceptance returned the buffer once");
+        await outbound.DisposeAsync();
+    }
+
     private static int ReturnedCount(int[] returns, int written)
     {
         int returned = 0;
