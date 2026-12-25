@@ -959,6 +959,17 @@ public class H1FlatWireRelayTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task ReadHttpResponse_DecodesChunkedBodyReturnedWithHead()
+    {
+        var raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello-\r\n5\r\nchunk\r\n0\r\n\r\n"u8.ToArray();
+        using var stream = new MemoryStream(raw);
+        var response = await ReadHttpResponse(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello-chunk", Encoding.ASCII.GetString(response.Body));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task FlatLoop_InterimSwitchChunkExtensionHandoffAndRewrite()
     {
         await using var origin = await Origin.Start();
@@ -2351,7 +2362,10 @@ public class H1FlatWireRelayTests
         {
             var raw = new MemoryStream();
             if (already > 0)
+            {
                 raw.Write(buffer.GetBuffer(), bodyStart, already);
+                raw.Position = 0;
+            }
             return new HttpResult(status, await ReadChunked(stream, raw));
         }
 
