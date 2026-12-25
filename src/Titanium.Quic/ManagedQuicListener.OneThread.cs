@@ -56,6 +56,9 @@ public sealed partial class ManagedQuicListener
     /// <summary>Test hook. The next FinishOnLoop throws so exception isolation can be observed.</summary>
     internal static bool ThrowOnNextFinishForTest;
 
+    /// <summary>Test hook. The next pending-send flush throws so the walk cannot skip the following connection.</summary>
+    internal static bool ThrowOnNextPendingFlushForTest;
+
     /// <summary>Test hook. The next epoll wait returns this errno instead of calling the kernel. Zero means off.</summary>
     internal static int FailNextEpollWaitErrnoForTest;
 
@@ -988,6 +991,12 @@ public sealed partial class ManagedQuicListener
 
                 try
                 {
+                    if (ThrowOnNextPendingFlushForTest)
+                    {
+                        ThrowOnNextPendingFlushForTest = false;
+                        throw new InvalidOperationException("pending flush fault");
+                    }
+
                     if (session.HasPendingTransmit)
                     {
                         FlushOwned(session);
@@ -999,6 +1008,24 @@ public sealed partial class ManagedQuicListener
                 }
                 catch (Exception)
                 {
+                    Tracked? owner = null;
+                    lock (_owned)
+                    {
+                        for (int j = 0; j < _owned.Count; j++)
+                        {
+                            if (ReferenceEquals(_owned[j].Session, session))
+                            {
+                                owner = _owned[j];
+                                break;
+                            }
+                        }
+                    }
+
+                    if (owner is not null)
+                    {
+                        CloseOwned(owner);
+                    }
+
                     _pendingSends.Remove(session);
                 }
             }
