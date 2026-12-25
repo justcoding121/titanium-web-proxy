@@ -59,6 +59,43 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    public async Task AnIdleTimeoutCloseFailsAParkedPeerAcceptOffTheGate()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new CountingTransport();
+        using var session = NewClientSession(core, transport, idleTimeoutMs: 1);
+        await session.FlushAsync();
+        ValueTask<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        int resumeThread = 0;
+        bool gateHeld = true;
+        var done = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wait.GetAwaiter().OnCompleted(() =>
+        {
+            resumeThread = Environment.CurrentManagedThreadId;
+            gateHeld = session.IsGateHeldByCurrentThread;
+            try
+            {
+                _ = wait.GetAwaiter().GetResult();
+                done.TrySetResult(null);
+            }
+            catch (Exception error)
+            {
+                done.TrySetResult(error);
+            }
+        });
+
+        int callerThread = Environment.CurrentManagedThreadId;
+        session.Timeout(DateTimeOffset.UtcNow.AddHours(1));
+        Exception? error = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsInstanceOfType<QuicException>(error);
+        Assert.IsFalse(gateHeld, "the failed accept must not resume under the connection gate");
+        Assert.AreNotEqual(callerThread, resumeThread, "the failed accept must resume asynchronously");
+    }
+
+    [TestMethod]
     public async Task RequestFlushSignalsTheReactor()
     {
         using var core = new QuicConnectionCore();

@@ -275,6 +275,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
 
+    /// <summary>Test hook. Runs the timer wake callback on the caller's thread.</summary>
+    internal void WakeDueForTest(DateTimeOffset now) => OnWakeDue(now);
+
     /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
     internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
 
@@ -899,6 +902,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     // An idle timeout and a stateless reset both land here. The loop's next pass sees the flag and wakes every
                     // parked read through NotifyStreams, which is where a close is published to them without the gate.
                     Volatile.Write(ref _alive, 0);
+                    FailPeerWaiter();
                 }
             }
 
@@ -1017,14 +1021,16 @@ internal sealed class QuicConnectionSession : IDisposable
 
             if (notify)
             {
-                NotifyStreams();
+                NotifyStreams(resumeInline: false);
             }
+
+            FlushPeerAccept(resumeInline: false);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The receive loop closes a live connection on the same fault. The timer thread must not end the process.
             FaultIfAlive(_stop.Token);
-            NotifyStreams();
+            NotifyStreams(resumeInline: false);
         }
     }
 
@@ -3230,7 +3236,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// reads parked until <see cref="FinishDeferredBulk"/>; small reads and every other stream are still listed immediately.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void NotifyStreams(List<ManagedQuicStream>? deferBulk = null)
+    internal void NotifyStreams(List<ManagedQuicStream>? deferBulk = null, bool resumeInline = true)
     {
         List<ManagedQuicStream>? targets = Interlocked.Exchange(ref _wakeTargets, null);
         List<ulong>? wake = Interlocked.Exchange(ref _wakeIds, null);
@@ -3242,8 +3248,8 @@ internal sealed class QuicConnectionSession : IDisposable
         wake.Clear();
         try
         {
-            CollectInbound(deferBulk, targets, direct, wake);
-            PublishInbound(targets, direct);
+            CollectInbound(deferBulk, targets, direct, wake, resumeInline);
+            PublishInbound(targets, direct, resumeInline);
         }
         finally
         {
@@ -3279,7 +3285,8 @@ internal sealed class QuicConnectionSession : IDisposable
         List<ManagedQuicStream>? deferBulk,
         List<ManagedQuicStream> notify,
         List<ManagedQuicStream.ReadOp> direct,
-        List<ulong>? wakeIds = null)
+        List<ulong>? wakeIds = null,
+        bool resumeInline = true)
     {
         // The spare slab is claimed, not read: a listener notifies from more than one socket thread, and two callers
         // sharing one slab would hand the same bytes to two streams. A caller that finds it taken rents its own.
@@ -3312,7 +3319,7 @@ internal sealed class QuicConnectionSession : IDisposable
             LastWakeCount = notify.Count;
             if (bulkDone is not null)
             {
-                CompleteBulk(bulkDone, bulkExtended);
+                CompleteBulk(bulkDone, bulkExtended, resumeInline);
             }
         }
         finally
@@ -3552,11 +3559,11 @@ internal sealed class QuicConnectionSession : IDisposable
         return false;
     }
 
-    private void CompleteBulk(List<BulkDone> done, bool extended)
+    private void CompleteBulk(List<BulkDone> done, bool extended, bool resumeInline = true)
     {
         for (int i = 0; i < done.Count; i++)
         {
-            done[i].Operation.CompleteFromDelivery(done[i].Count);
+            done[i].Operation.CompleteFromDelivery(done[i].Count, resumeInline);
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReaderNotify();
@@ -3569,18 +3576,18 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct)
+    internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct, bool resumeInline = true)
     {
         // A pre-pulled read already has its bytes in the destination, so it is completed on this thread instead of
         // queueing a pool item to run Step. The continuation is still published asynchronously.
         for (int i = 0; i < direct.Count; i++)
         {
-            direct[i].CompletePrePulled();
+            direct[i].CompletePrePulled(resumeInline);
         }
 
         if (notify.Count > 0)
         {
-            DispatchInbound(notify);
+            DispatchInbound(notify, resumeInline);
         }
     }
 
@@ -3780,7 +3787,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private const int MaxReceiveBatch = 32;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void DispatchInbound(List<ManagedQuicStream> streams)
+    private void DispatchInbound(List<ManagedQuicStream> streams, bool resumeInline = true)
     {
         List<ManagedQuicStream.ReadOp>? deferred = null;
         try
@@ -3789,7 +3796,7 @@ internal sealed class QuicConnectionSession : IDisposable
             {
                 for (int i = 0; i < streams.Count; i++)
                 {
-                    streams[i].Notify(ref deferred);
+                    streams[i].Notify(ref deferred, resumeInline);
                 }
             }
         }

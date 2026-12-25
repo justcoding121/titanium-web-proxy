@@ -1260,7 +1260,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         tracked.Session.ReleaseAcknowledgement();
         tracked.Session.RequestFlush();
-        tracked.Session.NotifyStreams();
+        tracked.Session.NotifyStreams(resumeInline: false);
         // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
         // work never starts on that shared thread.
         tracked.Session.FlushPeerAccept(resumeInline: false);
@@ -1377,8 +1377,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     if (notify)
                     {
-                        tracked.Session.NotifyStreams();
+                        tracked.Session.NotifyStreams(resumeInline: false);
                     }
+
+                    tracked.Session.FlushPeerAccept(resumeInline: false);
                 }
 
                 if (Expire(tracked))
@@ -1530,7 +1532,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         try
         {
-            tracked.Session.NotifyStreams();
+            tracked.Session.NotifyStreams(resumeInline: false);
         }
         catch (Exception notifyError) when (ShouldCloseFault(notifyError))
         {
@@ -1912,6 +1914,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    internal Task TimeoutTickForTest(DateTimeOffset now) => OnTimeoutAsync(now);
 
     internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
     {

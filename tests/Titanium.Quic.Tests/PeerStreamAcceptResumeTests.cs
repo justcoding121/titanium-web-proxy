@@ -228,6 +228,58 @@ public sealed class PeerStreamAcceptResumeTests
             async () => await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ListenerTimeoutWakeDoesNotResumeABulkReadOnTheCallingThread()
+    {
+        await using SessionPair pair = await SessionPair.StartAsync();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1 }, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] one = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(one, cancel.Token));
+        inbound.InlineBulkReadContinuation = true;
+
+        byte[] buffer = new byte[2048];
+        ValueTask<int> read = inbound.ReadAsync(buffer, cancel.Token);
+        Assert.IsFalse(read.IsCompleted, "the bulk read parks until the connection notifies");
+
+        int continuationThread = -1;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        read.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() =>
+        {
+            continuationThread = Environment.CurrentManagedThreadId;
+            try
+            {
+                _ = read.ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+            }
+
+            done.TrySetResult(true);
+        });
+
+        int wakeThread = -1;
+        var wake = new Thread(() =>
+        {
+            wakeThread = Environment.CurrentManagedThreadId;
+            pair.Server.SessionForTest.Close(0);
+            pair.Listener.TimeoutTickForTest(DateTimeOffset.UtcNow).GetAwaiter().GetResult();
+        })
+        {
+            IsBackground = true,
+        };
+        wake.Start();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreNotEqual(
+            wakeThread,
+            continuationThread,
+            "the listener timeout pass must not run the bulk read continuation on its calling thread");
+    }
+
     private static async Task<ManagedQuicListener> ListenAsync(X509Certificate2 certificate) =>
         await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
@@ -272,6 +324,8 @@ public sealed class PeerStreamAcceptResumeTests
         internal ManagedQuicConnection Client { get; }
 
         internal ManagedQuicConnection Server { get; }
+
+        internal ManagedQuicListener Listener => _listener;
 
         internal static async Task<SessionPair> StartAsync()
         {
