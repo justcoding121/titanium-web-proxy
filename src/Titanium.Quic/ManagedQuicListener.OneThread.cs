@@ -241,6 +241,7 @@ public sealed partial class ManagedQuicListener
         private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
+        // Only the loop thread touches this list; the _owned lock does not protect it.
         private readonly List<QuicConnectionSession> _pendingSends = [];
         private readonly List<QuicConnectionSession> _dirty = [];
         private readonly List<Action> _pausedWriters = [];
@@ -448,6 +449,7 @@ public sealed partial class ManagedQuicListener
 
             tracked.OnLoop = true;
 
+            // Read the deadline again after OnLoop is set: a deadline noted before that is ignored.
             NoteDeadline(tracked, tracked.Session.NextTimeoutTicksFast());
             if (!tracked.Connection.HandshakeCompleted)
             {
@@ -689,6 +691,7 @@ public sealed partial class ManagedQuicListener
         {
             if (IsCurrent)
             {
+                _workLeft = true;
                 return;
             }
 
@@ -907,7 +910,7 @@ public sealed partial class ManagedQuicListener
 
                     DisarmWritableIfIdle();
                     _deferSends = false;
-                    _workLeft = _moreUdp || !_posts.IsEmpty || _dirty.Count > 0;
+                    _workLeft = _moreUdp || !_posts.IsEmpty || _dirty.Count > 0 || _workLeft;
                     if ((_turns & 31) == 0)
                     {
                         _owner.DumpLoopCountsNow();

@@ -651,6 +651,89 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task OffThreadDisposeWakesAnIdleLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        DateTime idle = DateTime.UtcNow.AddSeconds(5);
+        while (loop.LastWaitTimeoutMsForTest >= 0 && DateTime.UtcNow < idle)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(loop.OwnedCountForTest > 0, "the connection is owned by its loop");
+        Assert.IsTrue(loop.LastWaitTimeoutMsForTest < 0, "the idle loop waits with no timeout, last=" + loop.LastWaitTimeoutMsForTest);
+        pair.Server.SessionForTest.Dispose();
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (loop.OwnedCountForTest != 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(0, loop.OwnedCountForTest, "a dispose from another thread removes the session from the idle loop");
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(200);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "the loop sleeps again after the dispose, turns=" + idleTurns);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LoopThreadDisposeIsFollowedByOneMoreTurn()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        DateTime idle = DateTime.UtcNow.AddSeconds(5);
+        while (loop.LastWaitTimeoutMsForTest >= 0 && DateTime.UtcNow < idle)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(loop.LastWaitTimeoutMsForTest < 0, "the idle loop waits with no timeout, last=" + loop.LastWaitTimeoutMsForTest);
+        using var watched = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        watched.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        using var entered = new ManualResetEventSlim(false);
+        int fd = (int)watched.Handle;
+        loop.Post(() => loop.WatchOrigin(fd, events =>
+        {
+            var drain = new byte[16];
+            _ = watched.Receive(drain);
+            loop.Post(() => pair.Server.SessionForTest.Dispose());
+            entered.Set();
+        }));
+        sender.SendTo(new byte[] { 1 }, watched.LocalEndPoint!);
+        Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)), "the origin callback ran on the loop");
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (loop.OwnedCountForTest != 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(0, loop.OwnedCountForTest, "a dispose posted on the loop must be followed by one more turn");
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(200);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "the loop sleeps again after the posted dispose, turns=" + idleTurns);
+        using var unwatched = new ManualResetEventSlim(false);
+        loop.Post(() =>
+        {
+            loop.UnwatchOrigin(fd);
+            unwatched.Set();
+        });
+        Assert.IsTrue(unwatched.Wait(TimeSpan.FromSeconds(5)), "the origin socket was unwatched");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task PendingTransmitFlushUsesProductState()
     {
         RequireLinuxLoop();
