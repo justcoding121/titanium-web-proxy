@@ -31,6 +31,9 @@ public sealed class QuicTimerWakeFaultTests
         await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
         ManagedQuicStream inboundA = await Handshake(clientA, serverA, cancel.Token);
         ManagedQuicStream inboundB = await Handshake(clientB, serverB, cancel.Token);
+        byte[] parkedBuffer = new byte[1];
+        Task<int> parked = inboundA.ReadAsync(parkedBuffer, cancel.Token).AsTask();
+        await WaitUntilParkedRead(inboundA, cancel.Token);
 
         await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
         await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
@@ -53,6 +56,7 @@ public sealed class QuicTimerWakeFaultTests
             }
 
             Assert.IsTrue(serverA.SessionForTest.FastClosed, serverA.SessionForTest.CloseDiagnostics());
+            await AssertReadEndsWithinFiveSeconds(parked, cancel.Token);
             IPEndPoint serverBDestination = clientB.LocalEndPoint;
             int sentB = listenerTransport.DatagramsSentTo(serverBDestination);
             DateTimeOffset probeLimit = DateTimeOffset.UtcNow.AddSeconds(3);
@@ -238,8 +242,8 @@ public sealed class QuicTimerWakeFaultTests
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
         while (DateTimeOffset.UtcNow < limit)
         {
-            // 1 or 2 both mean a shard is inside a receive wait. Linux shards share this field, and a wait armed
-            // for a deadline that has already cleared stays 2 until that wait ends.
+            // 1 or 2 both mean a shard is inside a receive wait. A wait armed for a deadline that has already cleared
+            // stays 2 until that wait ends.
             int wait = listener.ReceiveWaitForTest;
             if ((wait == 1 || wait == 2)
                 && serverA.NextTimeoutTicksFast() == 0

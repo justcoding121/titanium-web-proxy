@@ -535,7 +535,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // the not-ready branches above, so a second ready check would always be false here.
         if (!ready)
         {
-            Volatile.Write(ref _receiveWaitForTest, race is null ? 1 : 2);
+            Volatile.Write(ref shard.ReceiveWaitForTest, race is null ? 1 : 2);
         }
 
         if (race is TimeSpan delay
@@ -543,12 +543,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             && !receiveRace.Ready
             && !shard.Transport.DatagramPending)
         {
-            Volatile.Write(ref _receiveWaitForTest, 0);
+            Volatile.Write(ref shard.ReceiveWaitForTest, 0);
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
             return new ListenerStep(true, immediate, carried, true);
         }
 
-        Volatile.Write(ref _receiveWaitForTest, race is null && !ready ? 1 : 0);
+        Volatile.Write(ref shard.ReceiveWaitForTest, race is null && !ready ? 1 : 0);
         return new ListenerStep(false, immediate, carried, true);
     }
 
@@ -574,7 +574,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         UdpReceived received = useWatch
             ? receiveRace.Take()
             : await pending.ConfigureAwait(false);
-        Volatile.Write(ref _receiveWaitForTest, 0);
+        Volatile.Write(ref shard.ReceiveWaitForTest, 0);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
@@ -1503,12 +1503,32 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (!tracked.Session.IsDisposed)
             {
                 tracked.Session.Close(QuicConnectionSession.QuicTransportFault);
-                tracked.Session.RequestFlush();
             }
         }
         catch (Exception closeError) when (ShouldCloseFault(closeError))
         {
             // Closing after a fault is best-effort. The listener still forgets the connection.
+        }
+
+        try
+        {
+            if (!tracked.Session.IsDisposed)
+            {
+                tracked.Session.RequestFlush();
+            }
+        }
+        catch (Exception flushError) when (ShouldCloseFault(flushError))
+        {
+            // A faulted connection does not have to flush; a parked write still observes the close.
+        }
+
+        try
+        {
+            tracked.Session.NotifyStreams();
+        }
+        catch (Exception notifyError) when (ShouldCloseFault(notifyError))
+        {
+            // The connection is already being forgotten; a wake failure must not escape the timeout pass.
         }
 
         tracked.Queue?.Close();
@@ -1833,9 +1853,28 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     // 1 while a shard is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
-    private int _receiveWaitForTest;
+    internal int ReceiveWaitForTest
+    {
+        get
+        {
+            bool parked = false;
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                int wait = Volatile.Read(ref _shards[i].ReceiveWaitForTest);
+                if (wait == 2)
+                {
+                    return 2;
+                }
 
-    internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
+                if (wait == 1)
+                {
+                    parked = true;
+                }
+            }
+
+            return parked ? 1 : 0;
+        }
+    }
 
     internal long TimeoutPassesForTest => Volatile.Read(ref _timeoutPasses);
 
@@ -1892,6 +1931,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal IUdpPacketTransport Transport { get; }
 
         internal ReceiveReactorPool Reactor { get; }
+
+        internal int ReceiveWaitForTest;
 
         internal Task Loop { get; set; } = Task.CompletedTask;
     }
