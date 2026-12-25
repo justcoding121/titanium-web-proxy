@@ -991,7 +991,7 @@ internal sealed class QuicFlow
     }
 
     /// <summary>
-    /// True when the peer reset this stream and every byte before the reset has already been copied.
+    /// True when the peer reset this stream, whatever the read offset.
     /// <paramref name="applicationError"/> is the RESET_STREAM application error code.
     /// </summary>
     internal bool TryGetPeerReset(ulong streamId, long offset, out long applicationError)
@@ -1004,7 +1004,7 @@ internal sealed class QuicFlow
 
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
         {
-            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset && (ulong)offset >= gone.Size)
+            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset)
             {
                 applicationError = gone.ApplicationError;
                 return true;
@@ -1013,7 +1013,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        if (!stream.Reset || offset < stream.Receive.End)
+        if (!stream.Reset)
         {
             return false;
         }
@@ -1060,10 +1060,21 @@ internal sealed class QuicFlow
             return error == 0;
         }
 
+        if (stream.PeerFinished && stream.FinalSize != finalSize)
+        {
+            error = FinalSizeError;
+            return false;
+        }
+
         if (finalSize < stream.ReceivedEnd)
         {
             error = FinalSizeError;
             return false;
+        }
+
+        if (stream.PeerFinished && (ulong)stream.Receive.End >= stream.FinalSize)
+        {
+            return true;
         }
 
         stream.Reset = true;
