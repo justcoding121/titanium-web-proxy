@@ -168,6 +168,7 @@ public sealed partial class ManagedQuicListener
         private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
+        private readonly List<QuicConnectionSession> _pendingSends = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
@@ -189,6 +190,7 @@ public sealed partial class ManagedQuicListener
         private int _loopThreadId;
         private int _turns;
         private int _udpOutArmed;
+        private int _timeoutWalks;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -206,6 +208,8 @@ public sealed partial class ManagedQuicListener
         internal int WakeCountForTest => Volatile.Read(ref _wakeCount);
 
         internal int TurnCountForTest => Volatile.Read(ref _turns);
+
+        internal int TimeoutWalkCountForTest => Volatile.Read(ref _timeoutWalks);
 
         internal int PostedCountForTest => Volatile.Read(ref _posted);
 
@@ -893,6 +897,7 @@ public sealed partial class ManagedQuicListener
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
+                NotePendingSend(session);
                 ArmWritable();
                 return;
             }
@@ -906,6 +911,7 @@ public sealed partial class ManagedQuicListener
                 // The session records the failure. The loop stays up.
             }
 
+            NotePendingSend(session);
             DisarmWritableIfIdle();
         }
 
@@ -934,12 +940,9 @@ public sealed partial class ManagedQuicListener
 
             lock (_owned)
             {
-                for (int i = 0; i < _owned.Count; i++)
+                if (_pendingSends.Count > 0)
                 {
-                    if (_owned[i].Session.HasPendingTransmitForTest)
-                    {
-                        return;
-                    }
+                    return;
                 }
             }
 
@@ -952,29 +955,51 @@ public sealed partial class ManagedQuicListener
             Volatile.Write(ref _udpOutArmed, 0);
         }
 
+        private void NotePendingSend(QuicConnectionSession session)
+        {
+            if (!session.HasPendingTransmitForTest)
+            {
+                _pendingSends.Remove(session);
+                return;
+            }
+
+            if (!_pendingSends.Contains(session))
+            {
+                _pendingSends.Add(session);
+            }
+        }
+
         private void FlushPendingSends()
         {
+            QuicConnectionSession[] snapshot;
             lock (_owned)
             {
-                for (int i = 0; i < _owned.Count; i++)
-                {
-                    Tracked tracked = _owned[i];
-                    if (tracked.Session.IsDisposed)
-                    {
-                        continue;
-                    }
+                snapshot = _pendingSends.ToArray();
+            }
 
-                    try
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                QuicConnectionSession session = snapshot[i];
+                if (session.IsDisposed)
+                {
+                    _pendingSends.Remove(session);
+                    continue;
+                }
+
+                try
+                {
+                    if (session.HasPendingTransmitForTest)
                     {
-                        if (tracked.Session.HasPendingTransmitForTest)
-                        {
-                            FlushOwned(tracked.Session);
-                        }
+                        FlushOwned(session);
                     }
-                    catch (Exception)
+                    else
                     {
-                        CloseOwned(tracked);
+                        _pendingSends.Remove(session);
                     }
+                }
+                catch (Exception)
+                {
+                    _pendingSends.Remove(session);
                 }
             }
         }
@@ -982,6 +1007,7 @@ public sealed partial class ManagedQuicListener
         private void RunTimeouts()
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            long nowTicks = now.UtcTicks;
             Tracked[] snapshot;
             lock (_owned)
             {
@@ -1002,8 +1028,16 @@ public sealed partial class ManagedQuicListener
                     continue;
                 }
 
+                long due = tracked.Session.NextTimeoutTicksFast();
+                bool handshakeDue = !tracked.Connection.HandshakeCompleted && tracked.Deadline.UtcTicks <= nowTicks;
+                if ((due == 0 || due > nowTicks) && !handshakeDue)
+                {
+                    continue;
+                }
+
                 try
                 {
+                    Interlocked.Increment(ref _timeoutWalks);
                     tracked.Session.Timeout(now, out bool flush, out bool notify);
                     if (flush)
                     {
