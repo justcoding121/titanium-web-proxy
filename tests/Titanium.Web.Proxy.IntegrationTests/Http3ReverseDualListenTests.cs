@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
 
@@ -130,70 +131,34 @@ public class Http3ReverseDualListenTests
         }
     }
 
-    private const int MaxUdpPortAttempts = 512;
-
-    private static int NextCandidatePort(int failedPort) =>
-        failedPort is > 0 and < 65535 ? failedPort + 1 : 49152;
+    private const int MaxUdpPortAttempts = 64;
 
     private static (Socket Udp4, Socket Udp6, int Port) HoldUdpPort()
     {
-        using var seed = new TcpListener(IPAddress.Loopback, 0);
-        seed.Start();
-        var candidate = ((IPEndPoint)seed.LocalEndpoint).Port;
-        seed.Stop();
-
-        var udp4 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        var udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
-        try
+        Exception? lastBindFailure = null;
+        for (var attempt = 0; attempt < MaxUdpPortAttempts; attempt++)
         {
-            SocketException? lastBindFailure = null;
-            for (var attempt = 0; attempt < MaxUdpPortAttempts; attempt++)
+            using var pair = LoopbackPortPair.Bind();
+            Socket? udp6 = null;
+            try
             {
-                if (attempt > 0)
-                    candidate = NextCandidatePort(candidate);
-
-                using (var probe = new TcpListener(IPAddress.Loopback, candidate))
-                {
-                    try
-                    {
-                        probe.Start();
-                    }
-                    catch (SocketException)
-                    {
-                        continue;
-                    }
-
-                    probe.Stop();
-                }
-
-                try
-                {
-                    udp4.Bind(new IPEndPoint(IPAddress.Loopback, candidate));
-                    udp6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, candidate));
-                    return (udp4, udp6, candidate);
-                }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AccessDenied
-                                                     or SocketError.AddressAlreadyInUse)
-                {
-                    lastBindFailure = ex;
-                    udp4.Dispose();
-                    udp6.Dispose();
-                    udp4 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-                    udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
-                }
+                udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+                udp6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, pair.Port));
+                var udp4 = pair.DetachUdp();
+                return (udp4, udp6, pair.Port);
             }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AccessDenied
+                                                 or SocketError.AddressAlreadyInUse)
+            {
+                lastBindFailure = ex;
+                udp6?.Dispose();
+            }
+        }
 
-            Assert.Fail(
-                $"Could not hold a loopback UDP port for dual-listen after {MaxUdpPortAttempts} candidates."
-                + (lastBindFailure is null ? string.Empty : " Last error: " + lastBindFailure.Message));
-            throw new InvalidOperationException();
-        }
-        catch
-        {
-            udp4.Dispose();
-            udp6.Dispose();
-            throw;
-        }
+        Assert.Fail(
+            $"Could not hold a loopback UDP port for dual-listen after {MaxUdpPortAttempts} candidates."
+            + (lastBindFailure is null ? string.Empty : " Last error: " + lastBindFailure.Message));
+        throw new InvalidOperationException();
     }
 
     [TestMethod]
