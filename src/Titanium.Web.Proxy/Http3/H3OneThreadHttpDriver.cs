@@ -1,0 +1,1080 @@
+#pragma warning disable CA1416
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Net.Quic;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Http3;
+using Titanium.Quic;
+using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
+using Titanium.Web.Proxy.Network.Tcp;
+using FrameCodec = Titanium.Http3.Http3FrameCodec;
+
+namespace Titanium.Web.Proxy.Http3;
+
+/// <summary>
+///     GET and HEAD on the one-thread loop. Anything the loop does not finish is handed to today's
+///     path before the origin write, or after the origin head with the same socket and every byte
+///     already read. Protocol errors abort the stream.
+/// </summary>
+internal sealed class H3OneThreadHttpDriver
+{
+    internal static long LoopCompletions;
+    internal static long HandoffsBeforeWrite;
+    internal static long HandoffsAfterHead;
+
+    private readonly Http3Connection _connection;
+    private readonly Http3QuicStream _stream;
+    private readonly CancellationToken _token;
+    private readonly ManagedQuicListener.OneThreadLoop _loop;
+    private readonly Action _continue;
+    private byte[] _buf = [];
+    private int _filled;
+    private List<(string Name, string Value)>? _headers;
+    private string _method = "GET";
+    private string _path = "/";
+    private string _authority = "";
+    private bool _isHttps;
+    private Http3OriginBridge.FlatOriginTarget _target;
+    private TcpServerConnection? _origin;
+    private int _originFd = -1;
+    private byte[]? _qpack;
+    private int _qpackLength;
+    private bool _qpackRented;
+    private byte[]? _body;
+    private int _bodyLength;
+    private int _bodyFilled;
+    private bool _bodyRented;
+    private bool _closeOrigin;
+    private int _settled;
+    private ValueTaskAwaiter<int> _readAwaiter;
+    private bool _waitingRead;
+
+    private H3OneThreadHttpDriver(
+        Http3Connection connection,
+        Http3QuicStream stream,
+        CancellationToken token,
+        ManagedQuicListener.OneThreadLoop loop)
+    {
+        _connection = connection;
+        _stream = stream;
+        _token = token;
+        _loop = loop;
+        _continue = Continue;
+        _buf = ArrayPool<byte>.Shared.Rent(1024);
+    }
+
+    internal static bool TryBegin(Http3Connection connection, Http3QuicStream stream, CancellationToken ct)
+    {
+        if (!H3OneThreadGate.OnLoop
+            || H3OneThreadGate.CurrentLoop is not ManagedQuicListener.OneThreadLoop loop
+            || !H3FlatRequestRunner.CanAttempt(connection.ServerForRunner, connection.EndPointForRunner, connection.AuthForRunner)
+            || connection.AuthForRunner.UpstreamHttpProtocol != UpstreamHttpProtocol.Http11)
+        {
+            return false;
+        }
+
+        stream.InlineReadContinuation = true;
+        new H3OneThreadHttpDriver(connection, stream, ct, loop).ReadFrame();
+        return true;
+    }
+
+    private void Continue()
+    {
+        try
+        {
+            if (_waitingRead)
+            {
+                OnFrameRead(_readAwaiter.GetResult());
+                return;
+            }
+
+            if (_origin != null)
+            {
+                OnOriginReady(0);
+            }
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+        }
+    }
+
+    private void ReadFrame()
+    {
+        if (TryTakeHeadersFrame())
+        {
+            if (_settled == 0)
+            {
+                AcceptHeaders();
+            }
+
+            return;
+        }
+
+        var mem = _buf.AsMemory(_filled, _buf.Length - _filled);
+        if (mem.Length == 0)
+        {
+            Fail(new Http3ConnectionException(Http3ErrorCode.ExcessiveLoad, "HTTP/3 headers frame exceeds the field section limit."));
+            return;
+        }
+
+        var read = _stream.ReadAsync(mem, _token);
+        if (read.IsCompletedSuccessfully)
+        {
+            OnFrameRead(read.GetAwaiter().GetResult());
+            return;
+        }
+
+        _waitingRead = true;
+        _readAwaiter = read.GetAwaiter();
+        _readAwaiter.UnsafeOnCompleted(_continue);
+    }
+
+    private void OnFrameRead(int count)
+    {
+        _waitingRead = false;
+        _readAwaiter = default;
+        if (count > 0)
+        {
+            _filled += count;
+        }
+
+        if (count == 0 && !TryTakeHeadersFrame())
+        {
+            if (_filled == 0)
+            {
+                HandoffBeforeWrite(null);
+                return;
+            }
+
+            Fail(new Http3StreamException(Http3ErrorCode.FrameError, "HTTP/3 headers frame ended early."));
+            return;
+        }
+
+        if (!TryTakeHeadersFrame())
+        {
+            ReadFrame();
+            return;
+        }
+
+        if (_settled == 0)
+        {
+            AcceptHeaders();
+        }
+    }
+
+    private bool TryTakeHeadersFrame()
+    {
+        if (_filled < 2)
+        {
+            return false;
+        }
+
+        if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
+        {
+            return false;
+        }
+
+        if (type != Http3FrameType.Headers)
+        {
+            HandoffBeforeWrite(CopyFrame(type, header, (int)length));
+            return true;
+        }
+
+        var total = header + (int)length;
+        if (_filled < total)
+        {
+            if (_buf.Length < total)
+            {
+                var next = ArrayPool<byte>.Shared.Rent(total);
+                _buf.AsSpan(0, _filled).CopyTo(next);
+                ArrayPool<byte>.Shared.Return(_buf);
+                _buf = next;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private void AcceptHeaders()
+    {
+        if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header)
+            || type != Http3FrameType.Headers)
+        {
+            return;
+        }
+
+        var headersOnly = _stream.IsAtReadEnd && _filled == header + (int)length;
+        _headers = Http3RequestStream.RentHeaderList();
+        try
+        {
+            QpackDecoder.DecodeInto(_buf.AsMemory(header, (int)length), context: null, _headers, _connection.AuthorityCache, _token);
+        }
+        catch (Exception ex) when (ex is Http3ConnectionException or Http3StreamException)
+        {
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+            HandoffBeforeWrite(CopyFrame(type, header, (int)length));
+            return;
+        }
+
+        var (method, scheme, authority, path, protocol) = Http3RequestStream.ExtractPseudoHeaders(_headers);
+        var hasBody = HasPositiveContentLength(_headers) || HasTransferEncoding(_headers);
+        if (!headersOnly
+            || method is not ("GET" or "HEAD")
+            || authority is null
+            || path is null
+            || protocol is not null
+            || hasBody
+            || Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
+        {
+            var frame = CopyFrame(type, header, (int)length);
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+            HandoffBeforeWrite(frame);
+            return;
+        }
+
+        if (_filled > header + (int)length)
+        {
+            _stream.Unread(_buf.AsSpan(header + (int)length, _filled - (header + (int)length)));
+        }
+
+        _method = method;
+        _path = path.StartsWith('/') ? path : "/" + path;
+        _authority = authority;
+        _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
+        _target = Http3OriginBridge.ResolveFlatOriginTarget(
+            _connection.EndPointForRunner, authority, _isHttps, _connection.AuthorityCache);
+        if (_target.IsHttps)
+        {
+            var frame = CopyFrame(type, header, (int)length);
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+            HandoffBeforeWrite(frame);
+            return;
+        }
+
+        OpenOrigin();
+    }
+
+    private void OpenOrigin()
+    {
+        if (H3OneThreadOriginPool.TryRent(_loop, _target, out var rented) && rented != null)
+        {
+            _origin = rented;
+            WriteOrigin();
+            return;
+        }
+
+        var loop = _loop;
+        var target = _target;
+        var connection = _connection;
+        var token = _token;
+        _ = Task.Run(async () =>
+        {
+            TcpServerConnection? dialed = null;
+            Exception? error = null;
+            try
+            {
+                dialed = await Http3OriginBridge.DialFlatOriginAsync(
+                    connection.ServerForRunner, connection.ClientConnection, target, connection.AuthForRunner, token,
+                    connection.EndPointForRunner).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
+            loop.Post(() =>
+            {
+                try
+                {
+                    if (error != null)
+                    {
+                        Fail(error);
+                        return;
+                    }
+
+                    _origin = dialed ?? throw new InvalidOperationException("The HTTP/1.1 origin connection was not established.");
+                    WriteOrigin();
+                }
+                catch (Exception ex)
+                {
+                    Fail(ex);
+                }
+            });
+        });
+    }
+
+    private void WriteOrigin()
+    {
+        var origin = _origin!;
+        origin.TcpSocket.Blocking = false;
+        var builder = HeaderBuilder.Rent();
+        try
+        {
+            Http3OriginBridge.WriteFlatRequest(builder, _method, _path, _target.HostHeader, _headers!);
+            var segment = builder.GetBuffer();
+            var sent = 0;
+            while (sent < segment.Count)
+            {
+                int n;
+                try
+                {
+                    n = origin.TcpSocket.Send(segment.AsSpan(sent, segment.Count - sent), SocketFlags.None);
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
+                {
+                    break;
+                }
+
+                if (n <= 0)
+                {
+                    Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin write closed."));
+                    return;
+                }
+
+                sent += n;
+            }
+
+            if (sent < segment.Count)
+            {
+                _pendingWrite = segment.AsSpan(sent, segment.Count - sent).ToArray();
+                _originFd = (int)origin.TcpSocket.Handle;
+                _loop.WatchOrigin(_originFd, OnOriginWritable);
+                return;
+            }
+        }
+        finally
+        {
+            HeaderBuilder.Return(builder);
+        }
+
+        WatchOrigin();
+        OnOriginReady(0);
+    }
+
+    private byte[]? _pendingWrite;
+
+    private void OnOriginWritable(uint events)
+    {
+        _ = events;
+        if (_settled != 0 || _origin == null || _pendingWrite == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var sent = 0;
+            while (sent < _pendingWrite.Length)
+            {
+                int n;
+                try
+                {
+                    n = _origin.TcpSocket.Send(_pendingWrite.AsSpan(sent), SocketFlags.None);
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
+                {
+                    break;
+                }
+
+                if (n <= 0)
+                {
+                    Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin write closed."));
+                    return;
+                }
+
+                sent += n;
+            }
+
+            if (sent < _pendingWrite.Length)
+            {
+                if (sent > 0)
+                {
+                    _pendingWrite = _pendingWrite.AsSpan(sent).ToArray();
+                }
+
+                return;
+            }
+
+            _pendingWrite = null;
+            UnwatchOrigin();
+            WatchOrigin();
+            OnOriginReady(0);
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+        }
+    }
+
+    private void WatchOrigin()
+    {
+        _originFd = (int)_origin!.TcpSocket.Handle;
+        _loop.WatchOrigin(_originFd, OnOriginReady);
+    }
+
+    private void UnwatchOrigin()
+    {
+        if (_originFd > 1)
+        {
+            _loop.UnwatchOrigin(_originFd);
+            _originFd = -1;
+        }
+    }
+
+    private void OnOriginReady(uint events)
+    {
+        _ = events;
+        if (_settled != 0 || _origin == null)
+        {
+            return;
+        }
+
+        try
+        {
+            FillOrigin();
+            if (_bodyLength > 0)
+            {
+                ReadBody();
+                return;
+            }
+
+            if (!Http3OriginBridge.HeaderBlockReady(_origin.Stream))
+            {
+                if (_origin.Stream.IsClosed)
+                {
+                    HandoffAfterHead();
+                }
+
+                return;
+            }
+
+            FinishKnownLengthOrHandoff();
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+        }
+    }
+
+    private void FillOrigin()
+    {
+        var stream = _origin!.Stream;
+        while (stream.HasFillRoom)
+        {
+            if (!stream.TryPrepareFill(out var window))
+            {
+                return;
+            }
+
+            int read;
+            try
+            {
+                read = _origin.TcpSocket.Receive(window.Span, SocketFlags.None);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
+            {
+                return;
+            }
+            catch (SocketException)
+            {
+                stream.MarkTransportClosed();
+                return;
+            }
+
+            if (read == 0)
+            {
+                stream.MarkTransportClosed();
+                return;
+            }
+
+            stream.CommitDirectFill(read);
+            if (Http3OriginBridge.HeaderBlockReady(stream) && _bodyLength == 0)
+            {
+                return;
+            }
+        }
+    }
+
+    private void FinishKnownLengthOrHandoff()
+    {
+        if (!TryPeekHead(_origin!.Stream.UnreadSpan, out var status, out var contentLength, out var chunked, out var close))
+        {
+            return;
+        }
+
+        var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(status, _method, contentLength, chunked, close);
+        if (status is >= 100 and < 200
+            || chunked
+            || (mayHaveBody && contentLength < 0)
+            || close && mayHaveBody && contentLength < 0)
+        {
+            HandoffAfterHead();
+            return;
+        }
+
+        if (!H3H1QpackResponseReader.TryReadBuffered(_origin.Stream, status, qpackContext: null, out var parsed)
+            || parsed is null)
+        {
+            HandoffAfterHead();
+            return;
+        }
+
+        _qpack = parsed.Value.QpackHeaders;
+        _qpackLength = parsed.Value.QpackLength;
+        _qpackRented = parsed.Value.QpackRented;
+        _closeOrigin = parsed.Value.ConnectionClose;
+        if (!mayHaveBody)
+        {
+            WriteClient(ReadOnlyMemory<byte>.Empty);
+            return;
+        }
+
+        _bodyLength = (int)contentLength;
+        _body = _connection.ServerForRunner.BufferPool.GetBuffer(Math.Max(_bodyLength, 1));
+        _bodyRented = true;
+        ReadBody();
+    }
+
+    private void ReadBody()
+    {
+        FillOrigin();
+        var available = _origin!.Stream.UnreadCount;
+        if (available > 0)
+        {
+            var take = Math.Min(available, _bodyLength - _bodyFilled);
+            _origin.Stream.UnreadSpan.Slice(0, take).CopyTo(_body.AsSpan(_bodyFilled, take));
+            _origin.Stream.ConsumeUnread(take);
+            _bodyFilled += take;
+        }
+
+        if (_bodyFilled < _bodyLength)
+        {
+            if (_origin.Stream.IsClosed)
+            {
+                Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin body ended early."));
+            }
+
+            return;
+        }
+
+        WriteClient(_body.AsMemory(0, _bodyLength));
+    }
+
+    private void WriteClient(ReadOnlyMemory<byte> body)
+    {
+        UnwatchOrigin();
+        ValueTask write = body.Length > 0
+            ? Http3Frame.WriteHeadersAndDataAsync(_stream, _qpack.AsMemory(0, _qpackLength), body, _token, completeWrites: true)
+            : Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, _qpack.AsMemory(0, _qpackLength), _token, completeWrites: true);
+        if (write.IsCompletedSuccessfully)
+        {
+            write.GetAwaiter().GetResult();
+            Succeed();
+            return;
+        }
+
+        _ = FinishWriteAsync(write);
+    }
+
+    private async Task FinishWriteAsync(ValueTask write)
+    {
+        try
+        {
+            await write.ConfigureAwait(false);
+            _loop.Post(Succeed);
+        }
+        catch (Exception ex)
+        {
+            _loop.Post(() => Fail(ex));
+        }
+    }
+
+    private void HandoffBeforeWrite(Http3Frame? frame)
+    {
+        if (Interlocked.Exchange(ref _settled, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref HandoffsBeforeWrite);
+        ReleaseBuffers();
+        var headers = _headers;
+        _headers = null;
+        if (headers != null)
+        {
+            Http3RequestStream.ReturnHeaderList(headers);
+        }
+
+        _connection.HandoffRequest(_stream, frame, _token);
+    }
+
+    private void HandoffAfterHead()
+    {
+        if (Interlocked.Exchange(ref _settled, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref HandoffsAfterHead);
+        UnwatchOrigin();
+        var origin = _origin;
+        _origin = null;
+        var headers = _headers ?? Http3RequestStream.RentHeaderList();
+        _headers = null;
+        ReleaseBuffers();
+        if (origin == null)
+        {
+            _connection.HandoffRequest(_stream, null, _token);
+            Http3RequestStream.ReturnHeaderList(headers);
+            return;
+        }
+
+        _connection.HandoffOriginRelay(_stream, origin, _method, _authority, _path, _isHttps, headers, _token);
+    }
+
+    private void Succeed()
+    {
+        if (Interlocked.Exchange(ref _settled, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref LoopCompletions);
+        UnwatchOrigin();
+        ReleaseOrigin(close: _closeOrigin || (_origin?.Stream.IsClosed ?? true));
+        ReleaseBuffers();
+        if (_headers != null)
+        {
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+        }
+
+        try
+        {
+            if (_stream.CanWrite)
+            {
+                _stream.CompleteWrites();
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        _stream.Dispose();
+        _connection.ExitBackground();
+    }
+
+    private void Fail(Exception ex)
+    {
+        if (Interlocked.Exchange(ref _settled, 1) != 0)
+        {
+            return;
+        }
+
+        UnwatchOrigin();
+        ReleaseOrigin(close: true);
+        ReleaseBuffers();
+        if (_headers != null)
+        {
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+        }
+
+        if (ex is Http3StreamException)
+        {
+            ProxyMetrics.ParserError("http3");
+        }
+
+        var errorCode = ex is Http3StreamException streamError
+            ? streamError.ErrorCode
+            : Http3ErrorCode.InternalError;
+        try
+        {
+            _stream.Abort(QuicAbortDirection.Write, (long)errorCode);
+            if (ex is Http3StreamException)
+            {
+                _stream.Abort(QuicAbortDirection.Read, (long)errorCode);
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        _stream.Dispose();
+        _connection.ExitBackground();
+    }
+
+    private void ReleaseOrigin(bool close)
+    {
+        var origin = _origin;
+        _origin = null;
+        if (origin == null)
+        {
+            return;
+        }
+
+        if (!close && !origin.IsClosed && origin.Stream.UnreadCount == 0)
+        {
+            H3OneThreadOriginPool.Return(_loop, _target, origin, _connection.ServerForRunner);
+            return;
+        }
+
+        Http3OriginBridge.ReleaseFlatOrigin(_connection.ServerForRunner, origin, close: true);
+    }
+
+    private void ReleaseBuffers()
+    {
+        if (_buf.Length > 0)
+        {
+            ArrayPool<byte>.Shared.Return(_buf);
+            _buf = [];
+        }
+
+        if (_bodyRented && _body != null)
+        {
+            _connection.ServerForRunner.BufferPool.ReturnBuffer(_body);
+            _bodyRented = false;
+            _body = null;
+        }
+
+        if (_qpackRented && _qpack != null)
+        {
+            ArrayPool<byte>.Shared.Return(_qpack);
+            _qpackRented = false;
+        }
+
+        _qpack = null;
+    }
+
+    private Http3Frame CopyFrame(ulong type, int header, int length)
+    {
+        var total = header + length;
+        if (_filled > total)
+        {
+            _stream.Unread(_buf.AsSpan(total, _filled - total));
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+        _buf.AsSpan(header, length).CopyTo(rented);
+        return Http3Frame.FromRented(type, rented, length);
+    }
+
+    private static bool HasPositiveContentLength(List<(string Name, string Value)> headers)
+    {
+        foreach (var (name, value) in headers)
+        {
+            if (name.Equals("content-length", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(value, out var length)
+                && length > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasTransferEncoding(List<(string Name, string Value)> headers)
+    {
+        foreach (var (name, _) in headers)
+        {
+            if (name.Equals("transfer-encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryPeekHead(
+        ReadOnlySpan<byte> span,
+        out int status,
+        out long contentLength,
+        out bool chunked,
+        out bool close)
+    {
+        status = 0;
+        contentLength = -1;
+        chunked = false;
+        close = false;
+        var end = IndexOfHeaderEnd(span);
+        if (end < 0)
+        {
+            return false;
+        }
+
+        var lineEnd = span.IndexOf((byte)'\n');
+        if (lineEnd < 0)
+        {
+            return false;
+        }
+
+        var statusLine = span.Slice(0, lineEnd);
+        var firstSpace = statusLine.IndexOf((byte)' ');
+        if (firstSpace < 0 || firstSpace + 4 > statusLine.Length)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(statusLine.Slice(firstSpace + 1, 3), out status))
+        {
+            return false;
+        }
+
+        var rest = span.Slice(lineEnd + 1, end - (lineEnd + 1));
+        while (rest.Length > 0)
+        {
+            var next = rest.IndexOf((byte)'\n');
+            var line = next < 0 ? rest : rest.Slice(0, next);
+            if (line.Length > 0 && line[^1] == (byte)'\r')
+            {
+                line = line.Slice(0, line.Length - 1);
+            }
+
+            var colon = line.IndexOf((byte)':');
+            if (colon > 0)
+            {
+                var name = line.Slice(0, colon);
+                var value = Trim(line.Slice(colon + 1));
+                if (AsciiEquals(name, "content-length") && long.TryParse(value, out var parsed) && parsed >= 0)
+                {
+                    contentLength = parsed;
+                }
+                else if (AsciiEquals(name, "transfer-encoding") && ContainsAscii(value, "chunked"))
+                {
+                    chunked = true;
+                }
+                else if (AsciiEquals(name, "connection") && AsciiEquals(value, "close"))
+                {
+                    close = true;
+                }
+            }
+
+            if (next < 0)
+            {
+                break;
+            }
+
+            rest = rest.Slice(next + 1);
+        }
+
+        return true;
+    }
+
+    private static int IndexOfHeaderEnd(ReadOnlySpan<byte> span)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (span[i] != (byte)'\n')
+            {
+                continue;
+            }
+
+            if (i > 0 && span[i - 1] == (byte)'\n')
+            {
+                return i + 1;
+            }
+
+            if (i >= 3 && span[i - 1] == (byte)'\r' && span[i - 2] == (byte)'\n' && span[i - 3] == (byte)'\r')
+            {
+                return i + 1;
+            }
+        }
+
+        return -1;
+    }
+
+    private static ReadOnlySpan<byte> Trim(ReadOnlySpan<byte> value)
+    {
+        var start = 0;
+        while (start < value.Length && value[start] is (byte)' ' or (byte)'\t')
+        {
+            start++;
+        }
+
+        var end = value.Length;
+        while (end > start && value[end - 1] is (byte)' ' or (byte)'\t')
+        {
+            end--;
+        }
+
+        return value.Slice(start, end - start);
+    }
+
+    private static bool AsciiEquals(ReadOnlySpan<byte> value, string ascii)
+    {
+        if (value.Length != ascii.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            var a = value[i];
+            var b = (byte)ascii[i];
+            if (a is >= (byte)'A' and <= (byte)'Z')
+            {
+                a = (byte)(a + 32);
+            }
+
+            if (a != b)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ContainsAscii(ReadOnlySpan<byte> value, string ascii)
+    {
+        if (value.Length < ascii.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i <= value.Length - ascii.Length; i++)
+        {
+            if (AsciiEquals(value.Slice(i, ascii.Length), ascii))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+/// <summary>Idle HTTP/1.1 origin sockets owned by one loop. The process idle limit is split across loops.</summary>
+internal static class H3OneThreadOriginPool
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ManagedQuicListener.OneThreadLoop, LoopIdle> Pools = new();
+
+    internal static bool TryRent(
+        ManagedQuicListener.OneThreadLoop loop,
+        Http3OriginBridge.FlatOriginTarget target,
+        out TcpServerConnection? connection)
+    {
+        connection = null;
+        if (!Pools.TryGetValue(loop, out var idle))
+        {
+            return false;
+        }
+
+        return idle.TryRent(target, out connection);
+    }
+
+    internal static void Return(
+        ManagedQuicListener.OneThreadLoop loop,
+        Http3OriginBridge.FlatOriginTarget target,
+        TcpServerConnection connection,
+        ProxyServer server)
+    {
+        var idle = Pools.GetOrAdd(loop, static key => new LoopIdle(key));
+        if (!idle.TryReturn(target, connection, server))
+        {
+            Http3OriginBridge.ReleaseFlatOrigin(server, connection, close: true);
+        }
+    }
+
+    private sealed class LoopIdle
+    {
+        private readonly ManagedQuicListener.OneThreadLoop _loop;
+        private readonly List<(Http3OriginBridge.FlatOriginTarget Target, TcpServerConnection Connection)> _idle = [];
+        private ProxyServer? _server;
+
+        internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
+
+        internal bool TryRent(Http3OriginBridge.FlatOriginTarget target, out TcpServerConnection? connection)
+        {
+            connection = null;
+            for (var i = _idle.Count - 1; i >= 0; i--)
+            {
+                var entry = _idle[i];
+                if (entry.Connection.IsClosed || entry.Connection.Stream.UnreadCount != 0)
+                {
+                    _idle.RemoveAt(i);
+                    continue;
+                }
+
+                if (entry.Target.Host == target.Host && entry.Target.Port == target.Port && entry.Target.IsHttps == target.IsHttps)
+                {
+                    _idle.RemoveAt(i);
+                    _loop.UnwatchOrigin((int)entry.Connection.TcpSocket.Handle);
+                    connection = entry.Connection;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal bool TryReturn(Http3OriginBridge.FlatOriginTarget target, TcpServerConnection connection, ProxyServer server)
+        {
+            _server = server;
+            var loops = Math.Max(1, H3OneThreadGate.LoopCount);
+            var cap = Math.Max(1, server.MaxCachedConnections / loops);
+            if (_idle.Count >= cap)
+            {
+                return false;
+            }
+
+            _idle.Add((target, connection));
+            var fd = (int)connection.TcpSocket.Handle;
+            _loop.WatchOrigin(fd, events => OnIdle(connection, events));
+            return true;
+        }
+
+        private void OnIdle(TcpServerConnection connection, uint events)
+        {
+            _ = events;
+            for (var i = 0; i < _idle.Count; i++)
+            {
+                if (!ReferenceEquals(_idle[i].Connection, connection))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (connection.TcpSocket.Available > 0 || !connection.TcpSocket.Connected)
+                    {
+                        Drop(i);
+                    }
+                }
+                catch (Exception)
+                {
+                    Drop(i);
+                }
+
+                return;
+            }
+        }
+
+        private void Drop(int index)
+        {
+            var connection = _idle[index].Connection;
+            _idle.RemoveAt(index);
+            _loop.UnwatchOrigin((int)connection.TcpSocket.Handle);
+            if (_server != null)
+            {
+                Http3OriginBridge.ReleaseFlatOrigin(_server, connection, close: true);
+            }
+        }
+    }
+}

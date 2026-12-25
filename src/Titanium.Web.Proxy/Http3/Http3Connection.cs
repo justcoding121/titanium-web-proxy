@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net.Quic;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -527,6 +528,11 @@ internal sealed class Http3Connection
     {
         NoteHighestStream(stream.Id);
         _backgroundTasks.Enter();
+        if (H3OneThreadHttpDriver.TryBegin(this, stream, ct))
+        {
+            return;
+        }
+
         if (H3FlatRequestRunner.CanAttempt(_server, _endPoint, _authArgs)
             && H3FlatRequestRunner.TryTake(out var runner))
         {
@@ -539,6 +545,62 @@ internal sealed class Http3Connection
 
     internal void HandoffRequest(Http3QuicStream stream, Http3Frame? prefetched, CancellationToken ct) =>
         _backgroundTasks.Consume(HandleRequestStreamAsync(stream, ct, prefetched));
+
+    /// <summary>
+    ///     After the origin wrote a head the loop does not finish, today's relay takes the same
+    ///     origin socket and every byte already read. The request is not sent again.
+    /// </summary>
+    internal void HandoffOriginRelay(
+        Http3QuicStream stream,
+        TcpServerConnection origin,
+        string method,
+        string authority,
+        string path,
+        bool isHttps,
+        List<(string Name, string Value)> headers,
+        CancellationToken ct) =>
+        _backgroundTasks.Consume(RelayHandedOffOriginAsync(
+            stream, origin, method, authority, path, isHttps, headers, ct));
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RelayHandedOffOriginAsync(
+        Http3QuicStream stream,
+        TcpServerConnection origin,
+        string method,
+        string authority,
+        string path,
+        bool isHttps,
+        List<(string Name, string Value)> headers,
+        CancellationToken ct)
+    {
+        try
+        {
+            await Task.Yield();
+            await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                _endPoint, method, authority, path, isHttps, headers, smallBody: null,
+                _server, _logger, ct, _qpackContext, _clientConnection!, _authArgs,
+                stream, onSessionCreated: null, this,
+                preconnected: origin, skipOriginWrite: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Http3ConnectionException ex)
+        {
+            await AbortConnectionAsync(ex.ErrorCode, ex);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug(ex, "HTTP/3 handed-off origin relay error on stream {StreamId}", stream.Id);
+        }
+        finally
+        {
+            headers.Clear();
+            Http3RequestStream.ReturnHeaderList(headers);
+            _backgroundTasks.Exit();
+        }
+    }
 
     internal void ExitBackground() => _backgroundTasks.Exit();
 
