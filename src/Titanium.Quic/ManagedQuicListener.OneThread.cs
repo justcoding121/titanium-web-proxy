@@ -16,6 +16,9 @@ public sealed partial class ManagedQuicListener
     /// <summary>Throwaway hook: HTTP/3 work after a connection's datagrams are handled on its loop.</summary>
     internal static Action<ManagedQuicConnection>? OneThreadAfterConnection;
 
+    /// <summary>Throwaway hook: return live loop buffers before the loops stop.</summary>
+    internal static Action? OneThreadBeforeStop;
+
     private static readonly ConcurrentDictionary<ManagedQuicConnection, OneThreadLoop> ConnectionLoops = new();
 
     private static readonly ConcurrentDictionary<ManagedQuicConnection, Tracked> ConnectionTracked = new();
@@ -62,6 +65,8 @@ public sealed partial class ManagedQuicListener
         {
             return;
         }
+
+        OneThreadBeforeStop?.Invoke();
 
         for (int i = 0; i < _oneThreadLoops.Length; i++)
         {
@@ -871,6 +876,8 @@ public sealed partial class ManagedQuicListener
                     _owned.RemoveAt(i);
                     continue;
                 }
+
+                OneThreadAfterConnection?.Invoke(tracked.Connection);
 
                 if (tracked.HomeLoop is not null && !ReferenceEquals(tracked.HomeLoop, this))
                 {

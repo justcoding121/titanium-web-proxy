@@ -943,6 +943,20 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>Returns owned send buffers after the connection has closed. Safe to call more than once.</summary>
+    internal void ReleaseClosedSendBuffers()
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_core.IsClosed)
+            {
+                return;
+            }
+
+            _core.ReleaseAbandonedSendBuffers();
+        }
+    }
+
     internal int CopyReceived(int offset, Span<byte> destination)
     {
         lock (_gate)

@@ -37,6 +37,38 @@ internal static class H3OneThreadHttp3
         }
 
         ManagedQuicListener.OneThreadAfterConnection = OnConnection;
+        ManagedQuicListener.OneThreadBeforeStop = ReleaseAllLive;
+    }
+
+    internal static void ReleaseAllLive()
+    {
+        foreach (KeyValuePair<ManagedQuicListener.OneThreadLoop, LoopState> pair in Loops)
+        {
+            ManagedQuicListener.OneThreadLoop loop = pair.Key;
+            LoopState state = pair.Value;
+            if (H3OneThreadGate.OnLoop && ReferenceEquals(H3OneThreadGate.CurrentLoop, loop))
+            {
+                FailLive(state);
+                continue;
+            }
+
+            using var done = new ManualResetEventSlim(false);
+            loop.Post(() =>
+            {
+                FailLive(state);
+                done.Set();
+            });
+            done.Wait(2000);
+        }
+    }
+
+    private static void FailLive(LoopState state)
+    {
+        Request[] live = state.Live.ToArray();
+        for (int i = 0; i < live.Length; i++)
+        {
+            live[i].FailFromClose();
+        }
     }
 
     internal static bool TryAttach(
@@ -88,6 +120,52 @@ internal static class H3OneThreadHttp3
         }
     }
 
+    private static readonly ConcurrentDictionary<byte[], byte> PoolOwned = new(ReferenceEqualityComparer.Instance);
+
+    private static int _poolOwnedLive;
+
+    private static int _poolOwnedDouble;
+
+    internal static int PoolOwnedLive => Volatile.Read(ref _poolOwnedLive);
+
+    internal static int PoolOwnedDouble => Volatile.Read(ref _poolOwnedDouble);
+
+    internal static void ReadOriginCounts(out int live, out int doubles, out int rented, out int returned)
+    {
+        live = 0;
+        doubles = 0;
+        rented = 0;
+        returned = 0;
+        foreach (LoopState state in Loops.Values)
+        {
+            state.ReadOriginCounts(ref live, ref doubles, ref rented, ref returned);
+        }
+    }
+
+    private static void NotePoolRent(byte[] buffer)
+    {
+        if (!PoolOwned.TryAdd(buffer, 0))
+        {
+            Interlocked.Increment(ref _poolOwnedDouble);
+        }
+
+        Interlocked.Increment(ref _poolOwnedLive);
+    }
+
+    private static void ReturnPoolOwned(byte[] buffer)
+    {
+        if (!PoolOwned.TryRemove(buffer, out _))
+        {
+            Interlocked.Increment(ref _poolOwnedDouble);
+        }
+        else
+        {
+            Interlocked.Decrement(ref _poolOwnedLive);
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer);
+    }
+
     private sealed class LoopState
     {
         internal readonly Stack<TcpServerConnection> Idle = new();
@@ -100,13 +178,59 @@ internal static class H3OneThreadHttp3
 
         internal readonly List<Request> Live = [];
 
-        internal byte[] RentOrigin() => OriginBufs.Count > 0 ? OriginBufs.Pop() : new byte[H3DataWire.BufferBytes];
+        private readonly object _originGate = new();
+
+        private readonly HashSet<byte[]> _originLive = new(ReferenceEqualityComparer.Instance);
+
+        private int _originDouble;
+
+        private int _originRented;
+
+        private int _originReturned;
+
+        internal byte[] RentOrigin()
+        {
+            lock (_originGate)
+            {
+                byte[] buf = OriginBufs.Count > 0 ? OriginBufs.Pop() : new byte[H3DataWire.BufferBytes];
+                if (!_originLive.Add(buf))
+                {
+                    _originDouble++;
+                }
+
+                _originRented++;
+                return buf;
+            }
+        }
 
         internal void ReturnOrigin(byte[]? buf)
         {
-            if (buf is not null)
+            if (buf is null)
             {
+                return;
+            }
+
+            lock (_originGate)
+            {
+                if (!_originLive.Remove(buf))
+                {
+                    _originDouble++;
+                    return;
+                }
+
+                _originReturned++;
                 OriginBufs.Push(buf);
+            }
+        }
+
+        internal void ReadOriginCounts(ref int live, ref int doubles, ref int rented, ref int returned)
+        {
+            lock (_originGate)
+            {
+                live += _originLive.Count;
+                doubles += _originDouble;
+                rented += _originRented;
+                returned += _originReturned;
             }
         }
 
@@ -176,9 +300,8 @@ internal static class H3OneThreadHttp3
 
                 Flush();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Console.Error.WriteLine("h3-one-thread start: " + ex.Message);
             }
 
             Pump();
@@ -189,6 +312,23 @@ internal static class H3OneThreadHttp3
             _loop.AssertOnLoop();
             if (!_started)
             {
+                return;
+            }
+
+            if (_quic.Session.IsClosed || _quic.Session.IsDisposed)
+            {
+                for (int i = _requests.Count - 1; i >= 0; i--)
+                {
+                    Request request = _requests[i];
+                    request.FailFromClose();
+                    Drop(request, i);
+                }
+
+                if (_quic.Session.IsClosed)
+                {
+                    _quic.Session.ReleaseClosedSendBuffers();
+                }
+
                 return;
             }
 
@@ -407,7 +547,6 @@ internal static class H3OneThreadHttp3
         private bool _pendingLast;
         private bool _scratchReturned;
         private ValueTask _write;
-        private byte[]? _writeBuf;
         private byte[]? _originReq;
         private int _originReqLen;
         private int _originReqSent;
@@ -445,6 +584,12 @@ internal static class H3OneThreadHttp3
             _conn.Loop.AssertOnLoop();
             if (Finished)
             {
+                return true;
+            }
+
+            if (_stream.ConnectionClosed)
+            {
+                Fail();
                 return true;
             }
 
@@ -488,9 +633,8 @@ internal static class H3OneThreadHttp3
 
                 return ReadOriginAndRespond();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Console.Error.WriteLine("h3-one-thread request: " + ex.GetType().Name + " " + ex.Message);
                 Fail();
                 return true;
             }
@@ -657,9 +801,8 @@ internal static class H3OneThreadHttp3
                     _conn.Server.UpStreamEndPoint, null, CancellationToken.None, target.ConnectHost, target.ConnectPort, null);
                 connection = pending.GetAwaiter().GetResult();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Console.Error.WriteLine("h3-one-thread dial: " + ex.Message);
             }
 
             TcpServerConnection? captured = connection;
@@ -939,6 +1082,7 @@ internal static class H3OneThreadHttp3
             int payload = (int)_contentLength;
             int packed = 16 + _qpackLen + (payload > 0 ? 16 + payload : 0);
             byte[] wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
+            NotePoolRent(wire);
             int n = Http3FrameCodec.WriteHeader(wire, Http3FrameType.Headers, (ulong)_qpackLen);
             _qpack.AsSpan(0, _qpackLen).CopyTo(wire.AsSpan(n));
             n += _qpackLen;
@@ -959,6 +1103,7 @@ internal static class H3OneThreadHttp3
         private bool WriteClientHeaders()
         {
             byte[] frame = ArrayPool<byte>.Shared.Rent(16 + _qpackLen);
+            NotePoolRent(frame);
             int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)_qpackLen);
             _qpack.AsSpan(0, _qpackLen).CopyTo(frame.AsSpan(header));
             _clientHeadersWritten = true;
@@ -968,34 +1113,52 @@ internal static class H3OneThreadHttp3
         private bool WriteClientData(int payload, bool last)
         {
             int start = H3DataWire.PrefixDataHeader(_originBuf, payload);
-            return BeginWrite(_originBuf!, start, H3DataWire.HeaderReserve - start + payload, last, rented: false);
+            int length = H3DataWire.HeaderReserve - start + payload;
+            byte[] owned = _originBuf!;
+            int rest = _payloadFilled - payload;
+            if (last)
+            {
+                _originBuf = null;
+                _payloadFilled = 0;
+            }
+            else
+            {
+                byte[] next = _conn.LoopState.RentOrigin();
+                if (rest > 0)
+                {
+                    Buffer.BlockCopy(owned, H3DataWire.HeaderReserve + payload, next, H3DataWire.HeaderReserve, rest);
+                }
+
+                _originBuf = next;
+                _payloadFilled = Math.Max(0, rest);
+                _originFilled = _payloadFilled;
+            }
+
+            return BeginWrite(owned, start, length, last, rented: false);
         }
 
         private bool BeginWrite(byte[] buffer, int offset, int length, bool last, bool rented)
         {
-            var pending = _stream.WriteAsync(buffer.AsMemory(offset, length), completeWrites: last, CancellationToken.None);
+            Action<byte[]> returnBuffer = rented ? ReturnPoolOwned : ReturnOwnedOrigin;
+            var pending = _stream.WriteOwnedAsync(buffer, offset, length, completeWrites: last, returnBuffer, CancellationToken.None);
             if (!pending.IsCompleted)
             {
-                ArmWrite(pending, rented ? buffer : null, last);
+                ArmWrite(pending, last);
                 return false;
             }
 
             pending.GetAwaiter().GetResult();
-            if (rented)
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-
             _writeLast = last;
             return FlushClient();
         }
 
-        private void ArmWrite(ValueTask pending, byte[]? rented, bool last)
+        private void ReturnOwnedOrigin(byte[] buffer) => _conn.LoopState.ReturnOrigin(buffer);
+
+        private void ArmWrite(ValueTask pending, bool last)
         {
             _writePending = true;
             _flushPending = false;
             _write = pending;
-            _writeBuf = rented;
             _writeLast = last;
             _pauseOrigin = true;
             if (_fd >= 0 && !H3OneThreadGate.StickyEnabled)
@@ -1045,11 +1208,6 @@ internal static class H3OneThreadHttp3
 
             _write.GetAwaiter().GetResult();
             _writePending = false;
-            if (_writeBuf is not null)
-            {
-                ArrayPool<byte>.Shared.Return(_writeBuf);
-                _writeBuf = null;
-            }
 
             if (_flushPending)
             {
@@ -1126,13 +1284,6 @@ internal static class H3OneThreadHttp3
         private void CommitBodyWrite(int take)
         {
             _bodySent += take;
-            int rest = _payloadFilled - take;
-            if (rest > 0)
-            {
-                Buffer.BlockCopy(_originBuf!, H3DataWire.HeaderReserve + take, _originBuf!, H3DataWire.HeaderReserve, rest);
-            }
-
-            _payloadFilled = Math.Max(0, rest);
         }
 
         private void Succeed()
@@ -1151,6 +1302,8 @@ internal static class H3OneThreadHttp3
             }
         }
 
+        internal void FailFromClose() => Fail();
+
         private void Fail()
         {
             if (Finished)
@@ -1159,27 +1312,26 @@ internal static class H3OneThreadHttp3
             }
 
             Finished = true;
-            try
+            if (!_stream.ConnectionClosed)
             {
-                byte[] qpack = H3SessionlessDispatch.StatusBlock(502);
-                byte[] frame = ArrayPool<byte>.Shared.Rent(16 + qpack.Length);
-                int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)qpack.Length);
-                qpack.CopyTo(frame.AsSpan(header));
-                var pending = _stream.WriteAsync(frame.AsMemory(0, header + qpack.Length), completeWrites: true, CancellationToken.None);
-                if (pending.IsCompleted)
+                try
                 {
-                    ArrayPool<byte>.Shared.Return(frame);
+                    byte[] qpack = H3SessionlessDispatch.StatusBlock(502);
+                    byte[] frame = ArrayPool<byte>.Shared.Rent(16 + qpack.Length);
+                    NotePoolRent(frame);
+                    int header = Http3FrameCodec.WriteHeader(frame, Http3FrameType.Headers, (ulong)qpack.Length);
+                    qpack.CopyTo(frame.AsSpan(header));
+                    var pending = _stream.WriteOwnedAsync(frame, 0, header + qpack.Length, completeWrites: true, ReturnPoolOwned, CancellationToken.None);
+                    pending.GetAwaiter().GetResult();
                 }
-            }
-            catch (Exception)
-            {
+                catch (Exception)
+                {
+                }
             }
 
             ReleaseOrigin(keepAlive: false);
-            if (!_writePending)
-            {
-                ReturnScratch();
-            }
+            _writePending = false;
+            ReturnScratch();
         }
 
         private void ReturnScratch()

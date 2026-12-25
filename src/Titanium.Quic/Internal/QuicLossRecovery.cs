@@ -428,6 +428,35 @@ internal sealed class QuicLossRecovery
         Pending.Clear();
     }
 
+    /// <summary>
+    /// Drops every in-flight and queued payload. A closed connection will not acknowledge or retransmit, so the
+    /// span lists that still name send-buffer blocks must release those references or an owned buffer never returns.
+    /// </summary>
+    internal void ReleaseAbandonedPayloads()
+    {
+        for (int space = 0; space < _flight.Length; space++)
+        {
+            List<Flight> flight = _flight[space];
+            for (int i = 0; i < flight.Count; i++)
+            {
+                flight[i].Payload?.Release(_buffers);
+            }
+
+            flight.Clear();
+            _flightAscending[space] = true;
+            _lossTime[space] = null;
+            _lastAckEliciting[space] = null;
+        }
+
+        for (int i = 0; i < Pending.Count; i++)
+        {
+            Pending[i].Payload?.Release(_buffers);
+        }
+
+        Pending.Clear();
+        Timeout = null;
+    }
+
     internal void DiscardInitial() => Discard(0);
 
     internal void DiscardHandshake() => Discard(1);

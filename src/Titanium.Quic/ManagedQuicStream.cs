@@ -69,6 +69,8 @@ public sealed class ManagedQuicStream : Stream
     // The connection is gone. A parked read with no slab left returns zero without taking the connection gate.
     private int _connClosed;
 
+    internal bool ConnectionClosed => Volatile.Read(ref _connClosed) != 0;
+
     // 1 while a single small read is parked (or a stream actively doing small reads has no pull in flight) and no slab is
     // held, so the connection may hand bytes directly under its existing gate. _pulling prevents any ReadOp.Pull from racing
     // an unparked pre-pull.

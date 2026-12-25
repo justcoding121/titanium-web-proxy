@@ -431,6 +431,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return queued;
     }
 
+    /// <summary>
+    /// Returns every owned send buffer. Called when the connection is closed or disposed: acknowledgements will
+    /// not arrive, so the usual collect-on-ACK path cannot return those buffers.
+    /// </summary>
+    internal void ReleaseAbandonedSendBuffers()
+    {
+        ReleaseStaged();
+        _loss.ReleaseAbandonedPayloads();
+        _flow.Discard();
+    }
+
     private void ReturnOwned(byte[] rented, Action<byte[]>? returner)
     {
         if (returner is not null)
@@ -865,8 +876,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _zeroRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
         CryptographicOperations.ZeroMemory(_openPlain);
-        ReleaseStaged();
-        _flow.Discard();
+        ReleaseAbandonedSendBuffers();
         if (_flight is not null)
         {
             ArrayPool<byte>.Shared.Return(_flight);
