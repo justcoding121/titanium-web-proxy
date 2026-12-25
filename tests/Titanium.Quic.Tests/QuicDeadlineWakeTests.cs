@@ -22,6 +22,18 @@ public sealed class QuicDeadlineWakeTests
     }
 
     [TestMethod]
+    public void AFarDeadlineIsClampedToTheTimerDueTimeLimit()
+    {
+        long far = DateTimeOffset.MaxValue.UtcTicks;
+        using var wake = new QuicDeadlineWake(() => far, _ => { });
+        wake.Note(far);
+        long now = DateTimeOffset.UtcNow.UtcTicks;
+        long limit = TimeSpan.FromMilliseconds(uint.MaxValue - 1).Ticks;
+        Assert.IsTrue(wake.ArmedForTicks > now, "the far deadline armed the timer in the past");
+        Assert.IsTrue(wake.ArmedForTicks <= now + limit + TimeSpan.FromSeconds(1).Ticks, "the timer was armed beyond its due-time limit");
+    }
+
+    [TestMethod]
     public async Task AnEarlierDeadlineMovesTheTimerAndADueFireRunsTheTimeoutPass()
     {
         long earliest = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;

@@ -2747,6 +2747,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         Emit(output);
+        if (HandshakeComplete)
+        {
+            ArmIdle(_now);
+        }
+
         return !IsClosed;
     }
 
@@ -3193,6 +3198,34 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Rewrites the local transport parameters before the server's first flight so <c>max_idle_timeout</c> is advertised
+    /// and enforced. The listener learns the value from the connection-options callback, which runs after <see cref="StartServer"/>.
+    /// Zero keeps the timeout disabled.
+    /// </summary>
+    internal void SetLocalIdleTimeout(ulong milliseconds)
+    {
+        _localIdleMs = milliseconds;
+        ArmIdle(_now);
+        if (_engine?.LocalTransportParameters is not byte[] current)
+        {
+            return;
+        }
+
+        if (!QuicTransportParametersCodec.TryRead(current, fromServer: !_client, retryReceived: false, out QuicTransportParameters parsed, out _))
+        {
+            return;
+        }
+
+        parsed.MaxIdleTimeout = milliseconds;
+        byte[] buffer = new byte[current.Length + 32];
+        int written = QuicTransportParametersCodec.Write(parsed, buffer);
+        if (written > 0)
+        {
+            _engine.LocalTransportParameters = buffer[..written];
+        }
+    }
+
     internal DatagramSendStatus TrySendDatagram(ReadOnlySpan<byte> payload, bool enforcePeerLimit = true)
     {
         if (IsClosed || _applicationSend is null || !HandshakeComplete)
@@ -3418,11 +3451,26 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        TimeSpan period = TimeSpan.FromMilliseconds(chosen);
+        // A peer may announce up to 2^62-1 ms. TimeSpan.FromMilliseconds throws above TimeSpan.MaxValue,
+        // and now + period can overflow DateTimeOffset. Clamp so neither a local nor a peer value throws.
+        double milliseconds = chosen;
+        double maxMilliseconds = TimeSpan.MaxValue.TotalMilliseconds;
+        if (milliseconds > maxMilliseconds)
+        {
+            milliseconds = maxMilliseconds;
+        }
+
+        TimeSpan period = TimeSpan.FromMilliseconds(milliseconds);
         TimeSpan floor = TimeSpan.FromTicks(_loss.CurrentProbeTimeout().Ticks * 3);
         if (period < floor)
         {
             period = floor;
+        }
+
+        TimeSpan room = DateTimeOffset.MaxValue - now;
+        if (period > room)
+        {
+            period = room;
         }
 
         _idleDeadline = now + period;
