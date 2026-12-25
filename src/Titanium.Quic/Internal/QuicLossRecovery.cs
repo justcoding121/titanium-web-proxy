@@ -97,6 +97,12 @@ internal sealed class QuicLossRecovery
 
     private readonly ulong?[] _largestAcked = new ulong?[4];
 
+    // Peak bytes in flight over the current round trip. A pause by the pacer or a slow acknowledgement does not look
+    // like an unused window because the peak is kept over the whole round trip, not sampled at one acknowledgement.
+    private long _roundPeak;
+
+    private DateTimeOffset _roundStart = DateTimeOffset.MinValue;
+
     private TimeSpan _smoothed = InitialRtt;
 
     private TimeSpan _rttvar = TimeSpan.FromTicks(InitialRtt.Ticks / 2);
@@ -254,6 +260,17 @@ internal sealed class QuicLossRecovery
             _controller.OnSent(bytes);
         }
 
+        if (_roundStart == DateTimeOffset.MinValue)
+        {
+            _roundStart = sent;
+        }
+
+        long flightBytes = _controller.BytesInFlight;
+        if (flightBytes > _roundPeak)
+        {
+            _roundPeak = flightBytes;
+        }
+
         Arm(sent);
     }
 
@@ -290,9 +307,22 @@ internal sealed class QuicLossRecovery
         // Losses first, as in RFC 9002 A.7: the controller cuts its window from the bytes in flight, and those must still
         // hold what this acknowledgement covers. Taken afterwards, a cut leaves almost nothing of the window.
         DeclareLost(space, now);
+        bool roundEnded = acked.Any && acked.LastSent > _roundStart;
+        long flightBeforeAck = _controller.BytesInFlight;
+        long peak = _roundPeak;
         if (acked.Bytes > 0)
         {
-            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow);
+            // RFC 9002 section 7.8: a window that was not used must not grow. The decision uses the peak from before
+            // this acknowledgement removes its bytes, and keeping the byte count inside both controllers keeps their
+            // slow-start and avoidance paths aligned.
+            bool used = _controller.CongestionWindow < 2 * peak;
+            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow && used);
+        }
+
+        if (roundEnded)
+        {
+            _roundStart = now;
+            _roundPeak = flightBeforeAck;
         }
 
         _ptoCount = 0;
