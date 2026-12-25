@@ -16,6 +16,22 @@ using Titanium.Web.Proxy.Models;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
 
+[TestClass]
+public sealed class H3OneThreadPeekHeadTests
+{
+    [TestMethod]
+    public void Peek_InterimThenFinal_ReportsTheInterimStatus()
+    {
+        var bytes = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nafter-1xx");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(bytes, out var status, out var length, out var chunked, out var close));
+        Assert.AreEqual(100, status);
+        Assert.AreEqual(-1, length);
+        Assert.IsFalse(chunked);
+        Assert.IsFalse(close);
+    }
+}
+
 /// <summary>
 ///     GET and HEAD on the HTTP/3 one-thread loop, and the hand-off points that keep today's relay.
 ///     Linux-only: the loop does not start on Windows or macOS.
@@ -117,7 +133,9 @@ public sealed class H3OneThreadLoopHttpTests
         var response = await client.SendAsync("GET", Authority(origin.Port), "/1xx");
         Assert.AreEqual(200, response.StatusCode, response.TextBody);
         Assert.AreEqual("after-1xx", response.TextBody);
-        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsAfterHead > before);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.HandoffsAfterHead > before,
+            Counters("1xx must hand off after the origin head"));
     }
 
     [TestMethod]
@@ -215,8 +233,24 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual("posted", post.TextBody);
         Assert.AreEqual(200, getAgain.StatusCode, getAgain.TextBody);
         Assert.AreEqual("ok-get", getAgain.TextBody);
-        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 2);
-        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite >= 1);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 2, Counters("both GETs must finish on the loop"));
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite >= 1, Counters("POST must hand off before the origin write"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TwoGets_OnOneConnection_BothStayOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-get", first.TextBody);
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 2, Counters("a second GET on the same connection must stay on the loop"));
     }
 
     [TestMethod]
@@ -274,6 +308,12 @@ public sealed class H3OneThreadLoopHttpTests
         {
         }
     }
+
+    private static string Counters(string why) =>
+        why
+        + " loop=" + H3OneThreadHttpDriver.LoopCompletions
+        + " beforeWrite=" + H3OneThreadHttpDriver.HandoffsBeforeWrite
+        + " afterHead=" + H3OneThreadHttpDriver.HandoffsAfterHead;
 
     private static string Authority(int port) => "127.0.0.1:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
