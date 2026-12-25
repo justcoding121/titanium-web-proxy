@@ -628,13 +628,13 @@ internal sealed class H3OneThreadHttpDriver
                 return;
             }
 
-            FillOrigin();
             if (_bodyLength > 0)
             {
                 ReadBody();
                 return;
             }
 
+            FillOrigin();
             if (!Http3OriginBridge.HeaderBlockReady(_origin.Stream))
             {
                 if (_origin.Stream.IsClosed)
@@ -781,25 +781,32 @@ internal sealed class H3OneThreadHttpDriver
                 return;
             }
 
-            FillOrigin();
             Interlocked.Increment(ref OriginBodyReadsForTest);
-            var available = _origin!.Stream.UnreadCount;
-            if (available > 0)
+            var before = _bodySent;
+            var drained = false;
+            if (_headersWritten || _origin!.Stream.UnreadCount > 0 || FillForFirstBody())
             {
-                if (!WriteAvailableBody())
+                if ((!_headersWritten && !WriteHeaders()) || !WriteAvailableBody(out drained))
                 {
                     return;
                 }
+            }
 
+            if (_bodySent > before && !drained)
+            {
                 continue;
             }
 
-            if (_origin.Stream.IsClosed)
+            if (_bodySent < _bodyLength)
             {
-                Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin body ended early."));
-            }
+                if (_origin!.Stream.IsClosed)
+                {
+                    Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin body ended early."));
+                }
 
-            return;
+                // The socket is empty. Its next readiness event continues the body.
+                return;
+            }
         }
 
         if (!_headersWritten)
@@ -814,38 +821,61 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
-    private bool WriteAvailableBody()
+    // The headers wait for the first body bytes, so that both can leave together.
+    private bool FillForFirstBody()
     {
-        if (!_headersWritten)
+        FillOrigin();
+        return _origin!.Stream.UnreadCount > 0;
+    }
+
+    private int ReceiveBody(Span<byte> destination)
+    {
+        var stream = _origin!.Stream;
+        while (!stream.IsClosed)
         {
-            if (!WriteHeaders())
+            var read = _origin.TcpSocket.Receive(destination, SocketFlags.None, out var error);
+            if (error == SocketError.Success && read > 0)
             {
-                return false;
+                return read;
+            }
+
+            if (error is SocketError.WouldBlock or SocketError.IOPending)
+            {
+                return 0;
+            }
+
+            if (error != SocketError.Interrupted)
+            {
+                stream.MarkTransportClosed();
             }
         }
 
-        // The origin parse buffer is 8 KiB. Pack into one relay buffer so a DATA frame is not
-        // handed off, and a 64 KiB send buffer held, for every origin read.
-        var buffer = RentRelay();
+        return 0;
+    }
+
+    // Sends the body bytes that are here now as one DATA frame. "drained" means that the origin socket has nothing more to
+    // read, or is closed. False means that the write or the send queue makes this response wait.
+    private bool WriteAvailableBody(out bool drained)
+    {
+        drained = false;
+        var stream = _origin!.Stream;
+        var want = Math.Min(H3DataWire.MaxPayload, _bodyLength - _bodySent);
         var take = 0;
-        while (take < H3DataWire.MaxPayload && _bodySent + take < _bodyLength)
+        var buffer = RentRelay();
+        if (stream.UnreadCount > 0)
         {
-            if (_origin!.Stream.UnreadCount == 0)
-            {
-                FillOrigin();
-            }
+            // The read that brought the response head also brought the start of the body.
+            take = Math.Min(stream.UnreadCount, want);
+            stream.UnreadSpan.Slice(0, take).CopyTo(buffer.AsSpan(H3DataWire.HeaderReserve, take));
+            stream.ConsumeUnread(take);
+        }
 
-            var available = _origin.Stream.UnreadCount;
-            if (available <= 0)
-            {
-                break;
-            }
-
-            var chunk = Math.Min(available, _bodyLength - _bodySent - take);
-            chunk = Math.Min(chunk, H3DataWire.MaxPayload - take);
-            _origin.Stream.UnreadSpan.Slice(0, chunk).CopyTo(buffer.AsSpan(H3DataWire.HeaderReserve + take, chunk));
-            _origin.Stream.ConsumeUnread(chunk);
-            take += chunk;
+        // The rest goes from the socket straight into the buffer that is sent, never past the end of this body.
+        while (take < want && !drained)
+        {
+            var read = ReceiveBody(buffer.AsSpan(H3DataWire.HeaderReserve + take, want - take));
+            take += read;
+            drained = read == 0;
         }
 
         if (take <= 0)
