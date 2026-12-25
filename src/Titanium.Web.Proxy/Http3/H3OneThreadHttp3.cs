@@ -1257,7 +1257,7 @@ internal static class H3OneThreadHttp3
                 _conn.Loop.NoteOrigin(-1);
             }
 
-            RecycleOrClose(origin, keepAlive: false);
+            RecycleOrClose(origin, keepAlive && !H3OneThreadGate.StickyEnabled);
         }
 
         private void RecycleOrClose(TcpServerConnection origin, bool keepAlive, bool registerIfNeeded = false)
