@@ -842,7 +842,9 @@ internal sealed class H3FlatRequestRunner
                 // header is written in front of the payload in the same buffer, so each frame is one
                 // contiguous stream write with no copy and one connection-gate acquisition.
                 var frameBytes = chunked ? Http3Frame.RelayUnitBytes : H3DataWire.MaxPayload;
+                var returnBuffer = server.BufferPool.ReturnBuffer;
                 var buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                var handedOff = false;
                 try
                 {
                     var filled = 0;
@@ -854,14 +856,32 @@ internal sealed class H3FlatRequestRunner
                         if (read == 0)
                         {
                             if (filled > 0)
-                                await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                            {
+                                if (filled >= OwnedRelayWriteThreshold)
+                                {
+                                    handedOff = true;
+                                    await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                                    buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                                    handedOff = false;
+                                }
+                                else
+                                {
+                                    await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                                }
+                            }
+
                             break;
                         }
 
                         filled += read;
                         if (filled == frameBytes)
                         {
-                            await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                            // A full frame is at least OwnedRelayWriteThreshold, so it always takes the owned-relay path.
+                            handedOff = true;
+                            await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                            buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                            handedOff = false;
+
                             filled = 0;
                         }
                     }
@@ -870,7 +890,8 @@ internal sealed class H3FlatRequestRunner
                 }
                 finally
                 {
-                    server.BufferPool.ReturnBuffer(buffer);
+                    if (!handedOff)
+                        server.BufferPool.ReturnBuffer(buffer);
                 }
             };
             await Http3RequestStream.SendPreencodedResponseAsync(
@@ -898,10 +919,21 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
+    // A relay frame at or above this size hands its buffer to the stream instead of copying it. A smaller tail
+    // (for example the 40-byte remainder of a 256 KiB body) keeps the copying write and its buffer.
+    private const int OwnedRelayWriteThreshold = 4096;
+
     private async ValueTask WriteRelayDataAsync(byte[] buffer, int payloadLength, CancellationToken ct)
     {
         var start = H3DataWire.PrefixDataHeader(buffer, payloadLength);
         await _stream.WriteAsync(buffer.AsMemory(start, H3DataWire.HeaderReserve - start + payloadLength), ct)
+            .ConfigureAwait(false);
+    }
+
+    private async ValueTask WriteOwnedRelayAsync(byte[] buffer, int payloadLength, Action<byte[]> returnBuffer, CancellationToken ct)
+    {
+        var start = H3DataWire.PrefixDataHeader(buffer, payloadLength);
+        await _stream.WriteOwnedAsync(buffer, start, H3DataWire.HeaderReserve - start + payloadLength, completeWrites: false, returnBuffer, ct)
             .ConfigureAwait(false);
     }
 
@@ -1532,16 +1564,19 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
+    private static readonly Action<byte[]> ReturnSharedBuffer = static b => ArrayPool<byte>.Shared.Return(b);
+
     private async Task StreamKnownBodyAsync(HttpStream stream, long length, CancellationToken token)
     {
         var left = length;
-        var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
-        try
+        while (left > 0)
         {
-            while (left > 0)
+            var buf = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
+            var handedOff = false;
+            try
             {
                 var want = (int)Math.Min(H3DataWire.MaxPayload, left);
-                var got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
+                int got = await ReadKnownBodyAsync(stream, buf.AsMemory(H3DataWire.HeaderReserve, want), token)
                     .ConfigureAwait(false);
                 if (got <= 0)
                 {
@@ -1552,14 +1587,16 @@ internal sealed class H3FlatRequestRunner
                 left -= got;
                 var start = H3DataWire.PrefixDataHeader(buf, got);
                 var complete = left == 0;
-                await _stream.WriteAsync(buf.AsMemory(start, H3DataWire.HeaderReserve - start + got), complete, _token)
+                handedOff = true;
+                await _stream.WriteOwnedAsync(buf, start, H3DataWire.HeaderReserve - start + got, complete, ReturnSharedBuffer, _token)
                     .ConfigureAwait(false);
                 MarkResponseWritten(complete);
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buf);
+            finally
+            {
+                if (!handedOff)
+                    ArrayPool<byte>.Shared.Return(buf);
+            }
         }
     }
 

@@ -50,6 +50,20 @@ public sealed class QuicReceiveRaceTests
 
     [TestMethod]
     [Timeout(10000)]
+    public async Task AFarWaitingDeadlineIsClampedToTheTimerLimit()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<bool> wait = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(posted.Task), TimeSpan.FromDays(60), CancellationToken.None);
+        await Task.Delay(50);
+        Assert.IsFalse(wait.IsCompleted, "a 60-day wait fired early");
+        posted.SetResult(new UdpReceived(1, new IPEndPoint(IPAddress.Loopback, 9)));
+        Assert.IsTrue(await wait);
+        _ = race.Take();
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
     public async Task TheTimerWakesTheWaitWithoutCancellingTheReceive()
     {
         using var race = new QuicReceiveRace(CancellationToken.None);

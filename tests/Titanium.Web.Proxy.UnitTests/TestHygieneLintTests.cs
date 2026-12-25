@@ -26,6 +26,12 @@ public partial class TestHygieneLintTests
     [GeneratedRegex(@"host:\s*""?(0\.0\.0\.0|::|\*)""?")]
     private static partial Regex WildcardHost();
 
+    [GeneratedRegex(@"new\s+UdpClient\s*\(\s*new\s+IPEndPoint\s*\(\s*IPAddress\.(Any|IPv6Any)\b")]
+    private static partial Regex UdpClientEndpointAny();
+
+    [GeneratedRegex(@"(?<name>[A-Za-z_]\w*)\s*=\s*new\s+(?:System\.Net\.Sockets\.)?(?<kind>Socket|UdpClient)\s*\((?<args>[^)]*)\)|(?<kind>Socket|UdpClient)\s+(?<name>[A-Za-z_]\w*)\s*=\s*new\s*\((?<args>[^)]*)\)")]
+    private static partial Regex UdpCreationMatch();
+
     private static readonly string[] SharedSuppressRootStoreUiPath =
     [
         "tests/Titanium.TestKit/Shared/SuppressRootStoreUiModuleInit.cs",
@@ -36,6 +42,44 @@ public partial class TestHygieneLintTests
     {
         var hits = FindHits("sample.cs", "options.BindAddress = IPAddress." + "IPv6Any;");
         Assert.AreEqual(1, hits.Count);
+    }
+
+    [TestMethod]
+    public void UnboundUdpConnectAndSendSample_IsReported()
+    {
+        var source = "using (var udp = new " +
+            "Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))\n" +
+            "{\n" +
+            "    udp.Connect(listener.LocalEndPoint);\n" +
+            "    udp.Send(new byte[] { 0x40, 0x01 });\n" +
+            "}";
+        var hits = FindHits("sample.cs", source);
+        Assert.AreEqual(1, hits.Count);
+        StringAssert.Contains(hits[0], "sample.cs:3:");
+    }
+
+    [TestMethod]
+    public void LoopbackBoundUdpConnectAndSendSample_IsNotReported()
+    {
+        var source = "using (var udp = new " +
+            "Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))\n" +
+            "{\n" +
+            "    udp.Bind(new IPEndPoint(IPAddress.Loopback, 0));\n" +
+            "    udp.Connect(listener.LocalEndPoint);\n" +
+            "    udp.Send(new byte[] { 0x40, 0x01 });\n" +
+            "}";
+        var hits = FindHits("sample.cs", source);
+        Assert.AreEqual(0, hits.Count);
+    }
+
+    [TestMethod]
+    public void UdpSocketOnLastLineSample_DoesNotThrow()
+    {
+        var source = "// unbound socket on the last line\n" +
+            "using var udp = new " +
+            "Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);";
+        var hits = FindHits("sample.cs", source);
+        Assert.AreEqual(0, hits.Count);
     }
 
     [TestMethod]
@@ -99,6 +143,7 @@ public partial class TestHygieneLintTests
                 BindEndpointAny().IsMatch(line) ||
                 TcpListenerAny().IsMatch(line) ||
                 TcpListenerCreate().IsMatch(line) ||
+                UdpClientEndpointAny().IsMatch(line) ||
                 line.Contains("Listen" + "AnyIP", StringComparison.Ordinal) ||
                 line.Contains("http://" + "+", StringComparison.Ordinal) ||
                 WildcardHost().IsMatch(line))
@@ -107,7 +152,60 @@ public partial class TestHygieneLintTests
             }
         }
 
+        hits.AddRange(FindUnboundUdpHits(relativePath, text));
         return hits;
+    }
+
+    private static List<string> FindUnboundUdpHits(string relativePath, string text)
+    {
+        var hits = new List<string>();
+        var lines = text.Split('\n');
+        var creations = UdpCreationMatch().Matches(text);
+        foreach (Match creation in creations)
+        {
+            var kind = creation.Groups["kind"].Value;
+            var args = creation.Groups["args"].Value;
+            if ((kind == "Socket" && !args.Contains("SocketType.Dgram", StringComparison.Ordinal)) ||
+                (kind == "UdpClient" && args.Contains("IPEndPoint", StringComparison.Ordinal)))
+            {
+                continue;
+            }
+            var name = creation.Groups["name"].Value;
+            var escaped = Regex.Escape(name);
+            var next = creations.Cast<Match>()
+                .Where(other => other.Index > creation.Index && other.Groups["name"].Value == name)
+                .Select(other => other.Index)
+                .DefaultIfEmpty(text.Length)
+                .First();
+            var segment = text.Substring(creation.Index, next - creation.Index);
+            var usage = Regex.Match(segment, @"\b" + escaped + @"\s*\.\s*(?:Client\s*\.\s*)?(?:Connect|ConnectAsync|Send|SendTo|SendToAsync|SendAsync)\s*\(");
+            if (!usage.Success)
+            {
+                continue;
+            }
+            var beforeUsage = segment.Substring(0, usage.Index);
+            if (Regex.IsMatch(beforeUsage, @"\b" + escaped + @"\s*\.\s*(?:Client\s*\.\s*)?Bind\s*\(|\b[A-Za-z0-9_]*Bind[A-Za-z0-9_]*\s*\([^;]*\b" + escaped + @"\b"))
+            {
+                continue;
+            }
+            var hitLine = LineNumberAt(text, creation.Index + usage.Index);
+            hits.Add($"{relativePath}:{hitLine}: {lines[hitLine - 1].Trim()}");
+        }
+        return hits;
+    }
+
+    private static int LineNumberAt(string text, int offset)
+    {
+        var line = 1;
+        for (var i = 0; i < offset && i < text.Length; i++)
+        {
+            if (text[i] == '\n')
+            {
+                line++;
+            }
+        }
+
+        return line;
     }
 
     private static List<AllowEntry> LoadAllowlist(string path)
