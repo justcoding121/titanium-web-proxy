@@ -2039,10 +2039,18 @@ internal sealed class H3FlatRequestRunner
                 : ReadOnlyMemory<byte>.Empty;
             if (fwd.InterimQpack != null)
             {
-                foreach (var interim in fwd.InterimQpack)
+                var responseStarted = _stream.ResponseStarted;
+                try
                 {
-                    await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
-                    await _stream.FlushAsync(token).ConfigureAwait(false);
+                    foreach (var interim in fwd.InterimQpack)
+                    {
+                        await Http3Frame.WriteAsync(_stream, Http3FrameType.Headers, interim, token).ConfigureAwait(false);
+                        await _stream.FlushAsync(token).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    _stream.ResponseStarted = responseStarted;
                 }
             }
 

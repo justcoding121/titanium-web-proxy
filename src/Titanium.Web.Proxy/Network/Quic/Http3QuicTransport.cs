@@ -71,6 +71,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal static int PooledForTest => Pool.Pooled;
 
+    internal bool ResponseStarted;
+
     internal Http3QuicStream(QuicStream platform) => _platform = platform;
 
     internal Http3QuicStream(ManagedQuicStream managed) => _managed = managed;
@@ -133,6 +135,7 @@ internal sealed class Http3QuicStream : Stream
     private void Arm(ManagedQuicStream stream)
     {
         ReleaseUnread();
+        ResponseStarted = false;
         _managed = stream;
         Volatile.Write(ref _disposed, 0);
     }
@@ -254,6 +257,8 @@ internal sealed class Http3QuicStream : Stream
     /// </summary>
     internal ValueTask WriteOwnedAsync(byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
     {
+        if (length > 0)
+            ResponseStarted = true;
         if (_managed is not null)
             return _managed.WriteOwnedAsync(buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
         return WriteOwnedCopyAsync(buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
@@ -273,6 +278,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
     {
+        if (!buffer.IsEmpty)
+            ResponseStarted = true;
         if (!completeWrites)
             return WriteAsync(buffer, cancellationToken);
         if (_sink is not null)
@@ -333,6 +340,8 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (!buffer.IsEmpty)
+            ResponseStarted = true;
         if (_sink is not null)
             return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
