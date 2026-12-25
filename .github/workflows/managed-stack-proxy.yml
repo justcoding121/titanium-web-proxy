@@ -1,23 +1,8 @@
 name: managed-stack-proxy
 
-# Soft gate. TWP_MANAGED_TLS=1 turns both managed stacks on for the existing proxy suites.
-# A failure here is a triage item (managed bug, parity gap, or a test that assumes the platform stack).
-# The job stays green until that triage is the required gate.
+# Throwaway spike: 200 repeats of the two timer tests beside a full QUIC suite. Never merge this branch.
 
 on:
-  pull_request:
-    branches:
-      - develop
-      - beta
-      - stable
-    paths:
-      - 'src/Titanium.Web.Proxy/**'
-      - 'src/Titanium.Tls/**'
-      - 'src/Titanium.Quic/**'
-      - 'src/Titanium.Net.Compatibility/**'
-      - 'tests/Titanium.Web.Proxy.UnitTests/**'
-      - 'tests/Titanium.Web.Proxy.IntegrationTests/**'
-      - '.github/workflows/managed-stack-proxy.yml'
   workflow_dispatch:
 
 permissions:
@@ -29,8 +14,16 @@ concurrency:
 
 jobs:
   proxy-suites:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: quic-s1-repeat (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      TITANIUM_SKIP_ROOT_STORE_UI: 1
+      TITANIUM_NO_ELEVATE: 1
     steps:
       - uses: actions/checkout@v7
 
@@ -40,33 +33,69 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
-        continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
+      - name: Build the QUIC tests
+        shell: pwsh
         run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+          dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Integration tests with the managed stack
-        id: integration
-        continue-on-error: true
+      - name: Repeat the two timer tests 200 times beside the full suite
+        shell: pwsh
         env:
-          TWP_MANAGED_TLS: "1"
+          TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
-
-      - name: Record the soft result
-        if: always()
-        run: |
-          {
-            echo "### Managed stack proxy suites"
-            echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
-            echo
-            echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
-          } >> "$GITHUB_STEP_SUMMARY"
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path artifacts/s1 | Out-Null
+          $suiteOut = 'artifacts/s1/suite.log'
+          $suite = Start-Process -FilePath 'dotnet' -ArgumentList @(
+            'test','tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj','--configuration','Release','--nologo','--no-build',
+            '--settings','tests/test.runsettings','--filter','TestCategory!=Slow&TestCategory!=Perf',
+            '--logger','trx;LogFileName=suite.trx','--results-directory','artifacts/s1/suite'
+          ) -PassThru -NoNewWindow -RedirectStandardOutput $suiteOut -RedirectStandardError 'artifacts/s1/suite.err'
+          $fails = 0
+          $filter = 'FullyQualifiedName~ATimeoutFaultClosesThatConnectionAndLeavesTheOtherTimerRunning|FullyQualifiedName~AFireRearmsWhenTheEarliestDeadlineIsStillAhead'
+          for ($i = 1; $i -le 200; $i++) {
+            $trxDir = "artifacts/s1/run-$i"
+            New-Item -ItemType Directory -Force -Path $trxDir | Out-Null
+            dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo --no-build --settings tests/test.runsettings --filter $filter --logger "trx;LogFileName=quic.trx" --logger "console;verbosity=minimal" --results-directory $trxDir
+            $code = $LASTEXITCODE
+            $trx = Join-Path $trxDir 'quic.trx'
+            if (Test-Path $trx) {
+              [xml]$doc = Get-Content -Raw $trx
+              $results = @($doc.TestRun.Results.UnitTestResult)
+              $failed = @($results | Where-Object { $_.outcome -ne 'Passed' -and $_.outcome -ne 'NotExecuted' })
+              foreach ($f in $failed) {
+                $fails++
+                Write-Host ("FAIL repeat={0} test={1} outcome={2}" -f $i, $f.testName, $f.outcome)
+                if ($f.Output.ErrorInfo.Message) { Write-Host ("MESSAGE {0}" -f $f.Output.ErrorInfo.Message) }
+              }
+              $passed = @($results | Where-Object { $_.outcome -eq 'Passed' }).Count
+              Write-Host ("repeat {0}/200 passed={1} failed={2} exit={3}" -f $i, $passed, $failed.Count, $code)
+              if ($failed.Count -gt 0) { break }
+            }
+            elseif ($code -ne 0) {
+              $fails++
+              Write-Host "FAIL repeat=$i test=(suite) outcome=exit$code"
+              break
+            }
+          }
+          if (-not $suite.HasExited) { Wait-Process -Id $suite.Id }
+          $suiteCode = $suite.ExitCode
+          Write-Host "suite_exit=$suiteCode"
+          if (Test-Path artifacts/s1/suite/suite.trx) {
+            [xml]$suiteDoc = Get-Content -Raw artifacts/s1/suite/suite.trx
+            $suiteResults = @($suiteDoc.TestRun.Results.UnitTestResult)
+            $suiteFailed = @($suiteResults | Where-Object { $_.outcome -ne 'Passed' -and $_.outcome -ne 'NotExecuted' })
+            Write-Host ("suite passed={0} failed={1} skipped={2}" -f @($suiteResults | Where-Object { $_.outcome -eq 'Passed' }).Count, $suiteFailed.Count, @($suiteResults | Where-Object { $_.outcome -eq 'NotExecuted' }).Count)
+            foreach ($f in $suiteFailed) {
+              Write-Host ("SUITE_FAIL test={0} outcome={1}" -f $f.testName, $f.outcome)
+              if ($f.Output.ErrorInfo.Message) { Write-Host ("MESSAGE {0}" -f $f.Output.ErrorInfo.Message) }
+            }
+            if ($suiteFailed.Count -gt 0) { $fails += $suiteFailed.Count }
+          }
+          elseif ($suiteCode -ne 0) {
+            $fails++
+            Write-Host "FAIL suite exit=$suiteCode"
+          }
+          Write-Host "failures=$fails"
+          if ($fails -ne 0) { exit 1 }
