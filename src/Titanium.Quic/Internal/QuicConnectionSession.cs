@@ -905,6 +905,65 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal int StreamSendPending(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamSendPending(streamId);
+        }
+    }
+
+    private List<(ulong StreamId, TaskCompletionSource<bool> Wait)>? _sendRoomWaits;
+
+    internal ValueTask WaitForStreamSendRoom(ulong streamId)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _core.StreamSendPending(streamId) <= 0)
+            {
+                return default;
+            }
+
+            var wait = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _sendRoomWaits ??= [];
+            _sendRoomWaits.Add((streamId, wait));
+            return new ValueTask(wait.Task);
+        }
+    }
+
+    internal void NotifyStreamSendRoom()
+    {
+        List<TaskCompletionSource<bool>>? done = null;
+        lock (_gate)
+        {
+            if (_sendRoomWaits is null || _sendRoomWaits.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = _sendRoomWaits.Count - 1; i >= 0; i--)
+            {
+                (ulong streamId, TaskCompletionSource<bool> wait) = _sendRoomWaits[i];
+                if (_disposed || _core.StreamSendPending(streamId) <= 0)
+                {
+                    done ??= [];
+                    done.Add(wait);
+                    _sendRoomWaits.RemoveAt(i);
+                }
+            }
+        }
+
+        if (done is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < done.Count; i++)
+        {
+            done[i].TrySetResult(true);
+        }
+    }
+
     internal void ReleaseAcknowledgement()
     {
         lock (_gate)

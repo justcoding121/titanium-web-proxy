@@ -1090,6 +1090,7 @@ public sealed partial class ManagedQuicListener
             try
             {
                 flush.GetAwaiter().GetResult();
+                session.NotifyStreamSendRoom();
             }
             catch (Exception)
             {
@@ -1189,6 +1190,8 @@ public sealed partial class ManagedQuicListener
                     {
                         _pendingSends.Remove(session);
                     }
+
+                    session.NotifyStreamSendRoom();
                 }
                 catch (Exception)
                 {

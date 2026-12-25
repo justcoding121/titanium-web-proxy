@@ -858,10 +858,31 @@ internal sealed class H3OneThreadHttpDriver
         if (flush.IsCompletedSuccessfully)
         {
             flush.GetAwaiter().GetResult();
-            return true;
+            return WaitForSendRoom();
         }
 
         PauseForWrite(new ValueTask(flush), flush: true);
+        return false;
+    }
+
+    private bool WaitForSendRoom()
+    {
+        if (_stream.StreamSendPending <= 0)
+        {
+            return true;
+        }
+
+        var room = _stream.WaitForSendRoomAsync();
+        if (room.IsCompletedSuccessfully)
+        {
+            room.GetAwaiter().GetResult();
+            if (_stream.StreamSendPending <= 0)
+            {
+                return true;
+            }
+        }
+
+        PauseForWrite(room, flush: true);
         return false;
     }
 
@@ -936,7 +957,7 @@ internal sealed class H3OneThreadHttpDriver
 
     private bool ClientReset()
     {
-        if (_token.IsCancellationRequested)
+        if (_token.IsCancellationRequested || _stream.ClientResetObserved)
         {
             return true;
         }
