@@ -266,6 +266,13 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
             delay = TimeSpan.Zero;
         }
 
+        // Timer.Change rejects a due time above 4294967294 ms. A clamped idle deadline can sit further out than that.
+        TimeSpan timerDueMax = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        if (delay > timerDueMax)
+        {
+            delay = timerDueMax;
+        }
+
         long now = Stopwatch.GetTimestamp();
         long deadline = now + (long)(delay.TotalSeconds * Stopwatch.Frequency);
         if (deadline < now)

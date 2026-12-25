@@ -358,7 +358,7 @@ public partial class ProxyServer
         };
     }
 
-    private async ValueTask<ManagedQuicServerConnectionOptions> GetManagedQuicServerConnectionOptionsAsync(
+    internal async ValueTask<ManagedQuicServerConnectionOptions> GetManagedQuicServerConnectionOptionsAsync(
         IQuicInboundEndPoint endPoint,
         ManagedQuicConnection connection,
         SslClientHelloInfo clientHello,
@@ -423,6 +423,7 @@ public partial class ProxyServer
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
             MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
+            IdleTimeout = endPoint.IdleTimeout,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,

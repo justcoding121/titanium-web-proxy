@@ -247,6 +247,30 @@ internal sealed class Http3QuicStream : Stream
             _managed!.CompleteWrites();
     }
 
+    /// <summary>
+    ///     Writes bytes from a buffer the caller filled outside the connection gate and hands that buffer to the managed
+    ///     stream instead of copying it. The stream returns the buffer to <paramref name="returnBuffer"/> once the bytes
+    ///     are acknowledged. Platform and sink streams copy and return the buffer immediately.
+    /// </summary>
+    internal ValueTask WriteOwnedAsync(byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
+    {
+        if (_managed is not null)
+            return _managed.WriteOwnedAsync(buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
+        return WriteOwnedCopyAsync(buffer, offset, length, completeWrites, returnBuffer, cancellationToken);
+    }
+
+    private async ValueTask WriteOwnedCopyAsync(byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await WriteAsync(buffer.AsMemory(offset, length), completeWrites, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            returnBuffer(buffer);
+        }
+    }
+
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
     {
         if (!completeWrites)

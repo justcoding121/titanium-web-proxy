@@ -1,11 +1,10 @@
 using System;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.Config;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Configuration.Models;
 
 namespace Titanium.Cli.Tests;
@@ -161,35 +160,8 @@ public class ForwardOriginSchemeTests
 
     private static int FreePort()
     {
-        // The listener opens both a TCP socket and a QUIC (UDP) endpoint on the same port.
-        // Windows TCP and UDP excluded-port ranges are separate: a port that is UDP-legal can
-        // still be TCP-excluded and fail with WSAEACCES (10013). Allocate the port from a TCP
-        // bind(0) first so it is guaranteed TCP-legal, then confirm UDP is bindable on that
-        // exact port while the TCP socket is still held. A fresh TCP bind(0) each attempt also
-        // advances past any contiguous excluded block instead of walking +1 sequential ports.
-        SocketException? last = null;
-        for (var attempt = 0; attempt < 20; attempt++)
-        {
-            using var tcp = new TcpListener(IPAddress.Loopback, 0);
-            tcp.Start();
-            var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
-
-            try
-            {
-                using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-                udp.Bind(new IPEndPoint(IPAddress.Loopback, port));
-                return port;
-            }
-            catch (SocketException ex)
-            {
-                last = ex;
-            }
-        }
-
-        Assert.Fail(
-            "Could not find a loopback port that is bindable for both TCP and UDP."
-            + (last is null ? string.Empty : " Last error: " + last.Message));
-        return 0;
+        using var pair = LoopbackPortPair.Bind();
+        return pair.Port;
     }
 
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout, Func<string> describe)

@@ -512,6 +512,149 @@ public sealed class QuicAckDelayTests
     }
 
     [TestMethod]
+    public void AnOutOfOrderPacketAfterAnAcknowledgementIsAcknowledgedAtOnce()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            AcknowledgeEverything(client, server);
+            byte[] missing = Send(client);
+            byte[] later = Send(client);
+            Assert.IsNotNull(missing);
+            Handle(server, Now, later);
+            Assert.AreEqual(1, Poll(server, Now).Count, "packet n+2 before n+1 is acknowledged at once when nothing else is unacknowledged");
+        }
+    }
+
+    [TestMethod]
+    public void ALatePacketFillingAGapIsAcknowledgedAtOnce()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            AcknowledgeEverything(client, server);
+            byte[] missing = Send(client);
+            byte[] later = Send(client);
+            Handle(server, Now, later);
+            List<byte[]> gap = Poll(server, Now);
+            Assert.AreEqual(1, gap.Count, "the gap is acknowledged at once");
+            Handle(client, Now, gap[0]);
+            Assert.AreEqual(0, server.ApplicationUnacked);
+
+            Handle(server, Now, missing);
+            Assert.AreEqual(1, Poll(server, Now).Count, "the late packet n+1 is acknowledged at once");
+        }
+    }
+
+    [TestMethod]
+    public void ADuplicatePacketIsAcknowledgedAtOnce()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            byte[] first = Send(client);
+            byte[] second = Send(client);
+            Handle(server, Now, first);
+            Handle(server, Now, second);
+            List<byte[]> acknowledgement = Poll(server, Now);
+            Assert.AreEqual(1, acknowledgement.Count, "the two packets are acknowledged");
+            Handle(client, Now, acknowledgement[0]);
+            Assert.AreEqual(0, server.ApplicationUnacked);
+
+            Handle(server, Now, second);
+            Assert.AreEqual(1, Poll(server, Now).Count, "a duplicate is acknowledged at once");
+        }
+    }
+
+    [TestMethod]
+    public void AnOutOfOrderPacketDuringAHoldIsAcknowledgedAtRelease()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            AcknowledgeEverything(client, server);
+            byte[] missing = Send(client);
+            byte[] later = Send(client);
+            Assert.IsNotNull(missing);
+            server.HoldAcknowledgement();
+            Handle(server, Now, later);
+            Assert.AreEqual(0, Poll(server, Now).Count, "the hold defers the acknowledgement");
+            server.ReleaseAcknowledgement();
+            Assert.AreEqual(1, Poll(server, Now).Count, "releasing the hold sends the acknowledgement at once");
+        }
+    }
+
+    [TestMethod]
+    public void OutOfOrderNonAckElicitingPacketsCauseNoAcknowledgement()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            AcknowledgeEverything(client, server);
+            byte[] missing = Send(client);
+            Assert.IsNotNull(missing);
+
+            server.SendKeepAlive();
+            List<byte[]> keepAlive = Poll(server, Now);
+            Assert.AreEqual(1, keepAlive.Count);
+            Handle(client, Now, keepAlive[0]);
+            Assert.AreEqual(1, client.ApplicationUnacked);
+
+            DateTimeOffset due = Now + QuicLossRecovery.MaxAckDelay;
+            client.HandleTimeout(due);
+            List<byte[]> acknowledgementOnly = Poll(client, due);
+            Assert.AreEqual(1, acknowledgementOnly.Count, "the client sends one ACK-only packet");
+
+            Handle(server, due, acknowledgementOnly[0]);
+            Assert.AreEqual(0, Poll(server, due).Count, "an out-of-order packet that is not ack-eliciting causes no acknowledgement");
+            Assert.AreEqual(0, server.ApplicationUnacked);
+        }
+    }
+
+    [TestMethod]
+    public void InOrderTrafficAddsNoAckOnlyDatagrams()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            bool enabled = QuicPathCounters.Enabled;
+            QuicPathCounters.Enabled = true;
+            QuicPathCounters.Snapshot before = QuicPathCounters.Read();
+            try
+            {
+                for (int round = 0; round < 16; round++)
+                {
+                    SendAndDeliver(client, server);
+                    Assert.AreEqual(Body.Length, server.SendStream(0, Body));
+                    foreach (byte[] datagram in Poll(server, Now))
+                    {
+                        Handle(client, Now, datagram);
+                    }
+                }
+
+                QuicPathCounters.Snapshot used = QuicPathCounters.Read().Since(before);
+                Assert.AreEqual(0, used.AckOnlyDatagrams, "in-order packets ride data packets instead of adding ACK-only datagrams");
+            }
+            finally
+            {
+                QuicPathCounters.Enabled = enabled;
+            }
+        }
+    }
+
+    [TestMethod]
     public void TheAcknowledgementReportsHowLongTheLargestPacketWaited()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
@@ -535,6 +678,17 @@ public sealed class QuicAckDelayTests
     {
         Assert.AreEqual(Body.Length, sender.SendStream(0, Body));
         return Poll(sender, Now)[0];
+    }
+
+    private static void AcknowledgeEverything(QuicConnectionCore client, QuicConnectionCore server)
+    {
+        SendAndDeliver(client, server);
+        SendAndDeliver(client, server);
+        List<byte[]> acknowledgement = Poll(server, Now);
+        Assert.AreEqual(1, acknowledgement.Count, "the second packet is acknowledged");
+        Handle(client, Now, acknowledgement[0]);
+        Assert.AreEqual(0, server.ApplicationUnacked);
+        Assert.IsNull(server.AckDeadline);
     }
 
     // Every datagram the sender has ready after one stream write, so a test that counts packets at the receiver does not lose one.
