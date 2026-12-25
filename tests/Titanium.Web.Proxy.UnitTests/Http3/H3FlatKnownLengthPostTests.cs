@@ -678,6 +678,9 @@ public sealed class H3FlatKnownLengthPostTests
                 var already = headerEnd >= 0 ? (int)header.Length - headerEnd : 0;
                 var bodyRead = Math.Min(already, contentLength);
                 var bodyBuf = new byte[8192];
+
+                // Counted as it arrives: the proxy may reset this connection right after the body, and the next read then throws.
+                ReceivedBodyBytes = bodyRead;
                 while (bodyRead < contentLength)
                 {
                     var want = Math.Min(bodyBuf.Length, contentLength - bodyRead);
@@ -685,9 +688,9 @@ public sealed class H3FlatKnownLengthPostTests
                     if (n == 0)
                         break;
                     bodyRead += n;
+                    ReceivedBodyBytes = bodyRead;
                 }
 
-                ReceivedBodyBytes = bodyRead;
                 await stream.WriteAsync(_response);
                 await stream.FlushAsync();
             }
