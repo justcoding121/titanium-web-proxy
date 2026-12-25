@@ -522,6 +522,10 @@ public class OriginTlsHandshakeTimeoutTests
         using var origin = new CountingTlsOrigin();
         using var proxy = new OwnedProxy(false, enableHttp2: true, enablePrefetch: true, connectTimeoutSeconds: 5);
         var startCount = proxy.Proxy.ServerConnectionCount;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        await Task.Delay(100);
         var unobserved = new System.Collections.Concurrent.ConcurrentBag<Exception>();
         EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
         {
@@ -544,6 +548,9 @@ public class OriginTlsHandshakeTimeoutTests
                         .ConfigureAwait(false);
                     var headers = await ReadHeadersAsync(stream, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
                     Assert.IsTrue(headers.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), headers);
+                    Assert.IsTrue(await WaitForConditionAsync(() => origin.Handshaken > 0, TimeSpan.FromSeconds(10))
+                        .ConfigureAwait(false),
+                        "the origin handshake must reach the origin while the clients are connected");
                 });
             }
 
