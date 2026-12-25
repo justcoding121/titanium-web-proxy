@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Reflection;
@@ -70,6 +71,87 @@ public sealed class QuicReceiveRaceTests
             Volatile.Write(ref stop, true);
             completer.Join();
         }
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public void AnEarlierDeadlineArmedAsTheTimerMovesIsNotOverwritten()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<UdpReceived> receive = new(posted.Task);
+        _ = race.WaitForReceiveAsync(receive, TimeSpan.FromHours(1), CancellationToken.None);
+        _ = race.WaitForReceiveAsync(receive, TimeSpan.FromHours(2), CancellationToken.None);
+
+        var changed = new List<long>();
+        race.TimerChangeForTest = deadline => changed.Add(deadline);
+        race.AfterOnTimerChangeForTest = () =>
+        {
+            race.AfterOnTimerChangeForTest = null;
+            _ = race.WaitForReceiveAsync(receive, TimeSpan.FromMinutes(90), CancellationToken.None);
+        };
+
+        race.OnTimerForTest();
+
+        Assert.IsTrue(changed.Count > 0, "the timer was not moved");
+        Assert.AreEqual(
+            race.WaitDeadlineTicksForTest,
+            changed[changed.Count - 1],
+            "the timer was finally set to the later deadline instead of the earlier one");
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public void AnEarlierDeadlineArmedBeforeTheTimerMovesIsNotLost()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<UdpReceived> receive = new(posted.Task);
+        _ = race.WaitForReceiveAsync(receive, TimeSpan.FromHours(2), CancellationToken.None);
+
+        var changed = new List<long>();
+        race.TimerChangeForTest = deadline => changed.Add(deadline);
+        race.BeforeOnTimerChangeForTest = () =>
+        {
+            race.BeforeOnTimerChangeForTest = null;
+            _ = race.WaitForReceiveAsync(receive, TimeSpan.FromHours(1), CancellationToken.None);
+        };
+
+        race.OnTimerForTest();
+
+        Assert.IsTrue(changed.Count > 0, "the timer was not moved");
+        Assert.AreEqual(
+            race.WaitDeadlineTicksForTest,
+            changed[changed.Count - 1],
+            "the timer was finally set to the later deadline instead of the earlier one");
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public void DisposeDuringTheTimerCallbackDoesNotSetTheTimerAgain()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(posted.Task), TimeSpan.FromHours(1), CancellationToken.None);
+        int disposed = 0;
+        int afterDispose = 0;
+        race.TimerChangeForTest = _ =>
+        {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                afterDispose++;
+            }
+        };
+        race.BeforeOnTimerChangeForTest = () =>
+        {
+            race.BeforeOnTimerChangeForTest = null;
+            race.Dispose();
+            Volatile.Write(ref disposed, 1);
+        };
+
+        race.OnTimerForTest();
+
+        Assert.AreEqual(0, afterDispose, "the timer was set again after dispose");
     }
 
     [TestMethod]

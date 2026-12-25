@@ -119,6 +119,15 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
     // IsCompleted and then calling GetResult races that publish and throws from the socket operation.
     private int _dataReady;
 
+    private int _disposed;
+
+    // Test seam: observes a timer move and lets a test interleave a wait with the timer callback without sleeps.
+    internal Action<long>? TimerChangeForTest;
+
+    internal Action? BeforeOnTimerChangeForTest;
+
+    internal Action? AfterOnTimerChangeForTest;
+
     internal QuicReceiveRace(CancellationToken outer)
     {
         _outer = outer;
@@ -145,6 +154,10 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     /// <summary>True when the watched receive's callback has published the result. A timer that also fired must not drop it.</summary>
     internal bool Ready => Volatile.Read(ref _dataReady) != 0;
+
+    internal long WaitDeadlineTicksForTest => Volatile.Read(ref _waitDeadlineTicks);
+
+    internal void OnTimerForTest() => OnTimer();
 
     /// <summary>
     /// Waits until <paramref name="receive"/> completes or <paramref name="delay"/> elapses, whichever is first.
@@ -209,6 +222,7 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         _registration.Dispose();
         _timer.Dispose();
     }
@@ -257,6 +271,11 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Arm(TimeSpan delay)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         if (delay == Timeout.InfiniteTimeSpan)
         {
             // No deadline of our own. A timer armed for an earlier wait keeps running; its fire re-arms or clears itself.
@@ -283,49 +302,89 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
             deadline = long.MaxValue;
         }
 
-        Volatile.Write(ref _waitDeadlineTicks, deadline);
+        // A full fence, paired with the one in OnTimer: either this sees that the timer has fired, or the fire sees this deadline.
+        Interlocked.Exchange(ref _waitDeadlineTicks, deadline);
         long armed = Volatile.Read(ref _armedDeadlineTicks);
         // A deadline that is later than the one already armed is left alone. The fire re-arms when this wait is still in the future,
         // so a 25 ms acknowledgement timer is not reprogrammed on every datagram.
         if (armed == 0 || deadline + _oneMillisecond < armed)
         {
-            _timer.Change(delay, Timeout.InfiniteTimeSpan);
-            Volatile.Write(ref _armedDeadlineTicks, deadline);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_timer.Change(delay, Timeout.InfiniteTimeSpan))
+            {
+                TimerChangeForTest?.Invoke(deadline);
+                Volatile.Write(ref _armedDeadlineTicks, deadline);
+            }
         }
     }
 
     private void OnTimer()
     {
+        // Cleared before the wait is read. Clearing it afterwards could wipe out what a wait parked in between relied on,
+        // and that wait would then have no timer at all.
+        Interlocked.Exchange(ref _armedDeadlineTicks, 0);
         if (Volatile.Read(ref _activeWait) == 0)
         {
-            Volatile.Write(ref _armedDeadlineTicks, 0);
+            return;
+        }
+
+        long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
+        if (waitDeadline == long.MaxValue)
+        {
             return;
         }
 
         long now = Stopwatch.GetTimestamp();
-        long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
-        if (waitDeadline == long.MaxValue || now + _oneMillisecond < waitDeadline)
+        if (now + _oneMillisecond >= waitDeadline)
         {
-            if (waitDeadline == long.MaxValue)
+            Signal(data: false);
+            return;
+        }
+
+        while (true)
+        {
+            long remain = waitDeadline - Stopwatch.GetTimestamp();
+            if (remain <= _oneMillisecond)
             {
-                Volatile.Write(ref _armedDeadlineTicks, 0);
+                // A deadline published while the timer was being moved is already due.
+                Interlocked.Exchange(ref _armedDeadlineTicks, 0);
+                Signal(data: false);
                 return;
             }
 
-            long remain = waitDeadline - now;
             var remaining = TimeSpan.FromSeconds(remain / (double)Stopwatch.Frequency);
             if (remaining < TimeSpan.FromMilliseconds(1))
             {
                 remaining = TimeSpan.FromMilliseconds(1);
             }
 
-            _timer.Change(remaining, Timeout.InfiniteTimeSpan);
-            Volatile.Write(ref _armedDeadlineTicks, waitDeadline);
-            return;
-        }
+            BeforeOnTimerChangeForTest?.Invoke();
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
 
-        Volatile.Write(ref _armedDeadlineTicks, 0);
-        Signal(data: false);
+            if (!_timer.Change(remaining, Timeout.InfiniteTimeSpan))
+            {
+                Interlocked.Exchange(ref _armedDeadlineTicks, 0);
+                return;
+            }
+
+            TimerChangeForTest?.Invoke(waitDeadline);
+            AfterOnTimerChangeForTest?.Invoke();
+            Interlocked.Exchange(ref _armedDeadlineTicks, waitDeadline);
+            long wanted = Volatile.Read(ref _waitDeadlineTicks);
+            if (wanted == long.MaxValue || wanted >= waitDeadline)
+            {
+                return;
+            }
+
+            waitDeadline = wanted;
+        }
     }
 
     private sealed class Hook
