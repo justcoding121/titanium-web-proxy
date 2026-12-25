@@ -4,6 +4,8 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -228,6 +230,125 @@ public sealed class QuicOwnedBufferHandoffTests
         await first.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add);
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
+    }
+
+    [TestMethod]
+    public void AnOwnedSendThatThrowsAfterAcceptanceIsReturnedOnceByTheConnection()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var clientCore = new QuicConnectionCore();
+        using var serverCore = new QuicConnectionCore();
+        Connect(clientCore, serverCore, certificate);
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var transport = new NullTransport();
+        var session = new QuicConnectionSession(clientCore, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(8192);
+        int returned = 0;
+        clientCore.SendStreamOwnedThrowForTest = 2;
+        Assert.ThrowsException<InvalidOperationException>(() =>
+            stream.WriteOwnedAsync(
+                rented,
+                0,
+                8192,
+                completeWrites: false,
+                buffer =>
+                {
+                    Interlocked.Increment(ref returned);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }).AsTask().GetAwaiter().GetResult());
+        clientCore.SendStreamOwnedThrowForTest = 0;
+        Assert.AreEqual(0, Volatile.Read(ref returned), "the accepted buffer stayed with the connection");
+        session.Dispose();
+        Assert.AreEqual(1, Volatile.Read(ref returned), "the accepted buffer returned exactly once");
+    }
+
+    private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static readonly PathInfo Path = new([10, 0, 0, 1], 443, [10, 0, 0, 2], 50000);
+
+    private static readonly byte[] ClientId = [0xC1, 0xC1, 0xC1, 0xC1];
+
+    private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
+
+    private static void Connect(QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate)
+    {
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 16; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count > 0)
+            {
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+
+            count = server.PollTransmit(Now, buffer, out path);
+            if (count > 0)
+            {
+                client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            }
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsTrue(server.HandshakeComplete);
+    }
+
+    private static byte[] Parameters(bool client)
+    {
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = client ? ClientId : ServerId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = 4,
+            InitialMaxStreamsUni = 4,
+        };
+        if (!client)
+        {
+            parameters.OriginalDestinationConnectionId = ServerId;
+        }
+
+        byte[] buffer = new byte[512];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    }
+
+    private sealed class NullTransport : IUdpPacketTransport
+    {
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 2048;
+
+        public bool DatagramPending => false;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(datagram.Length);
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(datagrams.Length);
+
+        public async ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return new UdpReceived(0, LocalEndpoint);
+        }
+
+        public void Dispose()
+        {
+        }
     }
 
     [TestMethod]

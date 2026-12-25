@@ -630,9 +630,8 @@ public class H1FlatWireRelayTests
             await ssl.WriteAsync(Encoding.ASCII.GetBytes(head));
             await ssl.WriteAsync(payload.AsMemory(0, 8192));
             await ssl.FlushAsync();
-            var started = System.Diagnostics.Stopwatch.StartNew();
-            var early = await ReadHttpResponse(ssl).WaitAsync(TimeSpan.FromMilliseconds(100));
-            Assert.IsTrue(started.ElapsedMilliseconds < 100, $"early response took {started.ElapsedMilliseconds} ms");
+            // The rest of the body is sent only after this read, so the response cannot have waited for it. No time limit is needed.
+            var early = await ReadHttpResponse(ssl).WaitAsync(TimeSpan.FromSeconds(10));
             Assert.AreEqual(200, early.Status);
             Assert.AreEqual("pong", Encoding.ASCII.GetString(early.Body));
 
@@ -955,6 +954,17 @@ public class H1FlatWireRelayTests
         var eof = await RoundTrip(proxy.Port, "GET /eof HTTP/1.0\r\nHost: h\r\n\r\n");
         Assert.AreEqual(200, eof.Status);
         Assert.AreEqual("until-close", Encoding.ASCII.GetString(eof.Body));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ReadHttpResponse_DecodesChunkedBodyReturnedWithHead()
+    {
+        var raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello-\r\n5\r\nchunk\r\n0\r\n\r\n"u8.ToArray();
+        using var stream = new MemoryStream(raw);
+        var response = await ReadHttpResponse(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("hello-chunk", Encoding.ASCII.GetString(response.Body));
     }
 
     [TestMethod]
@@ -2351,7 +2361,10 @@ public class H1FlatWireRelayTests
         {
             var raw = new MemoryStream();
             if (already > 0)
+            {
                 raw.Write(buffer.GetBuffer(), bodyStart, already);
+                raw.Position = 0;
+            }
             return new HttpResult(status, await ReadChunked(stream, raw));
         }
 

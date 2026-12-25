@@ -29,8 +29,8 @@ public class RunCommandExecuteCoreBehaviorTests
         var path = Path.Combine(dir, "twp.yaml");
         await File.WriteAllTextAsync(path, ValidListenerYaml(port));
 
-        var stdout = new StringWriter();
-        var stderr = new StringWriter();
+        var stdout = new LockedStringWriter();
+        var stderr = new LockedStringWriter();
         var previousOut = Console.Out;
         var previousErr = Console.Error;
         using var cts = new CancellationTokenSource();
@@ -114,7 +114,7 @@ public class RunCommandExecuteCoreBehaviorTests
             Assert.AreEqual(Microsoft.Extensions.Logging.LogLevel.Information, proxyForDefaults.Logging.MinimumLevel);
         }
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -281,7 +281,7 @@ public class RunCommandExecuteCoreBehaviorTests
         var path = Path.Combine(dir, "twp.yaml");
         await File.WriteAllTextAsync(path, ValidListenerYaml(port));
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -489,7 +489,7 @@ public class RunCommandExecuteCoreBehaviorTests
                 sampleRate: 1.0
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try

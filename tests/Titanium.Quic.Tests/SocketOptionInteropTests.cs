@@ -15,7 +15,7 @@ namespace Titanium.Quic.Tests;
 public sealed class SocketOptionInteropTests
 {
     [TestMethod]
-    public void TransportAppliesReusePortOnLinux()
+    public void ClientTransportLeavesReusePortOffOnLinux()
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -28,7 +28,7 @@ public sealed class SocketOptionInteropTests
         Assert.IsTrue(
             SocketOptionInterop.TryGetReusePort(transport.Socket, out int value, out int error),
             $"getsockopt(SO_REUSEPORT) failed with errno {error}.");
-        Assert.AreEqual(1, value);
+        Assert.AreEqual(0, value);
     }
 
     [TestMethod]

@@ -146,6 +146,77 @@ public sealed class QuicGateFreeDeliveryTests
     }
 
     [TestMethod]
+    [Timeout(20000)]
+    public async Task AParkedOrLateReadNeverSeesAPeerResetAsEndOfStream()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await VerifyResetNeverReadsAsEndOfStream(parkFirst: true, cancel.Token);
+        await VerifyResetNeverReadsAsEndOfStream(parkFirst: false, cancel.Token);
+    }
+
+    private static async Task VerifyResetNeverReadsAsEndOfStream(bool parkFirst, CancellationToken cancellationToken)
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancellationToken);
+        await using ManagedQuicConnection client = await Connect(listener, cancellationToken);
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancellationToken);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+        await outbound.WriteAsync(new byte[] { 1 }, completeWrites: true, cancellationToken);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancellationToken);
+        Assert.AreEqual(1, await inbound.ReadAsync(new byte[1], cancellationToken));
+        Assert.AreEqual(0, await inbound.ReadAsync(new byte[1], cancellationToken), "the client finished its send side");
+
+        byte[] payload = [1, 2, 3, 4, 5];
+        Task reading = parkFirst
+            ? ReadUntilResetAsync(outbound, cancellationToken)
+            : Task.CompletedTask;
+        if (parkFirst)
+        {
+            while (!outbound.MayTakePrePulledRead)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Yield();
+            }
+        }
+
+        await inbound.WriteAsync(payload, cancellationToken);
+        inbound.Abort(QuicAbortDirection.Write, 23);
+
+        if (!parkFirst)
+        {
+            while (!client.SessionForTest.IsStreamReadClosed((ulong)outbound.Id, 0))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Yield();
+            }
+
+            reading = ReadUntilResetAsync(outbound, cancellationToken);
+        }
+
+        await reading;
+    }
+
+    private static async Task ReadUntilResetAsync(ManagedQuicStream stream, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            int count;
+            try
+            {
+                count = await stream.ReadAsync(new byte[16], cancellationToken);
+            }
+            catch (QuicException reset)
+            {
+                Assert.AreEqual(QuicError.OperationAborted, reset.QuicError);
+                Assert.AreEqual(23L, reset.ApplicationErrorCode);
+                return;
+            }
+
+            Assert.AreNotEqual(0, count, "a peer reset was reported as a clean end");
+        }
+    }
+
+    [TestMethod]
     public void AnOutOfOrderStreamFrameIsDeliveredContiguously()
     {
         using X509Certificate2 certificate = Certificate();

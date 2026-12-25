@@ -6,6 +6,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace Titanium.Tls.Tests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class FinishedTimingTests
 {
     [TestMethod]
@@ -19,8 +20,18 @@ public sealed class FinishedTimingTests
         byte[] early = (byte[])right.Clone();
         early[0] ^= 0xFF;
         const int iterations = 4000;
-        long equal = Time(left, right, iterations);
-        long unequal = Time(left, early, iterations);
+        const int rounds = 25;
+        long equal = long.MaxValue;
+        long unequal = long.MaxValue;
+
+        // One sample is a few milliseconds, so a single pause of the machine can be longer than the work itself.
+        // A pause only ever adds time: the fastest of several alternating rounds is the cost of the comparison.
+        for (int round = 0; round < rounds; round++)
+        {
+            equal = Math.Min(equal, Time(left, right, iterations));
+            unequal = Math.Min(unequal, Time(left, early, iterations));
+        }
+
         long slower = Math.Max(equal, unequal);
         long faster = Math.Max(1, Math.Min(equal, unequal));
         Assert.IsTrue(slower < faster * 5, equal + " vs " + unequal);

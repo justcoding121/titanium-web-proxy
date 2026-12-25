@@ -51,6 +51,9 @@ internal interface IUdpPacketTransport : IDisposable
     /// <summary>True when the socket already has a datagram to read.</summary>
     bool DatagramPending { get; }
 
+    /// <summary>True once this transport's socket has been closed.</summary>
+    bool IsClosed => false;
+
     /// <summary>The receive buffer the operating system granted, or zero when this transport has no socket.</summary>
     int ReceiveBufferBytes => 0;
 
@@ -137,13 +140,26 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// <param name="local">The endpoint to bind, or null for IPv4 loopback on an ephemeral port.</param>
     /// <param name="receiveBufferBytes">A receive buffer size to ask for, or zero to keep the operating system default. The host may grant less.</param>
     /// <param name="sendBufferBytes">A send buffer size to ask for, or zero to use <paramref name="receiveBufferBytes"/> for both.</param>
-    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0, int sendBufferBytes = 0)
+    /// <param name="reusePort">True only for a listener shard that shares one port with the other shards.</param>
+    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0, int sendBufferBytes = 0, bool reusePort = false)
     {
         // A transport without an endpoint is only ever a local test socket, so the fallback is named here
         // once and every use below reads a non-null endpoint. A connection that has a remote endpoint always
         // passes one, which is what keeps a non-loopback client off this default.
         IPEndPoint bind = local ?? LoopbackEphemeral();
         _socket = new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                _socket.IOControl(unchecked((int)0x9800000C), new byte[] { 0 }, null);
+            }
+            catch (Exception error) when (error is SocketException or PlatformNotSupportedException or NotSupportedException)
+            {
+                // The platform may refuse the option; the listener also tolerates a reset from the receive.
+            }
+        }
+
         // Linux reports a readable datagram by queueing a thread-pool item, and the awaited receive then queues another
         // before the datagram is handled. A 64 KiB cell posted about twelve of those receives and finished about sixteen
         // items above the platform. Completing on the poll thread removes both hops for this socket only; every other
@@ -153,7 +169,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             PreferInlineCompletions(_socket);
         }
 
-        SocketOptionInterop.SetReusePort(_socket);
+        if (reusePort)
+        {
+            SocketOptionInterop.SetReusePort(_socket);
+        }
+
         if (receiveBufferBytes > 0)
         {
             TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);
@@ -403,6 +423,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     /// <summary>The underlying socket, for tests that inspect applied socket options.</summary>
     internal Socket Socket => _socket;
+
+    /// <summary>True once this transport's socket has been closed.</summary>
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
     /// <summary>
     /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call. This does not probe the
