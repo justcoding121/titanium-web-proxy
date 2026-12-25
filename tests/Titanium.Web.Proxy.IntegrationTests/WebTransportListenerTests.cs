@@ -71,19 +71,49 @@ public class WebTransportListenerTests
         Assert.IsTrue(origin.SawUpgrade);
     }
 
-    private static ListenerSession Start(UpgradeEcho origin)
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Listener_SilentOriginTlsTimeout_Returns504()
+    {
+        using var origin = new RawOrigin(hold: true);
+        using var session = Start(origin.Port, true, 1);
+        using var client = await ConnectAsync(session.Port);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var headers = await RequestAsync(client, 1, "webtransport", "/app");
+        elapsed.Stop();
+
+        Assert.AreEqual("504", Status(headers));
+        Assert.IsTrue(elapsed.Elapsed < TimeSpan.FromSeconds(5), $"{elapsed.Elapsed}");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Listener_NonTimeoutOriginFailure_Stays502()
+    {
+        using var origin = new RawOrigin(hold: false);
+        using var session = Start(origin.Port, true, 5);
+        using var client = await ConnectAsync(session.Port);
+        var headers = await RequestAsync(client, 1, "webtransport", "/app");
+
+        Assert.AreEqual("502", Status(headers));
+    }
+
+    private static ListenerSession Start(UpgradeEcho origin) => Start(origin.Port, false, 5);
+
+    private static ListenerSession Start(int originPort, bool originHttps, int connectTimeoutSeconds)
     {
         var proxy = new ProxyServer(false, false, false);
         proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
         proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
+        proxy.ConnectTimeOutSeconds = connectTimeoutSeconds;
         var endPoint = new WebTransportProxyEndPoint(IPAddress.Loopback, 0)
         {
             GenericCertificate = TestCertificateAuthority.ServerCertificate,
         };
         endPoint.Options.RequireAuth = false;
         endPoint.Options.OriginHost = "127.0.0.1";
-        endPoint.Options.OriginPort = origin.Port;
-        endPoint.Options.OriginHttps = false;
+        endPoint.Options.OriginPort = originPort;
+        endPoint.Options.OriginHttps = originHttps;
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new ListenerSession(proxy, endPoint);
@@ -138,6 +168,71 @@ public class WebTransportListenerTests
         public int Port { get; }
 
         public void Dispose() => proxy.Dispose();
+    }
+
+    private sealed class RawOrigin : IDisposable
+    {
+        private readonly TcpListener listener;
+        private readonly CancellationTokenSource stop = new();
+        private readonly bool hold;
+
+        public RawOrigin(bool hold)
+        {
+            this.hold = hold;
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = AcceptLoopAsync();
+        }
+
+        public int Port { get; }
+
+        public void Dispose()
+        {
+            stop.Cancel();
+            listener.Stop();
+            stop.Dispose();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(stop.Token);
+                    if (!hold)
+                    {
+                        client.Dispose();
+                        continue;
+                    }
+
+                    _ = HoldAsync(client);
+                }
+            }
+            catch (Exception) when (stop.IsCancellationRequested)
+            {
+                // Listener stopped.
+            }
+        }
+
+        private async Task HoldAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    var buffer = new byte[1024];
+                    while (await client.GetStream().ReadAsync(buffer, stop.Token) > 0)
+                    {
+                    }
+                }
+                catch (Exception)
+                {
+                    // Closed or cancelled.
+                }
+            }
+        }
     }
 
     private sealed class UpgradeEcho : IDisposable

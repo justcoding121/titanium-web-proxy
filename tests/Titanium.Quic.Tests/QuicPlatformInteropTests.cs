@@ -100,6 +100,16 @@ public sealed class QuicPlatformInteropTests
         CollectionAssert.AreEqual(payload, received);
     }
 
+    [TestMethod]
+    public void ThePlatformListenerCertificatePrivateKeyIsExportable()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using ECDsa? key = certificate.GetECDsaPrivateKey();
+        Assert.IsNotNull(key, "the test certificate has an ECDSA private key");
+        byte[] pkcs8 = key!.ExportPkcs8PrivateKey();
+        Assert.IsTrue(pkcs8.Length > 0, "the test certificate private key can be exported");
+    }
+
     private static X509Certificate2 Certificate()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -109,6 +119,6 @@ public sealed class QuicPlatformInteropTests
         request.CertificateExtensions.Add(san.Build());
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
         using X509Certificate2 selfSigned = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        return X509CertificateLoader.LoadPkcs12(selfSigned.Export(X509ContentType.Pfx), null);
+        return X509CertificateLoader.LoadPkcs12(selfSigned.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
     }
 }

@@ -125,8 +125,8 @@ public class ForwardOriginSchemeTests
               drainTimeoutSeconds: 0
             """);
 
-        var stdout = new StringWriter();
-        var stderr = new StringWriter();
+        var stdout = new LockedStringWriter();
+        var stderr = new LockedStringWriter();
         var previousOut = Console.Out;
         var previousErr = Console.Error;
         using var cts = new CancellationTokenSource();

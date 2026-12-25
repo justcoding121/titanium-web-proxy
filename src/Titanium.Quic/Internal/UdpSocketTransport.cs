@@ -140,7 +140,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// <param name="local">The endpoint to bind, or null for IPv4 loopback on an ephemeral port.</param>
     /// <param name="receiveBufferBytes">A receive buffer size to ask for, or zero to keep the operating system default. The host may grant less.</param>
     /// <param name="sendBufferBytes">A send buffer size to ask for, or zero to use <paramref name="receiveBufferBytes"/> for both.</param>
-    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0, int sendBufferBytes = 0)
+    /// <param name="reusePort">True only for a listener shard that shares one port with the other shards.</param>
+    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0, int sendBufferBytes = 0, bool reusePort = false)
     {
         // A transport without an endpoint is only ever a local test socket, so the fallback is named here
         // once and every use below reads a non-null endpoint. A connection that has a remote endpoint always
@@ -168,7 +169,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             PreferInlineCompletions(_socket);
         }
 
-        SocketOptionInterop.SetReusePort(_socket);
+        if (reusePort)
+        {
+            SocketOptionInterop.SetReusePort(_socket);
+        }
+
         if (receiveBufferBytes > 0)
         {
             TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);

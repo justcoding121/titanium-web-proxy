@@ -9,6 +9,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Titanium.Tls;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
@@ -211,9 +212,21 @@ public partial class ProxyServer
                 path = "/";
             }
 
-            var opened = await WebTransportOrigin.OpenHttp11Async(
-                endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-                path, ctx.CancellationToken, UseManagedTlsStack, ManagedTlsOptions()).ConfigureAwait(false);
+            var (connectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, session);
+            WebTransportOriginSession? opened;
+            try
+            {
+                opened = await WebTransportOrigin.OpenHttp11Async(
+                    endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
+                    path, ctx.CancellationToken, UseManagedTlsStack, ManagedTlsOptions(), connectTimeout)
+                    .ConfigureAwait(false);
+            }
+            catch (ProxyTimeoutException timeoutEx) when (timeoutEx.Kind == ProxyTimeoutKind.Connect)
+            {
+                session.GenericResponse("webtransport origin connect timed out", HttpStatusCode.GatewayTimeout);
+                return;
+            }
+
             if (opened is null)
             {
                 session.GenericResponse("webtransport origin upgrade failed", HttpStatusCode.BadGateway);
@@ -329,9 +342,21 @@ public partial class ProxyServer
             path = "/";
         }
 
-        var opened = await WebTransportOrigin.OpenHttp11Async(
-            endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-            path, cancellationToken, UseManagedTlsStack, ManagedTlsOptions()).ConfigureAwait(false);
+        var (connectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, null);
+        WebTransportOriginSession? opened;
+        try
+        {
+            opened = await WebTransportOrigin.OpenHttp11Async(
+                endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
+                path, cancellationToken, UseManagedTlsStack, ManagedTlsOptions(), connectTimeout)
+                .ConfigureAwait(false);
+        }
+        catch (ProxyTimeoutException timeoutEx) when (timeoutEx.Kind == ProxyTimeoutKind.Connect)
+        {
+            await WriteHttp11StatusAsync(clientStream, 504, "Gateway Timeout", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         if (opened is null)
         {
             await WriteHttp11StatusAsync(clientStream, 502, "Bad Gateway", cancellationToken).ConfigureAwait(false);

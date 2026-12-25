@@ -32,6 +32,31 @@ internal sealed class QuicFlow
     // this 256 KiB cap on the same host, because a wide flight on a dropping path is a deeper queue to drop.
     internal const int ApplicationFlightCap = 256 * 1024;
 
+    /// <summary>
+    /// Unsent stream bytes that pause the writer. Twice the application flight cap, so a 256 KiB response to a fast
+    /// client never waits, while a slow reader still stops the next origin read instead of holding the whole response.
+    /// </summary>
+    internal const int StreamSendPauseBytes = 512 * 1024;
+
+    /// <summary>Resume a paused stream once unsent bytes fall below half the pause mark, so the wait does not flip on every packet.</summary>
+    internal const int StreamSendResumeBytes = StreamSendPauseBytes / 2;
+
+    /// <summary>
+    /// Unsent bytes across every stream of one connection. 4 MiB is twice the advertised receive window: many slow
+    /// streams share that budget instead of the stream mark times the stream count. Fast responses frame immediately,
+    /// so this stays well above <see cref="ApplicationFlightCap"/>.
+    /// </summary>
+    internal const int ConnectionSendPauseBytes = 4 * 1024 * 1024;
+
+    /// <summary>Resume connection-paused writers once total unsent bytes fall below half the connection pause mark.</summary>
+    internal const int ConnectionSendResumeBytes = ConnectionSendPauseBytes / 2;
+
+    /// <summary>
+    /// A stream whose own unsent bytes are below this floor may always write, even when the connection total is
+    /// over the connection pause mark. Healthy streams then keep moving while stalled streams fill the connection.
+    /// </summary>
+    internal const int StreamSendFloorBytes = 64 * 1024;
+
     /// <summary>1-RTT bytes one connection may have in flight.</summary>
     internal static int OneRttFlightCap => ApplicationFlightCap;
 
@@ -991,7 +1016,7 @@ internal sealed class QuicFlow
     }
 
     /// <summary>
-    /// True when the peer reset this stream and every byte before the reset has already been copied.
+    /// True when the peer reset this stream, whatever the read offset.
     /// <paramref name="applicationError"/> is the RESET_STREAM application error code.
     /// </summary>
     internal bool TryGetPeerReset(ulong streamId, long offset, out long applicationError)
@@ -1004,7 +1029,7 @@ internal sealed class QuicFlow
 
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
         {
-            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset && (ulong)offset >= gone.Size)
+            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset)
             {
                 applicationError = gone.ApplicationError;
                 return true;
@@ -1013,7 +1038,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        if (!stream.Reset || offset < stream.Receive.End)
+        if (!stream.Reset)
         {
             return false;
         }
@@ -1060,10 +1085,21 @@ internal sealed class QuicFlow
             return error == 0;
         }
 
+        if (stream.PeerFinished && stream.FinalSize != finalSize)
+        {
+            error = FinalSizeError;
+            return false;
+        }
+
         if (finalSize < stream.ReceivedEnd)
         {
             error = FinalSizeError;
             return false;
+        }
+
+        if (stream.PeerFinished && (ulong)stream.Receive.End >= stream.FinalSize)
+        {
+            return true;
         }
 
         stream.Reset = true;
@@ -1135,6 +1171,29 @@ internal sealed class QuicFlow
         }
 
         applicationError = stream.StopError;
+        return true;
+    }
+
+    internal void NoteLocalReset(ulong streamId, long applicationError)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return;
+        }
+
+        stream.LocalReset = true;
+        stream.LocalResetError = applicationError;
+    }
+
+    internal bool TryGetLocalReset(ulong streamId, out long applicationError)
+    {
+        applicationError = 0;
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || !stream.LocalReset)
+        {
+            return false;
+        }
+
+        applicationError = stream.LocalResetError;
         return true;
     }
 
@@ -1611,6 +1670,93 @@ internal sealed class QuicFlow
         return count;
     }
 
+    /// <summary>Bytes queued on <paramref name="streamId"/> that have not been handed to a STREAM frame.</summary>
+    internal int StreamUnsent(ulong streamId)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return 0;
+        }
+
+        return Saturate(UnsentOf(stream));
+    }
+
+    /// <summary>Test hook. Moves framed and end so a test can observe a send buffer larger than <see cref="int.MaxValue"/>.</summary>
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end)
+    {
+        StreamFlow stream = Open(streamId);
+        stream.Send.SetOffsetsForTest(framed, end);
+        AddSending(stream);
+    }
+
+    /// <summary>Test hook. Reports <paramref name="unsent"/> unsent bytes without making those bytes ready to frame.</summary>
+    internal void SetUnsentForTest(ulong streamId, long unsent)
+    {
+        StreamFlow stream = Open(streamId);
+        stream.Send.SetUnsentForTest(unsent);
+    }
+
+    /// <summary>Bytes queued on every sending stream that have not been handed to a STREAM frame.</summary>
+    internal int ConnectionUnsent() => Saturate(WalkUnsent());
+
+    /// <summary>Test hook. Walks every stream and sums unsent bytes. The write path uses the same walk.</summary>
+    internal int ConnectionUnsentWalk() => Saturate(WalkUnsent());
+
+    /// <summary>
+    /// True when a write on <paramref name="streamId"/> must wait. A stream with nothing unsent always accepts
+    /// the write, including a write larger than the pause mark. A stream below <see cref="StreamSendFloorBytes"/>
+    /// may always write, so a healthy stream is not held by stalled siblings. Unidirectional streams ignore the
+    /// connection mark so control and QPACK cannot deadlock behind paused request streams. <paramref name="resume"/>
+    /// uses the lower resume marks. A stream paused by the connection limit resumes when its own unsent bytes
+    /// fall below the floor or the connection total falls below the connection resume mark.
+    /// </summary>
+    internal bool ShouldPauseWrite(ulong streamId, bool resume)
+    {
+        long streamUnsent = 0;
+        if (_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            streamUnsent = UnsentOf(stream);
+        }
+
+        if (streamUnsent <= 0)
+        {
+            return false;
+        }
+
+        int streamMark = resume ? StreamSendResumeBytes : StreamSendPauseBytes;
+        if (streamUnsent >= streamMark)
+        {
+            return true;
+        }
+
+        if ((streamId & 2) != 0 || streamUnsent < StreamSendFloorBytes)
+        {
+            return false;
+        }
+
+        int connectionMark = resume ? ConnectionSendResumeBytes : ConnectionSendPauseBytes;
+        return ConnectionUnsent() >= connectionMark;
+    }
+
+    private static long UnsentOf(StreamFlow stream)
+    {
+        long unsent = stream.Send.End - stream.Send.Framed;
+        return unsent < 0 ? 0 : unsent;
+    }
+
+    private static int Saturate(long value) => value > int.MaxValue ? int.MaxValue : (int)value;
+
+    private long WalkUnsent()
+    {
+        long count = 0;
+        foreach (StreamFlow stream in _streams.Values)
+        {
+            count += UnsentOf(stream);
+        }
+
+        return count;
+    }
+
     private ulong PeerStreamLimit(ulong streamId)
     {
         int low = (int)(streamId & 3);
@@ -1967,6 +2113,8 @@ internal sealed class QuicFlow
             StopError = 0;
             FinishRequested = false;
             LocalSendClosed = false;
+            LocalReset = false;
+            LocalResetError = 0;
             Retired = false;
             CreditReturned = false;
             PeerFinished = false;
@@ -2065,6 +2213,11 @@ internal sealed class QuicFlow
         internal bool FinishRequested;
 
         internal bool LocalSendClosed;
+
+        internal bool LocalReset;
+
+        /// <summary>Application error of a locally sent RESET_STREAM. Zero until this endpoint resets the send side.</summary>
+        internal long LocalResetError;
 
         internal bool Retired;
 
@@ -2203,9 +2356,11 @@ internal sealed class QuicSendBuffer
         _credited = _end;
     }
 
-    internal int Pending => (int)(_end - _credited);
+    internal int Pending => SaturateCount(_end - _credited);
 
-    internal int Ready => (int)(_credited - _framed);
+    internal int Ready => SaturateCount(_credited - _framed);
+
+    private static int SaturateCount(long value) => value > int.MaxValue ? int.MaxValue : value < 0 ? 0 : (int)value;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Write(ReadOnlySpan<byte> data)
@@ -2343,6 +2498,22 @@ internal sealed class QuicSendBuffer
         _end = offset;
     }
 
+    /// <summary>Test hook. Sets the send cursors without allocating the bytes they name.</summary>
+    internal void SetOffsetsForTest(long framed, long end)
+    {
+        Discard();
+        _framed = framed;
+        _credited = end;
+        _end = end;
+    }
+
+    /// <summary>Test hook. Moves the end cursor so unsent accounting sees <paramref name="unsent"/> bytes, and leaves nothing ready to frame.</summary>
+    internal void SetUnsentForTest(long unsent)
+    {
+        _end = _framed + unsent;
+        _credited = _framed;
+    }
+
     /// <summary>Marks bytes up to the end of the pending region as counted against flow control.</summary>
     internal void Credit(int count) => _credited += count;
 
@@ -2380,31 +2551,42 @@ internal sealed class QuicSendBuffer
 
     /// <summary>
     /// Marks the block that holds <paramref name="offset"/> as referenced by a span list, so <see cref="Collect"/> keeps it
-    /// pooled until <see cref="Release"/> is called. A span never crosses a block boundary, so one block is enough;
-    /// <paramref name="length"/> is the span's length within that block.
+    /// pooled until <see cref="Release(Block)"/> is called. A span never crosses a block boundary, so one block is enough;
+    /// <paramref name="length"/> is the span's length within that block. The returned block is the owner the span keeps
+    /// so releasing needs no search.
     /// </summary>
-    internal void Retain(long offset, int length)
+    internal Block Retain(long offset, int length)
     {
         int index = BlockOf(offset);
         Block block = _blocks[index];
         block.Refs++;
-        _blocks[index] = block;
+        return block;
     }
 
-    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
-    internal void Release(long offset, int length)
+    /// <summary>
+    /// Finds the block that holds <paramref name="offset"/>, marks it referenced, and returns both the view into it and
+    /// the owner for later release. One search serves the span construction and the reference.
+    /// </summary>
+    internal (byte[] Array, int Offset, Block Block) RetainPayload(long offset, int length)
     {
         int index = BlockOf(offset);
         Block block = _blocks[index];
+        block.Refs++;
+        return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
+    }
+
+    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
+    internal void Release(long offset, int length) => Release(_blocks[BlockOf(offset)]);
+
+    /// <summary>Drops one span-list reference from the block its span retained, with no search.</summary>
+    internal void Release(Block block)
+    {
         block.Refs--;
         if (block.Discarded && block.Refs == 0)
         {
             ReturnBlock(block.Data, block.Returner);
-            _blocks.RemoveAt(index);
-            return;
+            _blocks.Remove(block);
         }
-
-        _blocks[index] = block;
     }
 
     /// <summary>True when any block is still referenced by an in-flight span list.</summary>
@@ -2534,7 +2716,7 @@ internal sealed class QuicSendBuffer
         return lo;
     }
 
-    private struct Block
+    internal sealed class Block
     {
         internal Block(byte[] data, long start, int capacity, int dataOffset = 0, Action<byte[]>? returner = null)
         {
@@ -2559,7 +2741,7 @@ internal sealed class QuicSendBuffer
         /// <summary>Span lists that still reference this block. <see cref="QuicSendBuffer.Collect"/> keeps it until zero.</summary>
         internal int Refs;
 
-        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release"/> returns it when the last reference drops.</summary>
+        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release(Block)"/> returns it when the last reference drops.</summary>
         internal bool Discarded;
 
         /// <summary>Index in <see cref="Data"/> where the block's first byte lives. Non-zero for an adopted buffer whose payload starts after a frame header.</summary>

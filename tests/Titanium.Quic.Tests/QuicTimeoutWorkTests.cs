@@ -64,6 +64,45 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    public async Task AnIdleTimeoutCloseFailsAParkedPeerAcceptOffTheGate()
+    {
+        // The idle timeout applies only after the handshake (RFC 9000 section 10.1).
+        using X509Certificate2 certificate = Certificate();
+        using var core = HandshakeClient(certificate, idleTimeoutMs: 1);
+        var transport = new CountingTransport();
+        using var session = new QuicConnectionSession(core, transport, new IPEndPoint(IPAddress.Loopback, 9), new IPEndPoint(IPAddress.Loopback, 10), ownsTransport: false);
+        await session.FlushAsync();
+        ValueTask<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        int resumeThread = 0;
+        bool gateHeld = true;
+        var done = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wait.GetAwaiter().OnCompleted(() =>
+        {
+            resumeThread = Environment.CurrentManagedThreadId;
+            gateHeld = session.IsGateHeldByCurrentThread;
+            try
+            {
+                _ = wait.GetAwaiter().GetResult();
+                done.TrySetResult(null);
+            }
+            catch (Exception error)
+            {
+                done.TrySetResult(error);
+            }
+        });
+
+        int callerThread = Environment.CurrentManagedThreadId;
+        session.Timeout(DateTimeOffset.UtcNow.AddHours(1));
+        Exception? error = await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsInstanceOfType<QuicException>(error);
+        Assert.IsFalse(gateHeld, "the failed accept must not resume under the connection gate");
+        Assert.AreNotEqual(callerThread, resumeThread, "the failed accept must resume asynchronously");
+    }
+
+    [TestMethod]
     public async Task RequestFlushSignalsTheReactor()
     {
         using var core = new QuicConnectionCore();

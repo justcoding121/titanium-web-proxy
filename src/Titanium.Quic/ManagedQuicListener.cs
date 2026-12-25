@@ -206,7 +206,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         int count = ShardCount();
         var shards = new List<UdpShard>(count);
-        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
         try
         {
             if (first is UdpSocketTransport socketTransport)
@@ -222,7 +222,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 IUdpPacketTransport next;
                 try
                 {
-                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
                 }
                 catch (SocketException)
                 {
@@ -278,6 +278,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. How many connections this listener still tracks.</summary>
     internal int ConnectionCountForTest => _connections.Count;
+
+    /// <summary>Test hook. The transport of the first UDP receive shard.</summary>
+    internal IUdpPacketTransport FirstShardTransportForTest => _shards[0].Transport;
 
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
@@ -793,9 +796,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private static void CloseShardWake(UdpShard shard)
     {
-        // A full fence: EnsureWake stores Wake and then reads WakeClosed, and this side does the opposite. With a plain
-        // volatile write both sides could read the old value, and a timer created during the close would stay armed.
-        Interlocked.Exchange(ref shard.WakeClosed, 1);
+        Volatile.Write(ref shard.WakeClosed, 1);
+        QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
+        shard.AfterCloseWakeReadForTest?.Invoke();
+        wake?.Dispose();
+        // A publisher that installed after the read above still owns a live timer unless this second pass disposes it.
         Volatile.Read(ref shard.Wake)?.Dispose();
     }
 
@@ -1480,16 +1485,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
+            queue.Session.FlushPeerAccept(resumeInline: true);
             return;
         }
 
         if (FlushDrain(queue, batch, taken))
         {
+            queue.Session.FlushPeerAccept(resumeInline: true);
             leave = true;
             return;
         }
 
         DeliverPending(queue);
+        queue.Session.FlushPeerAccept(resumeInline: true);
     }
 
     private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
@@ -1743,7 +1751,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             tracked.Session.ReleaseAcknowledgement();
             tracked.Session.RequestFlush();
-            tracked.Session.NotifyStreams();
+            tracked.Session.NotifyStreams(resumeInline: false);
+            // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
+            // work never starts on that shared thread.
+            tracked.Session.FlushPeerAccept(resumeInline: false);
             if (Expire(tracked))
             {
                 tracked.Session.RequestFlush();
@@ -1885,8 +1896,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     if (notify)
                     {
-                        tracked.Session.NotifyStreams();
+                        tracked.Session.NotifyStreams(resumeInline: false);
                     }
+
+                    tracked.Session.FlushPeerAccept(resumeInline: false);
                 }
 
                 // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
@@ -1974,8 +1987,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         if (Volatile.Read(ref preferred.WakeClosed) == 0)
         {
-            EnsureWake(preferred).Note(dueTicks);
-            return;
+            QuicDeadlineWake wake = EnsureWake(preferred);
+            if (!ReferenceEquals(wake, ClosedWake))
+            {
+                wake.Note(dueTicks);
+                if (Volatile.Read(ref preferred.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref preferred.Wake)?.Dispose();
+                }
+
+                return;
+            }
         }
 
         for (int i = 0; i < _shards.Length; i++)
@@ -1983,8 +2005,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             UdpShard shard = _shards[i];
             if (Volatile.Read(ref shard.WakeClosed) == 0)
             {
-                EnsureWake(shard).Note(dueTicks);
-                return;
+                QuicDeadlineWake wake = EnsureWake(shard);
+                if (!ReferenceEquals(wake, ClosedWake))
+                {
+                    wake.Note(dueTicks);
+                    if (Volatile.Read(ref shard.WakeClosed) != 0)
+                    {
+                        Volatile.Read(ref shard.Wake)?.Dispose();
+                    }
+
+                    return;
+                }
             }
         }
     }
@@ -2015,6 +2046,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
         if (wake is not null)
         {
+            if (Volatile.Read(ref shard.WakeClosed) != 0)
+            {
+                wake.Dispose();
+                return ClosedWake;
+            }
+
             return wake;
         }
 
@@ -2023,6 +2060,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ClosedWake;
         }
 
+        BeforeWakeInstallForTest?.Invoke();
         var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
         QuicDeadlineWake? winner = Interlocked.CompareExchange(ref shard.Wake, created, null);
         if (winner is null)
@@ -2030,6 +2068,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (Volatile.Read(ref shard.WakeClosed) != 0)
             {
                 created.Dispose();
+                return ClosedWake;
             }
 
             return created;
@@ -2302,7 +2341,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         try
         {
-            session.NotifyStreams();
+            session.NotifyStreams(resumeInline: false);
         }
         catch (Exception notifyError) when (ShouldCloseFault(notifyError))
         {
@@ -2746,7 +2785,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             long earliest = long.MaxValue;
             for (int i = 0; i < _shards.Length; i++)
             {
-                long armed = Volatile.Read(ref _shards[i].Wake)?.ArmedForTicks ?? long.MaxValue;
+                QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+                long armed = wake?.ArmedForTicks ?? long.MaxValue;
                 if (armed < earliest)
                 {
                     earliest = armed;
@@ -2755,6 +2795,29 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             return earliest;
         }
+    }
+
+    internal string WakeDumpForTest()
+    {
+        var parts = new System.Text.StringBuilder();
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+            parts.Append(" shard").Append(i)
+                .Append(" closed=").Append(Volatile.Read(ref _shards[i].WakeClosed))
+                .Append(" wake=").Append(wake is null ? "null" : wake.GetHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(" armed=").Append(wake?.ArmedForTicks ?? long.MaxValue);
+        }
+
+        return parts.ToString();
+    }
+
+    internal Action? BeforeWakeInstallForTest;
+
+    internal Action? AfterCloseWakeReadForTest
+    {
+        get => _shards[0].AfterCloseWakeReadForTest;
+        set => _shards[0].AfterCloseWakeReadForTest = value;
     }
 
     internal void ArmWakeForTest(long dueTicks)
@@ -2770,6 +2833,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (Volatile.Read(ref shard.WakeClosed) == 0)
             {
                 EnsureWake(shard).Note(dueTicks);
+                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref shard.Wake)?.Dispose();
+                }
             }
         }
     }
@@ -2784,6 +2851,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    internal Task TimeoutTickForTest(DateTimeOffset now) => OnTimeoutAsync(now);
 
     internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
     {
@@ -2837,6 +2906,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal int Died;
 
         internal int TransportDisposed;
+
+        internal Action? AfterCloseWakeReadForTest;
     }
 
     private sealed class Tracked

@@ -2,6 +2,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Data.Converters;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Titanium.Inspector.Services;
 
 namespace Titanium.Inspector.Converters;
@@ -11,11 +12,11 @@ public sealed class StatusSeverityBrushConverter : IValueConverter
 {
     public static readonly StatusSeverityBrushConverter Instance = new();
 
-    private static readonly IBrush FallbackNeutral = new SolidColorBrush(Color.Parse("#595959"));
-    private static readonly IBrush FallbackBusy = new SolidColorBrush(Color.Parse("#005A9E"));
-    private static readonly IBrush FallbackSuccess = new SolidColorBrush(Color.Parse("#0A5F0A"));
-    private static readonly IBrush FallbackWarning = new SolidColorBrush(Color.Parse("#7A5200"));
-    private static readonly IBrush FallbackError = new SolidColorBrush(Color.Parse("#A4262C"));
+    private static readonly IBrush FallbackNeutral = new ImmutableSolidColorBrush(Color.Parse("#595959"));
+    private static readonly IBrush FallbackBusy = new ImmutableSolidColorBrush(Color.Parse("#005A9E"));
+    private static readonly IBrush FallbackSuccess = new ImmutableSolidColorBrush(Color.Parse("#0A5F0A"));
+    private static readonly IBrush FallbackWarning = new ImmutableSolidColorBrush(Color.Parse("#7A5200"));
+    private static readonly IBrush FallbackError = new ImmutableSolidColorBrush(Color.Parse("#A4262C"));
 
     public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {

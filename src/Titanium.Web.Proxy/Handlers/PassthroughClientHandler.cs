@@ -12,6 +12,7 @@ using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Ssl;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy;
 
@@ -282,7 +283,8 @@ public partial class ProxyServer
             : cluster.Destinations.Count;
         var attempts = Math.Min(MaxPassthroughAttempts, eligible);
         var tried = new List<string>(attempts);
-        relayOptions.ConnectTimeout = TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds));
+        var (connectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, null);
+        relayOptions.ConnectTimeout = connectTimeout ?? TimeSpan.Zero;
 
         for (var attempt = 0; attempt < attempts; attempt++)
         {

@@ -223,14 +223,14 @@ public class ManagedHttp3ProxyTests
         Task loop = (Task)accept.Invoke(proxy, [endpoint, listener, cancel.Token])!;
         await Task.Delay(50, cancel.Token);
         MethodInfo failShard = typeof(ManagedQuicListener).GetMethod(
-            "FailShard", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "FailShardAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var shards = (Array)typeof(ManagedQuicListener)
             .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(listener)!;
         var failure = new QuicException(QuicError.InternalError, null, "injected all shards dead");
         foreach (object shard in shards)
         {
-            failShard.Invoke(listener, [shard, failure, null]);
+            await (Task)failShard.Invoke(listener, [shard, failure, null])!;
         }
         Task finished = await Task.WhenAny(loop, Task.Delay(TimeSpan.FromSeconds(2), cancel.Token));
         Assert.AreSame(loop, finished, "the accept loop did not end when all shards were dead");

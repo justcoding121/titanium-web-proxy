@@ -168,9 +168,23 @@ internal sealed class FakeTlsUpstreamProxy : IDisposable
         await WriteAsync(proxyStream, "HTTP/1.1 200 Connection Established\r\n\r\n", cancellationToken);
 
         var targetStream = target.GetStream();
-        var clientToTarget = proxyStream.CopyToAsync(targetStream, cancellationToken);
-        var targetToClient = targetStream.CopyToAsync(proxyStream, cancellationToken);
+        using var tunnelCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var clientToTarget = proxyStream.CopyToAsync(targetStream, tunnelCancellation.Token);
+        var targetToClient = targetStream.CopyToAsync(proxyStream, tunnelCancellation.Token);
         await Task.WhenAny(clientToTarget, targetToClient);
+        await tunnelCancellation.CancelAsync();
+        try
+        {
+            await Task.WhenAll(clientToTarget, targetToClient);
+        }
+        catch (OperationCanceledException) when (tunnelCancellation.IsCancellationRequested)
+        {
+            // The tunnel ended.
+        }
+        catch (IOException)
+        {
+            // The closed connection aborted the other direction.
+        }
     }
 
     private static async Task<string?> ReadHeadersAsync(Stream stream, CancellationToken cancellationToken)

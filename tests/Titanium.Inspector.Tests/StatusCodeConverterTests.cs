@@ -85,9 +85,40 @@ public class StatusCodeConverterTests
         Assert.AreEqual(Color.Parse("#A4262C"), error.Color);
     }
 
-    private static SolidColorBrush AssertSolid(object? value)
+    [TestMethod]
+    public void StatusCodeBrushConverter_FallbackBrushIsReadableFromAnotherThread()
     {
-        Assert.IsInstanceOfType<SolidColorBrush>(value);
-        return (SolidColorBrush)value!;
+        object? brush = null;
+        var thread = new System.Threading.Thread(() =>
+        {
+            brush = StatusCodeBrushConverter.Instance.Convert(204, typeof(IBrush), null, Culture);
+        });
+        thread.Start();
+        thread.Join();
+
+        var solid = AssertSolid(brush);
+        Assert.AreEqual(Color.Parse("#0A5F0A"), solid.Color);
+    }
+
+    [TestMethod]
+    public void SeverityBrushConverter_FallbackBrushIsReadableFromAnotherThread()
+    {
+        object? brush = null;
+        var thread = new System.Threading.Thread(() =>
+        {
+            brush = StatusSeverityBrushConverter.Instance.Convert(
+                StatusSeverity.Success, typeof(IBrush), null, Culture);
+        });
+        thread.Start();
+        thread.Join();
+
+        var solid = AssertSolid(brush);
+        Assert.AreEqual(Color.Parse("#0A5F0A"), solid.Color);
+    }
+
+    private static ISolidColorBrush AssertSolid(object? value)
+    {
+        Assert.IsInstanceOfType<ISolidColorBrush>(value);
+        return (ISolidColorBrush)value!;
     }
 }

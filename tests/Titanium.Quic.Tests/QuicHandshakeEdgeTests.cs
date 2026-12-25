@@ -477,6 +477,15 @@ public sealed class QuicHandshakeEdgeTests
         Assert.IsFalse(server.IsClosed);
         Assert.IsTrue(server.HandshakeComplete);
         CollectionAssert.AreEqual(body, server.ReceivedStream);
+
+        // The peer already waited for the handshake. The held packet is acknowledged now, not by the peer's loss timer.
+        Assert.AreNotEqual(0, client.BytesInFlight, "the held packet is not acknowledged yet");
+        for (int count = server.PollTransmit(Now, buffer, out PathInfo sent); count > 0; count = server.PollTransmit(Now, buffer, out sent))
+        {
+            client.HandleDatagram(Now, buffer.AsSpan(0, count), sent);
+        }
+
+        Assert.AreEqual(0, client.BytesInFlight, "the held packet is acknowledged at once");
     }
 
     [TestMethod]
