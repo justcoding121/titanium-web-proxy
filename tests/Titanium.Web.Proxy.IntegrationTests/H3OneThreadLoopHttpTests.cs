@@ -330,6 +330,41 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task WarmSmallRequests_RaiseNoSocketExceptionOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        _ = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        int raised = 0;
+        EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs> count = (_, e) =>
+        {
+            if (e.Exception is SocketException && (Thread.CurrentThread.Name ?? "").StartsWith("twp-h3-loop", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref raised);
+            }
+        };
+        AppDomain.CurrentDomain.FirstChanceException += count;
+        try
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+                Assert.AreEqual("ok-get", response.TextBody);
+            }
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= count;
+        }
+
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= before + 20, Counters("the GETs must finish on the loop"));
+        Assert.AreEqual(0, Volatile.Read(ref raised), "an empty origin socket is not an exception");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task WarmSmallRequest_DoesNotCtlOrWake()
     {
         await using var origin = CleartextOrigin.Start();
