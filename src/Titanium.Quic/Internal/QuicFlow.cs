@@ -163,6 +163,9 @@ internal sealed class QuicFlow
 
     internal bool SendBlocked { get; private set; }
 
+    internal int StreamSendPending(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.Pending : 0;
+
     internal int ResetsDelivered { get; private set; }
 
     internal int StopsDelivered { get; private set; }

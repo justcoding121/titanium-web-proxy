@@ -225,6 +225,14 @@ internal sealed class Http3QuicStream : Stream
 
     public override bool CanWrite => _sink is not null || (_platform is not null ? _platform.CanWrite : _managed!.CanWrite);
 
+    internal bool ClientResetObserved =>
+        _managed is not null ? _managed.ClientResetObserved : !CanWrite;
+
+    internal int StreamSendPending => _managed?.StreamSendPending ?? 0;
+
+    internal ValueTask WaitForSendRoomAsync() =>
+        _managed is not null ? _managed.WaitForSendRoomAsync() : default;
+
     public override long Length => throw new NotSupportedException();
 
     public override long Position
