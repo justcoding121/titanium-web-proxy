@@ -52,6 +52,10 @@ def main(argv: list[str]) -> int:
                     help="extra argument forwarded to the baseline probe only (repeatable, after --probe-arg)")
     ap.add_argument("--candidate-probe-arg", action="append", default=[],
                     help="extra argument forwarded to the candidate probe only (repeatable, after --probe-arg)")
+    ap.add_argument("--baseline-env", default="",
+                    help="KEY=VALUE pairs for the baseline probe only, comma separated")
+    ap.add_argument("--candidate-env", default="",
+                    help="KEY=VALUE pairs for the candidate probe only, comma separated")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -93,8 +97,15 @@ def main(argv: list[str]) -> int:
             cmd += args.probe_arg
             cmd += args.baseline_probe_arg if side == "baseline" else args.candidate_probe_arg
             print(f"[pair {pair}/{args.pairs}] {side}: {' '.join(cmd)}", flush=True)
+            env = os.environ.copy()
+            extra_env = args.baseline_env if side == "baseline" else args.candidate_env
+            for pair_text in extra_env.split(","):
+                if "=" not in pair_text:
+                    continue
+                key, value = pair_text.split("=", 1)
+                env[key.strip()] = value.strip()
             with open(run_dir / "run.log", "w", encoding="utf-8") as log:
-                rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+                rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env).returncode
             csvs = sorted(run_dir.glob("rps-ramp-*.csv"))
             if rc != 0 or not csvs:
                 failures += 1
