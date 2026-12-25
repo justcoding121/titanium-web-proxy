@@ -998,6 +998,7 @@ public sealed partial class ManagedQuicListener
                         _owned.Remove(tracked);
                     }
 
+                    _owner.Forget(tracked.Key, tracked);
                     continue;
                 }
 
