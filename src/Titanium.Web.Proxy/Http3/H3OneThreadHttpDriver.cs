@@ -83,6 +83,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         stream.InlineReadContinuation = true;
+        Console.WriteLine("loop-begin");
         new H3OneThreadHttpDriver(connection, stream, ct, loop).ReadFrame();
         return true;
     }
@@ -598,6 +599,8 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        Console.WriteLine("loop-peek status=" + status + " path=" + _path + " unread=" + _origin.Stream.UnreadCount);
+
         var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(status, _method, contentLength, chunked, close);
         if (status is >= 100 and < 200
             || chunked
@@ -709,6 +712,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        Console.WriteLine("loop-handoff-before path=" + _path);
         Interlocked.Increment(ref HandoffsBeforeWrite);
         ReleaseBuffers();
         var headers = _headers;
@@ -728,6 +732,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        Console.WriteLine("loop-handoff-after path=" + _path);
         Interlocked.Increment(ref HandoffsAfterHead);
         UnwatchOrigin();
         var origin = _origin;
