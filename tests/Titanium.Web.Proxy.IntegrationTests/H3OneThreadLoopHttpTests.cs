@@ -93,7 +93,7 @@ public sealed class H3OneThreadLoopHttpTests
         try
         {
             H3OneThreadHttpDriver.DumpHttpCounts();
-            string text = File.ReadAllText(path);
+            string text = File.ReadAllText(path + ".http");
             Assert.IsTrue(text.Contains("loop=", StringComparison.Ordinal), text);
         }
         finally
@@ -102,6 +102,11 @@ public sealed class H3OneThreadLoopHttpTests
             if (File.Exists(path))
             {
                 File.Delete(path);
+            }
+
+            if (File.Exists(path + ".http"))
+            {
+                File.Delete(path + ".http");
             }
         }
     }
