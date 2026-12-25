@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
@@ -13,6 +14,8 @@ namespace Titanium.Quic;
 /// </summary>
 internal sealed unsafe class OpenSslAesGcm : IDisposable
 {
+    private const int MaxFastUpdateLength = 2048;
+
     private static int _liveContexts;
 
     private readonly EvpCipherCtxHandle _ctx;
@@ -47,6 +50,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         nint raw = OpenSslAesGcmLibrary.CtxNew();
         if (raw == 0)
         {
+            OpenSslAesGcmLibrary.ClearErrorQueue();
             return null;
         }
 
@@ -62,6 +66,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                     || OpenSslAesGcmLibrary.Ctrl(raw, OpenSslAesGcmLibrary.CtrlAeadSetIvLen, 12, null) != 1
                     || OpenSslAesGcmLibrary.EncryptInit(raw, 0, 0, k, null) != 1)
                 {
+                    OpenSslAesGcmLibrary.ClearErrorQueue();
                     handle.Dispose();
                     return null;
                 }
@@ -69,6 +74,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         }
         catch (Exception)
         {
+            OpenSslAesGcmLibrary.ClearErrorQueue();
             handle.Dispose();
             return null;
         }
@@ -134,21 +140,22 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             }
 
             nint ctx = _ctx.DangerousGetHandle();
+            bool normal = OpenSslAesGcmLibrary.UseNormalPointersForTest;
             int outl;
             fixed (byte* n = nonce)
             fixed (byte* a = header)
             fixed (byte* c = ciphertext)
             fixed (byte* t = tag)
             {
-                if (OpenSslAesGcmLibrary.EncryptInit(ctx, 0, 0, null, n) != 1)
+                if (EncryptInitNonce(ctx, n, normal) != 1)
                 {
-                    Poison(ciphertext, tag);
+                    FailNative(ciphertext, tag);
                     return false;
                 }
 
-                if (header.Length > 0 && OpenSslAesGcmLibrary.EncryptUpdate(ctx, null, &outl, a, header.Length) != 1)
+                if (header.Length > 0 && EncryptUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
                 {
-                    Poison(ciphertext, tag);
+                    FailNative(ciphertext, tag);
                     return false;
                 }
 
@@ -163,9 +170,9 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
 
                     fixed (byte* p = span)
                     {
-                        if (OpenSslAesGcmLibrary.EncryptUpdate(ctx, c + at, &outl, p, span.Length) != 1 || outl != span.Length)
+                        if (EncryptUpdate(ctx, c + at, &outl, p, span.Length, normal) != 1 || outl != span.Length)
                         {
-                            Poison(ciphertext, tag);
+                            FailNative(ciphertext, tag);
                             return false;
                         }
                     }
@@ -175,15 +182,15 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
 
                 byte* dummy = stackalloc byte[16];
                 int fin;
-                if (OpenSslAesGcmLibrary.EncryptFinal(ctx, dummy, &fin) != 1 || fin != 0)
+                if (EncryptFinal(ctx, dummy, &fin, normal) != 1 || fin != 0)
                 {
-                    Poison(ciphertext, tag);
+                    FailNative(ciphertext, tag);
                     return false;
                 }
 
-                if (OpenSslAesGcmLibrary.Ctrl(ctx, OpenSslAesGcmLibrary.CtrlAeadGetTag, 16, t) != 1)
+                if (CtrlGetTag(ctx, t, normal) != 1)
                 {
-                    Poison(ciphertext, tag);
+                    FailNative(ciphertext, tag);
                     return false;
                 }
             }
@@ -221,6 +228,56 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
     {
         Volatile.Write(ref _poisoned, 1);
         Fail(ciphertext, tag);
+    }
+
+    private void FailNative(Span<byte> ciphertext, Span<byte> tag)
+    {
+        OpenSslAesGcmLibrary.ClearErrorQueue();
+        Poison(ciphertext, tag);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EncryptInitNonce(nint ctx, byte* nonce, bool normal)
+    {
+        if (normal)
+        {
+            return OpenSslAesGcmLibrary.EncryptInit(ctx, 0, 0, null, nonce);
+        }
+
+        return OpenSslAesGcmLibrary.EncryptInitNonce(ctx, 0, 0, null, nonce);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EncryptUpdate(nint ctx, byte* output, int* outLength, byte* input, int length, bool normal)
+    {
+        if (normal || length > MaxFastUpdateLength)
+        {
+            return OpenSslAesGcmLibrary.EncryptUpdate(ctx, output, outLength, input, length);
+        }
+
+        return OpenSslAesGcmLibrary.EncryptUpdateFast(ctx, output, outLength, input, length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EncryptFinal(nint ctx, byte* output, int* outLength, bool normal)
+    {
+        if (normal)
+        {
+            return OpenSslAesGcmLibrary.EncryptFinal(ctx, output, outLength);
+        }
+
+        return OpenSslAesGcmLibrary.EncryptFinalFast(ctx, output, outLength);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CtrlGetTag(nint ctx, byte* tag, bool normal)
+    {
+        if (normal)
+        {
+            return OpenSslAesGcmLibrary.Ctrl(ctx, OpenSslAesGcmLibrary.CtrlAeadGetTag, 16, tag);
+        }
+
+        return OpenSslAesGcmLibrary.CtrlFast(ctx, OpenSslAesGcmLibrary.CtrlAeadGetTag, 16, tag);
     }
 
     private static void Fail(Span<byte> ciphertext, Span<byte> tag)
