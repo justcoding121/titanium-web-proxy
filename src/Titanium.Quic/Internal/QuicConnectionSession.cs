@@ -343,6 +343,9 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next <see cref="Handle"/> throws, so a listener test can fault one connection.</summary>
     internal bool FaultNextHandleForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="Handle"/> throws this exception.</summary>
+    internal Exception? NextHandleExceptionForTest { get; set; }
+
     /// <summary>Test hook. The next <see cref="Timeout(DateTimeOffset, out bool, out bool)"/> throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
@@ -394,6 +397,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         // Test hook: a stalled worker. See HoldForTest.
         HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+        if (NextHandleExceptionForTest is { } handleError)
+        {
+            NextHandleExceptionForTest = null;
+            throw handleError;
+        }
+
         if (FaultNextHandleForTest)
         {
             FaultNextHandleForTest = false;

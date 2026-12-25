@@ -32,6 +32,55 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
+    public async Task AHandshakeDisposedFaultLeavesTheListenerAccepting()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        listener.NextHandshakeExceptionForTest = new ObjectDisposedException("handshake");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> failedAccept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task failedConnect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await failedAccept.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        await failedConnect;
+        await DrainReadyAsync(listener);
+        await AssertNewClientTransfers(listener, cancel.Token);
+
+        ManagedQuicListener disposable = await Listen(certificate);
+        Task<ManagedQuicConnection> waiting = disposable.AcceptConnectionAsync().AsTask();
+        await disposable.DisposeAsync();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await waiting.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+    }
+
+    [TestMethod]
+    public async Task ACompleteDisposedFaultLeavesTheListenerAccepting()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        listener.NextCompleteExceptionForTest = new ObjectDisposedException("complete");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> failedAccept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task failedConnect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await failedAccept.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        await failedConnect;
+        await DrainReadyAsync(listener);
+        await AssertNewClientTransfers(listener, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task AStartServerDisposedFaultLeavesTheListenerAccepting()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        listener.NextStartServerExceptionForTest = new ObjectDisposedException("start");
+        using var faultCancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        Task failedConnect = ConnectQuietly(listener.LocalEndPoint, faultCancel.Token);
+        await failedConnect;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await DrainReadyAsync(listener);
+        await AssertNewClientTransfers(listener, cancel.Token);
+    }
+
+    [TestMethod]
     public async Task AnEstablishedFaultLeavesTheOtherClientsWorking()
     {
         using X509Certificate2 certificate = Certificate();
@@ -561,6 +610,29 @@ public sealed class QuicListenerFaultContainmentTests
         catch (QuicException)
         {
         }
+    }
+
+    private static async Task AssertNewClientTransfers(ManagedQuicListener listener, CancellationToken cancellationToken)
+    {
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancellationToken).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancellationToken);
+        await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(8), cancellationToken);
+        var payload = new byte[1024];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)((i * 13) + 5);
+        }
+
+        await using ManagedQuicStream stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+        Task<byte[]> received = ReceiveOneAsync(server, payload.Length, cancellationToken);
+        await stream.WriteAsync(payload, cancellationToken);
+        await stream.CompleteWritesAsync(cancellationToken);
+        byte[] actual = await received.WaitAsync(TimeSpan.FromSeconds(8), cancellationToken);
+        CollectionAssert.AreEqual(payload, actual, "a later client could not transfer data through the listener");
+        Assert.IsTrue(server.HandshakeCompleted, "a later client could not use the listener");
+        Assert.IsFalse(server.SessionForTest.IsClosed, "a later client could not use the listener");
+        await client.CloseAsync(0, cancellationToken);
+        await server.CloseAsync(0, cancellationToken);
     }
 
     private static async Task AssertNewClientConnects(ManagedQuicListener listener, CancellationToken cancellationToken)

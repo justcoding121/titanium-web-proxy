@@ -77,8 +77,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws.</summary>
     internal bool FaultNextCompleteForTest { get; set; }
 
+    /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws this exception.</summary>
+    internal Exception? NextCompleteExceptionForTest { get; set; }
+
     /// <summary>Test hook. The next <see cref="StartServer"/> throws before a connection is stored.</summary>
     internal bool FaultNextStartServerForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="StartServer"/> throws this exception.</summary>
+    internal Exception? NextStartServerExceptionForTest { get; set; }
+
+    /// <summary>Test hook. The next new server connection throws this exception on its first handled datagram.</summary>
+    internal Exception? NextHandshakeExceptionForTest { get; set; }
 
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
@@ -432,46 +441,61 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (!hasCarried)
-                {
-                    // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
-                    // read drops a datagram the socket already queued, and that datagram is often the
-                    // acknowledgement that would open the congestion window.
-                    carried = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
-                    hasCarried = true;
-                }
-
-                ListenerStep wait = await WaitListenerAsync(shard, receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
-                immediate = wait.Immediate;
-                if (wait.ContinueLoop)
-                {
-                    continue;
-                }
-
                 try
                 {
-                    ValueTask<UdpReceived> pending = carried;
-                    MarkReceiveConsumed(ref hasCarried);
-                    ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
-                    immediate = pass.Immediate;
-                    carried = pass.Carried;
-                    hasCarried = pass.HasCarried;
+                    if (!hasCarried)
+                    {
+                        // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                        // read drops a datagram the socket already queued, and that datagram is often the
+                        // acknowledgement that would open the congestion window.
+                        carried = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+                        hasCarried = true;
+                    }
+
+                    ListenerStep wait = await WaitListenerAsync(shard, receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
+                    immediate = wait.Immediate;
+                    if (wait.ContinueLoop)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        ValueTask<UdpReceived> pending = carried;
+                        MarkReceiveConsumed(ref hasCarried);
+                        ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
+                        immediate = pass.Immediate;
+                        carried = pass.Carried;
+                        hasCarried = pass.HasCarried;
+                    }
+                    catch (SocketException)
+                    {
+                        // An unreachable peer is reported on the next receive. The listener stays up.
+                    }
                 }
-                catch (SocketException)
+                catch (SocketException) when (!IsStopping)
                 {
-                    // An unreachable peer is reported on the next receive. The listener stays up.
+                    // A transient socket error must not end the shard.
+                }
+                catch (OperationCanceledException) when (!IsStopping)
+                {
+                    // A connection-scoped cancellation must not end the shard.
+                }
+                catch (ObjectDisposedException) when (!IsStopping)
+                {
+                    // A connection-scoped disposal must not end the shard.
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (IsStopping)
         {
             // The accept loop ends when the listener is cancelled.
         }
-        catch (ObjectDisposedException)
+        catch (ObjectDisposedException) when (IsStopping)
         {
             // Dispose closes the socket under this loop.
         }
-        catch (SocketException)
+        catch (SocketException) when (IsStopping)
         {
             // A socket error after cancel is the close itself.
         }
@@ -482,6 +506,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 ArrayPool<byte>.Shared.Return(buffer);
             }
+
+            if (IsStopping)
+            {
+                CancelWaiters();
+            }
+        }
+    }
+
+    private void CancelWaiters()
+    {
+        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        lock (_gate)
+        {
+            waiters = _waiters.ToArray();
+            _waiters.Clear();
+        }
+
+        for (int i = 0; i < waiters.Length; i++)
+        {
+            waiters[i].TrySetCanceled(_stop.Token);
         }
     }
 
@@ -835,7 +879,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (created)
         {
             tracked.Session.SetRemote(remote);
-            if (FaultNextHandshakeForTest)
+            if (NextHandshakeExceptionForTest is { } handshakeError)
+            {
+                NextHandshakeExceptionForTest = null;
+                tracked.Session.NextHandleExceptionForTest = handshakeError;
+            }
+            else if (FaultNextHandshakeForTest)
             {
                 FaultNextHandshakeForTest = false;
                 tracked.Session.FaultNextHandleForTest = true;
@@ -1329,6 +1378,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         try
         {
+            if (NextCompleteExceptionForTest is { } completeError)
+            {
+                NextCompleteExceptionForTest = null;
+                throw completeError;
+            }
+
             if (FaultNextCompleteForTest)
             {
                 FaultNextCompleteForTest = false;
@@ -1356,6 +1411,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
     {
+        if (NextStartServerExceptionForTest is { } startError)
+        {
+            NextStartServerExceptionForTest = null;
+            throw startError;
+        }
+
         if (FaultNextStartServerForTest)
         {
             FaultNextStartServerForTest = false;
@@ -1648,10 +1709,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         FailClaimed(error);
     }
 
-    private static bool ShouldContain(Exception exception) =>
-        exception is not OperationCanceledException
-        && exception is not ObjectDisposedException
-        && exception is not OutOfMemoryException;
+    private bool ShouldContain(Exception exception) =>
+        exception is not OutOfMemoryException
+        && !IsStopping;
 
     internal bool IsStopping => _stop.IsCancellationRequested;
 
@@ -1677,7 +1737,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ReportFault(tracked, exception);
     }
 
-    private static void CloseFaulted(QuicConnectionSession session)
+    private void CloseFaulted(QuicConnectionSession session)
     {
         try
         {
