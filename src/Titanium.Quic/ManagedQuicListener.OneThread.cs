@@ -512,6 +512,11 @@ public sealed partial class ManagedQuicListener
 
         internal void Wake()
         {
+            if (IsCurrent)
+            {
+                return;
+            }
+
             int wake = Volatile.Read(ref _wake);
             if (wake < 0)
             {
