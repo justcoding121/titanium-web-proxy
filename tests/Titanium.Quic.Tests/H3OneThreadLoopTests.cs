@@ -644,6 +644,32 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task ShutdownCompletesOrFailsAWaitingFlush()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        Task ping = pair.Server.PingAsync().AsTask();
+        await Task.Delay(30);
+        hold.Set();
+        await listener.DisposeAsync();
+        try
+        {
+            await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception)
+        {
+        }
+
+        Assert.IsTrue(ping.IsCompleted, "shutdown completed or failed the waiting flush");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task DatagramsAfterCloseAndAHeldBurstStayOnTheLoop()
     {
         RequireLinuxLoop();

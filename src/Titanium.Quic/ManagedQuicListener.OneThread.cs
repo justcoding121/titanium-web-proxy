@@ -150,6 +150,7 @@ public sealed partial class ManagedQuicListener
         private readonly UdpShard _shard;
         private readonly int _index;
         private readonly ConcurrentQueue<Action> _posts = new();
+        private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
@@ -160,6 +161,7 @@ public sealed partial class ManagedQuicListener
         private int _wake = -1;
         private int _udp = -1;
         private int _stop;
+        private int _exited;
         private int _posted;
         private int _started;
         private long _lastWaitTimeoutMs = -1;
@@ -232,13 +234,27 @@ public sealed partial class ManagedQuicListener
         {
             Interlocked.Exchange(ref _stop, 1);
             Wake();
+            lock (_postGate)
+            {
+                Monitor.PulseAll(_postGate);
+            }
+
             Thread? thread = _thread;
             if (thread is not null && thread != Thread.CurrentThread)
             {
                 thread.Join(TimeSpan.FromSeconds(5));
             }
 
+            // The loop has left. Remaining posts run here, and only here, so a waiting writer cannot hang.
+            lock (_postGate)
+            {
+                Interlocked.Exchange(ref _exited, 1);
+                Monitor.PulseAll(_postGate);
+            }
+
             DrainPosts();
+            DrainCoalescedFlushes();
+            FailFlushWaits();
             CloseDescriptors();
             _running.TrySetResult(true);
         }
@@ -270,15 +286,31 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            bool runHere = false;
             lock (_postGate)
             {
-                while (Volatile.Read(ref _posted) >= OneThreadPostCapacity && Volatile.Read(ref _stop) == 0)
+                while (Volatile.Read(ref _posted) >= OneThreadPostCapacity
+                    && Volatile.Read(ref _stop) == 0
+                    && Volatile.Read(ref _exited) == 0)
                 {
                     Monitor.Wait(_postGate);
                 }
 
-                _posts.Enqueue(work);
-                Interlocked.Increment(ref _posted);
+                if (Volatile.Read(ref _exited) != 0)
+                {
+                    runHere = true;
+                }
+                else
+                {
+                    _posts.Enqueue(work);
+                    Interlocked.Increment(ref _posted);
+                }
+            }
+
+            if (runHere)
+            {
+                work();
+                return;
             }
 
             Wake();
@@ -298,6 +330,7 @@ public sealed partial class ManagedQuicListener
             }
 
             var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _flushWaits.Enqueue(done);
             Post(() => CompletePostedFlush(session, done));
             return new ValueTask(done.Task);
         }
@@ -580,6 +613,14 @@ public sealed partial class ManagedQuicListener
                 {
                     // A posted callback that faults must not take the loop down.
                 }
+            }
+        }
+
+        private void FailFlushWaits()
+        {
+            while (_flushWaits.TryDequeue(out TaskCompletionSource<bool>? done))
+            {
+                done.TrySetException(new ObjectDisposedException(nameof(OneThreadLoop)));
             }
         }
 
