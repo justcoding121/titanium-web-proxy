@@ -2851,15 +2851,19 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
+    /// <summary>
+    ///     The stream goes first: on Linux it holds a reference to the socket handle, and closing a socket waits until every
+    ///     reference is released.
+    /// </summary>
     private static void CloseHandshakeTransport(Socket? socket, IDisposable? stream)
     {
         try
         {
-            socket?.Close();
+            stream?.Dispose();
         }
         finally
         {
-            stream?.Dispose();
+            socket?.Close();
         }
     }
 
