@@ -38,6 +38,12 @@ internal sealed class H3OneThreadHttpDriver
     private byte[] _buf = [];
     private int _filled;
     private List<(string Name, string Value)>? _headers;
+    private string? _decodedMethod;
+    private string? _decodedScheme;
+    private string? _decodedAuthority;
+    private string? _decodedPath;
+    private string? _decodedProtocol;
+    private bool _pseudosTaken;
     private string _method = "GET";
     private string _path = "/";
     private string _authority = "";
@@ -83,7 +89,6 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         stream.InlineReadContinuation = true;
-        Console.WriteLine("loop-begin");
         new H3OneThreadHttpDriver(connection, stream, ct, loop).ReadFrame();
         return true;
     }
@@ -304,8 +309,21 @@ internal sealed class H3OneThreadHttpDriver
             }
         }
 
-        var (method, scheme, authority, path, protocol) = Http3RequestStream.ExtractPseudoHeaders(_headers);
-        var hasBody = HasPositiveContentLength(_headers) || HasTransferEncoding(_headers);
+        // ExtractPseudoHeaders strips the colon fields. A GET whose FIN arrives after the
+        // HEADERS frame calls AcceptHeaders again; a second extract would see an empty method.
+        if (!_pseudosTaken)
+        {
+            (_decodedMethod, _decodedScheme, _decodedAuthority, _decodedPath, _decodedProtocol) =
+                Http3RequestStream.ExtractPseudoHeaders(_headers!);
+            _pseudosTaken = true;
+        }
+
+        var method = _decodedMethod;
+        var scheme = _decodedScheme;
+        var authority = _decodedAuthority;
+        var path = _decodedPath;
+        var protocol = _decodedProtocol;
+        var hasBody = HasPositiveContentLength(_headers!) || HasTransferEncoding(_headers!);
         if (headersFit
             && !_stream.IsAtReadEnd
             && method is "GET" or "HEAD"
@@ -328,14 +346,6 @@ internal sealed class H3OneThreadHttpDriver
             || hasBody
             || Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
         {
-            Console.WriteLine(
-                "loop-handoff-before-reason fit=" + headersFit
-                + " end=" + _stream.IsAtReadEnd
-                + " filled=" + _filled
-                + " total=" + total
-                + " method=" + method
-                + " path=" + path
-                + " body=" + hasBody);
             var frame = CopyFrame(type, header, (int)length);
             Http3RequestStream.ReturnHeaderList(_headers);
             _headers = null;
@@ -609,8 +619,6 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        Console.WriteLine("loop-peek status=" + status + " path=" + _path + " unread=" + _origin.Stream.UnreadCount);
-
         var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(status, _method, contentLength, chunked, close);
         if (status is >= 100 and < 200
             || chunked
@@ -722,7 +730,6 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        Console.WriteLine("loop-handoff-before path=" + _path);
         Interlocked.Increment(ref HandoffsBeforeWrite);
         ReleaseBuffers();
         var headers = _headers;
@@ -742,7 +749,6 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        Console.WriteLine("loop-handoff-after path=" + _path);
         Interlocked.Increment(ref HandoffsAfterHead);
         UnwatchOrigin();
         var origin = _origin;
