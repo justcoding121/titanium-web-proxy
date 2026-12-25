@@ -491,6 +491,48 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task UnfinishedHandshakeDoesNotKeepTheLoopAwake()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        var stall = new TaskCompletionSource<ManagedQuicServerConnectionOptions>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            HandshakeTimeout = TimeSpan.FromMilliseconds(400),
+            ConnectionOptionsCallback = (_, _, _) => new ValueTask<ManagedQuicServerConnectionOptions>(stall.Task),
+        });
+        try
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+            {
+                RemoteEndPoint = listener.LocalEndPoint,
+                HandshakeTimeout = TimeSpan.FromSeconds(2),
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+                },
+            }, cancel.Token);
+        }
+        catch (Exception)
+        {
+        }
+
+        stall.TrySetCanceled();
+        await Task.Delay(600);
+        Assert.AreEqual(0, listener.ConnectionCountForTest, "an expired handshake must leave the listener map");
+        ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+        await Task.Delay(50);
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(250);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "an expired handshake must not keep the wait at 0, turns=" + idleTurns);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task LoopRunsFlushWorkAndSurvivesAPostedFault()
     {
         RequireLinuxLoop();
