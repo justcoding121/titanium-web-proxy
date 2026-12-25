@@ -301,12 +301,13 @@ public sealed class QuicListenerFaultContainmentTests
         await using ManagedQuicListener listener = await Listen(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        var connected = await ConnectWithFaultTransport(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
+        FaultOnceTransport clientTransport = connected.Transport;
         await using ManagedQuicConnection server = await accept;
         await using ManagedQuicStream first = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await using ManagedQuicStream second = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
-        client.SessionForTest.NextSendExceptionMinCountForTest = 2;
-        client.SessionForTest.NextSendExceptionForTest = new SocketException((int)SocketError.NetworkUnreachable);
+        clientTransport.FailNextSend(new SocketException((int)SocketError.NetworkUnreachable), minimumDatagrams: 2);
         var payload = new byte[8192];
         for (int i = 0; i < payload.Length; i++)
         {
@@ -316,7 +317,7 @@ public sealed class QuicListenerFaultContainmentTests
         Task<byte[]> received = ReceiveOneAsync(server, payload.Length, cancel.Token);
         await first.WriteAsync(payload, cancel.Token);
         await first.CompleteWritesAsync(cancel.Token);
-        await WaitSendFaultAsync(client, cancel.Token);
+        await WaitSendFaultAsync(clientTransport, cancel.Token);
         byte[] actual = await received.WaitAsync(TimeSpan.FromSeconds(15), cancel.Token);
         CollectionAssert.AreEqual(payload, actual, "the connection did not transfer its data after the failed send");
         Assert.IsFalse(client.SessionForTest.IsClosed, "the send socket fault closed the client connection");
@@ -537,6 +538,225 @@ public sealed class QuicListenerFaultContainmentTests
         Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, "the failed shard left its timer armed");
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AFailedShardEndsAParkedReadAndWriteWithinTwoSeconds()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var fault = new UdpTransportFaultException(
+            "injected shard death",
+            new InvalidOperationException("injected shard fault"));
+        var transport = new FaultingReceiveTransport(inner, 0, exception: fault);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accept;
+        await using ManagedQuicStream clientFirst = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await using ManagedQuicStream clientSecond = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await using ManagedQuicStream serverFirst = await server.AcceptInboundStreamAsync(cancel.Token);
+        await using ManagedQuicStream serverSecond = await server.AcceptInboundStreamAsync(cancel.Token);
+        server.SessionForTest.EnableCoalesceForTest();
+        byte[] one = new byte[1];
+        Task<int> read = serverFirst.ReadAsync(one, cancel.Token).AsTask();
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (!read.IsCompleted && !serverFirst.MayTakePrePulledRead && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsFalse(read.IsCompleted, "the read did not park before the shard died");
+        byte[] payload = new byte[64 * 1024];
+        ValueTask pendingWrite = default;
+        server.SessionForTest.RunWithGate(() =>
+        {
+            pendingWrite = serverFirst.WriteAsync(payload, cancel.Token);
+            Assert.IsFalse(pendingWrite.IsCompleted, "the large write did not park before the shard died");
+            transport.ArmException(int.MaxValue, fault);
+            transport.ReleaseFaults();
+            WakeReceive(listener.LocalEndPoint);
+            Thread.Sleep(50);
+        });
+
+        Task write = pendingWrite.AsTask();
+        Task both = Task.WhenAll(SettleRead(read), SettleWrite(write));
+        Task finished = await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(2), cancel.Token));
+        Assert.AreSame(both, finished, "the parked read and write did not end within 2 seconds after the shard died");
+        await finished;
+        Assert.IsTrue(server.SessionForTest.IsClosed, "the dead shard left its connection open");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AnAcceptAfterShardDeathFailsAtOnce()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var fault = new UdpTransportFaultException(
+            "injected shard death",
+            new InvalidOperationException("injected shard fault"));
+        var transport = new FaultingReceiveTransport(inner, 0, exception: fault);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        transport.ArmException(int.MaxValue, fault);
+        transport.ReleaseFaults();
+        WakeReceive(listener.LocalEndPoint);
+        UdpTransportFaultException waiting = await Assert.ThrowsExactlyAsync<UdpTransportFaultException>(
+            async () => await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        Assert.AreEqual(fault.Message, waiting.Message, "the waiting accept did not get the shard fault");
+        DateTimeOffset start = DateTimeOffset.UtcNow;
+        UdpTransportFaultException later = await Assert.ThrowsExactlyAsync<UdpTransportFaultException>(
+            async () => await listener.AcceptConnectionAsync(cancel.Token));
+        Assert.AreEqual(fault.Message, later.Message, "a later accept did not fail with the remembered shard fault");
+        Assert.IsTrue(DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(1), "a later accept did not fail at once");
+    }
+
+    [TestMethod]
+    [Timeout(25000)]
+    public async Task ADeadShardClosesItsConnectionsAndLeavesTheOtherShardServing()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport innerA = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        using IUdpPacketTransport innerB = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var faultA = new UdpTransportFaultException(
+            "injected shard A death",
+            new InvalidOperationException("injected shard A fault"));
+        var faultB = new UdpTransportFaultException(
+            "injected shard B death",
+            new InvalidOperationException("injected shard B fault"));
+        var transportA = new FaultingReceiveTransport(innerA, 0, exception: faultA);
+        var transportB = new FaultingReceiveTransport(innerB, 0, exception: faultB);
+        await using ManagedQuicListener listener = ListenOver([transportA, transportB], certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        IPEndPoint endpointA = transportA.LocalEndpoint;
+        IPEndPoint endpointB = transportB.LocalEndpoint;
+
+        Task<ManagedQuicConnection> acceptA = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection clientA = await Connect(endpointA, cancel.Token);
+        await using ManagedQuicConnection serverA = await acceptA.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        Task<ManagedQuicConnection> acceptB = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection clientB = await Connect(endpointB, cancel.Token);
+        await using ManagedQuicConnection serverB = await acceptB.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+
+        transportB.ArmException(int.MaxValue, faultB);
+        transportB.ReleaseFaults();
+        WakeReceive(endpointB);
+        await WaitClosedWithin(serverB, TimeSpan.FromSeconds(3), cancel.Token);
+        Assert.IsTrue(serverB.SessionForTest.IsClosed, "the dead shard left its connection open");
+        Assert.IsFalse(pending.IsCompleted, "an accept failed while another shard was still alive");
+        await clientA.PingAsync(cancel.Token);
+        Assert.IsFalse(serverA.SessionForTest.IsClosed, "the dead shard closed a connection on the living shard");
+
+        await using ManagedQuicConnection clientA2 = await Connect(endpointA, cancel.Token);
+        await using ManagedQuicConnection serverA2 = await pending.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        await clientA2.PingAsync(cancel.Token);
+        Assert.IsFalse(serverA2.SessionForTest.IsClosed, "accepting on the living shard failed after the other shard died");
+
+        Task<ManagedQuicConnection> lastWait = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        transportA.ArmException(int.MaxValue, faultA);
+        transportA.ReleaseFaults();
+        WakeReceive(endpointA);
+        UdpTransportFaultException waiting = await Assert.ThrowsExactlyAsync<UdpTransportFaultException>(
+            async () => await lastWait.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        Assert.AreEqual(faultA.Message, waiting.Message, "the last shard death did not fail the waiting accept");
+        UdpTransportFaultException later = await Assert.ThrowsExactlyAsync<UdpTransportFaultException>(
+            async () => await listener.AcceptConnectionAsync(cancel.Token));
+        Assert.AreEqual(faultA.Message, later.Message, "a later accept did not get the last shard failure");
+        await WaitClosedWithin(serverA, TimeSpan.FromSeconds(3), cancel.Token);
+        Assert.IsTrue(serverA.SessionForTest.IsClosed, "the last shard death left its connection open");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task BothShardsDyingTogetherFailAcceptsWithoutHanging()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport innerA = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        using IUdpPacketTransport innerB = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var faultA = new UdpTransportFaultException(
+            "injected shard A death",
+            new InvalidOperationException("injected shard A fault"));
+        var faultB = new UdpTransportFaultException(
+            "injected shard B death",
+            new InvalidOperationException("injected shard B fault"));
+        var transportA = new FaultingReceiveTransport(innerA, 0, exception: faultA);
+        var transportB = new FaultingReceiveTransport(innerB, 0, exception: faultB);
+        await using ManagedQuicListener listener = ListenOver([transportA, transportB], certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        IPEndPoint endpointA = transportA.LocalEndpoint;
+        IPEndPoint endpointB = transportB.LocalEndpoint;
+        transportA.ArmException(int.MaxValue, faultA);
+        transportB.ArmException(int.MaxValue, faultB);
+        transportA.ReleaseFaults();
+        transportB.ReleaseFaults();
+        WakeBoth(endpointA, endpointB);
+        string? firstFailure = null;
+        try
+        {
+            await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.Fail("the accepts completed while both shards died");
+        }
+        catch (UdpTransportFaultException error)
+        {
+            firstFailure = error.Message;
+        }
+
+        Assert.IsTrue(
+            firstFailure == faultA.Message || firstFailure == faultB.Message,
+            "the waiting accept did not get either shard's fault: " + firstFailure);
+        Task<ManagedQuicConnection> later = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Assert.IsTrue(later.IsFaulted, "an accept after all shards died did not fail at once");
+        try
+        {
+            await later;
+            Assert.Fail("a later accept completed while all shards were dead");
+        }
+        catch (UdpTransportFaultException error)
+        {
+            Assert.AreEqual(firstFailure, error.Message, "a later accept did not get the remembered shard fault");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AShardLoopFaultClosesItsTimerConnectionAndLaterAccepts()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        try
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+            await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+            await using ManagedQuicConnection server = await accept;
+            listener.ArmWakeForTest(DateTimeOffset.UtcNow.AddSeconds(16).UtcTicks);
+            Assert.IsTrue(listener.WakeCreatedForTest, "the timer was not created before the loop fault");
+            listener.FaultNextPassForTest = true;
+            WakeReceive(listener.LocalEndPoint);
+            await WaitClosedWithin(server, TimeSpan.FromSeconds(3), cancel.Token);
+            Assert.IsTrue(server.SessionForTest.IsClosed, "the loop fault left its connection open");
+            Assert.IsTrue(listener.WakeClosedForTest, "the loop fault left its timer open");
+            Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, "the loop fault left its timer armed");
+            QuicException waiting = await Assert.ThrowsExactlyAsync<QuicException>(
+                async () => await listener.AcceptConnectionAsync(cancel.Token));
+            Assert.AreEqual(QuicError.InternalError, waiting.QuicError, "the loop fault did not fail a later accept");
+        }
+        finally
+        {
+            try
+            {
+                await listener.DisposeAsync();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+    }
+
     private static async Task SettleRead(Task<int> read)
     {
         try
@@ -652,15 +872,15 @@ public sealed class QuicListenerFaultContainmentTests
         }
     }
 
-    private static async Task WaitSendFaultAsync(ManagedQuicConnection client, CancellationToken cancellationToken)
+    private static async Task WaitSendFaultAsync(FaultOnceTransport transport, CancellationToken cancellationToken)
     {
         DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
-        while (client.SessionForTest.SendFaultsForTest == 0 && DateTimeOffset.UtcNow < giveUp)
+        while (transport.SendFaults == 0 && DateTimeOffset.UtcNow < giveUp)
         {
             await Task.Delay(10, cancellationToken);
         }
 
-        Assert.IsTrue(client.SessionForTest.SendFaultsForTest > 0, "the injected send fault was not used");
+        Assert.IsTrue(transport.SendFaults > 0, "the injected send fault was not used");
     }
 
     private static async Task<byte[]> ReceiveOneAsync(ManagedQuicConnection server, int length, CancellationToken cancellationToken)
@@ -851,8 +1071,16 @@ public sealed class QuicListenerFaultContainmentTests
         Task<ManagedQuicConnection> first = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         transport.ReleaseFaults();
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await first.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
-        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Task<ManagedQuicConnection> later = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        Assert.IsTrue(later.IsFaulted, "an accept after the shard died did not fail at once");
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await later.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
         await listener.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+
+        using IUdpPacketTransport liveInner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var liveTransport = new FaultingReceiveTransport(liveInner, 0);
+        ManagedQuicListener disposable = ListenOver(liveTransport, certificate);
+        Task<ManagedQuicConnection> pending = disposable.AcceptConnectionAsync(cancel.Token).AsTask();
+        await disposable.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await pending.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
     }
 
@@ -930,6 +1158,28 @@ public sealed class QuicListenerFaultContainmentTests
         }
     }
 
+    private static async Task WaitClosedWithin(ManagedQuicConnection connection, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow + timeout;
+        while (!connection.SessionForTest.IsClosed && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancellationToken);
+        }
+    }
+
+    private static void WakeReceive(IPEndPoint endpoint)
+    {
+        using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        raw.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        raw.SendTo(new byte[] { 0x40 }, endpoint);
+    }
+
+    private static void WakeBoth(IPEndPoint endpointA, IPEndPoint endpointB)
+    {
+        WakeReceive(endpointA);
+        WakeReceive(endpointB);
+    }
+
     private static async Task ConnectQuietly(IPEndPoint remote, CancellationToken cancellationToken)
     {
         try
@@ -946,8 +1196,11 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     private static ManagedQuicListener ListenOver(IUdpPacketTransport transport, X509Certificate2 certificate, TimeSpan? handshakeTimeout = null) =>
+        ListenOver([transport], certificate, handshakeTimeout);
+
+    private static ManagedQuicListener ListenOver(IUdpPacketTransport[] transports, X509Certificate2 certificate, TimeSpan? handshakeTimeout = null) =>
         ManagedQuicListener.CreateForTest(
-            transport,
+            transports,
             (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
             {
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
@@ -1024,6 +1277,14 @@ public sealed class QuicListenerFaultContainmentTests
             Interlocked.Exchange(ref _faultsRemaining, faults);
         }
 
+        internal void ArmException(int faults, Exception exception, bool asynchronousFault = true)
+        {
+            _exception = exception;
+            _socketError = null;
+            _asynchronousFault = asynchronousFault;
+            Interlocked.Exchange(ref _faultsRemaining, faults);
+        }
+
         public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken) =>
             _inner.SendAsync(datagram, destination, cancellationToken);
 
@@ -1076,6 +1337,46 @@ public sealed class QuicListenerFaultContainmentTests
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
             }),
         });
+
+    private static async Task<(ManagedQuicConnection Connection, FaultOnceTransport Transport)> ConnectWithFaultTransport(
+        IPEndPoint remote,
+        CancellationToken cancellationToken)
+    {
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 512 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new FaultOnceTransport(inner);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
+        try
+        {
+            core.UseServerCertificateValidation(QuicTestCertificates.Accept);
+            core.UseRevocationMode(X509RevocationMode.NoCheck);
+            byte[] localId = QuicConnectionSession.NewConnectionId();
+            core.StartClient(
+                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
+                localId,
+                QuicConnectionSession.NewConnectionId(),
+                QuicConnectionSession.Parameters(client: true, localId, 16, 16, 0, 0),
+                default,
+                "localhost",
+                QuicConnectionSession.ProtocolNames(null));
+            session.StartClientLoop();
+            var connection = new ManagedQuicConnection(session);
+            await session.Handshake.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return (connection, transport);
+        }
+        catch
+        {
+            await session.StopAsync().ConfigureAwait(false);
+            session.Dispose();
+            throw;
+        }
+    }
 
     private static ValueTask<ManagedQuicConnection> Connect(IPEndPoint remote, CancellationToken cancellationToken) =>
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions

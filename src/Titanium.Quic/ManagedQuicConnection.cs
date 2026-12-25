@@ -119,7 +119,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
                     (ulong)options.MaxInboundUnidirectionalStreams,
                     idleMs,
                     (ulong)options.MaxDatagramFrameSize,
-                    QuicConnectionSession.AckDelayExponentForTest),
+                    options.AckDelayExponentForTest),
                 default,
                 serverName,
                 QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),

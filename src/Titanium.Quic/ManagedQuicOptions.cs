@@ -109,6 +109,9 @@ public sealed class ManagedQuicClientConnectionOptions
     /// </summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
 
+    /// <summary>Test hook. The client advertises this <c>ack_delay_exponent</c>.</summary>
+    internal ulong AckDelayExponentForTest { get; set; } = 3;
+
     /// <summary>
     /// When true, and <see cref="EarlyDataSession"/> is set, a resumed connection may send the bytes in <see cref="EarlyData"/> as QUIC 0-RTT.
     /// Off by default. The bytes are not forward secret. A fingerprint profile suppresses the offer.

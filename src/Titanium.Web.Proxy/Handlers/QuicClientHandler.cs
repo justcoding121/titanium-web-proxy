@@ -570,7 +570,7 @@ public partial class ProxyServer
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Error accepting QUIC connection on {EndPoint}", endPoint.ProxyEndPoint);
-                continue;
+                break;
             }
 
             if (!endPoint.PendingManagedQuicAuthArgs.TryGetValue(connection, out var authArgs))

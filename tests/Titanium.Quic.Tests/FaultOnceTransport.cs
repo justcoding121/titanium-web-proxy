@@ -19,6 +19,10 @@ internal sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int _failNextSend;
 
+    private int _failNextSendMinCount = 1;
+
+    private int _sendFaults;
+
     private Exception? _nextSendError;
 
     public FaultOnceTransport(IUdpPacketTransport inner)
@@ -28,6 +32,8 @@ internal sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
     public int DatagramsSent => Volatile.Read(ref _datagramsSent);
+
+    public int SendFaults => Volatile.Read(ref _sendFaults);
 
     public IPEndPoint LocalEndpoint => _inner.LocalEndpoint;
 
@@ -48,10 +54,11 @@ internal sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public void FailNextSend() => FailNextSend(new SocketException((int)SocketError.NetworkUnreachable));
 
-    public void FailNextSend(Exception exception)
+    public void FailNextSend(Exception exception, int minimumDatagrams = 1)
     {
         ArgumentNullException.ThrowIfNull(exception);
         _nextSendError = exception;
+        Volatile.Write(ref _failNextSendMinCount, minimumDatagrams);
         Volatile.Write(ref _failNextSend, 1);
     }
 
@@ -84,8 +91,10 @@ internal sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdp
     {
         Interlocked.Add(ref _datagramsSent, count);
         _sentByDestination.AddOrUpdate(destination, count, (_, existing) => existing + count);
-        if (Interlocked.Exchange(ref _failNextSend, 0) != 0)
+        if (count >= Volatile.Read(ref _failNextSendMinCount)
+            && Interlocked.Exchange(ref _failNextSend, 0) != 0)
         {
+            Interlocked.Increment(ref _sendFaults);
             Exception error = _nextSendError ?? new SocketException((int)SocketError.NetworkUnreachable);
             _nextSendError = null;
             throw error;
