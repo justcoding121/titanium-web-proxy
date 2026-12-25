@@ -659,6 +659,50 @@ internal static partial class Http3RequestStream
             }
             catch (Exception ex)
             {
+                if (!stream.ResponseStarted
+                    && !cancellationToken.IsCancellationRequested
+                    && !IsQuicAbort(ex))
+                {
+                    logger.LogWarning(ex, "HTTP/3 stream {StreamId} origin failure before response", stream.Id);
+                    try
+                    {
+                        Response response;
+                        if (sessionArgs != null)
+                        {
+                            OriginFailureResponses.Apply(sessionArgs, ex);
+                            response = sessionArgs.HttpClient.Response;
+                        }
+                        else
+                        {
+                            response = OriginFailureResponses.CreateResponse(ex, HttpHeader.Version30);
+                        }
+
+                        await SendResponseAsync(stream, response, qpackContext, CancellationToken.None);
+                        qpackContext?.InFlightMinAbsoluteIndex.TryRemove(stream.Id, out _);
+                        if (streamState != null)
+                            streamState.ResponseClosed = true;
+                        if (stream.CanWrite)
+                            stream.CompleteWrites();
+                        return;
+                    }
+                    catch (Exception writeEx)
+                    {
+                        // client already gone
+                        if (logger.IsEnabled(LogLevel.Debug))
+                            logger.LogDebug(writeEx, "HTTP/3 stream {StreamId} failed to send error response", stream.Id);
+                        try
+                        {
+                            stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+                        }
+                        catch (Exception)
+                        {
+                            // already aborted / disposed
+                        }
+
+                        return;
+                    }
+                }
+
                 logger.LogError(ex, "Unhandled error on HTTP/3 stream {StreamId}", stream.Id);
                 try
                 {
@@ -952,10 +996,18 @@ internal static partial class Http3RequestStream
                     {
                         if (fwd.InterimQpack != null)
                         {
-                            foreach (var interim in fwd.InterimQpack)
+                            var responseStarted = stream.ResponseStarted;
+                            try
                             {
-                                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, interim, streamToken);
-                                await stream.FlushAsync(streamToken);
+                                foreach (var interim in fwd.InterimQpack)
+                                {
+                                    await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, interim, streamToken);
+                                    await stream.FlushAsync(streamToken);
+                                }
+                            }
+                            finally
+                            {
+                                stream.ResponseStarted = responseStarted;
                             }
                         }
 
@@ -1533,6 +1585,7 @@ internal static partial class Http3RequestStream
     private static async Task SendInterimResponseAsync(
         Http3QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
     {
+        var responseStarted = stream.ResponseStarted;
         var headers = new List<(string, string)> { (":status", StatusCodeString(response.StatusCode)) };
         foreach (var header in response.Headers)
         {
@@ -1551,6 +1604,7 @@ internal static partial class Http3RequestStream
         }
         finally
         {
+            stream.ResponseStarted = responseStarted;
             scratch.Return();
         }
     }
