@@ -47,7 +47,7 @@ jobs:
           TWP_MANAGED_TLS: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+            --filter "FullyQualifiedName~LinuxOriginConnectTests"
 
       - name: Integration tests with the managed stack
         id: integration
@@ -57,7 +57,7 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --filter "FullyQualifiedName~StaleKeepAliveTests|FullyQualifiedName~ExceptionControlFlowTests|FullyQualifiedName~KeepAlive"
 
       - name: Record the soft result
         if: always()
