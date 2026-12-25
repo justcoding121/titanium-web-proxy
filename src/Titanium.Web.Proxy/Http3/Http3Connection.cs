@@ -570,6 +570,18 @@ internal sealed class Http3Connection
     internal void HandoffRequest(Http3QuicStream stream, Http3Frame? prefetched, CancellationToken ct) =>
         _backgroundTasks.Consume(HandleRequestStreamAsync(stream, ct, prefetched));
 
+    internal bool TryHandoffToFlat(Http3QuicStream stream, CancellationToken ct)
+    {
+        if (!H3FlatRequestRunner.CanAttempt(_server, _endPoint, _authArgs)
+            || !H3FlatRequestRunner.TryTake(out var runner))
+        {
+            return false;
+        }
+
+        runner.Begin(this, stream, ct);
+        return true;
+    }
+
     /// <summary>
     ///     After the origin wrote a head the loop does not finish, today's relay takes the same
     ///     origin socket and every byte already read. The request is not sent again.

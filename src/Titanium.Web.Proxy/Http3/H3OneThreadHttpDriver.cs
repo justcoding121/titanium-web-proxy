@@ -367,12 +367,6 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         var total = header + (int)length;
-        if (_filled > total)
-        {
-            _stream.Unread(_buf.AsSpan(total, _filled - total));
-            _filled = total;
-        }
-
         var headersFit = _filled == total;
         if (_headers == null)
         {
@@ -427,10 +421,7 @@ internal sealed class H3OneThreadHttpDriver
             || hasBody
             || Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
         {
-            var frame = CopyFrame(type, header, (int)length);
-            Http3RequestStream.ReturnHeaderList(_headers);
-            _headers = null;
-            HandoffBeforeWrite(frame, "not-loop-get");
+            HandoffToFlatBeforeWrite("not-loop-get");
             return;
         }
 
@@ -1135,6 +1126,34 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _connection.HandoffRequest(_stream, frame, _token);
+    }
+
+    private void HandoffToFlatBeforeWrite(string reason)
+    {
+        if (Interlocked.Exchange(ref _settled, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref HandoffsBeforeWrite);
+        HandoffReasons.AddOrUpdate(reason, 1, static (_, n) => n + 1);
+        if (_headers != null)
+        {
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+        }
+
+        if (_filled > 0)
+        {
+            _stream.Unread(_buf.AsSpan(0, _filled));
+            _filled = 0;
+        }
+
+        ReleaseBuffers();
+        if (!_connection.TryHandoffToFlat(_stream, _token))
+        {
+            _connection.HandoffRequest(_stream, null, _token);
+        }
     }
 
     private void HandoffAfterHead(string reason)
