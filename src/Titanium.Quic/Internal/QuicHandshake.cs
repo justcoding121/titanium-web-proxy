@@ -3905,32 +3905,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return SealAndRestart(ref cursor);
         }
 
-        int chunk = (int)Math.Min(Math.Min(limit - header, end - at), blockEnd);
-        int baseHeader = header - 2;
-        int bestHeader = baseHeader + QuicVarInt.Size((ulong)chunk);
-        int bestTotal = bestHeader + chunk;
-        for (int lengthSize = 1; lengthSize <= 2; lengthSize++)
-        {
-            int candidateHeader = baseHeader + lengthSize;
-            long candidateRoom = limit - candidateHeader;
-            if (candidateRoom <= 0)
-            {
-                continue;
-            }
-
-            int candidateChunk = (int)Math.Min(Math.Min(candidateRoom, end - at), blockEnd);
-            if (candidateChunk <= 0 || QuicVarInt.Size((ulong)candidateChunk) != lengthSize)
-            {
-                continue;
-            }
-
-            int total = candidateHeader + candidateChunk;
-            if (total > bestTotal)
-            {
-                bestTotal = total;
-                chunk = candidateChunk;
-            }
-        }
+        // The header reserves two bytes for the length. A chunk under 64 bytes needs one, so the other carries data.
+        long room = limit - header;
+        room = room < 63 ? room + 1 : room;
+        int chunk = (int)Math.Min(Math.Min(room, end - at), blockEnd);
         bool lastByte = at + chunk == end && LastOutgoing(ready, index) && _flow.FinishPending(outgoing.StreamId);
         if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, ref cursor))
         {
