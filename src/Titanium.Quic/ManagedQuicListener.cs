@@ -1585,7 +1585,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Forget(string key, Tracked tracked)
+    internal void Forget(string key, Tracked tracked)
     {
         lock (_gate)
         {
