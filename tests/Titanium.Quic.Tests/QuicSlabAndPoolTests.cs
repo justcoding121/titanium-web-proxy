@@ -108,7 +108,7 @@ public sealed class QuicSlabAndPoolTests
     public void SlabIsBoundedAndFallsBackToArrayPoolWhenFull()
     {
         var slab = new ShortHeaderDatagramSlab();
-        var buffers = new byte[ShortHeaderDatagramSlab.MaxPerClass][];
+        var buffers = new byte[ShortHeaderDatagramSlab.MaxSmall][];
         for (int i = 0; i < buffers.Length; i++)
         {
             buffers[i] = slab.Rent(100);
@@ -122,11 +122,11 @@ public sealed class QuicSlabAndPoolTests
             slab.Return(buffers[i]);
         }
 
-        Assert.AreEqual(ShortHeaderDatagramSlab.MaxPerClass, slab.PooledCount);
+        Assert.AreEqual(ShortHeaderDatagramSlab.MaxSmall, slab.PooledCount);
 
         // Returning the extra buffer while the class is full must fall back to ArrayPool.
         slab.Return(extra);
-        Assert.AreEqual(ShortHeaderDatagramSlab.MaxPerClass, slab.PooledCount);
+        Assert.AreEqual(ShortHeaderDatagramSlab.MaxSmall, slab.PooledCount);
     }
 
     [TestMethod]
@@ -154,6 +154,27 @@ public sealed class QuicSlabAndPoolTests
 
         Assert.AreEqual(0, slab.PooledCount, "slab still holds buffers after renting a full burst");
         Assert.AreEqual(count, reused.Count, "a full burst did not come from the slab's own buffers");
+    }
+
+    [TestMethod]
+    [DataRow(4096)]
+    [DataRow(16384)]
+    [DataRow(65536)]
+    public void SlabKeepsOnlyAFewLargeBuffers(int size)
+    {
+        var slab = new ShortHeaderDatagramSlab();
+        var buffers = new byte[ManagedQuicListener.ShortHeaderQueue.Capacity][];
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            buffers[i] = slab.Rent(size);
+        }
+
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            slab.Return(buffers[i]);
+        }
+
+        Assert.AreEqual(64, slab.PooledCount, "a burst of large datagrams must not stay with the connection");
     }
 
     [TestMethod]

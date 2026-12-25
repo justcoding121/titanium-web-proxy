@@ -2597,20 +2597,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 /// <summary>
 /// A bounded, thread-safe pool of short-header datagram buffers owned by one connection's queue.
 /// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
-/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Each class keeps at most
-/// <see cref="MaxPerClass"/> buffers, and every buffer is SOH (at most 65,536 B, no LOH). A rent from an
-/// empty class falls back to <see cref="ArrayPool{T}.Shared"/>; a return to a full class falls back to
-/// <see cref="ArrayPool{T}.Shared"/>. The cap matches the queue capacity, because the queue can reserve that
-/// many datagrams at once and a smaller slab sends every burst above it through the shared pool, which
-/// refills by allocating.
+/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Every buffer is SOH (at most 65,536 B, no LOH).
+/// A rent from an empty class and a return to a full class fall back to <see cref="ArrayPool{T}.Shared"/>.
+/// The smallest class holds a whole queue of datagrams, because every ordinary packet uses it and a smaller
+/// class sends each burst above it through the shared pool, which refills by allocating. The larger classes
+/// keep at most <see cref="MaxPerLargeClass"/> each, so one connection cannot hold tens of megabytes.
 /// </summary>
 internal sealed class ShortHeaderDatagramSlab
 {
-    // Per-class cap, equal to the queue's datagram capacity (ShortHeaderQueue.Capacity) so a full queue
-    // can always be returned and reused.
-    internal const int MaxPerClass = 512;
+    // The 2 KiB class: 1 MiB at most.
+    internal const int MaxSmall = ManagedQuicListener.ShortHeaderQueue.Capacity;
 
-    internal const int MaxBuffers = MaxPerClass * 4;
+    // Each of the 4, 16 and 64 KiB classes: 5.25 MiB at most for the three together.
+    internal const int MaxPerLargeClass = 64;
 
     // Power-of-two class sizes, all <= 65,536 B (SOH). ArrayPool<byte>.Shared returns the smallest
     // power-of-two bucket >= the request, so a buffer's Length maps back to its class unambiguously.
@@ -2626,7 +2625,7 @@ internal sealed class ShortHeaderDatagramSlab
     {
         for (int i = 0; i < _stacks.Length; i++)
         {
-            _stacks[i] = new byte[MaxPerClass][];
+            _stacks[i] = new byte[i == 0 ? MaxSmall : MaxPerLargeClass][];
         }
     }
 
@@ -2686,7 +2685,7 @@ internal sealed class ShortHeaderDatagramSlab
         lock (_gate)
         {
             int count = _counts[cls];
-            if (count < MaxPerClass)
+            if (count < _stacks[cls].Length)
             {
                 _stacks[cls][count] = buffer;
                 _counts[cls] = count + 1;
