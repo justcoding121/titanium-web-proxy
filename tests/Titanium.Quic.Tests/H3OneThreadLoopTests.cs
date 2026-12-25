@@ -663,7 +663,12 @@ public sealed class H3OneThreadLoopTests
         pair.Server.SessionForTest.HidePendingTransmitForTest = true;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
-        Task echo = EchoOnce(pair);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 7 }, completeWrites: true, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        var buffer = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(buffer, cancel.Token), "the server reads the request before the loop stops receiving");
         DateTime taken = DateTime.UtcNow.AddSeconds(5);
         while (pair.Server.SessionForTest.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
         {
@@ -673,8 +678,61 @@ public sealed class H3OneThreadLoopTests
         Assert.IsNull(pair.Server.SessionForTest.IncompleteFlushForTest, "the loop took the incomplete send");
         loop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
-        await echo.WaitAsync(TimeSpan.FromSeconds(15));
+        await inbound.WriteAsync(buffer, completeWrites: true, cancel.Token);
+        buffer[0] = 0;
+        Assert.AreEqual(1, await outbound.ReadAsync(buffer, cancel.Token));
+        Assert.AreEqual(7, buffer[0]);
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IncompleteFlushWithNoStagedPacketIsFlushedAgain()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        DateTime calm = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < calm)
+        {
+            long next = session.NextTimeoutTicksFast();
+            if (!session.HasPendingTransmit && (next == 0 || next > DateTime.UtcNow.AddSeconds(2).Ticks))
+            {
+                break;
+            }
+
+            await Task.Delay(5);
+        }
+
+        Assert.IsFalse(session.HasPendingTransmit, "the session starts with no staged packet");
+        loop.SkipCoalescedFlushForTest = true;
+        loop.SkipUdpDrainForTest = true;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.IncompleteFlushForTest = pending.Task;
+        int flushesBefore = session.LoopFlushCountForTest;
+        loop.Post(() =>
+        {
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+        });
+        hold.Set();
+        DateTime retried = DateTime.UtcNow.AddSeconds(5);
+        while (session.LoopFlushCountForTest < flushesBefore + 2 && DateTime.UtcNow < retried)
+        {
+            await Task.Delay(5);
+        }
+
+        int flushes = session.LoopFlushCountForTest;
+        pending.TrySetResult(true);
+        Assert.IsTrue(
+            flushes >= flushesBefore + 2,
+            "an incomplete flush with no staged packet must be flushed again on the loop, before=" + flushesBefore + " after=" + flushes);
     }
 
     [TestMethod]
@@ -761,14 +819,38 @@ public sealed class H3OneThreadLoopTests
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
+        // The loop may still have a handshake packet to send. The hook and the ping are queued back to back while
+        // the loop is held, so no other flush can take the incomplete send.
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        loop.Post(() => pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task);
         Task ping = pair.Server.PingAsync().AsTask();
+        hold.Set();
         await Task.Delay(40);
+        Assert.IsNull(pair.Server.SessionForTest.IncompleteFlushForTest, "the ping took the incomplete send");
         Assert.IsFalse(ping.IsCompleted, "the posted flush waited for the incomplete send");
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IdleLoopWithOneOpenConnectionDoesNotSpin()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await Task.Delay(50);
+        int waits = loop.EpollWaitCountForTest;
+        await Task.Delay(1000);
+        int idleWaits = loop.EpollWaitCountForTest - waits;
+        Assert.IsTrue(idleWaits < 80, "an idle loop with one open connection must sleep, waits=" + idleWaits);
     }
 
     [TestMethod]

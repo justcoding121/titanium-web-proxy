@@ -51,6 +51,12 @@ internal sealed class H3OneThreadHttpDriver
 
     internal static int LoopRecvCountForTest => LoopForTest?.RecvCountForTest ?? -1;
 
+    internal static int LoopPostedTotalForTest => LoopForTest?.PostedTotalForTest ?? -1;
+
+    internal static int LoopSendCountForTest => LinuxUdp.SendCount;
+
+    internal static void ResetLoopSendCountForTest() => LinuxUdp.SendCount = 0;
+
     static H3OneThreadHttpDriver()
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) => DumpHttpCounts();
@@ -118,7 +124,18 @@ internal sealed class H3OneThreadHttpDriver
     private bool _counted;
     private ValueTaskAwaiter<int> _readAwaiter;
     private bool _waitingRead;
+    private bool _pausedForRoom;
+    private int _bytesSinceFlush;
+    private int _relayHeld;
     private readonly Action _onWriteDone;
+    private readonly Action _resumeFromRoom;
+
+    // Unsent stream bytes. Reuse the 64 KiB relay buffer size already used on the flat path.
+    private const int BodyHighWater = H3DataWire.BufferBytes;
+    private const int BodyLowWater = H3DataWire.BufferBytes / 2;
+
+    // Two owned relay buffers may be in flight so the next 64 KiB can be written while the first waits for ACK.
+    private const int BodyHeldHighWater = H3DataWire.BufferBytes * 2;
 
     private H3OneThreadHttpDriver(
         Http3Connection connection,
@@ -132,6 +149,7 @@ internal sealed class H3OneThreadHttpDriver
         _loop = loop;
         _continue = Continue;
         _onWriteDone = OnWriteDone;
+        _resumeFromRoom = ResumeFromRoom;
         _buf = ArrayPool<byte>.Shared.Rent(1024);
     }
 
@@ -617,7 +635,7 @@ internal sealed class H3OneThreadHttpDriver
 
         try
         {
-            if (_writePending || ClientReset())
+            if (_writePending || _pausedForRoom || ClientReset())
             {
                 if (ClientReset())
                 {
@@ -755,13 +773,19 @@ internal sealed class H3OneThreadHttpDriver
     {
         while (_bodySent < _bodyLength)
         {
-            if (_writePending || ClientReset())
+            if (_writePending || _pausedForRoom || ClientReset())
             {
                 if (ClientReset())
                 {
                     Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
                 }
 
+                return;
+            }
+
+            if (BodyAtHighWater())
+            {
+                PauseForRoom();
                 return;
             }
 
@@ -808,22 +832,53 @@ internal sealed class H3OneThreadHttpDriver
             }
         }
 
-        var available = _origin!.Stream.UnreadCount;
-        var take = Math.Min(available, _bodyLength - _bodySent);
-        take = Math.Min(take, H3DataWire.MaxPayload);
+        // The origin parse buffer is 8 KiB. Pack into one relay buffer so a DATA frame is not
+        // handed off, and a 64 KiB send buffer held, for every origin read.
+        var buffer = RentRelay();
+        var take = 0;
+        while (take < H3DataWire.MaxPayload && _bodySent + take < _bodyLength)
+        {
+            if (_origin!.Stream.UnreadCount == 0)
+            {
+                FillOrigin();
+            }
+
+            var available = _origin.Stream.UnreadCount;
+            if (available <= 0)
+            {
+                break;
+            }
+
+            var chunk = Math.Min(available, _bodyLength - _bodySent - take);
+            chunk = Math.Min(chunk, H3DataWire.MaxPayload - take);
+            _origin.Stream.UnreadSpan.Slice(0, chunk).CopyTo(buffer.AsSpan(H3DataWire.HeaderReserve + take, chunk));
+            _origin.Stream.ConsumeUnread(chunk);
+            take += chunk;
+        }
+
         if (take <= 0)
         {
+            ReturnRelay(buffer);
             return true;
         }
 
-        var buffer = RentRelay();
-        _origin.Stream.UnreadSpan.Slice(0, take).CopyTo(buffer.AsSpan(H3DataWire.HeaderReserve, take));
-        _origin.Stream.ConsumeUnread(take);
         var start = H3DataWire.PrefixDataHeader(buffer, take);
         _bodySent += take;
+        _bytesSinceFlush += take;
         var last = _bodySent >= _bodyLength;
         Interlocked.Exchange(ref FirstBodyWriteForTest, 1);
-        return WriteOwned(buffer, start, H3DataWire.HeaderReserve - start + take, last);
+        if (!WriteOwned(buffer, start, H3DataWire.HeaderReserve - start + take, last))
+        {
+            return false;
+        }
+
+        if (!last && BodyAtHighWater())
+        {
+            PauseForRoom();
+            return false;
+        }
+
+        return true;
     }
 
     private bool WriteHeaders()
@@ -845,45 +900,82 @@ internal sealed class H3OneThreadHttpDriver
         if (write.IsCompletedSuccessfully)
         {
             write.GetAwaiter().GetResult();
-            return FlushClient();
+            return true;
         }
 
         PauseForWrite(write, flush: false);
         return false;
     }
 
-    private bool FlushClient()
+    private int BodyQueued()
     {
-        var flush = _stream.FlushAsync(_token);
-        if (flush.IsCompletedSuccessfully)
+        int unsent = _stream.StreamSendUnsent;
+        int pending = _stream.StreamSendPending;
+        int queued = unsent > pending ? unsent : pending;
+        if (_bytesSinceFlush > queued)
         {
-            flush.GetAwaiter().GetResult();
-            return WaitForSendRoom();
+            queued = _bytesSinceFlush;
         }
 
-        PauseForWrite(new ValueTask(flush), flush: true);
-        return false;
+        return queued;
     }
 
-    private bool WaitForSendRoom()
+    private bool BodyAtHighWater()
     {
-        if (_stream.StreamSendPending <= 0)
+        // Owned relay buffers stay rented until the peer acknowledges the frames, so unsent
+        // stream bytes drop to zero after a flush while memory is still held.
+        return BodyQueued() >= BodyHighWater || _relayHeld >= BodyHeldHighWater;
+    }
+
+    private void PauseForRoom()
+    {
+        if (_pausedForRoom || _settled != 0)
         {
-            return true;
+            return;
         }
 
-        var room = _stream.WaitForSendRoomAsync();
-        if (room.IsCompletedSuccessfully)
+        _pausedForRoom = true;
+        _loop.AddPausedWriter(_resumeFromRoom);
+    }
+
+    private void ResumeFromRoom()
+    {
+        if (_settled != 0)
         {
-            room.GetAwaiter().GetResult();
-            if (_stream.StreamSendPending <= 0)
+            _pausedForRoom = false;
+            return;
+        }
+
+        _bytesSinceFlush = 0;
+        int unsent = _stream.StreamSendUnsent;
+        int pending = _stream.StreamSendPending;
+        if (unsent >= BodyLowWater || pending >= BodyLowWater || _relayHeld >= BodyHeldHighWater)
+        {
+            _loop.AddPausedWriter(_resumeFromRoom);
+            return;
+        }
+
+        _pausedForRoom = false;
+        try
+        {
+            if (ClientReset())
             {
-                return true;
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                return;
             }
-        }
 
-        PauseForWrite(room, flush: true);
-        return false;
+            if (_bodyLength > 0)
+            {
+                ReadBody();
+                return;
+            }
+
+            OnOriginReady(0);
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+        }
     }
 
     private void PauseForWrite(ValueTask write, bool flush)
@@ -902,46 +994,48 @@ internal sealed class H3OneThreadHttpDriver
 
     private void OnWriteDone()
     {
-        _loop.Post(() =>
+        if (_loop.IsCurrent)
         {
-            if (_settled != 0)
+            FinishWriteDone();
+            return;
+        }
+
+        _loop.Post(FinishWriteDone);
+    }
+
+    private void FinishWriteDone()
+    {
+        if (_settled != 0)
+        {
+            _writePending = false;
+            _pendingClientWrite = default;
+            return;
+        }
+
+        try
+        {
+            var pending = _pendingClientWrite;
+            _pendingClientWrite = default;
+            _writePending = false;
+            pending.GetAwaiter().GetResult();
+            if (ClientReset())
             {
-                _writePending = false;
-                _pendingClientWrite = default;
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
                 return;
             }
 
-            try
+            if (_bodyLength > 0)
             {
-                var pending = _pendingClientWrite;
-                var wasFlush = _pendingIsFlush;
-                _pendingClientWrite = default;
-                _writePending = false;
-                pending.GetAwaiter().GetResult();
-                if (!wasFlush && !FlushClient())
-                {
-                    return;
-                }
-
-                if (ClientReset())
-                {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
-                    return;
-                }
-
-                if (_bodyLength > 0)
-                {
-                    ReadBody();
-                    return;
-                }
-
-                OnOriginReady(0);
+                ReadBody();
+                return;
             }
-            catch (Exception ex)
-            {
-                Fail(ex);
-            }
-        });
+
+            OnOriginReady(0);
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+        }
     }
 
     private void FinishBody()
@@ -978,6 +1072,7 @@ internal sealed class H3OneThreadHttpDriver
         _relayHandedOff = false;
         Interlocked.Increment(ref RelayBuffersRentedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, buffer.Length);
+        _relayHeld += buffer.Length;
         return buffer;
     }
 
@@ -985,6 +1080,7 @@ internal sealed class H3OneThreadHttpDriver
     {
         Interlocked.Increment(ref RelayBuffersReturnedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, -buffer.Length);
+        _relayHeld -= buffer.Length;
         _connection.ServerForRunner.BufferPool.ReturnBuffer(buffer);
         if (ReferenceEquals(_relayBuf, buffer))
         {
@@ -1090,6 +1186,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         CountCompletion();
+        _loop.RemovePausedWriter(_resumeFromRoom);
         ReleaseOrigin(close: _closeOrigin || (_origin?.Stream.IsClosed ?? true));
         ReleaseBuffers();
         if (_headers != null)
@@ -1120,6 +1217,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        _loop.RemovePausedWriter(_resumeFromRoom);
         UnwatchOrigin();
         ReleaseOrigin(close: true);
         ReleaseBuffers();
