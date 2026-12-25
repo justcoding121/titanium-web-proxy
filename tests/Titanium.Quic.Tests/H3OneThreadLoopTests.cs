@@ -28,6 +28,7 @@ public sealed class H3OneThreadLoopTests
         H3OneThreadGate.FailStartForTest = false;
         H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
+        ManagedQuicListener.ThrowOnNextPendingFlushForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
         QuicConnectionSession.HidePendingTransmitForTest = false;
@@ -596,6 +597,34 @@ public sealed class H3OneThreadLoopTests
         QuicConnectionSession.HidePendingTransmitForTest = true;
         await pair.Server.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PendingFlushFaultDoesNotSkipTheNextConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        await using Pair second = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        Task pingFirst = first.Server.PingAsync().AsTask();
+        Task pingSecond = second.Server.PingAsync().AsTask();
+        ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
+        int turns = loop.TurnCountForTest;
+        hold.Set();
+        await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(loop.TurnCountForTest - turns <= 3, "the next connection must flush on the same turn as the fault");
+        try
+        {
+            await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception)
+        {
+        }
     }
 
     [TestMethod]
