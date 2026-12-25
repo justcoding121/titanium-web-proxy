@@ -353,6 +353,17 @@ public sealed partial class ManagedQuicListener
 
         internal int Index => _index;
 
+        /// <summary>Test hook. Walks the owned connections for the earliest deadline as a turn does after a change.</summary>
+        internal long RecomputeDeadlineForTest()
+        {
+            lock (_deadlineGate)
+            {
+                _deadlineDirty = 1;
+            }
+
+            return EarliestDeadline();
+        }
+
         internal int OriginWatchCountForTest => _origins.Count;
 
         /// <summary>Registers an origin socket on this loop. Only the loop thread may call this.</summary>
@@ -966,7 +977,9 @@ public sealed partial class ManagedQuicListener
                     for (int i = 0; i < _owned.Count; i++)
                     {
                         Tracked tracked = _owned[i];
-                        if (tracked.Removed || tracked.Session.IsDisposed || tracked.Session.FastClosed)
+                        // Never take a session gate here: a session publishes its deadline under its gate and then
+                        // waits for _deadlineGate, so that would be a deadlock. FastClosed also covers a disposed session.
+                        if (tracked.Removed || tracked.Session.FastClosed)
                         {
                             continue;
                         }
