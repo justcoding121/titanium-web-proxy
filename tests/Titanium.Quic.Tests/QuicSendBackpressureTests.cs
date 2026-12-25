@@ -99,6 +99,41 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    [DataRow(true, DisplayName = "the client cancels its upload")]
+    [DataRow(false, DisplayName = "the server stops reading a finished upload")]
+    public async Task UnreadUploadsDoNotUseUpTheConnection(bool clientCancels)
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(ChunkBytes, 5);
+        int uploads = (int)(QuicFlow.ReceiveWindowBytes / ChunkBytes) * 2;
+        byte[] first = new byte[1];
+        for (int i = 0; i < uploads; i++)
+        {
+            await using ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await upload.WriteAsync(chunk, cancel.Token);
+            await using ManagedQuicStream unread = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            Assert.AreEqual(1, await unread.ReadAsync(first, cancel.Token));
+            if (clientCancels)
+            {
+                upload.Abort(QuicAbortDirection.Write, 0x10c);
+            }
+            else
+            {
+                upload.CompleteWrites();
+                unread.Abort(QuicAbortDirection.Read, 0x10c);
+            }
+        }
+
+        // The connection still has room for a whole upload.
+        Task write = WriteAll(session.Outbound, chunk, cancel.Token);
+        byte[] got = await ReadExact(session.Inbound, chunk.Length, cancel.Token);
+        await write;
+        CollectionAssert.AreEqual(chunk, got);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task AClientResetEndsAPausedWrite()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
