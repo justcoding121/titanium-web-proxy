@@ -44,6 +44,50 @@ public sealed class LinuxOriginConnectTests
     }
 
     [TestMethod]
+    public async Task WaitConnectHonoursACancelledTokenAndADisposedRegistration()
+    {
+        RequireLinux();
+        using var listener = Listen();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        socket.Blocking = false;
+        try
+        {
+            socket.Connect(listener.LocalEndpoint!);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
+        {
+        }
+
+        Assert.IsTrue(LinuxEpollEngine.TryRegister(socket, out LinuxEpollEngine.Registration? registration));
+        Assert.IsNotNull(registration);
+        using (registration)
+        {
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                async () => await registration.WaitConnectAsync(registration.WriteEpoch, cancelled.Token));
+        }
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            async () => await registration.WaitConnectAsync(registration.WriteEpoch, CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task FailedRegistrationCancelStopsTheWaitWithoutASecondConnect()
+    {
+        RequireLinux();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        using var cancel = new CancellationTokenSource();
+        LinuxOriginConnect.FailRegisterForTest = true;
+        Task connect = LinuxOriginConnect.ConnectAsync(
+            socket, new IPEndPoint(IPAddress.Parse("192.0.2.1"), 81), cancel.Token);
+        await Task.Delay(80);
+        cancel.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            () => connect.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [TestMethod]
     public async Task LostWakeupAfterPollStillCompletesASuccessfulConnect()
     {
         RequireLinux();
