@@ -703,7 +703,9 @@ internal static partial class Http3OriginBridge
         BeforeQuicAuthenticateEventArgs authArgs,
         Http3QuicStream? respondOn = null,
         Action<SessionEventArgs?, Http3StreamState>? onSessionCreated = null,
-        Http3Connection? streamOwner = null)
+        Http3Connection? streamOwner = null,
+        TcpServerConnection? preconnected = null,
+        bool skipOriginWrite = false)
     {
         var target = ResolveFlatOriginTarget(endPoint, authority, isHttps, qpackContext?.AuthorityCache);
         CancellationTokenSource? cts = null;
@@ -747,7 +749,12 @@ internal static partial class Http3OriginBridge
                 var bodyCommitted = smallBody is { Length: > 0 } && method is "POST" or "PUT";
                 try
                 {
-                    if (!(attempt == 0
+                    if (attempt == 0 && preconnected != null)
+                    {
+                        connection = preconnected;
+                        preconnected = null;
+                    }
+                    else if (!(attempt == 0
                           && TryRentFlatOrigin(clientConnection, server, target, out var rented)
                           && rented != null))
                     {
@@ -762,6 +769,8 @@ internal static partial class Http3OriginBridge
                         connection = rented;
                     }
 
+                    if (!skipOriginWrite)
+                    {
                     var headerBuilder = HeaderBuilder.Rent();
                     try
                     {
@@ -791,6 +800,9 @@ internal static partial class Http3OriginBridge
                     {
                         HeaderBuilder.Return(headerBuilder);
                     }
+                    }
+
+                    skipOriginWrite = false;
 
                     if (!HeaderBlockReady(connection.Stream))
                     {
