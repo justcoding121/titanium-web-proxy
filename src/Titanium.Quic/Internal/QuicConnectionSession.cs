@@ -410,7 +410,6 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         // Test hook: a stalled worker. See HoldForTest.
         HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
-        bool handled = false;
         lock (_gate)
         {
             if (_disposed)
@@ -427,13 +426,10 @@ internal sealed class QuicConnectionSession : IDisposable
 
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
             PublishNextTimeoutLocked();
-            handled = true;
         }
 
-        if (handled)
-        {
-            FlushPeerAccept();
-        }
+        // Accept is flushed once at the end of the drain pass, after inbound delivery and the
+        // acknowledgement. Flushing here would start request work in the middle of a datagram batch.
     }
 
     // The caller holds _gate.
@@ -4388,7 +4384,7 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerArmedStop = false;
         }
 
-        FlushPeerAccept();
+        FlushPeerAccept(resumeInline: true);
         return true;
     }
 
@@ -4492,7 +4488,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// Completes a parked accept after <see cref="_gate"/> is released, so the accept loop can resume
     /// on this thread. Extra streams stay queued; the accept loop dequeues them without another wait.
     /// </summary>
-    internal void FlushPeerAccept()
+    internal void FlushPeerAccept(bool resumeInline = true)
     {
         ulong id = 0;
         bool have = false;
@@ -4511,7 +4507,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        if (_peerWait.TryComplete(id))
+        if (_peerWait.TryComplete(id, resumeInline && !H3OneThreadGate.OnLoop))
         {
             return;
         }

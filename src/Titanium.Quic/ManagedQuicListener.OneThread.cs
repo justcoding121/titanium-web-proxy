@@ -740,6 +740,7 @@ public sealed partial class ManagedQuicListener
             {
                 // One datagram at a time so a connection that hits the per-turn cap leaves the rest in the
                 // socket. Level-triggered epoll wakes the next turn; neighbours are not held behind the rest.
+                // Cost: one recvmsg per datagram, kept until the 128-request and upload measurements.
                 int queued = udp.ReceiveQueued(1);
                 if (queued <= 0)
                 {
@@ -761,6 +762,12 @@ public sealed partial class ManagedQuicListener
                 {
                     break;
                 }
+            }
+
+            foreach (Tracked tracked in _turnCount.Keys)
+            {
+                // Step 2 still keeps HTTP off the loop. Accept resumes asynchronously until step 3.
+                tracked.Session.FlushPeerAccept(resumeInline: false);
             }
         }
 
