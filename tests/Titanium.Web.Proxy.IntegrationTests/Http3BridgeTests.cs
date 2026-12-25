@@ -499,22 +499,61 @@ public class Http3BridgeTests
         Assert.AreEqual(HttpStatusCode.BadGateway, response.StatusCode);
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Http11Client_ForcedHttp3Origin_IgnoresStalledTcpPrefetch()
+    {
+        RequireQuic();
+
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start(holdTcpConnections: true);
+        var origin = reservedOrigin.Origin;
+        origin.HandleRequest(req =>
+        {
+            Assert.AreEqual("GET", req.Method);
+            return Task.FromResult(new QuicHttp3Response(200, "h1-to-h3-silent-tcp"));
+        });
+
+        using var testSuite = new TestSuite();
+        var proxy = testSuite.GetProxy();
+        proxy.EnableHttp3 = true;
+        proxy.EnableHttpsSvcbDnsDiscovery = false;
+        proxy.ConnectTimeOutSeconds = 1;
+        proxy.BeforeRequest += (_, args) =>
+        {
+            args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http3;
+            return Task.CompletedTask;
+        };
+
+        using var client = testSuite.GetClient(proxy);
+        client.Timeout = TimeSpan.FromSeconds(15);
+        var response = await client.GetAsync($"https://localhost:{origin.Port}/silent-tcp");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual("h1-to-h3-silent-tcp", body);
+        Assert.IsTrue(origin.AcceptedConnectionCount >= 1);
+    }
+
     private sealed class QuicOriginWithTcpReservation : IAsyncDisposable
     {
         private readonly CancellationTokenSource cts = new();
         private readonly TcpListener[] tcpListeners;
+        private readonly bool holdTcpConnections;
+        private readonly List<TcpClient> heldTcpClients = new();
 
-        private QuicOriginWithTcpReservation(QuicHttp3OriginServer origin, TcpListener[] tcpListeners)
+        private QuicOriginWithTcpReservation(QuicHttp3OriginServer origin, TcpListener[] tcpListeners,
+            bool holdTcpConnections)
         {
             Origin = origin;
             this.tcpListeners = tcpListeners;
+            this.holdTcpConnections = holdTcpConnections;
             foreach (var listener in tcpListeners)
                 _ = Task.Run(() => RefuseConnectionsAsync(listener));
         }
 
         internal QuicHttp3OriginServer Origin { get; }
 
-        internal static QuicOriginWithTcpReservation Start()
+        internal static QuicOriginWithTcpReservation Start(bool holdTcpConnections = false)
         {
             for (var attempt = 1; ; attempt++)
             {
@@ -529,7 +568,7 @@ public class Http3BridgeTests
                     v4 = new TcpListener(IPAddress.Loopback, port);
                     v4.Start();
                     origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
-                    return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 });
+                    return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 }, holdTcpConnections);
                 }
                 catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
                 {
@@ -553,8 +592,17 @@ public class Http3BridgeTests
             {
                 try
                 {
-                    using var client = await listener.AcceptTcpClientAsync(cts.Token);
-                    client.Client.LingerState = new LingerOption(true, 0);
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    if (holdTcpConnections)
+                    {
+                        lock (heldTcpClients)
+                            heldTcpClients.Add(client);
+                    }
+                    else
+                    {
+                        using (client)
+                            client.Client.LingerState = new LingerOption(true, 0);
+                    }
                 }
                 catch (Exception)
                 {
@@ -568,6 +616,12 @@ public class Http3BridgeTests
             cts.Cancel();
             foreach (var listener in tcpListeners)
                 listener.Stop();
+            lock (heldTcpClients)
+            {
+                foreach (var client in heldTcpClients)
+                    client.Dispose();
+                heldTcpClients.Clear();
+            }
             cts.Dispose();
             return Origin.DisposeAsync();
         }

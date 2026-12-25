@@ -594,8 +594,11 @@ public partial class ProxyServer
                                 }
                             }
 
-                            // If prefetch task is available.
-                            if (connection == null && prefetchTask != null)
+                            // If prefetch task is available. A speculative TCP prefetch (HTTP/2 probe or
+                            // CONNECT-time connection) must not fail a request routed over forced HTTP/3:
+                            // leave it to the finally release instead of awaiting its failure.
+                            if (connection == null && prefetchTask != null
+                                && !ResolveRequestHttp3Route(args, allowDnsProbe: false).UseH3)
                             {
                                 try
                                 {
@@ -874,26 +877,7 @@ public partial class ProxyServer
         // Skip when HTTP/3 is off so plain H1 reverse does not pay ResolveHttp3Origin every GET.
         if (EnableHttp3 && !args.HttpClient.Request.UpgradeToWebSocket)
         {
-            string reqHost;
-            int reqPort;
-            if (args.ProxyEndPoint is TransparentBaseProxyEndPoint
-                {
-                    ForwardHost: { Length: > 0 } forwardHost,
-                    ForwardPort: { } forwardPort
-                })
-            {
-                reqHost = forwardHost;
-                reqPort = forwardPort;
-            }
-            else
-            {
-                (reqHost, reqPort) = args.HttpClient.Request.GetOriginHostPort(443);
-            }
-
-            var h3Route = ResolveHttp3Origin(
-                reqHost, reqPort,
-                args.UpstreamHttpProtocol,
-                allowDnsProbe: true);
+            var h3Route = ResolveRequestHttp3Route(args, allowDnsProbe: true);
 
             if (h3Route.UseH3)
             {
@@ -1217,6 +1201,30 @@ public partial class ProxyServer
             await TcpConnectionFactory.Release(connection, true);
             throw;
         }
+    }
+
+    private Http3.Http3OriginRoute ResolveRequestHttp3Route(SessionEventArgs args, bool allowDnsProbe)
+    {
+        if (!EnableHttp3 || args.HttpClient.Request.UpgradeToWebSocket)
+            return Http3.Http3OriginRoute.None;
+
+        string reqHost;
+        int reqPort;
+        if (args.ProxyEndPoint is TransparentBaseProxyEndPoint
+            {
+                ForwardHost: { Length: > 0 } forwardHost,
+                ForwardPort: { } forwardPort
+            })
+        {
+            reqHost = forwardHost;
+            reqPort = forwardPort;
+        }
+        else
+        {
+            (reqHost, reqPort) = args.HttpClient.Request.GetOriginHostPort(443);
+        }
+
+        return ResolveHttp3Origin(reqHost, reqPort, args.UpstreamHttpProtocol, allowDnsProbe);
     }
 
     private async Task HandleHttpSessionRequest(SessionEventArgs args) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
