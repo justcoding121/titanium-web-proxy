@@ -90,9 +90,6 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     private readonly long _oneMillisecond;
 
-    // Held while the timer is moved, by a wait or by its own fire. Never held while a wait is completed.
-    private readonly object _timerGate = new();
-
     private CancellationTokenRegistration _registration;
 
     private ManualResetValueTaskSourceCore<bool> _core;
@@ -286,48 +283,48 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
             deadline = long.MaxValue;
         }
 
-        // A full fence, paired with the one in OnTimer: either this sees that the timer has fired, or the fire sees this deadline.
-        Interlocked.Exchange(ref _waitDeadlineTicks, deadline);
+        Volatile.Write(ref _waitDeadlineTicks, deadline);
         long armed = Volatile.Read(ref _armedDeadlineTicks);
         // A deadline that is later than the one already armed is left alone. The fire re-arms when this wait is still in the future,
         // so a 25 ms acknowledgement timer is not reprogrammed on every datagram.
         if (armed == 0 || deadline + _oneMillisecond < armed)
         {
-            lock (_timerGate)
-            {
-                _timer.Change(delay, Timeout.InfiniteTimeSpan);
-                Volatile.Write(ref _armedDeadlineTicks, deadline);
-            }
+            _timer.Change(delay, Timeout.InfiniteTimeSpan);
+            Volatile.Write(ref _armedDeadlineTicks, deadline);
         }
     }
 
     private void OnTimer()
     {
-        lock (_timerGate)
+        if (Volatile.Read(ref _activeWait) == 0)
         {
-            // Cleared before the wait is read. Clearing it afterwards could wipe out what a wait parked in between relied on,
-            // and that wait would then have no timer at all.
-            Interlocked.Exchange(ref _armedDeadlineTicks, 0);
-            if (Volatile.Read(ref _activeWait) == 0)
-            {
-                return;
-            }
-
-            long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
-            if (waitDeadline == long.MaxValue)
-            {
-                return;
-            }
-
-            long remain = waitDeadline - Stopwatch.GetTimestamp();
-            if (remain > _oneMillisecond)
-            {
-                _timer.Change(TimeSpan.FromSeconds(remain / (double)Stopwatch.Frequency), Timeout.InfiniteTimeSpan);
-                Volatile.Write(ref _armedDeadlineTicks, waitDeadline);
-                return;
-            }
+            Volatile.Write(ref _armedDeadlineTicks, 0);
+            return;
         }
 
+        long now = Stopwatch.GetTimestamp();
+        long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
+        if (waitDeadline == long.MaxValue || now + _oneMillisecond < waitDeadline)
+        {
+            if (waitDeadline == long.MaxValue)
+            {
+                Volatile.Write(ref _armedDeadlineTicks, 0);
+                return;
+            }
+
+            long remain = waitDeadline - now;
+            var remaining = TimeSpan.FromSeconds(remain / (double)Stopwatch.Frequency);
+            if (remaining < TimeSpan.FromMilliseconds(1))
+            {
+                remaining = TimeSpan.FromMilliseconds(1);
+            }
+
+            _timer.Change(remaining, Timeout.InfiniteTimeSpan);
+            Volatile.Write(ref _armedDeadlineTicks, waitDeadline);
+            return;
+        }
+
+        Volatile.Write(ref _armedDeadlineTicks, 0);
         Signal(data: false);
     }
 
