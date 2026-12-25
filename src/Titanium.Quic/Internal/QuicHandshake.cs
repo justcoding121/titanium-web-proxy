@@ -434,15 +434,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
         handled = false;
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
-            ReturnOwned(rented, returner);
             handled = true;
+            ReturnOwned(rented, returner);
             return 0;
         }
 
         if (length <= 0)
         {
-            ReturnOwned(rented, returner);
             handled = true;
+            ReturnOwned(rented, returner);
             if (completeWrites)
             {
                 FinishStream(streamId);
