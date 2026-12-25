@@ -376,6 +376,20 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task AWriteThatResumesBeforeReturningDoesNotReuseThePauseWait()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(cancel.Token, streams: 4);
+        byte[] chunk = Pattern(8 * 1024, 41);
+        session.Client.SessionForTest.ForcePauseOnceForTest();
+        await session.Outbound.WriteAsync(chunk, cancel.Token);
+        byte[] got = await ReadExact(session.Inbound, chunk.Length, cancel.Token);
+        CollectionAssert.AreEqual(chunk, got);
+        Assert.IsFalse(session.Outbound.SendPaused);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task StopSendingBetweenFullAndParkEndsTheWrite()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));

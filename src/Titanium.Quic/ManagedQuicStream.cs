@@ -453,6 +453,7 @@ public sealed class ManagedQuicStream : Stream
             QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
             QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
 #endif
+            return default;
         }
 
         return pending;
