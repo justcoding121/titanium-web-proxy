@@ -296,6 +296,92 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public async Task WhenTheShardThatHeldTheTimerDiesALivingShardTakesItOver()
+    {
+        var transportA = new ParkingTransport();
+        var transportB = new ParkingTransport();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            [transportA, transportB],
+            (_, _, _) => throw new InvalidOperationException("The test sends no handshake."),
+            TimeSpan.FromSeconds(5));
+        await transportA.FirstReceive.WaitAsync(TimeSpan.FromSeconds(5));
+        await transportB.FirstReceive.WaitAsync(TimeSpan.FromSeconds(5));
+        using var coreX = new QuicConnectionCore();
+        using var coreY = new QuicConnectionCore();
+        using var sessionX = NewClientSession(coreX, new CountingTransport());
+        using var sessionY = NewClientSession(coreY, new CountingTransport());
+        object trackedX = listener.AddConnectionForTest([1, 2, 3, 4], sessionX, shardIndex: 0);
+        object trackedY = listener.AddConnectionForTest([5, 6, 7, 8], sessionY, shardIndex: 1);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long xDeadline = now.AddSeconds(30).UtcTicks;
+        long yDeadline = now.AddSeconds(60).UtcTicks;
+
+        sessionX.SetNextTimeoutTicksForTest(xDeadline);
+        sessionY.SetNextTimeoutTicksForTest(yDeadline);
+        listener.NoteNextTimeoutForTest(trackedX, xDeadline);
+        long armedForX = listener.WakeArmedForTest;
+        Assert.IsTrue(armedForX <= xDeadline, "the earliest deadline on shard A must arm its timer");
+        listener.NoteNextTimeoutForTest(trackedY, yDeadline);
+        Assert.AreEqual(armedForX, listener.WakeArmedForTest, "the later deadline on shard B must leave the armed timer alone");
+
+        transportA.Fail(new UdpTransportFaultException(
+            "injected shard A death",
+            new InvalidOperationException("injected shard A fault")));
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (!sessionX.IsClosed && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(sessionX.IsClosed, "the dead shard A did not close its connection");
+        long armed = listener.WakeArmedForTest;
+        Assert.IsTrue(armed <= yDeadline, "the living shard's timer must be armed no later than Y's deadline");
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ADeadlineAlreadyReadByARecomputeStillArmsTheTimer()
+    {
+        var transport = new ParkingTransport();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => throw new InvalidOperationException("The test sends no handshake."),
+            TimeSpan.FromSeconds(5));
+        using var coreA = new QuicConnectionCore();
+        using var coreB = new QuicConnectionCore();
+        using var sessionA = NewClientSession(coreA, new CountingTransport());
+        using var sessionB = NewClientSession(coreB, new CountingTransport());
+        object trackedA = listener.AddConnectionForTest([1, 2, 3, 4], sessionA);
+        object trackedB = listener.AddConnectionForTest([5, 6, 7, 8], sessionB);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long later = now.AddSeconds(60).UtcTicks;
+        long laterAgain = now.AddSeconds(120).UtcTicks;
+        long earlier = now.AddSeconds(30).UtcTicks;
+
+        sessionA.SetNextTimeoutTicksForTest(later);
+        listener.NoteNextTimeoutForTest(trackedA, later);
+        long armedForLater = listener.WakeArmedForTest;
+        Assert.IsTrue(armedForLater <= later, "the later deadline must arm the timer");
+
+        sessionA.SetNextTimeoutTicksForTest(laterAgain);
+        listener.NoteNextTimeoutForTest(trackedA, laterAgain);
+        Assert.IsTrue(listener.DeadlineDirtyForTest, "the minimum holder moving later must dirty the cache");
+
+        sessionB.SetNextTimeoutTicksForTest(earlier);
+        Assert.AreEqual(
+            TimeSpan.FromTicks(earlier - now.UtcTicks),
+            listener.NextDelayForTest(now),
+            "the recompute must read the deadline the session published");
+        Assert.AreEqual(earlier, listener.EarliestDeadlineTicksForTest, "the recompute cached the deadline");
+        Assert.AreEqual(armedForLater, listener.WakeArmedForTest, "the recompute alone must not move the timer");
+
+        listener.NoteNextTimeoutForTest(trackedB, earlier);
+        long armed = listener.WakeArmedForTest;
+        Assert.IsTrue(armed <= earlier, "the deadline already read by the recompute must still arm the timer");
+    }
+
+    [TestMethod]
     public async Task NextDelayRecomputesAStoredDeadlineBeforeTheConnectionReportsIt()
     {
         await using ManagedQuicListener listener = CreateInjectedListener();
@@ -459,9 +545,13 @@ public sealed class QuicTimeoutWorkTests
     {
         private readonly object _gate = new();
 
+        private readonly TaskCompletionSource _firstReceive = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         private TaskCompletionSource<UdpReceived>? _waiting;
 
         private bool _disposed;
+
+        internal Task FirstReceive => _firstReceive.Task;
 
         public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
 
@@ -493,6 +583,7 @@ public sealed class QuicTimeoutWorkTests
                 _waiting = waiter;
             }
 
+            _firstReceive.TrySetResult();
             cancellationToken.Register(static state =>
             {
                 var (transport, source) = ((ParkingTransport, TaskCompletionSource<UdpReceived>))state!;
@@ -517,6 +608,18 @@ public sealed class QuicTimeoutWorkTests
 
         public void ReleaseQueued()
         {
+        }
+
+        internal void Fail(Exception exception)
+        {
+            TaskCompletionSource<UdpReceived>? waiting;
+            lock (_gate)
+            {
+                waiting = _waiting;
+                _waiting = null;
+            }
+
+            waiting?.TrySetException(exception);
         }
 
         public void Dispose()

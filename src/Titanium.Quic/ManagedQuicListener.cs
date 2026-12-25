@@ -2797,6 +2797,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    internal object AddConnectionForTest(byte[] id, QuicConnectionSession session, int shardIndex)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this, _shards[shardIndex]);
+            NoteIdLength(id.Length, 1);
+            _connections[key] = tracked;
+            return tracked;
+        }
+    }
+
     /// <summary>One UDP receive shard: its own socket, its own receive loop, and its own receive reactor.</summary>
     private sealed class UdpShard
     {
