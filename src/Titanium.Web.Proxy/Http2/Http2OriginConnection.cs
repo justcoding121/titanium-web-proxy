@@ -361,6 +361,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
                 RegisterOpenedStream(streamId, pending);
                 sendFlow.RegisterStream(streamId);
                 streamOpened = true;
+                if (faulted)
+                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
                 frameHeader.StreamId = streamId;
 
                 var headersEndStream = !streamRequest && bufferedBody == null && !enqueueBufferedTrailers;
@@ -705,6 +707,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
                 RegisterOpenedStream(streamId, pending);
                 sendFlow.RegisterStream(streamId);
                 streamOpened = true;
+                if (faulted)
+                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
                 frameHeader.StreamId = streamId;
 
                 // Must use SendHeader with endStream=false: SendBody derives END_STREAM from the body
@@ -1823,6 +1827,9 @@ internal sealed partial class Http2OriginConnection : IDisposable
     {
         if (faulted) return;
         faulted = true;
+        // A volatile write followed by a volatile read of the stream tables may reorder; a full
+        // fence pairs with the request-side fence so a registration is either seen here or sees faulted.
+        Interlocked.MemoryBarrier();
 
         if (report)
         {

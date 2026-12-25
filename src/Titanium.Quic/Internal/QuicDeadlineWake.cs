@@ -78,6 +78,13 @@ internal sealed class QuicDeadlineWake : IDisposable
             delayTicks = minimum;
         }
 
+        // Timer.Change rejects a due time above 4294967294 ms. A clamped idle deadline can sit further out than that.
+        long timerDueMaxTicks = TimeSpan.FromMilliseconds(uint.MaxValue - 1).Ticks;
+        if (delayTicks > timerDueMaxTicks)
+        {
+            delayTicks = timerDueMaxTicks;
+        }
+
         // An overdue deadline is published again with every packet. The time already armed for stays, or it would never come.
         long target = now + delayTicks;
         if (target >= _armedFor)
