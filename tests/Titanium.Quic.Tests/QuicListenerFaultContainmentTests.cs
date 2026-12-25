@@ -1,10 +1,13 @@
 #pragma warning disable CA1416 // The test names the BCL error type. It does not open a platform listener.
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics.Tracing;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Net.Security;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -796,6 +799,265 @@ public sealed class QuicListenerFaultContainmentTests
             }
         }
     }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task RepeatedBenignSocketErrorsUseTheWaitAndDoNotSpin()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var transport = new FaultingReceiveTransport(inner, 0);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate, handshakeTimeout: TimeSpan.FromSeconds(20));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> waiting = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        raw.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        int callsBeforeInitial = transport.ReceiveAsyncCalls;
+        raw.SendTo(ClientInitial(listener.LocalEndPoint.Port, 77), listener.LocalEndPoint);
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        while (transport.ReceiveAsyncCalls <= callsBeforeInitial && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.ReceiveAsyncCalls > callsBeforeInitial, "the initial datagram was not received");
+        transport.ArmFaults(int.MaxValue, SocketError.ConnectionReset, asynchronousFault: false);
+        int callsBeforeTrigger = transport.ReceiveAsyncCalls;
+        raw.SendTo(new byte[] { 0x40 }, listener.LocalEndPoint);
+        giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        while (transport.ReceiveAsyncCalls <= callsBeforeTrigger && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.ReceiveAsyncCalls > callsBeforeTrigger, "the benign socket error was not reached");
+        int callsStart = transport.ReceiveAsyncCalls;
+        await Task.Delay(TimeSpan.FromSeconds(2), cancel.Token);
+        int turns = transport.ReceiveAsyncCalls - callsStart;
+        Assert.IsTrue(turns <= 80, "benign socket errors spun the shard: " + turns + " turns in 2 s");
+        Assert.IsFalse(waiting.IsCompleted, "the listener shard stopped accepting after benign errors");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task ADeadShardClosesItsSocketAndNewClientsUseTheLivingShard()
+    {
+        if (!OperatingSystem.IsLinux() || ManagedQuicListener.ShardCountForTest < 2)
+        {
+            Assert.Inconclusive("Requires Linux with at least two receive shards.");
+        }
+
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport innerA = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        IPEndPoint shared = new(IPAddress.Loopback, innerA.LocalEndpoint.Port);
+        using IUdpPacketTransport innerB = UdpTransports.Open(shared, 0);
+        var faultA = new UdpTransportFaultException(
+            "injected shard A death",
+            new InvalidOperationException("injected shard A fault"));
+        var transportA = new FaultingReceiveTransport(innerA, 0, exception: faultA);
+        var transportB = new FaultingReceiveTransport(innerB, 0);
+        await using ManagedQuicListener listener = ListenOver(
+            [transportA, transportB], certificate, handshakeTimeout: TimeSpan.FromSeconds(2));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        var clients = new List<(ManagedQuicConnection Client, ManagedQuicConnection Server, int Shard)>();
+        var newClients = new List<(ManagedQuicConnection Client, ManagedQuicConnection Server)>();
+        try
+        {
+            for (int attempt = 0; attempt < 24; attempt++)
+            {
+                bool haveA = false;
+                bool haveB = false;
+                for (int i = 0; i < clients.Count; i++)
+                {
+                    if (clients[i].Shard == 0)
+                    {
+                        haveA = true;
+                    }
+                    else if (clients[i].Shard == 1)
+                    {
+                        haveB = true;
+                    }
+                }
+
+                if (haveA && haveB)
+                {
+                    break;
+                }
+
+                Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+                ManagedQuicConnection client = await ConnectWithTimeout(
+                    listener.LocalEndPoint, TimeSpan.FromSeconds(4), cancel.Token);
+                ManagedQuicConnection server = await accept.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                clients.Add((client, server, ShardIndexOf(listener, server)));
+            }
+
+            bool hasA = false;
+            bool hasB = false;
+            for (int i = 0; i < clients.Count; i++)
+            {
+                hasA |= clients[i].Shard == 0;
+                hasB |= clients[i].Shard == 1;
+            }
+
+            Assert.IsTrue(hasA && hasB, "connections were not spread over both shards");
+
+            transportA.ArmException(int.MaxValue, faultA);
+            transportA.ReleaseFaults();
+            DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(6);
+            while (DateTimeOffset.UtcNow < giveUp)
+            {
+                using var wake = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                wake.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                wake.SendTo(new byte[] { 0x40 }, listener.LocalEndPoint);
+                bool deadClosed = true;
+                for (int i = 0; i < clients.Count; i++)
+                {
+                    if (clients[i].Shard == 0 && !clients[i].Server.SessionForTest.IsClosed)
+                    {
+                        deadClosed = false;
+                    }
+                }
+
+                if (deadClosed)
+                {
+                    break;
+                }
+
+                await Task.Delay(10, cancel.Token);
+            }
+
+            for (int i = 0; i < clients.Count; i++)
+            {
+                if (clients[i].Shard == 0)
+                {
+                    await WaitClosedWithin(clients[i].Server, TimeSpan.FromSeconds(3), cancel.Token);
+                    Assert.IsTrue(clients[i].Server.SessionForTest.IsClosed, "the dead shard left its connection open");
+                }
+            }
+
+            await Task.Delay(100, cancel.Token);
+            for (int i = 0; i < clients.Count; i++)
+            {
+                if (clients[i].Shard == 1)
+                {
+                    await RequestAsync(clients[i].Client, clients[i].Server, cancel.Token);
+                    Assert.IsFalse(clients[i].Server.SessionForTest.IsClosed, "the dead shard closed a connection on the living shard");
+                }
+            }
+
+            var ports = new HashSet<int>();
+            for (int i = 0; i < 40; i++)
+            {
+                Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+                ManagedQuicConnection client = await ConnectWithTimeout(
+                    listener.LocalEndPoint, TimeSpan.FromSeconds(4), cancel.Token);
+                ManagedQuicConnection server = await accept.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                newClients.Add((client, server));
+                ports.Add(client.LocalEndPoint.Port);
+                Assert.AreEqual(1, ShardIndexOf(listener, server), "a new client landed on the dead shard");
+                await RequestAsync(client, server, cancel.Token);
+            }
+
+            Assert.AreEqual(40, ports.Count, "the new clients did not use different source ports");
+        }
+        finally
+        {
+            for (int i = 0; i < newClients.Count; i++)
+            {
+                await newClients[i].Client.DisposeAsync();
+                await newClients[i].Server.DisposeAsync();
+            }
+
+            for (int i = 0; i < clients.Count; i++)
+            {
+                await clients[i].Client.DisposeAsync();
+                await clients[i].Server.DisposeAsync();
+            }
+        }
+    }
+
+    private static async Task RequestAsync(
+        ManagedQuicConnection client, ManagedQuicConnection server, CancellationToken cancellationToken)
+    {
+        await using ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+        Task<ManagedQuicStream> accepted = server.AcceptInboundStreamAsync(cancellationToken).AsTask();
+        byte[] request = [1, 2, 3, 4];
+        Task write = outbound.WriteAsync(request, cancellationToken).AsTask();
+        await using ManagedQuicStream inbound = await accepted.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        await write;
+        await outbound.CompleteWritesAsync(cancellationToken);
+        byte[] received = new byte[request.Length];
+        int read = 0;
+        while (read < received.Length)
+        {
+            int count = await inbound.ReadAsync(received.AsMemory(read), cancellationToken);
+            if (count == 0)
+            {
+                throw new System.IO.EndOfStreamException("the request stream ended early");
+            }
+
+            read += count;
+        }
+
+        CollectionAssert.AreEqual(request, received);
+        await inbound.WriteAsync(new byte[] { 9 }, cancellationToken);
+        await inbound.CompleteWritesAsync(cancellationToken);
+        byte[] reply = new byte[1];
+        int got = 0;
+        while (got < reply.Length)
+        {
+            int count = await outbound.ReadAsync(reply.AsMemory(got), cancellationToken);
+            if (count == 0)
+            {
+                throw new System.IO.EndOfStreamException("the reply stream ended early");
+            }
+
+            got += count;
+        }
+
+        Assert.AreEqual((byte)9, reply[0]);
+    }
+
+    private static int ShardIndexOf(ManagedQuicListener listener, ManagedQuicConnection connection)
+    {
+        var connections = (IDictionary)typeof(ManagedQuicListener)
+            .GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(listener)!;
+        var shards = (Array)typeof(ManagedQuicListener)
+            .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(listener)!;
+        foreach (DictionaryEntry entry in connections)
+        {
+            object tracked = entry.Value!;
+            var trackedConnection = (ManagedQuicConnection?)tracked.GetType()
+                .GetProperty("Connection", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(tracked);
+            if (!ReferenceEquals(trackedConnection, connection))
+            {
+                continue;
+            }
+
+            object? shard = tracked.GetType()
+                .GetProperty("Shard", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(tracked);
+            return Array.IndexOf(shards, shard);
+        }
+
+        return -1;
+    }
+
+    private static ValueTask<ManagedQuicConnection> ConnectWithTimeout(
+        IPEndPoint remote, TimeSpan handshakeTimeout, CancellationToken cancellationToken) =>
+        ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = remote,
+            HandshakeTimeout = handshakeTimeout,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+            },
+        }, cancellationToken);
 
     private static async Task SettleRead(Task<int> read)
     {

@@ -66,6 +66,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool _disposed;
 
+    private volatile bool _transportStopped;
+
     // One send is in flight. A multiplexed writer does not take _gate to join it: the actor state is Idle, Scheduled,
     // Running, or RunningMore. A writer that arrives during a send only moves Running to RunningMore and returns. The
     // pass after the send packs every stream, acknowledgement, and stream-count update that queued while the datagram
@@ -3007,6 +3009,8 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         try
         {
+            ObjectDisposedException.ThrowIf(_transportStopped, this);
+
 #if QUIC_TRACE
             QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
 #endif
@@ -3959,6 +3963,31 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             // The loop did not observe cancellation in time; disposal continues.
         }
+    }
+
+    internal Task StopSendingForTransportClose()
+    {
+        Task? wait = null;
+        lock (_gate)
+        {
+            _transportStopped = true;
+            if (Volatile.Read(ref _actorState) != ActorIdle)
+            {
+                _flushIdle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                wait = _flushIdle.Task;
+            }
+        }
+
+        try
+        {
+            _stop.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The session was already disposed.
+        }
+
+        return wait ?? Task.CompletedTask;
     }
 
     internal async Task StopAsync()

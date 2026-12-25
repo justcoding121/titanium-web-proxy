@@ -46,7 +46,12 @@ public partial class ProxyServer
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Error accepting injected QUIC connection on {EndPoint}", endPoint);
-                break;
+                if (listener.HasFailed)
+                {
+                    break;
+                }
+
+                continue;
             }
 
             if (!pending.TryGetValue(connection, out var authArgs))
