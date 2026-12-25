@@ -256,6 +256,60 @@ public sealed class QuicStreamReadAheadTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task AConnectionClosedWithoutFinThrowsAfterDeliveringData()
+    {
+        byte[] payload = Pattern(37);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(payload, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        await pair.Client.CloseAsync(0, cancel.Token);
+
+        byte[] got = new byte[payload.Length];
+        int filled = 0;
+        while (filled < payload.Length)
+        {
+            int count = await inbound.ReadAsync(got.AsMemory(filled), cancel.Token);
+            Assert.AreNotEqual(0, count, "data delivered before the close is read first");
+            filled += count;
+        }
+
+        CollectionAssert.AreEqual(payload, got);
+        QuicException error = await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => await inbound.ReadAsync(new byte[8], cancel.Token));
+        Assert.AreEqual(QuicError.ConnectionAborted, error.QuicError);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AFinBeforeConnectionCloseStillEndsNormally()
+    {
+        byte[] payload = Pattern(37);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(payload, completeWrites: true, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        await pair.Client.CloseAsync(1, cancel.Token);
+
+        byte[] got = new byte[payload.Length];
+        int filled = 0;
+        while (filled < payload.Length)
+        {
+            int count = await inbound.ReadAsync(got.AsMemory(filled), cancel.Token);
+            Assert.AreNotEqual(0, count, "the finished stream still delivers its data");
+            filled += count;
+        }
+
+        CollectionAssert.AreEqual(payload, got);
+        Assert.AreEqual(0, await inbound.ReadAsync(new byte[8], cancel.Token), "FIN already arrived");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task AZeroLengthReadReturnsWithoutWaiting()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));

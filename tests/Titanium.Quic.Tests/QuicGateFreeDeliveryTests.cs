@@ -141,8 +141,12 @@ public sealed class QuicGateFreeDeliveryTests
         });
         Assert.AreEqual(7, reset.ApplicationErrorCode);
         await client.CloseAsync(0, cancel.Token);
-        int afterClose = await inbound.ReadAsync(new byte[8], cancel.Token);
-        Assert.AreEqual(0, afterClose);
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(async () =>
+        {
+            int count = await inbound.ReadAsync(new byte[8], cancel.Token);
+            Assert.Fail("a closed connection without a FIN must throw, not return " + count);
+        });
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
     }
 
     [TestMethod]

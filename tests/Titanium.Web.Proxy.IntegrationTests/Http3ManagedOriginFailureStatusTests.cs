@@ -4,7 +4,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -229,6 +231,92 @@ public class Http3ManagedOriginFailureStatusTests
             await cts.CancelAsync();
             listener.Stop();
             try { await accept; } catch { }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task H3Client_OriginConnectionClosesWithoutFin_AbortsResponse()
+    {
+        await using var origin = await ManagedH3Origin.StartAsync();
+        origin.DropConnectionWithoutFin = true;
+        await using var started = await StartManagedReverseProxyAsync(
+            origin.Port, origin.Port,
+            upstreamProtocol: UpstreamHttpProtocol.Http3,
+            originUseHttps: true);
+        await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
+
+        var response = await client.SendAsync(
+            $"localhost:{origin.Port}", "/partial", onResponseHeaders: origin.SignalDrop);
+
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.IsTrue(response.Aborted, "a connection closed without a FIN must abort the H3 response");
+        Assert.IsFalse(response.EndedCleanly);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http11Client_OriginConnectionClosesWithoutFin_AbortsResponse()
+    {
+        await using var origin = await ManagedH3Origin.StartAsync();
+        origin.DropConnectionWithoutFin = true;
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp3 = true,
+            EnableHttp2 = false,
+            EnableHttpsSvcbDnsDiscovery = false,
+        };
+        proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
+        proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
+        proxy.CertificateManager.SaveFakeCertificates = false;
+        proxy.ServerCertificateValidationCallback += (_, args) =>
+        {
+            args.IsValid = TestCertificateAuthority.Validate(args.Certificate, args.SslPolicyErrors);
+            return Task.CompletedTask;
+        };
+        proxy.BeforeRequest += (_, args) =>
+        {
+            args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http3;
+            return Task.CompletedTask;
+        };
+        var tcp = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true)
+        {
+            GenericCertificate = TestCertificateAuthority.ServerCertificate,
+            GenericCertificateName = "localhost",
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+        };
+        proxy.AddEndPoint(tcp);
+        proxy.Start();
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                UseProxy = false,
+                ServerCertificateCustomValidationCallback = (_, cert, _, _) => cert is not null,
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+            using var response = await client.GetAsync(
+                $"https://localhost:{tcp.Port}/partial", HttpCompletionOption.ResponseHeadersRead);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            origin.SignalDrop();
+
+            string body = string.Empty;
+            try
+            {
+                body = await response.Content.ReadAsStringAsync();
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+            {
+                return;
+            }
+
+            Assert.Fail("the HTTP/1.1 client saw a complete response: " + body);
+        }
+        finally
+        {
+            await proxy.StopAsync();
+            proxy.Dispose();
         }
     }
 
@@ -627,6 +715,7 @@ public class Http3ManagedOriginFailureStatusTests
         private readonly ManagedQuicListener listener;
         private readonly CancellationTokenSource lifetime = new(TimeSpan.FromSeconds(30));
         private readonly Task acceptTask;
+        private readonly TaskCompletionSource drop = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private ManagedH3Origin(ManagedQuicListener listener)
         {
@@ -635,6 +724,10 @@ public class Http3ManagedOriginFailureStatusTests
         }
 
         internal int Port => listener.LocalEndPoint.Port;
+
+        internal bool DropConnectionWithoutFin { get; set; }
+
+        internal void SignalDrop() => drop.TrySetResult();
 
         internal static async Task<ManagedH3Origin> StartAsync()
         {
@@ -722,6 +815,13 @@ public class Http3ManagedOriginFailureStatusTests
                 await Http3Frame.WriteHeadersAndDataAsync(
                     stream, responseHeaders, Encoding.UTF8.GetBytes("part"), lifetime.Token);
                 await connection.PingAsync(lifetime.Token);
+                if (DropConnectionWithoutFin)
+                {
+                    await drop.Task.WaitAsync(TimeSpan.FromSeconds(10), lifetime.Token);
+                    await connection.CloseAsync((long)Http3ErrorCode.InternalError, lifetime.Token);
+                    return;
+                }
+
                 await Task.Delay(300, lifetime.Token);
                 stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
                 await connection.PingAsync(lifetime.Token);

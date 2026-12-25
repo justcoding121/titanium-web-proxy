@@ -114,6 +114,10 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private int _disposedFlag;
 
+    // Set once the connection closed because the peer closed it, it timed out, or it took a stateless reset.
+    // A read without a FIN on its stream is incomplete, unlike a local orderly close of our own connection.
+    private int _connectionAbnormal;
+
     // The core's next deadline, published as UtcTicks under the gate every time the core can move it (0 means none). The receive
     // loop reads this instead of taking the gate for a timer it almost never fires, and it is written every time that loop
     // finishes a batch, so a deadline armed by a send is visible before the loop waits again.
@@ -885,6 +889,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate. Detaches in every parked read so it can observe the close without taking the gate.
     private void MarkAllClosedLocked(List<ManagedQuicStream.ReadOp> wakes)
     {
+        NoteConnectionCloseCauseLocked();
         lock (_streamsLock)
         {
             for (int i = 0; i < _streams.Count; i++)
@@ -1577,6 +1582,24 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal bool IsClosedHeld => _core.IsClosed;
 
+    // Caller holds _gate. Records whether a closed connection ended for a reason that leaves an unfinished
+    // stream incomplete: a peer CONNECTION_CLOSE, an idle timeout, or a stateless reset.
+    private void NoteConnectionCloseCauseLocked()
+    {
+        if (_core.PeerClosed || _core.IdleTimedOut || _core.ClosedByStatelessReset)
+        {
+            Volatile.Write(ref _connectionAbnormal, 1);
+        }
+    }
+
+    internal bool AbnormalConnectionCloseHeld()
+    {
+        NoteConnectionCloseCauseLocked();
+        return Volatile.Read(ref _connectionAbnormal) != 0;
+    }
+
+    internal bool AbnormalConnectionClose => Volatile.Read(ref _connectionAbnormal) != 0;
+
     internal bool ExtendReadWindowHeld(ulong streamId, long newOffset)
     {
         if (!_core.TryExtendReadWindow(streamId, newOffset, out ulong streamLimit, out ulong connectionLimit))
@@ -1909,6 +1932,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
             readClosed = _core.IsStreamReadClosed(streamId, offset);
             closed = _core.IsClosed;
+            if (closed)
+            {
+                NoteConnectionCloseCauseLocked();
+            }
+
             return 0;
         }
     }
@@ -3951,6 +3979,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private void CollectClosedInbound(List<ManagedQuicStream>? deferBulk, List<ManagedQuicStream.ReadOp> direct)
     {
         Volatile.Write(ref _alive, 0);
+        NoteConnectionCloseCauseLocked();
         if (deferBulk is not null)
         {
             for (int i = 0; i < deferBulk.Count; i++)
@@ -4096,6 +4125,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private void CloseDeferredLocked(List<ManagedQuicStream> deferred, List<ManagedQuicStream.ReadOp> direct)
     {
         Volatile.Write(ref _alive, 0);
+        NoteConnectionCloseCauseLocked();
         for (int i = 0; i < deferred.Count; i++)
         {
             ManagedQuicStream stream = deferred[i];
@@ -4223,6 +4253,7 @@ internal sealed class QuicConnectionSession : IDisposable
             _disposed = true;
             Volatile.Write(ref _disposedFlag, 1);
             Volatile.Write(ref _alive, 0);
+            NoteConnectionCloseCauseLocked();
             DropDirtyLocked(new ObjectDisposedException(nameof(QuicConnectionSession)));
             wakes = new List<ManagedQuicStream.ReadOp>();
             lock (_streamsLock)
