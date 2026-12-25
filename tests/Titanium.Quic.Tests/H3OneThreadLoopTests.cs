@@ -30,8 +30,6 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
         ManagedQuicListener.ThrowOnNextPendingFlushForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
-        QuicConnectionSession.IncompleteFlushForTest = null;
-        QuicConnectionSession.HidePendingTransmitForTest = false;
     }
 
     [TestMethod]
@@ -625,17 +623,17 @@ public sealed class H3OneThreadLoopTests
         await EchoOnce(pair);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         loop.SkipCoalescedFlushForTest = true;
-        QuicConnectionSession.HidePendingTransmitForTest = true;
+        pair.Server.SessionForTest.HidePendingTransmitForTest = true;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
         Task echo = EchoOnce(pair);
         DateTime taken = DateTime.UtcNow.AddSeconds(5);
-        while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
+        while (pair.Server.SessionForTest.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
         {
             await Task.Delay(10);
         }
 
-        Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the loop took the incomplete send");
+        Assert.IsNull(pair.Server.SessionForTest.IncompleteFlushForTest, "the loop took the incomplete send");
         loop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(15));
@@ -727,7 +725,7 @@ public sealed class H3OneThreadLoopTests
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
         Task ping = pair.Server.PingAsync().AsTask();
         await Task.Delay(40);
         Assert.IsFalse(ping.IsCompleted, "the posted flush waited for the incomplete send");
@@ -745,7 +743,7 @@ public sealed class H3OneThreadLoopTests
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
         Task ping = pair.Server.PingAsync().AsTask();
         await Task.Delay(40);
         pending.TrySetResult(true);
@@ -787,17 +785,17 @@ public sealed class H3OneThreadLoopTests
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
         var receivePending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        QuicConnectionSession.IncompleteFlushForTest = receivePending.Task;
+        heavy.Server.SessionForTest.IncompleteFlushForTest = receivePending.Task;
         Task echo = EchoOnce(heavy);
         await Task.Delay(40);
         hold.Set();
         DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (QuicConnectionSession.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        while (heavy.Server.SessionForTest.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
         {
             await Task.Delay(10);
         }
 
-        Assert.IsNull(QuicConnectionSession.IncompleteFlushForTest, "the receive path took the incomplete send");
+        Assert.IsNull(heavy.Server.SessionForTest.IncompleteFlushForTest, "the receive path took the incomplete send");
         await EchoOnce(neighbour).WaitAsync(TimeSpan.FromSeconds(10));
         receivePending.TrySetResult(true);
         await echo.WaitAsync(TimeSpan.FromSeconds(10));
@@ -887,7 +885,7 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
-        QuicConnectionSession.IncompleteFlushForTest = Task.FromException(new InvalidOperationException("send fault"));
+        pair.Server.SessionForTest.IncompleteFlushForTest = Task.FromException(new InvalidOperationException("send fault"));
         Task echo = EchoOnce(pair);
         await Task.Delay(40);
         hold.Set();
