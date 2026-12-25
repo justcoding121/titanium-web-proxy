@@ -3,9 +3,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Quic;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -534,6 +536,70 @@ public class Http3BridgeTests
         Assert.IsTrue(origin.AcceptedConnectionCount >= 1);
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Http11Client_ForcedHttp3Origin_UnusedTcpPrefetchFailure_DoesNotFailLaterHttp11Request()
+    {
+        RequireQuic();
+
+        await using var sharedOrigin = QuicOriginWithTcpFallback.Start();
+        var origin = sharedOrigin.Origin;
+        origin.HandleRequest(async req =>
+        {
+            Assert.AreEqual("GET", req.Method);
+            await sharedOrigin.FirstTcpResetTask.WaitAsync(TimeSpan.FromSeconds(10));
+            return new QuicHttp3Response(200, "first-h3");
+        });
+
+        using var testSuite = new TestSuite();
+        var proxy = testSuite.GetProxy();
+        proxy.EnableHttp3 = true;
+        proxy.EnableHttpsSvcbDnsDiscovery = false;
+        proxy.ConnectTimeOutSeconds = 5;
+
+        var requestIndex = 0;
+        long firstClientConnectionId = 0;
+        long secondClientConnectionId = 0;
+        proxy.BeforeRequest += (_, args) =>
+        {
+            if (Interlocked.Increment(ref requestIndex) == 1)
+            {
+                firstClientConnectionId = args.ClientConnectionId;
+                args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http3;
+            }
+            else
+            {
+                secondClientConnectionId = args.ClientConnectionId;
+                args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        using var client = testSuite.GetClient(proxy);
+        client.Timeout = TimeSpan.FromSeconds(15);
+
+        using var first = await client.GetAsync($"https://localhost:{origin.Port}/h3-first");
+        var firstBody = await first.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, first.StatusCode, firstBody);
+        Assert.AreEqual("first-h3", firstBody);
+
+        sharedOrigin.EnableTlsOrigin();
+
+        using var second = await client.GetAsync($"https://localhost:{origin.Port}/tcp-second");
+        var secondBody = await second.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, second.StatusCode, secondBody);
+        Assert.AreEqual("tcp-origin-ok", secondBody);
+
+        Assert.AreEqual(2, Volatile.Read(ref requestIndex));
+        Assert.AreNotEqual(0, firstClientConnectionId);
+        Assert.AreEqual(firstClientConnectionId, secondClientConnectionId,
+            "both requests must use one client connection");
+        Assert.IsTrue(sharedOrigin.ResetConnectionCount >= 1,
+            "the CONNECT-time TCP prefetch must have been reset before the first answer");
+        Assert.AreEqual(1, sharedOrigin.ServedRequestCount);
+    }
+
     private sealed class QuicOriginWithTcpReservation : IAsyncDisposable
     {
         private readonly CancellationTokenSource cts = new();
@@ -622,6 +688,163 @@ public class Http3BridgeTests
                     client.Dispose();
                 heldTcpClients.Clear();
             }
+            cts.Dispose();
+            return Origin.DisposeAsync();
+        }
+    }
+
+    private sealed class QuicOriginWithTcpFallback : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource cts = new();
+        private readonly TcpListener[] tcpListeners;
+        private readonly List<TcpClient> tcpClients = new();
+        private readonly TaskCompletionSource firstTcpReset =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool serveTls;
+        private int resetConnectionCount;
+        private int servedRequestCount;
+
+        private QuicOriginWithTcpFallback(QuicHttp3OriginServer origin, TcpListener[] tcpListeners)
+        {
+            Origin = origin;
+            this.tcpListeners = tcpListeners;
+            foreach (var listener in tcpListeners)
+                _ = Task.Run(() => AcceptConnectionsAsync(listener));
+        }
+
+        internal QuicHttp3OriginServer Origin { get; }
+
+        internal Task FirstTcpResetTask => firstTcpReset.Task;
+
+        internal int ResetConnectionCount => Volatile.Read(ref resetConnectionCount);
+
+        internal int ServedRequestCount => Volatile.Read(ref servedRequestCount);
+
+        internal void EnableTlsOrigin()
+        {
+            serveTls = true;
+        }
+
+        internal static QuicOriginWithTcpFallback Start()
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                TcpListener? v6 = null;
+                TcpListener? v4 = null;
+                QuicHttp3OriginServer? origin = null;
+                try
+                {
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    v6.Start();
+                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
+                    v4 = new TcpListener(IPAddress.Loopback, port);
+                    v4.Start();
+                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
+                    return new QuicOriginWithTcpFallback(origin, new[] { v6, v4 });
+                }
+                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+                {
+                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    v6?.Stop();
+                    v4?.Stop();
+                }
+                catch
+                {
+                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    v6?.Stop();
+                    v4?.Stop();
+                    throw;
+                }
+            }
+        }
+
+        private async Task AcceptConnectionsAsync(TcpListener listener)
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    if (!serveTls)
+                    {
+                        using (client)
+                            client.Client.LingerState = new LingerOption(true, 0);
+                        Interlocked.Increment(ref resetConnectionCount);
+                        firstTcpReset.TrySetResult();
+                    }
+                    else
+                    {
+                        lock (tcpClients)
+                            tcpClients.Add(client);
+                        _ = Task.Run(() => ServeTlsAsync(client));
+                    }
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
+        }
+
+        private async Task ServeTlsAsync(TcpClient tcp)
+        {
+            try
+            {
+                using (tcp)
+                {
+                    await using var ssl = new SslStream(tcp.GetStream(), false);
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = TestCertificateAuthority.ServerCertificate,
+                        ApplicationProtocols = new() { SslApplicationProtocol.Http11 }
+                    }, cts.Token);
+
+                    while (!cts.IsCancellationRequested)
+                    {
+                        if (!await ReadRequestHeadAsync(ssl))
+                            return;
+
+                        Interlocked.Increment(ref servedRequestCount);
+                        const string body = "tcp-origin-ok";
+                        var response = $"HTTP/1.1 200 OK\r\nContent-Length: {Encoding.ASCII.GetByteCount(body)}\r\n" +
+                                       $"Content-Type: text/plain\r\n\r\n{body}";
+                        await ssl.WriteAsync(Encoding.ASCII.GetBytes(response), cts.Token);
+                        await ssl.FlushAsync(cts.Token);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // client side closed
+            }
+        }
+
+        private async Task<bool> ReadRequestHeadAsync(Stream stream)
+        {
+            var window = 0u;
+            var buf = new byte[1];
+            while (true)
+            {
+                if (await stream.ReadAsync(buf, cts.Token) == 0)
+                    return false;
+                window = (window << 8) | buf[0];
+                if (window == 0x0D0A0D0A)
+                    return true;
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            cts.Cancel();
+            foreach (var listener in tcpListeners)
+                listener.Stop();
+            lock (tcpClients)
+            {
+                foreach (var client in tcpClients)
+                    client.Dispose();
+                tcpClients.Clear();
+            }
+
             cts.Dispose();
             return Origin.DisposeAsync();
         }

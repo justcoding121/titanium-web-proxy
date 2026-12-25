@@ -594,11 +594,18 @@ public partial class ProxyServer
                                 }
                             }
 
-                            // If prefetch task is available. A speculative TCP prefetch (HTTP/2 probe or
-                            // CONNECT-time connection) must not fail a request routed over forced HTTP/3:
-                            // leave it to the finally release instead of awaiting its failure.
+                            // A speculative TCP prefetch (HTTP/2 probe or CONNECT-time connection) must not fail or
+                            // delay a request routed over HTTP/3. Give it up now: Release observes a failure and
+                            // pools a usable connection, and a later TCP request never sees this old outcome.
                             if (connection == null && prefetchTask != null
-                                && !ResolveRequestHttp3Route(args, allowDnsProbe: false).UseH3)
+                                && ResolveRequestHttp3Route(args, allowDnsProbe: false).UseH3)
+                            {
+                                _ = TcpConnectionFactory.Release(prefetchTask, false);
+                                prefetchTask = null;
+                            }
+
+                            // If prefetch task is available
+                            if (connection == null && prefetchTask != null)
                             {
                                 try
                                 {
