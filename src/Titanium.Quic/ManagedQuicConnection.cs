@@ -290,7 +290,14 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">A token that cancels the wait.</param>
     /// <returns>The accepted stream.</returns>
-    public ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default)
+    public ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default) =>
+        AcceptPeerInitiatedStreamCoreAsync(resumeInline: null, cancellationToken);
+
+    /// <summary>Product accept that may resume inline on the owning one-thread loop.</summary>
+    internal ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamInlineAsync(CancellationToken cancellationToken = default) =>
+        AcceptPeerInitiatedStreamCoreAsync(resumeInline: true, cancellationToken);
+
+    private ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamCoreAsync(bool? resumeInline, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!HandshakeCompleted)
@@ -298,7 +305,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new QuicException(QuicError.InternalError, null, "The handshake is not complete.");
         }
 
-        ValueTask<ulong> pending = _session.WaitPeerStreamAsync(cancellationToken);
+        ValueTask<ulong> pending = _session.WaitPeerStreamAsync(cancellationToken, resumeInline);
         if (pending.IsCompletedSuccessfully)
         {
             return new ValueTask<ManagedQuicStream>(MaterializePeerStream(pending.Result));

@@ -479,7 +479,7 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
 
     public ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
     {
-        ValueTask<ManagedQuicStream> pending = _connection.AcceptPeerInitiatedStreamAsync(cancellationToken);
+        ValueTask<ManagedQuicStream> pending = _connection.AcceptPeerInitiatedStreamInlineAsync(cancellationToken);
         if (pending.IsCompletedSuccessfully)
         {
             return new ValueTask<Http3QuicStream>(Http3QuicStream.Rent(pending.Result));

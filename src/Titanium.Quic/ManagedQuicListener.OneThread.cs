@@ -1139,7 +1139,7 @@ public sealed partial class ManagedQuicListener
             {
                 FinishOnLoop(tracked);
                 // HTTP runs on this loop. Accept resumes here so DispatchBidirectional stays on the loop thread.
-                tracked.Session.FlushPeerAccept(resumeInline: true);
+                tracked.Session.FlushPeerAccept();
             }
         }
 
