@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -1376,7 +1376,16 @@ internal partial class TcpConnectionFactory : IDisposable
                         using var attemptBudget = new ConnectHandshakeBudget(attemptToken, connectTimeout);
                         try
                         {
-                            await attemptSocket.ConnectAsync(new IPEndPoint(ipAddress, port), attemptBudget.Token);
+                            var remote = new IPEndPoint(ipAddress, port);
+                            if (LinuxOriginConnect.ShouldUse(socks, proxyServer.LinuxTransport))
+                            {
+                                await LinuxOriginConnect.ConnectAsync(attemptSocket, remote, attemptBudget.Token)
+                                    .ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await attemptSocket.ConnectAsync(remote, attemptBudget.Token);
+                            }
                         }
                         catch (OperationCanceledException) when (!attemptToken.IsCancellationRequested)
                         {
