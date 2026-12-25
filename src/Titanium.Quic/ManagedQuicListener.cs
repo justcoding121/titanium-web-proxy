@@ -1400,6 +1400,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NoteNextTimeout(Tracked tracked, long dueTicks)
     {
+        bool newEarliest = false;
         lock (_deadlineGate)
         {
             if (dueTicks == 0)
@@ -1417,17 +1418,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 _cachedMin = dueTicks;
                 _minHolder = tracked;
                 _deadlineDirty = false;
+                newEarliest = true;
             }
             else if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
             {
                 _deadlineDirty = true;
             }
-
         }
 
-        // A deadline that disappeared, or moved later, leaves the one-shot timer alone. It fires, sees the real earliest
-        // time, and either arms for that or stays off. An injected listener has no receive loop to miss the arm.
-        if (dueTicks != 0 && !_injected && Volatile.Read(ref _wakeClosed) == 0)
+        // Only a new earliest deadline can move the one-shot timer earlier. A later deadline is already covered by the
+        // armed earliest (or sooner), and when the timer fires it recomputes the true earliest. A deadline that disappeared
+        // or moved later also leaves the timer alone. An injected listener has no receive loop to miss the arm.
+        if (newEarliest && !_injected && Volatile.Read(ref _wakeClosed) == 0)
         {
             EnsureWake().Note(dueTicks);
         }
@@ -1912,7 +1914,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         lock (_gate)
         {
             string key = Convert.ToHexString(id);
-            var tracked = new Tracked(session, null!, id, key, DateTimeOffset.MaxValue, this);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this);
             NoteIdLength(id.Length, 1);
             _connections[key] = tracked;
             return tracked;

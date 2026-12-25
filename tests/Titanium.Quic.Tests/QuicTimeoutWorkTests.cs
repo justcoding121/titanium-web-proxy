@@ -240,6 +240,139 @@ public sealed class QuicTimeoutWorkTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public async Task ADirtyCacheArmsTheWakeForTheSecondDeadlineAfterTheArmedTimeFires()
+    {
+        var transport = new ParkingTransport();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => throw new InvalidOperationException("The test sends no handshake."),
+            TimeSpan.FromSeconds(5));
+        using var coreA = new QuicConnectionCore();
+        using var coreB = new QuicConnectionCore();
+        using var sessionA = NewClientSession(coreA, new CountingTransport());
+        using var sessionB = NewClientSession(coreB, new CountingTransport());
+        object trackedA = listener.AddConnectionForTest([1, 2, 3, 4], sessionA);
+        object trackedB = listener.AddConnectionForTest([5, 6, 7, 8], sessionB);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long earliest = now.AddMilliseconds(500).UtcTicks;
+        long later = now.AddSeconds(30).UtcTicks;
+        long second = now.AddSeconds(10).UtcTicks;
+
+        sessionA.SetNextTimeoutTicksForTest(earliest);
+        listener.NoteNextTimeoutForTest(trackedA, earliest);
+        long armedForEarliest = listener.WakeArmedForTest;
+        Assert.IsTrue(armedForEarliest <= earliest, "the earliest deadline must arm the wake");
+
+        sessionA.SetNextTimeoutTicksForTest(later);
+        listener.NoteNextTimeoutForTest(trackedA, later);
+        Assert.IsTrue(listener.DeadlineDirtyForTest, "the minimum holder moving later must dirty the cache");
+
+        sessionB.SetNextTimeoutTicksForTest(second);
+        listener.NoteNextTimeoutForTest(trackedB, second);
+        Assert.AreEqual(armedForEarliest, listener.WakeArmedForTest, "a deadline later than the old earliest must skip the timer");
+
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(5);
+        long armed = listener.WakeArmedForTest;
+        while ((armed == armedForEarliest || armed == long.MaxValue) && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10);
+            armed = listener.WakeArmedForTest;
+        }
+
+        Assert.AreNotEqual(armedForEarliest, armed, "the armed time must fire");
+        Assert.IsTrue(armed <= second, "after the armed time fires the timer must be armed for the second deadline or earlier");
+        Assert.IsTrue(armed > now.AddSeconds(2).UtcTicks, "the timer must be armed for the remaining deadline, not the retry floor");
+
+        sessionB.SetNextTimeoutTicksForTest(0);
+        listener.NoteNextTimeoutForTest(trackedB, 0);
+        sessionA.SetNextTimeoutTicksForTest(0);
+        listener.NoteNextTimeoutForTest(trackedA, 0);
+    }
+
+    [TestMethod]
+    public async Task NextDelayRecomputesAStoredDeadlineBeforeTheConnectionReportsIt()
+    {
+        await using ManagedQuicListener listener = CreateInjectedListener();
+        using var coreA = new QuicConnectionCore();
+        using var coreB = new QuicConnectionCore();
+        using var sessionA = NewClientSession(coreA, new CountingTransport());
+        using var sessionB = NewClientSession(coreB, new CountingTransport());
+        object trackedA = listener.AddConnectionForTest([1, 2, 3, 4], sessionA);
+        object trackedB = listener.AddConnectionForTest([5, 6, 7, 8], sessionB);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long a = now.AddMilliseconds(300).UtcTicks;
+        long aLater = now.AddMilliseconds(500).UtcTicks;
+        long b = now.AddMilliseconds(100).UtcTicks;
+
+        sessionA.SetNextTimeoutTicksForTest(a);
+        listener.NoteNextTimeoutForTest(trackedA, a);
+        sessionA.SetNextTimeoutTicksForTest(aLater);
+        listener.NoteNextTimeoutForTest(trackedA, aLater);
+        Assert.IsTrue(listener.DeadlineDirtyForTest, "the minimum holder moving later must dirty the cache");
+
+        sessionB.SetNextTimeoutTicksForTest(b);
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(100),
+            listener.NextDelayForTest(now),
+            "NextDelay must recompute and see the deadline stored in the session before the connection reports it");
+
+        listener.NoteNextTimeoutForTest(trackedB, b);
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(100),
+            listener.NextDelayForTest(now),
+            "the delay returned to the loop must stay that deadline after the connection reports it");
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ANewEarliestDeadlineIsNotedWhileTheLoopWaits()
+    {
+        var transport = new ParkingTransport();
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => throw new InvalidOperationException("The test sends no handshake."),
+            TimeSpan.FromSeconds(5));
+        using var coreA = new QuicConnectionCore();
+        using var coreB = new QuicConnectionCore();
+        using var sessionA = NewClientSession(coreA, new CountingTransport());
+        using var sessionB = NewClientSession(coreB, new CountingTransport());
+        object trackedA = listener.AddConnectionForTest([1, 2, 3, 4], sessionA);
+        object trackedB = listener.AddConnectionForTest([5, 6, 7, 8], sessionB);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long later = now.AddSeconds(30).UtcTicks;
+        long earlier = now.AddMilliseconds(150).UtcTicks;
+        sessionA.SetNextTimeoutTicksForTest(later);
+        listener.NoteNextTimeoutForTest(trackedA, later);
+        long armedForLater = listener.WakeArmedForTest;
+        Assert.IsTrue(armedForLater <= later, "the later deadline must arm the wake");
+
+        DateTimeOffset parkedLimit = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (listener.ReceiveWaitForTest == 0 && DateTimeOffset.UtcNow < parkedLimit)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(listener.ReceiveWaitForTest != 0, "the receive loop must be waiting");
+
+        sessionB.SetNextTimeoutTicksForTest(earlier);
+        listener.NoteNextTimeoutForTest(trackedB, earlier);
+        Assert.IsTrue(listener.WakeArmedForTest < armedForLater, "a new earliest deadline must move the armed wake earlier");
+        Assert.IsTrue(listener.WakeArmedForTest <= earlier, "the wake must be armed no later than the new earliest deadline");
+
+        long before = listener.WakeTimeoutPassesForTest;
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(2);
+        while (listener.WakeTimeoutPassesForTest == before && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(listener.WakeTimeoutPassesForTest > before, "the new earliest deadline was not served while the loop waited");
+        sessionB.SetNextTimeoutTicksForTest(0);
+        listener.NoteNextTimeoutForTest(trackedB, 0);
+    }
+
+    [TestMethod]
     public async Task NextDelayDoesNotTakeTheListenerGate()
     {
         await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
@@ -315,6 +448,84 @@ public sealed class QuicTimeoutWorkTests
             QuicConnectionSession.NewConnectionId(),
             QuicConnectionSession.Parameters(client: true, localId, idleTimeoutMs: idleTimeoutMs));
         return session;
+    }
+
+    private sealed class ParkingTransport : IUdpPacketTransport
+    {
+        private readonly object _gate = new();
+
+        private TaskCompletionSource<UdpReceived>? _waiting;
+
+        private bool _disposed;
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 1200;
+
+        public int PathProbeLimit => 0;
+
+        public int ReceiveBufferBytes => 0;
+
+        public bool DatagramPending => false;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken) =>
+            new(datagram.Length);
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint remote, CancellationToken cancellationToken) =>
+            new(datagrams.Length);
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            TaskCompletionSource<UdpReceived> waiter;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return ValueTask.FromException<UdpReceived>(new ObjectDisposedException(nameof(ParkingTransport)));
+                }
+
+                waiter = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiting = waiter;
+            }
+
+            cancellationToken.Register(static state =>
+            {
+                var (transport, source) = ((ParkingTransport, TaskCompletionSource<UdpReceived>))state!;
+                lock (transport._gate)
+                {
+                    if (ReferenceEquals(transport._waiting, source))
+                    {
+                        transport._waiting = null;
+                    }
+                }
+
+                source.TrySetCanceled();
+            }, (this, waiter));
+            return new ValueTask<UdpReceived>(waiter.Task);
+        }
+
+        public int ReceiveQueued(int maximum) => 0;
+
+        public ReadOnlySpan<byte> QueuedDatagram(int index) => default;
+
+        public IPEndPoint QueuedRemote(int index) => throw new InvalidOperationException("This transport has no batch read.");
+
+        public void ReleaseQueued()
+        {
+        }
+
+        public void Dispose()
+        {
+            TaskCompletionSource<UdpReceived>? waiting;
+            lock (_gate)
+            {
+                _disposed = true;
+                waiting = _waiting;
+                _waiting = null;
+            }
+
+            waiting?.TrySetCanceled();
+        }
     }
 
     private sealed class CountingTransport : IUdpPacketTransport
