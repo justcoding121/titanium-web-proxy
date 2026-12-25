@@ -6,7 +6,8 @@ using System.Threading.Tasks.Sources;
 namespace Titanium.Quic;
 
 /// <summary>
-///     One reusable accept wait. Completions run off the connection lock. A stale version token
+///     One reusable accept wait. Success resumes on the thread that completed the wait, after the
+///     connection lock is released. Cancel and failure stay asynchronous. A stale version token
 ///     cannot observe a later wait: reset advances the token, and GetResult rejects a token that
 ///     is no longer current.
 /// </summary>
@@ -26,15 +27,19 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
     internal ValueTask<ulong> Arm()
     {
         _core.Reset();
+        _core.RunContinuationsAsynchronously = true;
         Volatile.Write(ref _armed, 1);
         return new ValueTask<ulong>(this, _core.Version);
     }
 
-    internal bool TryComplete(ulong id)
+    internal bool TryComplete(ulong id, bool resumeInline = true)
     {
         if (Interlocked.Exchange(ref _armed, 0) == 0)
             return false;
 
+        // The caller has already dropped the connection lock. Inline resume keeps a steady request
+        // off the thread pool. The listener thread and cancel or failure keep the async path.
+        _core.RunContinuationsAsynchronously = !resumeInline;
         _core.SetResult(id);
         return true;
     }
@@ -44,6 +49,7 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
         if (Interlocked.Exchange(ref _armed, 0) == 0)
             return false;
 
+        _core.RunContinuationsAsynchronously = true;
         _core.SetException(new OperationCanceledException(token));
         return true;
     }
@@ -53,6 +59,7 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
         if (Interlocked.Exchange(ref _armed, 0) == 0)
             return false;
 
+        _core.RunContinuationsAsynchronously = true;
         _core.SetException(error);
         return true;
     }

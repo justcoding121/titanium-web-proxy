@@ -330,6 +330,8 @@ public static class Http3NativeBootstrap
         }
 
         // SIGHUP=1, SIGINT=2, SIGTERM=15 on Linux and macOS.
+        // Reset an inherited ignore (nohup) right before SIGHUP registration; see InheritedSighup.
+        InheritedSighup.ResetIgnore();
         Forward(PosixSignal.SIGHUP, 1);
         Forward(PosixSignal.SIGINT, 2);
         Forward(PosixSignal.SIGTERM, 15);

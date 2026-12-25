@@ -25,6 +25,9 @@ internal static partial class LinuxEpollEngine
 
     private const string WriteDataTo = "write data to";
 
+    /// <summary>Test seam that holds a write-ready edge until the connect wait has parked.</summary>
+    internal static ManualResetEventSlim? HoldWriteReadyForTest;
+
     private static readonly System.Threading.Lock StartGate = new();
 
     private static readonly Shard?[] Shards = new Shard?[ShardCount];
@@ -47,6 +50,8 @@ internal static partial class LinuxEpollEngine
     internal static long AddCount => Interlocked.Read(ref _addCount);
 
     internal static long ModifyCount => Interlocked.Read(ref _modifyCount);
+
+    internal static bool CanStart() => EnsureStarted();
 
     /// <summary>True when this process should arm epoll for a Linux socket.</summary>
     internal static bool EnabledFor(string? value)
@@ -287,6 +292,10 @@ internal static partial class LinuxEpollEngine
         {
             bool read = (events & (LinuxEpollNative.EpollIn | LinuxEpollNative.EpollRdHup | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollErr)) != 0;
             bool write = (events & (LinuxEpollNative.EpollOut | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollErr)) != 0;
+            if (write)
+            {
+                HoldWriteReadyForTest?.Wait();
+            }
             bool hangupOnly = (events & (LinuxEpollNative.EpollHup | LinuxEpollNative.EpollErr)) != 0
                 && (events & LinuxEpollNative.EpollIn) == 0;
             WaitOp? readOp = null;
@@ -387,6 +396,45 @@ internal static partial class LinuxEpollEngine
                         break;
                 }
             }
+        }
+
+        /// <summary>The write epoch observed at registration, before the connect poll.</summary>
+        internal int WriteEpoch => _writeEpoch;
+
+        /// <summary>
+        /// Parks until a connect handshake finishes. <paramref name="epoch"/> is the write epoch
+        /// captured before the poll, so an edge that arrived after that poll is not lost. The wait
+        /// clears the optimistic writable flag only while that epoch is still current. Completions
+        /// resume asynchronously so the origin factory does not continue on the epoll thread.
+        /// </summary>
+        internal ValueTask WaitConnectAsync(int epoch, CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled(cancellationToken);
+            }
+
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return ValueTask.FromException(new ObjectDisposedException(EpollStreamName));
+            }
+
+            lock (_gate)
+            {
+                if (_disposed != 0)
+                {
+                    ThrowDisposed();
+                }
+
+                if (_writeEpoch != epoch)
+                {
+                    return default;
+                }
+
+                _writable = false;
+            }
+
+            return Park(read: false, epoch, cancellationToken, resumeAsync: true);
         }
 
         internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
@@ -601,7 +649,7 @@ internal static partial class LinuxEpollEngine
             return false;
         }
 
-        private ValueTask Park(bool read, int epoch, CancellationToken cancellationToken)
+        private ValueTask Park(bool read, int epoch, CancellationToken cancellationToken, bool resumeAsync = false)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -609,7 +657,7 @@ internal static partial class LinuxEpollEngine
             }
 
             WaitOp op = WaitOp.Rent();
-            op.Attach(this, read, cancellationToken);
+            op.Attach(this, read, cancellationToken, resumeAsync);
             bool installed;
             try
             {
@@ -875,16 +923,19 @@ internal static partial class LinuxEpollEngine
 
         private bool _read;
 
+        private bool _resumeAsync;
+
         internal static WaitOp Rent()
         {
             return Pool.TryPop(out WaitOp? op) ? op : new WaitOp();
         }
 
-        internal void Attach(Registration owner, bool read, CancellationToken token)
+        internal void Attach(Registration owner, bool read, CancellationToken token, bool resumeAsync = false)
         {
             _owner = owner;
             _read = read;
             _token = token;
+            _resumeAsync = resumeAsync;
             lock (_gate)
             {
                 _capturedVersion = _version;
@@ -906,7 +957,7 @@ internal static partial class LinuxEpollEngine
                 _state = 1;
             }
 
-            ReactorResume.Publish(ref _core, true, null);
+            Publish(true, null);
         }
 
         internal void Fail(Exception error)
@@ -922,7 +973,27 @@ internal static partial class LinuxEpollEngine
                 _state = 2;
             }
 
-            ReactorResume.Publish(ref _core, false, error);
+            Publish(false, error);
+        }
+
+        private void Publish(bool result, Exception? error)
+        {
+            if (_resumeAsync)
+            {
+                _core.RunContinuationsAsynchronously = true;
+                if (error != null)
+                {
+                    _core.SetException(error);
+                }
+                else
+                {
+                    _core.SetResult(result);
+                }
+
+                return;
+            }
+
+            ReactorResume.Publish(ref _core, result, error);
         }
 
         internal void Cancel()
@@ -942,6 +1013,7 @@ internal static partial class LinuxEpollEngine
                 _core.Reset();
                 _core.RunContinuationsAsynchronously = true;
                 _state = 0;
+                _resumeAsync = false;
                 _version++;
             }
 
