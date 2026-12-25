@@ -498,16 +498,19 @@ internal static partial class Http3OriginBridge
             TcpServerConnection? tcp;
             try
             {
+                // Offer HTTP/1.1 too: an origin without h2 then answers the handshake instead of
+                // leaving it unanswered, and the negotiated protocol is still required to be h2 below.
                 tcp = await server.TcpConnectionFactory.GetServerConnection(
                     server, target.Host, target.Port, HttpHeader.Version20, originIsHttps,
-                    originIsHttps ? SslExtensions.Http2ProtocolAsList : null,
+                    originIsHttps ? SslExtensions.Http2AndHttp11ProtocolAsList : null,
                     false, sessionArgs, sessionArgs.HttpClient.UpStreamEndPoint ?? server.UpStreamEndPoint,
                     upStreamProxy,
-                    true, false, ct, target.ConnectHost, target.ConnectPort);
+                    true, false, ct, target.ConnectHost, target.ConnectPort,
+                    precomputedCacheKey: target.PoolKey);
             }
             catch (System.Security.Authentication.AuthenticationException ex)
             {
-                // A strict origin can reject the h2-only ALPN offer outright (no_application_protocol)
+                // A strict origin can reject the ALPN offer outright (no_application_protocol)
                 // instead of answering without ALPN. The TLS handshake failed before any request byte
                 // was written, so the caller may retry the same request as HTTP/1.1.
                 throw new Http2OriginNotNegotiatedException(
