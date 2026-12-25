@@ -369,7 +369,8 @@ public partial class ProxyServer
             : cluster.Destinations.Count;
         var attempts = Math.Min(MaxPassthroughAttempts, eligible);
         var tried = new List<string>(attempts);
-        relayOptions.ConnectTimeout = TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds));
+        var (relayConnectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, null);
+        relayOptions.ConnectTimeout = relayConnectTimeout ?? TimeSpan.Zero;
 
         for (var attempt = 0; attempt < attempts; attempt++)
         {
@@ -424,16 +425,8 @@ public partial class ProxyServer
         Stream? transport = null;
         try
         {
-            if (options.ConnectTimeout > TimeSpan.Zero)
-            {
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                connectCts.CancelAfter(options.ConnectTimeout);
-                await socket.ConnectAsync(host, port, connectCts.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-            }
+            using var connectBudget = new ConnectHandshakeBudget(cancellationToken, options.ConnectTimeout);
+            await socket.ConnectAsync(host, port, connectBudget.Token).ConfigureAwait(false);
 
             transport = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
                 socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers());
@@ -450,10 +443,13 @@ public partial class ProxyServer
             }
 
             RejectUpstreamFingerprint(cluster.HttpClient);
+            var (handshakeTimeout, effectiveTimeoutSecs) =
+                ConnectHandshakeBudget.ResolveTimeout(this, null);
             if (UseManagedTlsStack)
             {
                 var managedMaterial = UpstreamTlsMaterial.For(cluster.HttpClient);
                 managedMaterial?.ThrowIfFaulted();
+                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
                 var managed = CreateManagedTlsStream(transport, leaveInnerStreamOpen: false);
                 var managedHost = managedMaterial?.ServerName ?? host;
                 var managedAuth = new SslClientAuthenticationOptions
@@ -470,13 +466,23 @@ public partial class ProxyServer
                     managedAuth.ClientCertificates = new X509CertificateCollection { managedCert };
                 }
 
-                await managed.AuthenticateAsClientAsync(managedAuth, cancellationToken).ConfigureAwait(false);
+                await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                    managed.AuthenticateAsClientAsync(managedAuth, handshakeBudget.Token),
+                    handshakeBudget,
+                    () =>
+                    {
+                        try { managed.Dispose(); } catch { }
+                        try { transport.Dispose(); } catch { }
+                        try { socket.Dispose(); } catch { }
+                    },
+                    host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
                 transport = null;
                 return managed;
             }
 
             var material = UpstreamTlsMaterial.For(cluster.HttpClient);
             material?.ThrowIfFaulted();
+            using var platformHandshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
             var ssl = new SslStream(transport, leaveInnerStreamOpen: false,
                 (_, certificate, chain, errors) => ValidateUpstreamCertificate(material, certificate, chain, errors),
                 (_, _, _, _, _) => material?.ClientCertificate!);
@@ -492,7 +498,16 @@ public partial class ProxyServer
                 auth.ClientCertificates = new X509CertificateCollection { clientCert };
             }
 
-            await ssl.AuthenticateAsClientAsync(auth, cancellationToken).ConfigureAwait(false);
+            await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                ssl.AuthenticateAsClientAsync(auth, platformHandshakeBudget.Token),
+                platformHandshakeBudget,
+                () =>
+                {
+                    try { ssl.Dispose(); } catch { }
+                    try { transport.Dispose(); } catch { }
+                    try { socket.Dispose(); } catch { }
+                },
+                host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
             transport = null;
             return ssl;
         }
