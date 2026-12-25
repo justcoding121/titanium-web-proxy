@@ -957,7 +957,7 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
-            if (!session.HasPendingTransmitForTest)
+            if (!session.HasPendingTransmit)
             {
                 _pendingSends.Remove(session);
                 return;
@@ -988,7 +988,7 @@ public sealed partial class ManagedQuicListener
 
                 try
                 {
-                    if (session.HasPendingTransmitForTest)
+                    if (session.HasPendingTransmit)
                     {
                         FlushOwned(session);
                     }

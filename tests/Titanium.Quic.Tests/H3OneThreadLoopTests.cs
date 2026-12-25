@@ -30,6 +30,7 @@ public sealed class H3OneThreadLoopTests
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
+        QuicConnectionSession.HidePendingTransmitForTest = false;
     }
 
     [TestMethod]
@@ -581,6 +582,20 @@ public sealed class H3OneThreadLoopTests
                 await pairs[i].DisposeAsync();
             }
         }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PendingTransmitFlushUsesProductState()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession.HidePendingTransmitForTest = true;
+        await pair.Server.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
     }
 
     [TestMethod]
