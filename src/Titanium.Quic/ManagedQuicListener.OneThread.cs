@@ -194,6 +194,7 @@ public sealed partial class ManagedQuicListener
         private int _turns;
         private int _udpOutArmed;
         private int _timeoutWalks;
+        private int _pendingFlushVisits;
         private int _originCtl;
         private int _wakePending;
 
@@ -699,7 +700,7 @@ public sealed partial class ManagedQuicListener
                         }
                     }
 
-                    if (udpReady)
+                    if (udpReady && !SkipUdpDrainForTest)
                     {
                         DrainUdp();
                     }
@@ -840,6 +841,12 @@ public sealed partial class ManagedQuicListener
 
         /// <summary>Test hook. Leaves coalesced flushes pending so a retry must use product transmit state.</summary>
         internal static bool SkipCoalescedFlushForTest;
+
+        /// <summary>Test hook. Leaves UDP receives queued so a pending send can only leave through the pending-flush list.</summary>
+        internal static bool SkipUdpDrainForTest;
+
+        /// <summary>Test hook. How many pending-send list entries the loop visited.</summary>
+        internal int PendingFlushVisitCountForTest => Volatile.Read(ref _pendingFlushVisits);
 
         private void DrainCoalescedFlushes()
         {
@@ -1072,6 +1079,7 @@ public sealed partial class ManagedQuicListener
 
             for (int i = 0; i < snapshot.Length; i++)
             {
+                Interlocked.Increment(ref _pendingFlushVisits);
                 QuicConnectionSession session = snapshot[i];
                 if (session.IsDisposed)
                 {
