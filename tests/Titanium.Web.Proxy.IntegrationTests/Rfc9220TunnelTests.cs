@@ -18,6 +18,7 @@ using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.EventArguments;
@@ -550,22 +551,13 @@ public class Rfc9220TunnelTests
         Exception? last = null;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            // Choose the shared port from a TCP bind(0) so it is guaranteed TCP-legal.
-            // Windows TCP and UDP excluded-port ranges are separate: a port that is
-            // UDP-legal can still be TCP-excluded and fail with WSAEACCES (10013). A
-            // fresh TCP bind(0) each attempt also advances past any contiguous excluded
-            // block instead of walking +1 sequential ephemeral ports.
-            int port;
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            }
+            using var pair = LoopbackPortPair.Bind();
+            pair.DetachUdp().Dispose();
 
             QuicHttp3OriginServer origin;
             try
             {
-                origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
+                origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, pair.Port);
             }
             catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
             {
@@ -575,7 +567,7 @@ public class Rfc9220TunnelTests
 
             try
             {
-                return new QuicTcpPair(origin, new TcpWebSocketEchoOnPort(port));
+                return new QuicTcpPair(origin, new TcpWebSocketEchoOnPort(pair.DetachTcp()));
             }
             catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
             {
@@ -786,19 +778,9 @@ public class Rfc9220TunnelTests
         private readonly TcpListener listener;
         private bool disposed;
 
-        public TcpWebSocketEchoOnPort(int port)
+        public TcpWebSocketEchoOnPort(TcpListener listener)
         {
-            listener = new TcpListener(IPAddress.Loopback, port);
-            try
-            {
-                listener.Start();
-            }
-            catch
-            {
-                try { listener.Stop(); } catch { /* best-effort */ }
-                throw;
-            }
-
+            this.listener = listener;
             _ = AcceptLoopAsync();
         }
 
