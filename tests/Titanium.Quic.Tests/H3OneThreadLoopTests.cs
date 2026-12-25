@@ -532,6 +532,23 @@ public sealed class H3OneThreadLoopTests
     }
 
     [TestMethod]
+    [Timeout(120000)]
+    public async Task ClosedConnectionsLeaveTheListenerMap()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        for (int i = 0; i < 1000; i++)
+        {
+            await using Pair pair = await Connect(listener);
+            await EchoOnce(pair);
+        }
+
+        await Task.Delay(400);
+        Assert.AreEqual(0, listener.ConnectionCountForTest, "closed connections must leave the listener map, left=" + listener.ConnectionCountForTest);
+    }
+
+    [TestMethod]
     [Timeout(30000)]
     public async Task LoopRunsFlushWorkAndSurvivesAPostedFault()
     {
