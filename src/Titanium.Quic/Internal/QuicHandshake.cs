@@ -264,6 +264,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool CorruptNextHandshakePayload { get; set; }
 
+    /// <summary>Test hook. 1 throws before an owned buffer is accepted, 2 after it is accepted.</summary>
+    internal int SendStreamOwnedThrowForTest { get; set; }
+
     internal void UseEarlyData(ITlsSessionCache cache, ITicketProtector tickets, EarlyDataAntiReplay replay, ReadOnlySpan<byte> payload, bool fingerprintProfile)
     {
         if (fingerprintProfile)
@@ -413,14 +416,36 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int SendStreamOwned(ulong streamId, byte[] rented, int offset, int length, bool completeWrites = false, Action<byte[]>? returner = null)
     {
+        bool handled = false;
+        try
+        {
+            return SendStreamOwnedCore(streamId, rented, offset, length, completeWrites, returner, out handled);
+        }
+        catch
+        {
+            if (!handled)
+            {
+                ReturnOwned(rented, returner);
+            }
+
+            throw;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SendStreamOwnedCore(ulong streamId, byte[] rented, int offset, int length, bool completeWrites, Action<byte[]>? returner, out bool handled)
+    {
+        handled = false;
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
         {
+            handled = true;
             ReturnOwned(rented, returner);
             return 0;
         }
 
         if (length <= 0)
         {
+            handled = true;
             ReturnOwned(rented, returner);
             if (completeWrites)
             {
@@ -430,7 +455,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
+        if (SendStreamOwnedThrowForTest == 1)
+        {
+            throw new InvalidOperationException("owned send failed before acceptance");
+        }
+
         int queued = _flow.QueueOwned(streamId, rented, offset, length, out _, finish: completeWrites, returner);
+        handled = true;
+        if (SendStreamOwnedThrowForTest == 2)
+        {
+            throw new InvalidOperationException("owned send failed after acceptance");
+        }
+
         StageReady();
         return queued;
     }
@@ -832,6 +868,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal void InjectApplicationPayload(ReadOnlySpan<byte> payload) => TakePayload(QuicPacketKind.OneRtt, payload);
 
     internal bool StreamSendBlocked => _flow.SendBlocked;
+
+    internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);
+
+    internal void SetSendOffsetsForTest(ulong streamId, long framed, long end) => _flow.SetSendOffsetsForTest(streamId, framed, end);
+
+    internal void SetUnsentForTest(ulong streamId, long unsent) => _flow.SetUnsentForTest(streamId, unsent);
+
+    internal int ConnectionUnsent => _flow.ConnectionUnsent();
+
+    internal int ConnectionUnsentWalk => _flow.ConnectionUnsentWalk();
+
+    internal bool ShouldPauseWrite(ulong streamId, bool resume) => _flow.ShouldPauseWrite(streamId, resume);
 
     internal int ReceivedStreamLength => _flow.ReceivedCount;
 
