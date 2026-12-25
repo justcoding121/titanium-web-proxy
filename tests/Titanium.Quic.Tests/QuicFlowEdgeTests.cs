@@ -358,6 +358,29 @@ public sealed class QuicFlowEdgeTests
     }
 
     [TestMethod]
+    public void ARetiredResetStreamReportsResetBeforeItsFinalSize()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7, 8], out ulong error));
+        Assert.IsTrue(flow.NoteReset(streamId, 5, 42, out error));
+        Assert.AreEqual(0, flow.LiveStreamCount, "the reset stream retired");
+
+        for (long offset = 0; offset <= 5; offset++)
+        {
+            Assert.IsTrue(flow.IsStreamReadClosed(streamId, offset), "offset {0} is not read-closed", offset);
+            Assert.IsTrue(flow.TryGetPeerReset(streamId, offset, out long applicationError), "offset {0} reported a clean end", offset);
+            Assert.AreEqual(42L, applicationError, "offset {0}", offset);
+        }
+    }
+
+    [TestMethod]
     public void ALateDuplicateForARetiredStreamDoesNotReopenIt()
     {
         var flow = new QuicFlow();
