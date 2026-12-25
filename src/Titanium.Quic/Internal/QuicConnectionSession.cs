@@ -4507,7 +4507,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        if (_peerWait.TryComplete(id, resumeInline && !H3OneThreadGate.OnLoop))
+        if (_peerWait.TryComplete(id, resumeInline))
         {
             return;
         }

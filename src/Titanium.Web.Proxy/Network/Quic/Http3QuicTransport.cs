@@ -467,7 +467,7 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Http3QuicStream> AcceptInboundSlowAsync(ValueTask<ManagedQuicStream> pending)
     {
-        ManagedQuicStream stream = await pending.ConfigureAwait(false);
+        ManagedQuicStream stream = await pending.ConfigureAwait(!Titanium.Quic.H3OneThreadGate.IsEnabled);
         return Http3QuicStream.Rent(stream);
     }
 

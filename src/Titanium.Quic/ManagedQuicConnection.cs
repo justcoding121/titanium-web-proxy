@@ -306,7 +306,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ManagedQuicStream> AcceptPeerInitiatedSlowAsync(ValueTask<ulong> pending)
     {
-        ulong id = await pending.ConfigureAwait(false);
+        ulong id = await pending.ConfigureAwait(!H3OneThreadGate.IsEnabled);
         return MaterializePeerStream(id);
     }
 

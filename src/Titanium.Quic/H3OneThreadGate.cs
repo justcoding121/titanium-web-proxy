@@ -25,6 +25,9 @@ internal static class H3OneThreadGate
     [ThreadStatic]
     internal static object? CurrentLoop;
 
+    /// <summary>How many one-thread loops the listener started. Zero when the switch is off.</summary>
+    internal static int LoopCount;
+
     /// <summary>True when this process should start the Linux one-thread loops.</summary>
     internal static bool IsEnabled
     {
