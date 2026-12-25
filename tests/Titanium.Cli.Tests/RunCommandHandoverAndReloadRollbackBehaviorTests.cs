@@ -414,7 +414,7 @@ public class RunCommandHandoverAndReloadRollbackBehaviorTests
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
-    private static StringWriter _lastErr = new();
+    private static LockedStringWriter _lastErr = new();
 
     private static string LastStderr() => _lastErr.ToString();
 
@@ -422,8 +422,8 @@ public class RunCommandHandoverAndReloadRollbackBehaviorTests
     {
         var previousOut = Console.Out;
         var previousErr = Console.Error;
-        var stdout = new StringWriter();
-        var stderr = new StringWriter();
+        var stdout = new LockedStringWriter();
+        var stderr = new LockedStringWriter();
         _lastErr = stderr;
         try
         {

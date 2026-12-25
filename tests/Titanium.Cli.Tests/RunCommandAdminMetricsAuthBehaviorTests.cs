@@ -47,7 +47,7 @@ public class RunCommandAdminMetricsAuthBehaviorTests
                 port: {metricsPort}
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try

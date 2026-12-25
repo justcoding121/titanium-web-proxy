@@ -556,6 +556,107 @@ public sealed class QuicConnectionSessionTests
         session.Dispose();
     }
 
+    [TestMethod]
+    public async Task ResumeSendPausesDoesNotAllocateWhileOneWriteWaits()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = NewStartedSession(core, transport);
+        try
+        {
+            var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+            session.AddStream(stream);
+            session.SetHoldSendResumeForTest(true);
+            session.ForcePauseOnceForTest();
+            Task write = stream.WriteAsync(new byte[8192], CancellationToken.None).AsTask();
+            Assert.IsTrue(stream.SendPaused, "the write parked");
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+            {
+                session.ResumeSendPauses();
+            }
+
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.IsTrue(
+                allocated < 128,
+                "ResumeSendPauses allocated " + allocated + " bytes while one write waited");
+
+            stream.Abort(QuicAbortDirection.Write, 0);
+            try
+            {
+                await write;
+            }
+            catch (QuicException)
+            {
+            }
+        }
+        finally
+        {
+            session.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task AStaleResumeDoesNotTouchAReusedStreamWait()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = NewStartedSession(core, transport);
+        try
+        {
+            var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+            session.AddStream(stream);
+            session.SetHoldSendResumeForTest(true);
+            session.ForcePauseOnceForTest();
+            Task first = stream.WriteAsync(new byte[8192], CancellationToken.None).AsTask();
+            Assert.IsTrue(stream.SendPaused, "the first write parked");
+
+            Task? second = null;
+            session.AfterResumeSendPauseCopyForTest = () =>
+            {
+                session.AfterResumeSendPauseCopyForTest = null;
+                stream.Dispose();
+                stream.Rebind(4, QuicStreamType.Bidirectional);
+                session.ForcePauseOnceForTest();
+                second = stream.WriteAsync(new byte[8192], CancellationToken.None).AsTask();
+                session.SetHoldSendResumeWithoutResumeForTest(false);
+            };
+
+            session.ResumeSendPauses();
+            Assert.IsNotNull(second, "the reuse ran");
+            Assert.IsTrue(stream.SendPaused, "the stale resume left the reused stream's new wait parked");
+            Assert.IsFalse(second!.IsCompleted, "the stale resume did not complete the reused stream's new wait");
+
+            stream.Abort(QuicAbortDirection.Write, 0);
+            try
+            {
+                await Task.WhenAll(first, second);
+            }
+            catch (Exception error) when (error is QuicException or OperationCanceledException)
+            {
+            }
+        }
+        finally
+        {
+            session.Dispose();
+        }
+    }
+
+    private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(
+            QuicConnectionSession.PathOf(local, remote),
+            localId,
+            QuicConnectionSession.NewConnectionId(),
+            QuicConnectionSession.Parameters(client: true, localId));
+        return session;
+    }
+
     private static X509Certificate2 Certificate()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
