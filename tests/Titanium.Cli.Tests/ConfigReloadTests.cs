@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.Admin;
 using Titanium.Cli.Config;
@@ -284,6 +285,7 @@ public partial class ConfigReloadTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void ResetInheritedSighupIgnore_ResetsIgnoredSighupToDefault_AndLeavesDefaultAlone()
     {
         if (OperatingSystem.IsWindows())
@@ -291,20 +293,56 @@ public partial class ConfigReloadTests
             Assert.Inconclusive("SIGHUP is Unix-only.");
         }
 
-        var original = SighupProbe.Signal(1, SighupProbe.SigDfl);
+        var original = SighupProbe.Capture();
         try
         {
             _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
             RunCommand.ResetInheritedSighupIgnore();
-            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
-            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
 
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
             RunCommand.ResetInheritedSighupIgnore();
-            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
         }
         finally
         {
-            _ = SighupProbe.Signal(1, original);
+            SighupProbe.Restore(original);
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void ResetInheritedSighupIgnore_KeepsActiveSighupRegistrationWorking()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP is Unix-only.");
+        }
+
+        var original = SighupProbe.Capture();
+        var fired = new ManualResetEventSlim(false);
+        try
+        {
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+            using (var registration = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
+            {
+                ctx.Cancel = true;
+                fired.Set();
+            }))
+            {
+                var before = SighupProbe.Capture();
+                RunCommand.ResetInheritedSighupIgnore();
+                var after = SighupProbe.Capture();
+                CollectionAssert.AreEqual(before, after, "ResetInheritedSighupIgnore changed an installed SIGHUP handler.");
+                Assert.AreEqual(0, SighupProbe.Kill(Environment.ProcessId, 1));
+                Assert.IsTrue(
+                    fired.Wait(TimeSpan.FromSeconds(5)),
+                    "SIGHUP registration did not run after ResetInheritedSighupIgnore.");
+            }
+        }
+        finally
+        {
+            SighupProbe.Restore(original);
         }
     }
 
@@ -454,7 +492,29 @@ public partial class ConfigReloadTests
         internal static readonly IntPtr SigIgn = new(1);
         internal static readonly IntPtr SigDfl = IntPtr.Zero;
 
-        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "signal", SetLastError = true)]
+        [DllImport("libc", EntryPoint = "signal", SetLastError = true)]
         internal static extern IntPtr Signal(int signum, IntPtr handler);
+
+        [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
+        internal static extern int Sigaction(int signum, [In, Out] byte[]? act, [In, Out] byte[]? oldact);
+
+        [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+        internal static extern int Kill(int pid, int sig);
+
+        internal static byte[] Capture()
+        {
+            var buffer = new byte[256];
+            if (Sigaction(1, null, buffer) != 0)
+                throw new InvalidOperationException("sigaction query failed.");
+            return buffer;
+        }
+
+        internal static void Restore(byte[] state)
+        {
+            if (Sigaction(1, state, null) != 0)
+                throw new InvalidOperationException("sigaction restore failed.");
+        }
+
+        internal static IntPtr Handler(byte[] state) => MemoryMarshal.Read<IntPtr>(state);
     }
 }

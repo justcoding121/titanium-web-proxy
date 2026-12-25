@@ -1519,28 +1519,34 @@ internal static partial class RunCommand
 #pragma warning restore CA1068
 
     private const int SighupSignalNumber = 1;
+    private const int SigactionBufferSize = 256;
     private static readonly IntPtr SigIgnHandler = new(1);
     private static readonly IntPtr SigDflHandler = IntPtr.Zero;
-    private static readonly IntPtr SigErrHandler = new(-1);
 
     /// <summary>
     ///     nohup starts the process with SIGHUP ignored, and <see cref="PosixSignalRegistration" /> keeps an inherited
-    ///     ignore without reporting failure. Reset an inherited SIG_IGN to SIG_DFL so the reload handler can be
-    ///     installed; any other disposition is left as it was. Call immediately before the SIGHUP registration.
-    ///     From the reset until the registration succeeds SIGHUP has its default terminate action; if the
-    ///     registration throws, that default action stays in effect and a later SIGHUP terminates the process.
+    ///     ignore without reporting failure. Read the current action without changing it via sigaction(SIGHUP, NULL, oldact)
+    ///     and reset only an inherited SIG_IGN to SIG_DFL so the reload handler can be installed; any other disposition,
+    ///     including a handler installed with signal flags and a mask, is left untouched. Call immediately before the
+    ///     SIGHUP registration. From the reset until the registration succeeds SIGHUP has its default terminate action;
+    ///     if the registration throws, that default action stays in effect and a later SIGHUP terminates the process.
     /// </summary>
-    internal static void ResetInheritedSighupIgnore()
+    internal static unsafe void ResetInheritedSighupIgnore()
     {
         if (OperatingSystem.IsWindows()) return;
 
-        // Query with SIG_IGN first so the process is never left on the default terminate action unless it was ignored.
-        var previous = Signal(SighupSignalNumber, SigIgnHandler);
-        if (previous == SigIgnHandler)
+        byte* buffer = stackalloc byte[SigactionBufferSize];
+        new Span<byte>(buffer, SigactionBufferSize).Clear();
+        if (Sigaction(SighupSignalNumber, null, buffer) != 0)
+            return;
+
+        // sa_handler is the first field of struct sigaction on Linux (glibc and musl) and macOS.
+        if (*(IntPtr*)buffer == SigIgnHandler)
             _ = Signal(SighupSignalNumber, SigDflHandler);
-        else if (previous != SigErrHandler)
-            _ = Signal(SighupSignalNumber, previous);
     }
+
+    [LibraryImport("libc", EntryPoint = "sigaction", SetLastError = true)]
+    private static unsafe partial int Sigaction(int signum, void* act, byte* oldact);
 
     [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
     private static partial IntPtr Signal(int signum, IntPtr handler);
