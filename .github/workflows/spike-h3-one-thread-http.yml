@@ -2,6 +2,9 @@
 name: spike-h3-one-thread-http
 
 on:
+  push:
+    branches:
+      - spike/h3-one-thread-http
   workflow_dispatch:
 
 permissions:
