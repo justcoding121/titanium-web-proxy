@@ -842,26 +842,49 @@ internal static partial class Http3OriginBridge
                             "Server connection was closed before any response was received.");
                     }
 
-                    var httpStatus = await connection.Stream.ReadResponseStatus(token);
-                    if (httpStatus == null)
+                    ResponseStatusInfo? httpStatus = null;
+                    H3H1QpackResponseReader.Result? parsed = null;
+                    while (true)
                     {
-                        ReleaseFlatOrigin(server, connection, true);
-                        connection = null;
-                        if (CanRetryFlatOrigin(method, attempt, bodyCommitted))
+                        httpStatus = await connection.Stream.ReadResponseStatus(token);
+                        if (httpStatus == null)
+                        {
+                            ReleaseFlatOrigin(server, connection, true);
+                            connection = null;
+                            if (CanRetryFlatOrigin(method, attempt, bodyCommitted))
+                                break;
+                            if (bodyCommitted)
+                                throw new ProxyHttpException(
+                                    "Server connection was closed after the request body was written.", null, null);
+                            throw new RetryableServerConnectionException(
+                                "Server connection was closed before any response was received.");
+                        }
+
+                        parsed = await H3H1QpackResponseReader.TryReadAsync(
+                            connection.Stream, httpStatus.Value.StatusCode, qpackContext, token);
+                        if (parsed is null)
+                            throw new OperationCanceledException(token);
+
+                        if (httpStatus.Value.StatusCode is >= 100 and < 200)
+                        {
+                            if (parsed.Value.QpackRented)
+                            {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(parsed.Value.QpackHeaders);
+                                System.Buffers.ArrayPool<byte>.Shared.Return(parsed.Value.QpackHeaders);
+                            }
+                            parsed = null;
+                            if (!HeaderBlockReady(connection.Stream) && !connection.Stream.IsClosed)
+                                await FillUntilHeaderBlockAsync(connection.Stream, token);
                             continue;
-                        if (bodyCommitted)
-                            throw new ProxyHttpException(
-                                "Server connection was closed after the request body was written.", null, null);
-                        throw new RetryableServerConnectionException(
-                            "Server connection was closed before any response was received.");
+                        }
+
+                        break;
                     }
 
-                    var parsed = await H3H1QpackResponseReader.TryReadAsync(
-                        connection.Stream, httpStatus.Value.StatusCode, qpackContext, token);
-                    if (parsed is null)
-                        throw new OperationCanceledException(token);
+                    if (connection == null)
+                        continue;
 
-                    qpack = parsed.Value.QpackHeaders;
+                    qpack = parsed!.Value.QpackHeaders;
                     qpackRented = parsed.Value.QpackRented;
                     var qpackLength = parsed.Value.QpackLength;
                     var contentLength = parsed.Value.ContentLength;
@@ -869,7 +892,7 @@ internal static partial class Http3OriginBridge
                     var connectionClose = parsed.Value.ConnectionClose;
                     closeConnection |= connectionClose;
                     var mayHaveBody = ResponseMayHaveBody(
-                        httpStatus.Value.StatusCode, method, contentLength, isChunked, connectionClose);
+                        httpStatus!.Value.StatusCode, method, contentLength, isChunked, connectionClose);
                     var bodyLength = 0;
                     Func<Stream, CancellationToken, Task>? streamBody = null;
                     if (mayHaveBody)
