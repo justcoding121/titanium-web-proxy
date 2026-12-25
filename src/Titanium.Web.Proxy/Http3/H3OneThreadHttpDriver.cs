@@ -280,7 +280,14 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        var headersFit = _filled == header + (int)length;
+        var total = header + (int)length;
+        if (_filled > total)
+        {
+            _stream.Unread(_buf.AsSpan(total, _filled - total));
+            _filled = total;
+        }
+
+        var headersFit = _filled == total;
         if (_headers == null)
         {
             _headers = Http3RequestStream.RentHeaderList();
@@ -321,16 +328,19 @@ internal sealed class H3OneThreadHttpDriver
             || hasBody
             || Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
         {
+            Console.WriteLine(
+                "loop-handoff-before-reason fit=" + headersFit
+                + " end=" + _stream.IsAtReadEnd
+                + " filled=" + _filled
+                + " total=" + total
+                + " method=" + method
+                + " path=" + path
+                + " body=" + hasBody);
             var frame = CopyFrame(type, header, (int)length);
             Http3RequestStream.ReturnHeaderList(_headers);
             _headers = null;
             HandoffBeforeWrite(frame);
             return;
-        }
-
-        if (_filled > header + (int)length)
-        {
-            _stream.Unread(_buf.AsSpan(header + (int)length, _filled - (header + (int)length)));
         }
 
         _method = method;
