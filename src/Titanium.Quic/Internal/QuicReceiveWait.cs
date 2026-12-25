@@ -147,6 +147,12 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
     internal bool Ready => Volatile.Read(ref _dataReady) != 0;
 
     /// <summary>
+    /// Ends the current wait without taking the receive. A deadline published while the loop is already parked
+    /// uses this so the next pass can arm the new timer.
+    /// </summary>
+    internal void Wake() => Signal(data: false);
+
+    /// <summary>
     /// Waits until <paramref name="receive"/> completes or <paramref name="delay"/> elapses, whichever is first.
     /// True when the receive has completed. The receive is never cancelled.
     /// </summary>

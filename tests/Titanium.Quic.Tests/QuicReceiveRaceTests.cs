@@ -140,6 +140,21 @@ public sealed class QuicReceiveRaceTests
         Assert.AreEqual(3, race.Take().Count);
     }
 
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task AWakeEndsAParkedWaitWithoutTakingTheReceive()
+    {
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var posted = new TaskCompletionSource<UdpReceived>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTask<bool> wait = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(posted.Task), Timeout.InfiniteTimeSpan, CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted, "the wait finished before the wake");
+        race.Wake();
+        Assert.IsFalse(await wait, "a wake must end the wait as a timer would, not as a datagram");
+        Assert.IsFalse(race.Ready, "a wake took the receive");
+        posted.SetResult(new UdpReceived(4, new IPEndPoint(IPAddress.Loopback, 9)));
+        Assert.AreEqual(4, race.Take().Count);
+    }
+
     private static bool RunsContinuationsAsynchronously(QuicReceiveRace race)
     {
         object boxed = typeof(QuicReceiveRace).GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)!

@@ -846,6 +846,9 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             bool completed = _core.CompleteHello(certificate, applicationProtocols);
             ObserveHandshake();
+            // The server flight can arm a loss or idle deadline after the last datagram publish. The receive loop
+            // reads the published value, so a deadline that stays only on the core never wakes a silent peer.
+            PublishNextTimeoutLocked();
             return completed;
         }
     }
@@ -1398,7 +1401,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            // ArmIdle leaves the deadline unset while the core clock is still default. The listener applies the
+            // timeout from the certificate callback, after datagrams have already set that clock; observe now so a
+            // callback that races the first datagram still arms a real deadline.
+            _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.SetLocalIdleTimeout(milliseconds);
+            PublishNextTimeoutLocked();
         }
     }
 

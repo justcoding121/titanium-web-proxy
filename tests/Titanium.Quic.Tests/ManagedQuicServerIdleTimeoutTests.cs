@@ -29,6 +29,7 @@ public sealed class ManagedQuicServerIdleTimeoutTests
         Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, TimeSpan.Zero, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
+        Assert.AreNotEqual(0L, server.SessionForTest.NextTimeoutTicksFast(), "the server published no idle deadline after the handshake");
         await AssertClosedWithin(server, TimeSpan.FromSeconds(12), "a silent client that announced no idle timeout stayed open");
         _ = client;
     }

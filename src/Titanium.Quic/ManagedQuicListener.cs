@@ -407,6 +407,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var receiveRace = new QuicReceiveRace(cancellationToken);
+        shard.Race = receiveRace;
         int immediate = 0;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
@@ -460,6 +461,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         finally
         {
+            shard.Race = null;
             // A kept receive still owns the buffer, so that buffer is left to the collector instead of going back to the pool.
             if (!hasCarried)
             {
@@ -516,7 +518,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         else
         {
-            // No timer is armed. The posted receive is the only way out of this pass.
+            // No deadline yet. Park on the receive so a deadline published later can wake this wait.
+            // A silent peer never sends the datagram that would otherwise be the only way out.
+            immediate = 0;
+            race = Timeout.InfiniteTimeSpan;
         }
 
         // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
@@ -1379,6 +1384,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NoteNextTimeout(Tracked tracked, long dueTicks)
     {
+        bool wake = false;
         lock (_deadlineGate)
         {
             if (dueTicks == 0)
@@ -1387,22 +1393,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     _deadlineDirty = true;
                 }
-
-                return;
             }
-
-            if (dueTicks < _cachedMin)
+            else if (dueTicks < _cachedMin)
             {
                 _cachedMin = dueTicks;
                 _minHolder = tracked;
                 _deadlineDirty = false;
-                return;
+                wake = true;
             }
-
-            if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+            else if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
             {
                 _deadlineDirty = true;
             }
+        }
+
+        // The receive loop may already be parked on an older delay, or on no timer at all. Wake it so the next
+        // pass reads the new earliest deadline. Do this outside the cache lock: the loop can publish again.
+        if (wake)
+        {
+            tracked.Shard?.Race?.Wake();
         }
     }
 
@@ -1756,6 +1765,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ReceiveReactorPool Reactor { get; }
 
         internal Task Loop { get; set; } = Task.CompletedTask;
+
+        // The receive race of the loop that owns this shard. A published deadline wakes it when the loop is already waiting.
+        internal QuicReceiveRace? Race { get; set; }
     }
 
     private sealed class Tracked
