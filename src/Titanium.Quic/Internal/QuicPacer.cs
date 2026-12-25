@@ -51,6 +51,9 @@ internal sealed class QuicPacer
     /// <summary>True once a refill has run, so <see cref="OnSent" /> knows the bucket is live.</summary>
     private bool _active;
 
+    /// <summary>True from a refusal until the next refill: the time in between was spent waiting for this bucket.</summary>
+    private bool _held;
+
     /// <summary>When a packet the bucket refused may be sent, or <see langword="null" /> when nothing is paced out.</summary>
     internal DateTimeOffset? NextSend => _nextSend;
 
@@ -92,7 +95,7 @@ internal sealed class QuicPacer
         }
 
         var rate = Rate(smoothedRoundTrip, congestionWindow, slowStart);
-        Refill(now, rate);
+        Refill(now, rate, congestionWindow);
         if (_tokens >= bytes)
         {
             _nextSend = null;
@@ -110,6 +113,7 @@ internal sealed class QuicPacer
         }
 
         _nextSend = now + delay;
+        _held = true;
         return false;
     }
 
@@ -141,6 +145,7 @@ internal sealed class QuicPacer
     private void Bypass(DateTimeOffset now)
     {
         _nextSend = null;
+        _held = false;
         _active = false;
         _lastRefill = now;
         if (_tokens < CapacityBytes)
@@ -150,7 +155,7 @@ internal sealed class QuicPacer
         }
     }
 
-    private void Refill(DateTimeOffset now, double rate)
+    private void Refill(DateTimeOffset now, double rate, long congestionWindow)
     {
         if (_lastRefill is not DateTimeOffset last)
         {
@@ -165,10 +170,14 @@ internal sealed class QuicPacer
             return;
         }
 
+        // The burst limit is for idle time. A connection the bucket held back keeps what it earned while it waited, up to
+        // half a window: a busy machine wakes it late, and cutting that credit would make every late wake-up lower the rate.
+        double capacity = _held ? Math.Max(CapacityBytes, congestionWindow / 2.0) : CapacityBytes;
+        _held = false;
         _tokens += (now - last).TotalSeconds * rate;
-        if (_tokens > CapacityBytes)
+        if (_tokens > capacity)
         {
-            _tokens = CapacityBytes;
+            _tokens = capacity;
         }
 
         _lastRefill = now;
