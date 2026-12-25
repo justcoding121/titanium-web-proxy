@@ -4236,7 +4236,6 @@ internal sealed class QuicConnectionSession : IDisposable
         }
 
         Volatile.Read(ref _wake)?.Dispose();
-        Volatile.Read(ref _wake)?.Dispose();
         _peerStickyReg.Dispose();
         _stop.Cancel();
         _peerStopRegistration.Dispose();
