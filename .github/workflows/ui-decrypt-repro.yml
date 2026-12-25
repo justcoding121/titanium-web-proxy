@@ -1,0 +1,53 @@
+name: ui decrypt repro
+on:
+  push:
+    branches: ['ci/ui-decrypt-repro']
+permissions:
+  contents: read
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: |
+          10.0.x
+    - uses: ./.github/actions/ensure-msquic
+    - run: |
+        dotnet build tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release
+        dotnet tool install -g dotnet-stack
+        dotnet tool install -g dotnet-dump
+    - name: Repeat
+      run: |
+        export PATH="$PATH:$HOME/.dotnet/tools"
+        mkdir -p out; hangs=0; n=0; end=$((SECONDS+1500))
+        while [ $SECONDS -lt $end ] && [ $n -lt 25 ] && [ $hangs -lt 2 ]; do
+          n=$((n+1)); t0=$SECONDS; log=out/run-$n.log
+          dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI" --logger "console;verbosity=detailed" > $log 2>&1 &
+          tp=$!
+          while kill -0 $tp 2>/dev/null && [ $((SECONDS-t0)) -lt 80 ]; do sleep 1; done
+          if kill -0 $tp 2>/dev/null; then
+            hangs=$((hangs+1)); h=$(pgrep -f 'testhost.*Titanium.E2E.Tests' | head -1)
+            echo "HANG run $n testhost $h"; tail -5 $log
+            dotnet-stack report -p $h > out/stack-$n.txt 2>&1 || true
+            dotnet-dump collect -p $h -o out/$n.dmp > /dev/null 2>&1 || true
+            timeout 300 dotnet-dump analyze out/$n.dmp -c "clrstack -all" -c "dumpasync --stacks" -c "syncblk" -c "exit" > out/analyze-$n.txt 2>&1 || true
+            rm -f out/$n.dmp; pkill -9 -P $tp || true; kill -9 $h $tp 2>/dev/null || true
+            echo "=== async"; grep -n -E "Titanium|STACK" out/analyze-$n.txt | head -150
+          else
+            wait $tp || { echo "FAILED run $n"; grep -E "Failed |Error Message" -A3 $log | head -20; }
+            echo "run $n $((SECONDS-t0)) s"
+          fi
+        done
+        echo "RESULT part ${{ matrix.part }} runs=$n hangs=$hangs"
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: repro-${{ matrix.part }}
+        path: out/**
