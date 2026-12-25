@@ -1,0 +1,109 @@
+# Throwaway hosted A/B: same build, loop switch on against off. Not a product gate.
+# One rps-ab.yml dispatch takes one probe mode, and its analyze step keeps the peak
+# concurrency when the list has commas. This job runs both modes and analyzes each concurrency.
+name: spike-h3-one-thread-ab
+
+on:
+  push:
+    branches:
+      - spike/h3-one-thread-ab
+
+permissions:
+  contents: read
+
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TITANIUM_SKIP_ROOT_STORE_UI: "1"
+      TITANIUM_NO_ELEVATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Ensure MsQuic
+        uses: ./.github/actions/ensure-msquic
+
+      - name: Build the CLI and the probe once
+        run: |
+          set -euo pipefail
+          echo "nproc=$(nproc)"
+          dotnet publish -c Release src/Titanium.Cli/Titanium.Cli.csproj -o "$RUNNER_TEMP/cli"
+          test -f "$RUNNER_TEMP/cli/titanium.dll"
+          if [ -f src/Titanium.Plus/Titanium.Plus.csproj ]; then
+            dotnet build -c Release src/Titanium.Plus/Titanium.Plus.csproj
+            plus_dir="src/Titanium.Plus/bin/Release/net10.0"
+            test -f "$plus_dir/Titanium.Plus.dll"
+            cp -f "$plus_dir/Titanium.Plus.dll" "$RUNNER_TEMP/cli/Titanium.Plus.dll"
+          fi
+          dotnet build -c Release tools/RpsLoadProbe/RpsLoadProbe.csproj --warnaserror
+          mkdir -p "$RUNNER_TEMP/ab-bin"
+          cp -r tools/RpsLoadProbe/bin/Release/net10.0 "$RUNNER_TEMP/ab-bin/probe"
+          printf '%s\n' '#!/bin/bash' "export TWP_RPS_CLI_DIR=\"$RUNNER_TEMP/cli\"" "exec \"$RUNNER_TEMP/ab-bin/probe/RpsLoadProbe\" \"\$@\"" > "$RUNNER_TEMP/ab-bin/run-probe.sh"
+          chmod +x "$RUNNER_TEMP/ab-bin/run-probe.sh"
+
+      - name: Paired A/B h3-h1c
+        run: |
+          set -euo pipefail
+          ulimit -n 65535 || true
+          python3 tools/RpsLoadProbe/rps-ab-run.py \
+            --baseline-probe "$RUNNER_TEMP/ab-bin/run-probe.sh" \
+            --candidate-probe "$RUNNER_TEMP/ab-bin/run-probe.sh" \
+            --mode compare-http3-cleartext \
+            --arm-contains 'twp-reverse-http3-cleartext$' \
+            --concurrency 1,32,128 \
+            --warmup-sec 2 --duration-sec 8 \
+            --pairs 3 --cooldown-sec 15 --order alternate \
+            --candidate-env TITANIUM_H3_ONE_THREAD_LOOP=1 \
+            --out "$RUNNER_TEMP/ab-h3"
+
+      - name: Paired A/B body256k
+        run: |
+          set -euo pipefail
+          ulimit -n 65535 || true
+          python3 tools/RpsLoadProbe/rps-ab-run.py \
+            --baseline-probe "$RUNNER_TEMP/ab-bin/run-probe.sh" \
+            --candidate-probe "$RUNNER_TEMP/ab-bin/run-probe.sh" \
+            --mode compare-bodies \
+            --arm-contains 'twp-reverse-http3-cleartext-body256k$' \
+            --concurrency 1,32,128 \
+            --warmup-sec 2 --duration-sec 8 \
+            --pairs 3 --cooldown-sec 15 --order alternate \
+            --candidate-env TITANIUM_H3_ONE_THREAD_LOOP=1 \
+            --out "$RUNNER_TEMP/ab-body"
+
+      - name: Analyze each concurrency
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ab-summary"
+          for out in ab-h3 ab-body; do
+            test -f "$RUNNER_TEMP/$out/manifest.json" || continue
+            for c in 1 32 128; do
+              echo "## $out c=$c" >> "$RUNNER_TEMP/ab-summary/summary.md"
+              python3 tools/RpsLoadProbe/rps-ab-analyze.py "$RUNNER_TEMP/$out" --concurrency "$c" --markdown "$RUNNER_TEMP/ab-summary/$out-c$c.md" > /dev/null
+              cat "$RUNNER_TEMP/ab-summary/$out-c$c.md" >> "$RUNNER_TEMP/ab-summary/summary.md"
+            done
+          done
+          cat "$RUNNER_TEMP/ab-summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/ab-summary/summary.md"
+
+      - name: Upload A/B artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spike-h3-one-thread-ab-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/ab-h3/**/*.csv
+            ${{ runner.temp }}/ab-h3/**/run.log
+            ${{ runner.temp }}/ab-h3/manifest.json
+            ${{ runner.temp }}/ab-body/**/*.csv
+            ${{ runner.temp }}/ab-body/**/run.log
+            ${{ runner.temp }}/ab-body/manifest.json
+            ${{ runner.temp }}/ab-summary/**
+          if-no-files-found: error
