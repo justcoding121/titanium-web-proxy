@@ -663,7 +663,10 @@ public sealed class H3OneThreadLoopTests
         pair.Server.SessionForTest.HidePendingTransmitForTest = true;
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         pair.Server.SessionForTest.IncompleteFlushForTest = pending.Task;
-        Task echo = EchoOnce(pair);
+        using var echoCancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(echoCancel.Token).AsTask();
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, echoCancel.Token);
+        await outbound.WriteAsync(new byte[] { 7 }, completeWrites: true, echoCancel.Token);
         DateTime taken = DateTime.UtcNow.AddSeconds(5);
         while (pair.Server.SessionForTest.IncompleteFlushForTest is not null && DateTime.UtcNow < taken)
         {
@@ -671,9 +674,14 @@ public sealed class H3OneThreadLoopTests
         }
 
         Assert.IsNull(pair.Server.SessionForTest.IncompleteFlushForTest, "the loop took the incomplete send");
+        // The request must already be in before receives stop, or the echo never starts.
+        ManagedQuicStream inbound = await accept.WaitAsync(TimeSpan.FromSeconds(5));
         loop.SkipUdpDrainForTest = true;
         pending.TrySetResult(true);
-        await echo.WaitAsync(TimeSpan.FromSeconds(15));
+        var buffer = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(buffer, echoCancel.Token));
+        await inbound.WriteAsync(buffer, completeWrites: true, echoCancel.Token);
+        Assert.AreEqual(1, await outbound.ReadAsync(buffer, echoCancel.Token));
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
     }
 
@@ -769,6 +777,23 @@ public sealed class H3OneThreadLoopTests
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IdleLoopWithOneOpenConnectionDoesNotSpin()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await Task.Delay(50);
+        int waits = loop.EpollWaitCountForTest;
+        await Task.Delay(1000);
+        int idleWaits = loop.EpollWaitCountForTest - waits;
+        Assert.IsTrue(idleWaits < 80, "an idle loop with one open connection must sleep, waits=" + idleWaits);
     }
 
     [TestMethod]

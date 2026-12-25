@@ -64,6 +64,7 @@ public sealed class H3OneThreadLoopHttpTests
         Interlocked.Exchange(ref H3OneThreadHttpDriver.RelayBuffersReturnedForTest, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.OriginBodyReadsForTest, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.FirstBodyWriteForTest, 0);
+        H3OneThreadHttpDriver.ResetLoopSendCountForTest();
     }
 
     [TestCleanup]
@@ -464,6 +465,135 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task OneLargeResponse_UsesABoundedNumberOfSendsPostsAndWaits()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/burst");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+        Assert.AreEqual(262144, warm.Body.Length);
+        await Task.Delay(40);
+        var sendDeltas = new int[3];
+        var postDeltas = new int[3];
+        var waitDeltas = new int[3];
+        for (int round = 0; round < 3; round++)
+        {
+            int sends = H3OneThreadHttpDriver.LoopSendCountForTest;
+            int posts = H3OneThreadHttpDriver.LoopPostedTotalForTest;
+            int waits = H3OneThreadHttpDriver.LoopEpollWaitCountForTest;
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/burst");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual(262144, response.Body.Length);
+            sendDeltas[round] = H3OneThreadHttpDriver.LoopSendCountForTest - sends;
+            postDeltas[round] = H3OneThreadHttpDriver.LoopPostedTotalForTest - posts;
+            waitDeltas[round] = H3OneThreadHttpDriver.LoopEpollWaitCountForTest - waits;
+            Assert.IsTrue(postDeltas[round] <= 1, "one 256 KiB response must not post per chunk, posts=" + postDeltas[round]);
+            Assert.IsTrue(waitDeltas[round] <= 20, "one 256 KiB response must not spin in epoll, waits=" + waitDeltas[round]);
+        }
+
+        Array.Sort(sendDeltas);
+        string counts = "sends=" + sendDeltas[0] + "," + sendDeltas[1] + "," + sendDeltas[2];
+        Assert.IsTrue(sendDeltas[1] <= 15, "one 256 KiB response must batch UDP sends, " + counts);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("the batched body must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SlowClientThatStopsReading_PausesTheOriginThenCompletes()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/flood");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+        Assert.IsNotNull(first);
+        await Task.Delay(800);
+        Assert.IsTrue(
+            origin.FloodBytesWritten < 4 * 1024 * 1024,
+            "a client that stops reading must pause the origin, wrote=" + origin.FloodBytesWritten);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.RelayOutstandingBytesForTest <= 2 * 65536,
+            "outstanding relay bytes=" + H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
+        var total = first!.Length;
+        while (total < 4 * 1024 * 1024)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "the paused body must resume after the client reads again, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(4 * 1024 * 1024, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("the resumed flood must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PausedOriginWithEdgeTriggeredBytes_ResumesWithoutANewOriginEvent()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+        Assert.IsNotNull(first);
+        await Task.Delay(400);
+        var total = first!.Length;
+        while (total < 262144)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "edge-triggered origin bytes already in the socket must resume after send room returns, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("the edge-triggered resume must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientResetAndOriginClose_DuringAPausedBody_EndTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var held = await client.StartGetAsync(Authority(origin.Port), "/hold-rest");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(held, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(held, cts.Token);
+        Assert.IsNotNull(first);
+        held.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await held.DisposeAsync();
+        var readsAfterReset = H3OneThreadHttpDriver.OriginBodyReadsForTest;
+        origin.ReleaseHoldRest();
+        await Task.Delay(300);
+        Assert.AreEqual(
+            readsAfterReset,
+            H3OneThreadHttpDriver.OriginBodyReadsForTest,
+            "a client reset in a paused body must stop the origin read");
+
+        await using var client2 = await Connect(started.Port);
+        try
+        {
+            var closed = await client2.SendAsync("GET", Authority(origin.Port), "/pause-close");
+            Assert.Fail("an origin that closes in a paused body must abort, got status " + closed.StatusCode
+                + " bytes=" + closed.Body.Length);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException)
+        {
+        }
+
+        var after = await client2.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task RelayBuffers_AreReturnedOnce()
     {
         await using var origin = CleartextOrigin.Start();
@@ -473,6 +603,13 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual(200, response.StatusCode, response.TextBody);
         Assert.AreEqual(262144, response.Body.Length);
         Assert.IsTrue(H3OneThreadHttpDriver.RelayBuffersRentedForTest > 0, "the streamed body must rent relay buffers");
+        DateTime until = DateTime.UtcNow.AddSeconds(5);
+        while (H3OneThreadHttpDriver.RelayBuffersReturnedForTest < H3OneThreadHttpDriver.RelayBuffersRentedForTest
+            && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10);
+        }
+
         Assert.AreEqual(
             H3OneThreadHttpDriver.RelayBuffersRentedForTest,
             H3OneThreadHttpDriver.RelayBuffersReturnedForTest,
@@ -722,6 +859,21 @@ public sealed class H3OneThreadLoopHttpTests
                         await stream.WriteAsync(body.AsMemory(0, 1024), _cts.Token);
                         await Task.Delay(40, _cts.Token);
                         await stream.WriteAsync(body.AsMemory(1024), _cts.Token);
+                    }
+                    else if (text.Contains(" /burst ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[262144];
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        await stream.WriteAsync(body, _cts.Token);
+                    }
+                    else if (text.Contains(" /pause-close ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[8192];
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        await stream.WriteAsync(body, _cts.Token);
+                        await stream.FlushAsync(_cts.Token);
+                        await Task.Delay(250, _cts.Token);
+                        return;
                     }
                     else if (text.Contains(" /hold-rest ", StringComparison.Ordinal))
                     {
