@@ -14,10 +14,12 @@ namespace Titanium.Quic;
 
 public sealed partial class ManagedQuicListener
 {
-    // Datagrams one connection may take in one turn. Today's listener already yields a dedicated poll
-    // thread after 8 packets (ListenerFairnessPackets), and a drain batch is 32. Eight keeps a heavy
-    // connection from consuming a whole wake while still batching acknowledgements for a short flight.
-    internal const int OneThreadDatagramsPerConnection = 8;
+    // Datagrams one turn may take. A bounded turn is the fairness limit: a heavy connection cannot
+    // keep the loop, and leftover datagrams stay in the socket for the next turn.
+    internal const int OneThreadDatagramsPerTurn = 32;
+
+    // After a flush opens stream room, waiting writers run and the dirty sessions flush again.
+    internal const int OneThreadFlushAgainLimit = 4;
 
     // Action posts waiting for one loop. No-wait flushes do not use this queue: they coalesce on the session.
     // A writer that finds this queue full waits off the loop without spinning; the loop never waits.
@@ -226,6 +228,10 @@ public sealed partial class ManagedQuicListener
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         private readonly List<QuicConnectionSession> _pendingSends = [];
+        private readonly List<QuicConnectionSession> _dirty = [];
+        private readonly List<(QuicConnectionSession Session, TaskCompletionSource<bool> Done)> _postedFlushes = [];
+        private readonly List<Action> _pausedWriters = [];
+        private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
@@ -254,8 +260,12 @@ public sealed partial class ManagedQuicListener
         private long _epollWaitTicks;
         private int _epollCtl;
         private int _recv;
+        private int _sends;
         private int _postedTotal;
         private int _offThreadPosts;
+        private bool _deferSends;
+        private bool _moreUdp;
+        private bool _workLeft;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -288,9 +298,36 @@ public sealed partial class ManagedQuicListener
 
         internal int RecvCountForTest => Volatile.Read(ref _recv);
 
+        internal int SendCountForTest => Volatile.Read(ref _sends);
+
         internal int PostedTotalForTest => Volatile.Read(ref _postedTotal);
 
         internal int OffThreadPostsForTest => Volatile.Read(ref _offThreadPosts);
+
+        /// <summary>True while this turn is staging writes. The owning loop flushes dirty sessions at the end.</summary>
+        internal bool DeferSends => _deferSends;
+
+        /// <summary>Records a session that must send or acknowledge at the end of this turn.</summary>
+        internal void MarkDirty(QuicConnectionSession session)
+        {
+            if (session.TryMarkLoopDirty())
+            {
+                _dirty.Add(session);
+            }
+        }
+
+        /// <summary>Registers a body writer that paused for send room. Resume is a direct call on this thread.</summary>
+        internal void AddPausedWriter(Action resume)
+        {
+            ArgumentNullException.ThrowIfNull(resume);
+            if (!_pausedWriters.Contains(resume))
+            {
+                _pausedWriters.Add(resume);
+            }
+        }
+
+        /// <summary>Drops a paused writer that finished or failed.</summary>
+        internal void RemovePausedWriter(Action resume) => _pausedWriters.Remove(resume);
 
         internal int OwnedCountForTest
         {
@@ -563,44 +600,49 @@ public sealed partial class ManagedQuicListener
 
             var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _flushWaits.Enqueue(done);
-            Post(() => CompletePostedFlush(session, done));
+            Post(() =>
+            {
+                _postedFlushes.Add((session, done));
+                MarkDirty(session);
+            });
             return new ValueTask(done.Task);
         }
 
-        internal void FlushPosted(QuicConnectionSession session) => FlushOwned(session);
+        internal void FlushPosted(QuicConnectionSession session) => MarkDirty(session);
 
-        private void CompletePostedFlush(QuicConnectionSession session, TaskCompletionSource<bool> done)
+        private void FinishPostedFlushes()
         {
-            try
+            if (_postedFlushes.Count == 0)
             {
-                Task flush = session.FlushOnLoop();
-                if (!flush.IsCompleted)
+                return;
+            }
+
+            int kept = 0;
+            for (int i = 0; i < _postedFlushes.Count; i++)
+            {
+                (QuicConnectionSession session, TaskCompletionSource<bool> done) = _postedFlushes[i];
+                if (session.IsDisposed)
                 {
-                    flush.ContinueWith(
-                        task => Post(() =>
-                        {
-                            try
-                            {
-                                task.GetAwaiter().GetResult();
-                                done.TrySetResult(true);
-                            }
-                            catch (Exception error)
-                            {
-                                done.TrySetException(error);
-                            }
-                        }),
-                        CancellationToken.None,
-                        TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default);
-                    return;
+                    done.TrySetException(new ObjectDisposedException(nameof(QuicConnectionSession)));
+                    continue;
                 }
 
-                flush.GetAwaiter().GetResult();
+                if (session.LoopFlushIncomplete)
+                {
+                    _postedFlushes[kept++] = _postedFlushes[i];
+                    continue;
+                }
+
                 done.TrySetResult(true);
             }
-            catch (Exception error)
+
+            if (kept == 0)
             {
-                done.TrySetException(error);
+                _postedFlushes.Clear();
+            }
+            else if (kept < _postedFlushes.Count)
+            {
+                _postedFlushes.RemoveRange(kept, _postedFlushes.Count - kept);
             }
         }
 
@@ -711,9 +753,8 @@ public sealed partial class ManagedQuicListener
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
                     Interlocked.Increment(ref _turns);
-                    DrainPosts();
                     int timeout = TimeoutMs();
-                    if (!_posts.IsEmpty)
+                    if (!_posts.IsEmpty || _workLeft)
                     {
                         timeout = 0;
                     }
@@ -752,9 +793,13 @@ public sealed partial class ManagedQuicListener
 
                     DrainWake();
                     Volatile.Write(ref _wakePending, 0);
+                    _deferSends = true;
+                    _workLeft = false;
+                    _moreUdp = false;
                     DrainPosts();
                     DrainCoalescedFlushes();
                     bool udpReady = count == 0;
+                    _originReady.Clear();
                     for (int i = 0; i < count; i++)
                     {
                         uint events;
@@ -775,7 +820,7 @@ public sealed partial class ManagedQuicListener
                         }
                         else if (data != 1 && _origins.TryGetValue((int)data, out Action<uint>? originReady))
                         {
-                            originReady(events);
+                            _originReady.Add((originReady, events));
                         }
                         else if (data != 1 && (events & (uint)(LinuxEpollNative.EpollOut | LinuxEpollNative.EpollIn)) != 0)
                         {
@@ -783,16 +828,57 @@ public sealed partial class ManagedQuicListener
                         }
                     }
 
-                    if (udpReady && !SkipUdpDrainForTest)
+                    if ((udpReady || timeout == 0) && !SkipUdpDrainForTest)
                     {
                         DrainUdp();
                     }
 
                     RunTimeouts();
+                    for (int i = 0; i < _originReady.Count; i++)
+                    {
+                        (Action<uint> ready, uint events) = _originReady[i];
+                        try
+                        {
+                            ready(events);
+                        }
+                        catch (Exception)
+                        {
+                            // An origin callback that faults must not take the loop down.
+                        }
+                    }
+
+                    FlushDirty();
                     FlushPendingSends();
+                    FinishPostedFlushes();
+                    for (int again = 0; again < OneThreadFlushAgainLimit; again++)
+                    {
+                        if (!ResumePausedWriters())
+                        {
+                            break;
+                        }
+
+                        FlushDirty();
+                        FinishPostedFlushes();
+                    }
+
+                    for (int again = 0; again < OneThreadFlushAgainLimit; again++)
+                    {
+                        DrainPosts();
+                        DrainCoalescedFlushes();
+                        if (_posts.IsEmpty && _dirty.Count == 0)
+                        {
+                            break;
+                        }
+
+                        FlushDirty();
+                        FlushPendingSends();
+                        FinishPostedFlushes();
+                    }
+
                     DisarmWritableIfIdle();
-                    DrainPosts();
-                    DrainCoalescedFlushes();
+                    _deferSends = false;
+                    Volatile.Write(ref _sends, LinuxUdp.ThreadSendCount);
+                    _workLeft = _moreUdp || !_posts.IsEmpty || _dirty.Count > 0;
                     if ((_turns & 31) == 0)
                     {
                         _owner.DumpLoopCountsNow();
@@ -918,12 +1004,33 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        private void FailPostedFlushes(QuicConnectionSession session, Exception error)
+        {
+            for (int i = _postedFlushes.Count - 1; i >= 0; i--)
+            {
+                if (!ReferenceEquals(_postedFlushes[i].Session, session))
+                {
+                    continue;
+                }
+
+                _postedFlushes[i].Done.TrySetException(error);
+                _postedFlushes.RemoveAt(i);
+            }
+        }
+
         private void FailFlushWaits()
         {
             while (_flushWaits.TryDequeue(out TaskCompletionSource<bool>? done))
             {
                 done.TrySetException(new ObjectDisposedException(nameof(OneThreadLoop)));
             }
+
+            for (int i = 0; i < _postedFlushes.Count; i++)
+            {
+                _postedFlushes[i].Done.TrySetException(new ObjectDisposedException(nameof(OneThreadLoop)));
+            }
+
+            _postedFlushes.Clear();
         }
 
         /// <summary>Test hook. Leaves coalesced flushes pending so a retry must use product transmit state.</summary>
@@ -954,14 +1061,7 @@ public sealed partial class ManagedQuicListener
                 }
 
                 session.ClearLoopFlushPending();
-                try
-                {
-                    FlushOwned(session);
-                }
-                catch (Exception)
-                {
-                    CloseOwned(snapshot[i]);
-                }
+                MarkDirty(session);
             }
         }
 
@@ -974,12 +1074,9 @@ public sealed partial class ManagedQuicListener
 
             _turnCount.Clear();
             int taken = 0;
-            while (taken < MaxBatch)
+            while (taken < OneThreadDatagramsPerTurn)
             {
-                // One datagram at a time so a connection that hits the per-turn cap leaves the rest in the
-                // socket. Level-triggered epoll wakes the next turn; neighbours are not held behind the rest.
-                // Cost: one recvmsg per datagram, kept until the 128-request and upload measurements.
-                int queued = udp.ReceiveQueued(1);
+                int queued = udp.ReceiveQueued(OneThreadDatagramsPerTurn - taken);
                 if (queued <= 0)
                 {
                     break;
@@ -987,30 +1084,34 @@ public sealed partial class ManagedQuicListener
 
                 Interlocked.Add(ref _recv, queued);
                 taken += queued;
-                bool yield = false;
                 try
                 {
-                    yield = AcceptOne(udp.QueuedDatagram(0), udp.QueuedRemote(0));
+                    for (int i = 0; i < queued; i++)
+                    {
+                        AcceptOne(udp.QueuedDatagram(i), udp.QueuedRemote(i));
+                    }
                 }
                 finally
                 {
                     udp.ReleaseQueued();
                 }
+            }
 
-                if (yield)
-                {
-                    break;
-                }
+            if (taken >= OneThreadDatagramsPerTurn)
+            {
+                _moreUdp = true;
             }
 
             foreach (Tracked tracked in _turnCount.Keys)
             {
-                // HTTP runs on this loop. Accept resumes here so DispatchBidirectional stays on the loop thread.
-                tracked.Session.FlushPeerAccept(resumeInline: true);
+                FinishOnLoop(tracked);
+                // HTTP asks for an inline accept so the request starts on this loop. A raw
+                // connection resumes asynchronously, so one blocked accept cannot stall the shard.
+                tracked.Session.FlushPeerAccept(resumeInline: tracked.Session.KeepPeerAcceptOnLoop);
             }
         }
 
-        private bool AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
+        private void AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
         {
             Tracked? tracked;
             try
@@ -1022,19 +1123,16 @@ public sealed partial class ManagedQuicListener
             }
             catch (Exception)
             {
-                return false;
+                return;
             }
 
             if (tracked is null)
             {
-                return false;
+                return;
             }
 
             _turnCount.TryGetValue(tracked, out int seen);
-            seen++;
-            _turnCount[tracked] = seen;
-            FinishOnLoop(tracked);
-            return seen >= OneThreadDatagramsPerConnection;
+            _turnCount[tracked] = seen + 1;
         }
 
         private void FinishOnLoop(Tracked tracked)
@@ -1049,21 +1147,104 @@ public sealed partial class ManagedQuicListener
                 }
 
                 tracked.Session.ReleaseAcknowledgement();
-                FlushOwned(tracked.Session);
+                tracked.Session.CollectAcknowledgedSends();
                 tracked.Session.NotifyStreams();
                 if (_owner.Expire(tracked))
                 {
-                    FlushOwned(tracked.Session);
+                    MarkDirty(tracked.Session);
                 }
                 else
                 {
                     _owner.Publish(tracked);
+                    MarkDirty(tracked.Session);
                 }
             }
             catch (Exception)
             {
                 CloseOwned(tracked);
             }
+        }
+
+        private void FlushDirty()
+        {
+            if (_dirty.Count == 0)
+            {
+                return;
+            }
+
+            QuicConnectionSession[] snapshot = _dirty.ToArray();
+            _dirty.Clear();
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                QuicConnectionSession session = snapshot[i];
+                session.ClearLoopDirty();
+                if (session.IsDisposed)
+                {
+                    continue;
+                }
+
+                // An incomplete send already owns this session. Retrying now would start a second flush
+                // before the first one finishes, and a waiting writer would observe the wrong completion.
+                if (session.LoopFlushInFlight)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    session.ReleaseAcknowledgement();
+                    FlushOwned(session);
+                }
+                catch (Exception)
+                {
+                    Tracked? owner = FindOwned(session);
+                    if (owner is not null)
+                    {
+                        CloseOwned(owner);
+                    }
+                }
+            }
+        }
+
+        private bool ResumePausedWriters()
+        {
+            if (_pausedWriters.Count == 0)
+            {
+                return false;
+            }
+
+            Action[] snapshot = _pausedWriters.ToArray();
+            _pausedWriters.Clear();
+            int dirtyBefore = _dirty.Count;
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                try
+                {
+                    snapshot[i]();
+                }
+                catch (Exception)
+                {
+                    // A paused writer that faults closes its own stream.
+                }
+            }
+
+            return _dirty.Count > dirtyBefore || _pausedWriters.Count < snapshot.Length;
+        }
+
+        private Tracked? FindOwned(QuicConnectionSession session)
+        {
+            lock (_owned)
+            {
+                for (int j = 0; j < _owned.Count; j++)
+                {
+                    if (ReferenceEquals(_owned[j].Session, session))
+                    {
+                        return _owned[j];
+                    }
+                }
+            }
+
+            return null;
         }
 
         private void FlushOwned(QuicConnectionSession session)
@@ -1076,13 +1257,20 @@ public sealed partial class ManagedQuicListener
                 flush.ContinueWith(
                     _ =>
                     {
+                        session.ClearLoopFlushInFlight();
                         session.TryMarkLoopFlushPending();
                         Wake();
                     },
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
-                NotePendingSend(session);
+                session.MarkLoopFlushIncomplete();
+                session.MarkLoopFlushInFlight();
+                if (!_pendingSends.Contains(session))
+                {
+                    _pendingSends.Add(session);
+                }
+
                 ArmWritable();
                 return;
             }
@@ -1090,14 +1278,17 @@ public sealed partial class ManagedQuicListener
             try
             {
                 flush.GetAwaiter().GetResult();
+                session.ClearLoopFlushIncomplete();
+                session.ClearLoopFlushInFlight();
                 session.NotifyStreamSendRoom();
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // The session records the failure. The loop stays up.
+                FailPostedFlushes(session, error);
             }
 
             NotePendingSend(session);
+            Volatile.Write(ref _sends, LinuxUdp.ThreadSendCount);
             DisarmWritableIfIdle();
         }
 
@@ -1182,14 +1373,21 @@ public sealed partial class ManagedQuicListener
                         throw new InvalidOperationException("pending flush fault");
                     }
 
-                    if (session.HasPendingTransmit)
+                    // Retry staged packets or a waiting coalesced flush.
+                    // An in-flight incomplete send stays on the list until its continuation posts the retry.
+                    // Bytes already sent and waiting for ACK are not a reason to send again.
+                    if (session.LoopFlushInFlight)
                     {
-                        FlushOwned(session);
+                        continue;
                     }
-                    else
+
+                    if (!session.HasPendingTransmit && !session.LoopFlushPending && !session.LoopFlushIncomplete)
                     {
                         _pendingSends.Remove(session);
+                        continue;
                     }
+
+                    FlushOwned(session);
 
                     session.NotifyStreamSendRoom();
                 }
@@ -1255,7 +1453,7 @@ public sealed partial class ManagedQuicListener
                     tracked.Session.Timeout(now, out bool flush, out bool notify);
                     if (flush)
                     {
-                        FlushOwned(tracked.Session);
+                        MarkDirty(tracked.Session);
                     }
 
                     if (notify)
@@ -1265,7 +1463,7 @@ public sealed partial class ManagedQuicListener
 
                     if (_owner.Expire(tracked))
                     {
-                        FlushOwned(tracked.Session);
+                        MarkDirty(tracked.Session);
                         lock (_owned)
                         {
                             _owned.Remove(tracked);

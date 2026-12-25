@@ -2226,6 +2226,8 @@ public sealed class ManagedQuicStream : Stream
 
     internal int StreamSendPending => _session.StreamSendPending((ulong)Id);
 
+    internal int StreamSendUnsent => _session.StreamSendUnsent((ulong)Id);
+
     internal bool ClientResetObserved
     {
         get

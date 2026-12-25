@@ -145,20 +145,69 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Marks a coalesced no-wait flush. Returns true when this caller is the one that must wake the loop.</summary>
     internal bool TryMarkLoopFlushPending() => Interlocked.CompareExchange(ref _loopFlushPending, 1, 0) == 0;
 
+    private int _loopDirty;
+
+    /// <summary>Marks this session dirty for the owning loop's end-of-turn flush. Returns true once.</summary>
+    internal bool TryMarkLoopDirty() => Interlocked.CompareExchange(ref _loopDirty, 1, 0) == 0;
+
+    /// <summary>Clears the dirty flag so a later write can mark the session again.</summary>
+    internal void ClearLoopDirty() => Volatile.Write(ref _loopDirty, 0);
+
     /// <summary>Clears the coalesced flush flag so a later writer can post again.</summary>
     internal void ClearLoopFlushPending() => Volatile.Write(ref _loopFlushPending, 0);
 
     /// <summary>True when a no-wait flush is waiting for the owning loop.</summary>
     internal bool LoopFlushPending => Volatile.Read(ref _loopFlushPending) != 0;
 
+    private int _loopFlushIncomplete;
+    private int _loopFlushInFlight;
+
+    /// <summary>True when a loop flush returned before the send finished.</summary>
+    internal bool LoopFlushIncomplete => Volatile.Read(ref _loopFlushIncomplete) != 0;
+
+    internal void MarkLoopFlushIncomplete() => Volatile.Write(ref _loopFlushIncomplete, 1);
+
+    internal void ClearLoopFlushIncomplete() => Volatile.Write(ref _loopFlushIncomplete, 0);
+
+    /// <summary>True while an incomplete loop flush has not yet finished.</summary>
+    internal bool LoopFlushInFlight => Volatile.Read(ref _loopFlushInFlight) != 0;
+
+    internal void MarkLoopFlushInFlight() => Volatile.Write(ref _loopFlushInFlight, 1);
+
+    internal void ClearLoopFlushInFlight() => Volatile.Write(ref _loopFlushInFlight, 0);
+
     /// <summary>Test hook. The next loop flush on this session returns this task so an incomplete send can be observed.</summary>
     internal Task? IncompleteFlushForTest;
+
+    /// <summary>
+    /// HTTP/3 keeps peer-accept continuations on the owning loop so a request starts there.
+    /// A raw connection leaves them asynchronous, so one blocked accept cannot stall the shard.
+    /// </summary>
+    internal bool KeepPeerAcceptOnLoop;
 
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop()
     {
-        Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
-        return pending ?? StartFlush(wait: true).AsTask();
+        // An idle timeout or an acknowledgement with nothing staged must not consume the hook.
+        // The next flush that actually has work is the one the incomplete-send tests observe.
+        if (IncompleteFlushForTest is not null && HasLoopFlushWork())
+        {
+            Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
+            if (pending is not null)
+            {
+                return pending;
+            }
+        }
+
+        return StartFlush(wait: true).AsTask();
+    }
+
+    private bool HasLoopFlushWork()
+    {
+        lock (_gate)
+        {
+            return !_disposed && (HasDirty || _core.HasPendingTransmit());
+        }
     }
 
     private bool IsOwnedLoopCurrent()
@@ -192,6 +241,23 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     private int _offLoopFlushPosts;
+
+    // On the owning loop, a turn stages every write and acknowledgement and sends once at the end.
+    private bool TryDeferSendToTurnEnd()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        if (!loop.IsCurrent || !loop.DeferSends)
+        {
+            return false;
+        }
+
+        loop.MarkDirty(this);
+        return true;
+    }
 
     /// <summary>Test hook. How many flushes were posted to the loop from another thread.</summary>
     internal int OffLoopFlushPostsForTest => Volatile.Read(ref _offLoopFlushPosts);
@@ -437,6 +503,10 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal SemaphoreSlim? HoldForTest { get; set; }
 
+    private List<(byte[] Bytes, int Length, PathInfo Path, bool HoldAck)>? _heldForTest;
+    private int _holdWaitArmed;
+    private int _holdBypass;
+
     /// <summary>Test hook. The next timeout pass throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
@@ -444,7 +514,13 @@ internal sealed class QuicConnectionSession : IDisposable
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
         // Test hook: a stalled worker. See HoldForTest.
-        HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+        // On the owning loop a wait would stall every other connection on that shard, so the datagram is queued
+        // and handled after the hold is released.
+        if (!TryEnterHoldForTest(datagram, path, holdAcknowledgement))
+        {
+            return;
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -465,6 +541,126 @@ internal sealed class QuicConnectionSession : IDisposable
 
         // Accept is flushed once at the end of the drain pass, after inbound delivery and the
         // acknowledgement. Flushing here would start request work in the middle of a datagram batch.
+    }
+
+    private bool TryEnterHoldForTest(ReadOnlySpan<byte> datagram, in PathInfo path, bool holdAcknowledgement)
+    {
+        SemaphoreSlim? hold = HoldForTest;
+        if (hold is null || Volatile.Read(ref _holdBypass) != 0)
+        {
+            return true;
+        }
+
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop && loop.IsCurrent)
+        {
+            try
+            {
+                if (hold.Wait(0))
+                {
+                    return true;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+
+            byte[] copy = datagram.ToArray();
+            lock (_gate)
+            {
+                _heldForTest ??= [];
+                _heldForTest.Add((copy, copy.Length, path, holdAcknowledgement));
+            }
+
+            ArmHoldRelease(loop, hold);
+            return false;
+        }
+
+        hold.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+        return true;
+    }
+
+    private void ArmHoldRelease(ManagedQuicListener.OneThreadLoop loop, SemaphoreSlim hold)
+    {
+        if (Interlocked.CompareExchange(ref _holdWaitArmed, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            ThreadPool.UnsafeRegisterWaitForSingleObject(
+                hold.AvailableWaitHandle,
+                (_, _) => loop.Post(DrainHeldForTest),
+                null,
+                System.Threading.Timeout.Infinite,
+                true);
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _holdWaitArmed, 0);
+        }
+    }
+
+    private void DrainHeldForTest()
+    {
+        Interlocked.Exchange(ref _holdWaitArmed, 0);
+        SemaphoreSlim? hold = HoldForTest;
+        while (true)
+        {
+            (byte[] Bytes, int Length, PathInfo Path, bool HoldAck) next;
+            lock (_gate)
+            {
+                if (_heldForTest is null || _heldForTest.Count == 0)
+                {
+                    return;
+                }
+
+                if (hold is not null)
+                {
+                    bool taken;
+                    try
+                    {
+                        taken = hold.Wait(0);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        _heldForTest.Clear();
+                        return;
+                    }
+
+                    if (!taken)
+                    {
+                        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+                        {
+                            ArmHoldRelease(loop, hold);
+                        }
+
+                        return;
+                    }
+                }
+
+                next = _heldForTest[0];
+                _heldForTest.RemoveAt(0);
+            }
+
+            Volatile.Write(ref _holdBypass, 1);
+            try
+            {
+                Handle(next.Bytes.AsSpan(0, next.Length), next.Path, TimeProvider.System.GetUtcNow(), next.HoldAck);
+            }
+            finally
+            {
+                Volatile.Write(ref _holdBypass, 0);
+            }
+            ReleaseAcknowledgement();
+            CollectAcknowledgedSends();
+            NotifyStreams();
+            if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop owner)
+            {
+                owner.MarkDirty(this);
+            }
+        }
     }
 
     // The caller holds _gate.
@@ -910,6 +1106,26 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             return _disposed ? 0 : _core.StreamSendPending(streamId);
+        }
+    }
+
+    internal int StreamSendUnsent(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamSendUnsent(streamId);
+        }
+    }
+
+    /// <summary>Returns owned send buffers after the peer acknowledges them. The owning loop calls this once a turn.</summary>
+    internal void CollectAcknowledgedSends()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.CollectAcknowledgedSends();
+            }
         }
     }
 
@@ -1947,7 +2163,8 @@ internal sealed class QuicConnectionSession : IDisposable
                         }
 
                         // Bytes may be queued on any thread. The send of a loop-owned connection runs on that loop.
-                        if (IsOwnedLoopCurrent())
+                        // During a turn the bytes stay staged until the loop flushes each dirty session once.
+                        if (IsOwnedLoopCurrent() && !TryDeferSendToTurnEnd())
                         {
                             TryStartExclusiveTurn(wait: false, ref flush);
                         }
@@ -2024,6 +2241,11 @@ internal sealed class QuicConnectionSession : IDisposable
             return posted;
         }
 
+        if (TryDeferSendToTurnEnd())
+        {
+            return default;
+        }
+
         return StartFlush(wait: true);
     }
 
@@ -2047,12 +2269,22 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
+        if (TryDeferSendToTurnEnd())
+        {
+            return;
+        }
+
         ScheduleFlush(runActorInline: false);
     }
 
     private void ScheduleFlush(bool runActorInline)
     {
         if (!runActorInline && TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
         {
             return;
         }
@@ -2080,6 +2312,11 @@ internal sealed class QuicConnectionSession : IDisposable
     internal void RequestFlush()
     {
         if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
         {
             return;
         }

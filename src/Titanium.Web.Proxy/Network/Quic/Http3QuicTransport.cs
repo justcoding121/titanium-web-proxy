@@ -41,6 +41,11 @@ internal interface IHttp3QuicConnection
 
     /// <summary>The one-thread loop that owns this connection, or null when the switch is off.</summary>
     object? OneThreadLoop { get; }
+
+    /// <summary>Asks a managed connection to resume HTTP/3 accepts on its one-thread loop.</summary>
+    void KeepPeerAcceptOnLoop()
+    {
+    }
 }
 
 /// <summary>RFC 9221 frame size advertised by inbound managed QUIC listeners.</summary>
@@ -229,6 +234,8 @@ internal sealed class Http3QuicStream : Stream
         _managed is not null ? _managed.ClientResetObserved : !CanWrite;
 
     internal int StreamSendPending => _managed?.StreamSendPending ?? 0;
+
+    internal int StreamSendUnsent => _managed?.StreamSendUnsent ?? 0;
 
     internal ValueTask WaitForSendRoomAsync() =>
         _managed is not null ? _managed.WaitForSendRoomAsync() : default;
@@ -446,6 +453,10 @@ internal sealed class PlatformHttp3Connection : IHttp3QuicConnection
         _connection.CloseAsync(errorCode, cancellationToken);
 
     public object? OneThreadLoop => null;
+
+    public void KeepPeerAcceptOnLoop()
+    {
+    }
 }
 
 /// <summary><see cref="ManagedQuicConnection" /> behind <see cref="IHttp3QuicConnection" />.</summary>
@@ -497,5 +508,7 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
         _connection.CloseAsync(errorCode, cancellationToken);
 
     public object? OneThreadLoop => _connection.OneThreadLoop;
+
+    public void KeepPeerAcceptOnLoop() => _connection.KeepPeerAcceptOnLoop();
 }
 #pragma warning restore CA1416

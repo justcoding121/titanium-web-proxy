@@ -150,6 +150,7 @@ internal sealed class Http3Connection
         _server.UpdateHttp3ClientConnectionCount(true);
         try
         {
+            _connection.KeepPeerAcceptOnLoop();
             _clientConnection = new QuicClientConnection(
                 _server,
                 _connection.LocalEndPoint,

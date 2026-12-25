@@ -33,6 +33,10 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
     internal static int SendCount;
 
+    // Per-thread so a one-thread loop can count its own send calls while other tests send in parallel.
+    [ThreadStatic]
+    internal static int ThreadSendCount;
+
     [ThreadStatic]
     internal static bool UseForcedErrno;
 
@@ -169,6 +173,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         if (hook != null)
             return hook(flags);
         Interlocked.Increment(ref SendCount);
+        ThreadSendCount++;
         return SendMany(descriptor, &header, 1, flags);
     }
 
@@ -371,6 +376,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         }
 
         Interlocked.Increment(ref SendCount);
+        ThreadSendCount++;
         int sent = SendMany(send.Descriptor, header, (uint)count, 0);
         if (sent <= 0)
         {
@@ -441,6 +447,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         header.Header.Iov = (IntPtr)(&vector);
         header.Header.IovLength = 1;
         Interlocked.Increment(ref SendCount);
+        ThreadSendCount++;
         return SendMany(descriptor, &header, 1, 0) == 1;
     }
 
@@ -462,6 +469,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         header.Header.Control = (IntPtr)(&control);
         header.Header.ControlLength = 24;
         Interlocked.Increment(ref SendCount);
+        ThreadSendCount++;
         return SendMany(descriptor, &header, 1, 0) == 1;
     }
 

@@ -42,6 +42,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>The one-thread loop that owns this connection, or null when the switch is off.</summary>
     internal object? OneThreadLoop => _session.OneThreadLoop;
 
+    /// <summary>Keeps HTTP/3 accept continuations on the owning loop.</summary>
+    internal void KeepPeerAcceptOnLoop() => _session.KeepPeerAcceptOnLoop = true;
+
     /// <summary>Test hook. How many bidirectional streams the client may still open on the peer's current credit.</summary>
     internal int InitialBidirectionalStreamCreditForTest() => (int)_session.PeerBidirectionalStreamCreditForTest();
 
