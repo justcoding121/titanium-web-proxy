@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.Admin;
 using Titanium.Cli.Config;
@@ -11,7 +12,7 @@ using Titanium.Web.Proxy.Configuration.Models;
 namespace Titanium.Cli.Tests;
 
 [TestClass]
-public class ConfigReloadTests
+public partial class ConfigReloadTests
 {
     private string _tempDir = null!;
 
@@ -284,6 +285,68 @@ public class ConfigReloadTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    public void ResetInheritedSighupIgnore_ResetsIgnoredSighupToDefault_AndLeavesDefaultAlone()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP is Unix-only.");
+        }
+
+        var original = SighupProbe.Capture();
+        try
+        {
+            _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
+            Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
+
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+            Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Handler(SighupProbe.Capture()));
+        }
+        finally
+        {
+            SighupProbe.Restore(original);
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void ResetInheritedSighupIgnore_KeepsActiveSighupRegistrationWorking()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP is Unix-only.");
+        }
+
+        var original = SighupProbe.Capture();
+        var fired = new ManualResetEventSlim(false);
+        try
+        {
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+            using (var registration = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
+            {
+                ctx.Cancel = true;
+                fired.Set();
+            }))
+            {
+                var before = SighupProbe.Capture();
+                Titanium.Web.Proxy.Http3.InheritedSighup.ResetIgnore();
+                var after = SighupProbe.Capture();
+                SighupProbe.AssertSameAction(before, after);
+                Assert.AreEqual(0, SighupProbe.Kill(Environment.ProcessId, 1));
+                Assert.IsTrue(
+                    fired.Wait(TimeSpan.FromSeconds(5)),
+                    "SIGHUP registration did not run after ResetInheritedSighupIgnore.");
+            }
+        }
+        finally
+        {
+            SighupProbe.Restore(original);
+        }
+    }
+
+    [TestMethod]
     public async Task WaitForShutdownOrReloadAsync_CancelledToken_RegistersWindowsHandlers()
     {
         var path = Path.Combine(_tempDir, "wait-reload.json");
@@ -422,5 +485,63 @@ public class ConfigReloadTests
             }
             """);
         return path;
+    }
+
+    private static partial class SighupProbe
+    {
+        internal static readonly IntPtr SigIgn = new(1);
+        internal static readonly IntPtr SigDfl = IntPtr.Zero;
+
+        [DllImport("libc", EntryPoint = "signal", SetLastError = true)]
+        internal static extern IntPtr Signal(int signum, IntPtr handler);
+
+        [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
+        internal static extern int Sigaction(int signum, [In, Out] byte[]? act, [In, Out] byte[]? oldact);
+
+        [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+        internal static extern int Kill(int pid, int sig);
+
+        internal static byte[] Capture()
+        {
+            var buffer = new byte[256];
+            if (Sigaction(1, null, buffer) != 0)
+                throw new InvalidOperationException("sigaction query failed.");
+            return buffer;
+        }
+
+        internal static void Restore(byte[] state)
+        {
+            if (Sigaction(1, state, null) != 0)
+                throw new InvalidOperationException("sigaction restore failed.");
+        }
+
+        internal static IntPtr Handler(byte[] state) => MemoryMarshal.Read<IntPtr>(state);
+
+        internal static void AssertSameAction(byte[] before, byte[] after)
+        {
+            Assert.AreEqual(Handler(before), Handler(after), "SIGHUP handler changed.");
+            Assert.AreEqual(
+                BitConverter.ToUInt64(before, 8),
+                BitConverter.ToUInt64(after, 8),
+                "SIGHUP signal mask changed.");
+            if (OperatingSystem.IsMacOS())
+            {
+                Assert.AreEqual(
+                    BitConverter.ToUInt32(before, 12),
+                    BitConverter.ToUInt32(after, 12),
+                    "SIGHUP flags changed.");
+            }
+            else
+            {
+                Assert.AreEqual(
+                    BitConverter.ToInt32(before, 136),
+                    BitConverter.ToInt32(after, 136),
+                    "SIGHUP flags changed.");
+                Assert.AreEqual(
+                    BitConverter.ToInt64(before, 144),
+                    BitConverter.ToInt64(after, 144),
+                    "SIGHUP restorer changed.");
+            }
+        }
     }
 }

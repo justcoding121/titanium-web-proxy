@@ -3,6 +3,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Data.Converters;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Titanium.Inspector.Services;
 
 namespace Titanium.Inspector.Converters;
@@ -12,11 +13,11 @@ public sealed class StatusCodeBrushConverter : IValueConverter, IMultiValueConve
 {
     public static readonly StatusCodeBrushConverter Instance = new();
 
-    private static readonly IBrush FallbackMuted = new SolidColorBrush(Color.Parse("#595959"));
-    private static readonly IBrush FallbackSuccess = new SolidColorBrush(Color.Parse("#0A5F0A"));
-    private static readonly IBrush FallbackRedirect = new SolidColorBrush(Color.Parse("#005A9E"));
-    private static readonly IBrush FallbackClientError = new SolidColorBrush(Color.Parse("#7A5200"));
-    private static readonly IBrush FallbackServerError = new SolidColorBrush(Color.Parse("#A4262C"));
+    private static readonly IBrush FallbackMuted = new ImmutableSolidColorBrush(Color.Parse("#595959"));
+    private static readonly IBrush FallbackSuccess = new ImmutableSolidColorBrush(Color.Parse("#0A5F0A"));
+    private static readonly IBrush FallbackRedirect = new ImmutableSolidColorBrush(Color.Parse("#005A9E"));
+    private static readonly IBrush FallbackClientError = new ImmutableSolidColorBrush(Color.Parse("#7A5200"));
+    private static readonly IBrush FallbackServerError = new ImmutableSolidColorBrush(Color.Parse("#A4262C"));
 
     private static int? AsNullableInt(object? value)
     {
