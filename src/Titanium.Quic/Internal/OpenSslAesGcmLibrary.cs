@@ -54,6 +54,18 @@ internal static unsafe class OpenSslAesGcmLibrary
 
     internal static delegate* unmanaged[Cdecl]<nint, int, int, byte*, int> Ctrl;
 
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nint, byte*, byte*, int> EncryptInitNonce;
+
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, byte*, int, int> EncryptUpdateFast;
+
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, int> EncryptFinalFast;
+
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, int, byte*, int> CtrlFast;
+
+    internal static delegate* unmanaged[Cdecl]<void> ErrorClear;
+
+    internal static bool UseNormalPointersForTest;
+
     private static delegate* unmanaged[Cdecl]<uint> _versionNum;
 
     /// <summary>True when a new AES-128-GCM protector may seal through EVP.</summary>
@@ -96,7 +108,16 @@ internal static unsafe class OpenSslAesGcmLibrary
     {
         _forceOff = null;
         _failSelfTest = false;
+        UseNormalPointersForTest = false;
         UseLoaderForTest(null);
+    }
+
+    internal static void ClearErrorQueue()
+    {
+        if (ErrorClear != null)
+        {
+            ErrorClear();
+        }
     }
 
     internal static bool TryLoad()
@@ -168,7 +189,6 @@ internal static unsafe class OpenSslAesGcmLibrary
 
         _lib = lib;
         _loadState = 1;
-        GC.KeepAlive(_lib);
         return true;
     }
 
@@ -181,6 +201,7 @@ internal static unsafe class OpenSslAesGcmLibrary
             || !TryExport(lib, "EVP_EncryptUpdate", out nint encryptUpdate)
             || !TryExport(lib, "EVP_EncryptFinal_ex", out nint encryptFinal)
             || !TryExport(lib, "EVP_CIPHER_CTX_ctrl", out nint ctrl)
+            || !TryExport(lib, "ERR_clear_error", out nint errorClear)
             || !TryExport(lib, "OpenSSL_version_num", out nint versionNum))
         {
             return false;
@@ -193,6 +214,11 @@ internal static unsafe class OpenSslAesGcmLibrary
         EncryptUpdate = (delegate* unmanaged[Cdecl]<nint, byte*, int*, byte*, int, int>)encryptUpdate;
         EncryptFinal = (delegate* unmanaged[Cdecl]<nint, byte*, int*, int>)encryptFinal;
         Ctrl = (delegate* unmanaged[Cdecl]<nint, int, int, byte*, int>)ctrl;
+        EncryptInitNonce = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nint, byte*, byte*, int>)encryptInit;
+        EncryptUpdateFast = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, byte*, int, int>)encryptUpdate;
+        EncryptFinalFast = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, int>)encryptFinal;
+        CtrlFast = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, int, byte*, int>)ctrl;
+        ErrorClear = (delegate* unmanaged[Cdecl]<void>)errorClear;
         _versionNum = (delegate* unmanaged[Cdecl]<uint>)versionNum;
         return true;
     }
@@ -205,6 +231,7 @@ internal static unsafe class OpenSslAesGcmLibrary
         nint ctx = CtxNew();
         if (ctx == 0)
         {
+            ClearErrorQueue();
             return false;
         }
 
@@ -219,6 +246,7 @@ internal static unsafe class OpenSslAesGcmLibrary
                     || Ctrl(ctx, CtrlAeadSetIvLen, 12, null) != 1
                     || EncryptInit(ctx, 0, 0, key, nonce) != 1)
                 {
+                    ClearErrorQueue();
                     return false;
                 }
 
@@ -226,16 +254,24 @@ internal static unsafe class OpenSslAesGcmLibrary
                 int fin;
                 if (EncryptFinal(ctx, dummy, &fin) != 1 || fin != 0)
                 {
+                    ClearErrorQueue();
                     return false;
                 }
 
                 if (Ctrl(ctx, CtrlAeadGetTag, 16, tagPtr) != 1)
                 {
+                    ClearErrorQueue();
                     return false;
                 }
             }
 
-            return CryptographicOperations.FixedTimeEquals(tag, SelfTestTag);
+            if (!CryptographicOperations.FixedTimeEquals(tag, SelfTestTag))
+            {
+                ClearErrorQueue();
+                return false;
+            }
+
+            return true;
         }
         finally
         {
@@ -291,6 +327,11 @@ internal static unsafe class OpenSslAesGcmLibrary
         EncryptUpdate = null;
         EncryptFinal = null;
         Ctrl = null;
+        EncryptInitNonce = null;
+        EncryptUpdateFast = null;
+        EncryptFinalFast = null;
+        CtrlFast = null;
+        ErrorClear = null;
         _versionNum = null;
     }
 }

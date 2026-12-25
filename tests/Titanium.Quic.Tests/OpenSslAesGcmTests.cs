@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -485,6 +486,87 @@ public sealed unsafe class OpenSslAesGcmTests
     }
 
     [TestMethod]
+    public void PacketsSealAndDecryptWhileAnotherThreadForcesGarbageCollections()
+    {
+        SkipUnlessOpenSsl();
+        const int ThreadCount = 4;
+        var ready = new CountdownEvent(ThreadCount);
+        var start = new ManualResetEventSlim(false);
+        using var stop = new CancellationTokenSource();
+        int sealedCount = 0;
+        int failures = 0;
+        Exception? fault = null;
+        var threads = new Thread[ThreadCount];
+        for (int i = 0; i < ThreadCount; i++)
+        {
+            int threadId = i;
+            threads[i] = new Thread(() =>
+            {
+                try
+                {
+                    using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
+                    byte[] payload = new byte[64 + threadId];
+                    byte[] packet = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
+                    byte[] plain = new byte[payload.Length];
+                    ready.Signal();
+                    start.Wait();
+                    int count = 0;
+                    while (!stop.IsCancellationRequested)
+                    {
+                        payload[0] = (byte)count;
+                        payload[1] = (byte)(count >> 8);
+                        ulong packetNumber = (ulong)(count + 1);
+                        int written = QuicPackets.SealShort(packet, DestinationId, packetNumber, payload, protector);
+                        if (written != packet.Length
+                            || !protector.Open(packet, 1 + DestinationId.Length, largest: packetNumber - 1, out ulong opened, plain, out int plainLength)
+                            || opened != packetNumber
+                            || plainLength != payload.Length
+                            || !plain.AsSpan().SequenceEqual(payload))
+                        {
+                            Interlocked.Increment(ref failures);
+                            break;
+                        }
+
+                        count++;
+                    }
+
+                    Interlocked.Add(ref sealedCount, count);
+                }
+                catch (Exception ex)
+                {
+                    Volatile.Write(ref fault, ex);
+                    Interlocked.Increment(ref failures);
+                }
+            });
+            threads[i].Start();
+        }
+
+        ready.Wait();
+        var gc = new Thread(() =>
+        {
+            var stopwatch = Stopwatch.StartNew();
+            while (stopwatch.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+            }
+
+            stop.Cancel();
+        });
+        gc.Start();
+        start.Set();
+        gc.Join();
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+
+        Assert.IsNull(fault);
+        Assert.AreEqual(0, failures);
+        Assert.IsTrue(sealedCount > 0, "sealed=" + sealedCount);
+    }
+
+    [TestMethod]
     public void NativeCreateAndSealFailuresStayClosed()
     {
         SkipUnlessOpenSsl();
@@ -922,6 +1004,7 @@ public sealed unsafe class OpenSslAesGcmTests
     {
         OpenSslAesGcmLibrary.ResetForTest();
         Assert.IsTrue(OpenSslAesGcmLibrary.Available);
+        OpenSslAesGcmLibrary.UseNormalPointersForTest = true;
         using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16))!;
         breakNative(gcm);
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
@@ -958,6 +1041,7 @@ public sealed unsafe class OpenSslAesGcmTests
     {
         s_realEncryptInit = (nint)OpenSslAesGcmLibrary.EncryptInit;
         s_fakeNonceFails = 0;
+        OpenSslAesGcmLibrary.UseNormalPointersForTest = true;
         OpenSslAesGcmLibrary.EncryptInit = &FailNonceInit;
         Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailNonceInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
     }
