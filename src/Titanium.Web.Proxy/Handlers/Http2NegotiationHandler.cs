@@ -161,7 +161,8 @@ public partial class ProxyServer
             var probeTask = pendingHttp2CapabilityProbes.GetOrAdd(capabilityCacheKey, probeTcs.Task);
             if (!ReferenceEquals(probeTask, probeTcs.Task))
             {
-                var (supported, learnable, learnableReason) = await probeTask.ConfigureAwait(false);
+                var (supported, learnable, learnableReason) =
+                    await probeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
                 return (supported, learnable, learnableReason, null);
             }
 
@@ -624,7 +625,8 @@ public partial class ProxyServer
             requiresHttp11Bridge = true;
     }
 
-    private async Task<(bool RequiresHttp11Bridge, bool RequiresH2OriginBridge, Task<TcpServerConnection?>? Prefetch)>
+    private async Task<(bool RequiresHttp11Bridge, bool RequiresH2OriginBridge, Task<TcpServerConnection?>? Prefetch,
+            Task? Background)>
         AwaitAndApplyDeferredHttp2NegotiationAsync(
             Task<Http2NegotiationResult> deferred,
             string hostForBypass,
@@ -648,7 +650,7 @@ public partial class ProxyServer
             // If h2 was already speculatively committed in the ServerHello, bridge to h1.1
             // so the client does not get ERR_HTTP2_PROTOCOL_ERROR. If h1.1 was offered
             // (probe completed before AuthenticateAsServer), no bridging is needed.
-            return (clientHttp2AlreadyOffered, false, existingPrefetch);
+            return (clientHttp2AlreadyOffered, false, existingPrefetch, null);
         }
 
         if (EnableDecryptFailureBypass && negotiation.LearnableOriginTlsFailure)
@@ -663,7 +665,7 @@ public partial class ProxyServer
         if (!clientHttp2AlreadyOffered && negotiation.OriginSupportsHttp2 &&
             !negotiation.RequiresH2OriginBridge && negotiation.RetainedConnectionTask != null)
         {
-            _ = TcpConnectionFactory.Release(negotiation.RetainedConnectionTask, true);
+            var background = TcpConnectionFactory.Release(negotiation.RetainedConnectionTask, true);
             ApplyDeferredHttp2Negotiation(
                 new Http2NegotiationResult(negotiation.OriginSupportsHttp2, null,
                     negotiation.RequiresHttp11Bridge, negotiation.RequiresH2OriginBridge,
@@ -671,20 +673,20 @@ public partial class ProxyServer
                     negotiation.LearnableOriginTlsFailureReason),
                 clientHttp2AlreadyOffered, allowHttpProtocolTranslation,
                 ref requiresHttp11Bridge, ref requiresH2OriginBridge, ref prefetch);
-            return (requiresHttp11Bridge, requiresH2OriginBridge, prefetch);
+            return (requiresHttp11Bridge, requiresH2OriginBridge, prefetch, background);
         }
 
         ApplyDeferredHttp2Negotiation(negotiation, clientHttp2AlreadyOffered, allowHttpProtocolTranslation,
             ref requiresHttp11Bridge, ref requiresH2OriginBridge, ref prefetch);
-        return (requiresHttp11Bridge, requiresH2OriginBridge, prefetch);
+        return (requiresHttp11Bridge, requiresH2OriginBridge, prefetch, null);
     }
 
-    private void AbandonDeferredHttp2Negotiation(Task<Http2NegotiationResult>? deferred)
+    private Task AbandonDeferredHttp2Negotiation(Task<Http2NegotiationResult>? deferred)
     {
         if (deferred == null)
-            return;
+            return Task.CompletedTask;
 
-        _ = ReleaseAbandonedHttp2NegotiationAsync(deferred);
+        return ReleaseAbandonedHttp2NegotiationAsync(deferred);
     }
 
     private async Task ReleaseAbandonedHttp2NegotiationAsync(Task<Http2NegotiationResult> deferred)

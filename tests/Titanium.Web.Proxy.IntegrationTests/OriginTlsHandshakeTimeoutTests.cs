@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
@@ -287,7 +288,7 @@ public class OriginTlsHandshakeTimeoutTests
         using var origin = new SilentTlsOrigin();
         var elapsed = Stopwatch.StartNew();
         var session = await WebTransportOrigin.OpenHttp11Async("127.0.0.1", origin.Port, true, "/",
-            CancellationToken.None, managedTls, tlsOptions: null, connectTimeoutSeconds: 1);
+            CancellationToken.None, managedTls, tlsOptions: null, connectTimeout: TimeSpan.FromSeconds(1));
         elapsed.Stop();
 
         Assert.IsNull(session);
@@ -298,28 +299,243 @@ public class OriginTlsHandshakeTimeoutTests
 
     [TestMethod]
     [Timeout(10_000)]
-    [DataRow(true, DisplayName = "ManagedTls")]
-    [DataRow(false, DisplayName = "PlatformTls")]
-    public async Task MirrorHttpsOrigin_SilentOrigin_TimesOutAndClosesSocket(bool managedTls)
+    [DataRow(0L, DisplayName = "Zero")]
+    [DataRow(-1L, DisplayName = "Minus1ms")]
+    [DataRow(-5000L, DisplayName = "Minus5s")]
+    [DataRow(60L * 24 * 60 * 60 * 1000, DisplayName = "60d")]
+    public async Task WebTransportOrigin_NonPositiveOrLongConnectTimeout_DoesNotOverflowOrCancelImmediately(
+        long milliseconds)
     {
-        using var origin = new SilentTlsOrigin();
-        using var mirror = new MirrorDispatcher
+        using var origin = new PlainHttpOrigin();
+        var opened = await WebTransportOrigin.OpenHttp11Async("127.0.0.1", origin.Port, false, "/",
+            CancellationToken.None, connectTimeout: TimeSpan.FromMilliseconds(milliseconds));
+
+        Assert.IsNull(opened, "a non-101 answer must return null rather than throwing or cancelling immediately");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(0L, DisplayName = "Zero")]
+    [DataRow(-1L, DisplayName = "Minus1ms")]
+    [DataRow(-5000L, DisplayName = "Minus5s")]
+    [DataRow(60L * 24 * 60 * 60 * 1000, DisplayName = "60d")]
+    public async Task SessionConnectTimeout_NonPositiveOrLong_TcpConnectSucceeds(long milliseconds)
+    {
+        using var origin = new PlainHttpOrigin();
+        using var proxy = new OwnedProxy(false, enableHttp2: false, enablePrefetch: false, connectTimeoutSeconds: 1,
+            configure: p => p.BeforeRequest += (_, e) =>
+            {
+                e.ConnectTimeout = TimeSpan.FromMilliseconds(milliseconds);
+                return Task.CompletedTask;
+            });
+        using var client = TestHelper.GetHttpClient(proxy.Port);
+        client.Timeout = TimeSpan.FromSeconds(10);
+
+        using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/session-tcp");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual("ok", body);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(0, DisplayName = "Zero")]
+    [DataRow(-1, DisplayName = "Minus1s")]
+    [DataRow(-5, DisplayName = "Minus5s")]
+    [DataRow(60 * 24 * 60 * 60, DisplayName = "60d")]
+    public async Task ServerConnectTimeout_NonPositiveOrLong_TcpConnectSucceeds(int seconds)
+    {
+        using var origin = new PlainHttpOrigin();
+        using var proxy = new OwnedProxy(false, enableHttp2: false, enablePrefetch: false, connectTimeoutSeconds: seconds);
+        using var client = TestHelper.GetHttpClient(proxy.Port);
+        client.Timeout = TimeSpan.FromSeconds(10);
+
+        using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/server-tcp");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual("ok", body);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(0L, true, DisplayName = "Managed Zero")]
+    [DataRow(0L, false, DisplayName = "Platform Zero")]
+    [DataRow(-1L, true, DisplayName = "Managed Minus1ms")]
+    [DataRow(-1L, false, DisplayName = "Platform Minus1ms")]
+    [DataRow(-5000L, true, DisplayName = "Managed Minus5s")]
+    [DataRow(-5000L, false, DisplayName = "Platform Minus5s")]
+    [DataRow(60L * 24 * 60 * 60 * 1000, true, DisplayName = "Managed 60d")]
+    [DataRow(60L * 24 * 60 * 60 * 1000, false, DisplayName = "Platform 60d")]
+    public async Task SessionConnectTimeout_NonPositiveOrLong_TlsHandshakeNotTimedOut(long milliseconds,
+        bool managedTls)
+    {
+        using var origin = new DelayedTlsOrigin(TimeSpan.FromMilliseconds(1200));
+        using var proxy = new OwnedProxy(managedTls, enableHttp2: false, enablePrefetch: false,
+            connectTimeoutSeconds: 1,
+            configure: p => p.BeforeRequest += (_, e) =>
+            {
+                e.ConnectTimeout = TimeSpan.FromMilliseconds(milliseconds);
+                return Task.CompletedTask;
+            });
+        using var client = TestHelper.GetHttpClient(proxy.Port);
+        client.Timeout = TimeSpan.FromSeconds(10);
+
+        using var response = await client.GetAsync($"https://127.0.0.1:{origin.Port}/session-tls");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body + " | origin error: " + origin.LastError);
+        Assert.AreEqual("ok", body);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    [DataRow(0, true, DisplayName = "Managed Zero")]
+    [DataRow(0, false, DisplayName = "Platform Zero")]
+    [DataRow(-1, true, DisplayName = "Managed Minus1s")]
+    [DataRow(-1, false, DisplayName = "Platform Minus1s")]
+    [DataRow(-5, true, DisplayName = "Managed Minus5s")]
+    [DataRow(-5, false, DisplayName = "Platform Minus5s")]
+    [DataRow(60 * 24 * 60 * 60, true, DisplayName = "Managed 60d")]
+    [DataRow(60 * 24 * 60 * 60, false, DisplayName = "Platform 60d")]
+    public async Task ServerConnectTimeout_NonPositiveOrLong_TlsHandshakeNotTimedOut(int seconds, bool managedTls)
+    {
+        using var origin = new DelayedTlsOrigin(TimeSpan.FromMilliseconds(1200));
+        using var proxy = new OwnedProxy(managedTls, enableHttp2: false, enablePrefetch: false,
+            connectTimeoutSeconds: seconds);
+        using var client = TestHelper.GetHttpClient(proxy.Port);
+        client.Timeout = TimeSpan.FromSeconds(10);
+
+        using var response = await client.GetAsync($"https://127.0.0.1:{origin.Port}/server-tls");
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body + " | origin error: " + origin.LastError);
+        Assert.AreEqual("ok", body);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Prefetch_SuccessfulConnection_ClosesSocketAndRestoresCountWhenClientLeaves()
+    {
+        using var origin = new CountingTlsOrigin();
+        using var proxy = new OwnedProxy(false, enableHttp2: false, enablePrefetch: true, connectTimeoutSeconds: 5);
+        var startCount = proxy.Proxy.ServerConnectionCount;
+        var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"CONNECT 127.0.0.1:{origin.Port} HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"));
+        var headers = await ReadHeadersAsync(stream, TimeSpan.FromSeconds(5));
+        Assert.IsTrue(headers.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), headers);
+
+        var tlsClient = new SslStream(stream, leaveInnerStreamOpen: false, (_, _, _, _) => true);
+        var authTask = tlsClient.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
         {
-            ManagedTls = () => managedTls,
-            ConnectTimeout = () => TimeSpan.FromMilliseconds(300)
+            TargetHost = "127.0.0.1"
+        });
+        Assert.IsTrue(await WaitForConditionAsync(() => proxy.Proxy.ServerConnectionCount > startCount,
+            TimeSpan.FromSeconds(10)),
+            "the prefetch connection must complete before the client leaves");
+
+        tlsClient.Dispose();
+        client.Dispose();
+        _ = authTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        Assert.IsTrue(await WaitForStableAsync(() => origin.OpenConnections == 0 &&
+                                                     proxy.Proxy.ServerConnectionCount == startCount,
+                TimeSpan.FromSeconds(15)),
+            $"origin open {origin.OpenConnections}, server count {proxy.Proxy.ServerConnectionCount} (start {startCount})");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Prefetch_CancelledClients_CloseOriginSocketsAndRestoreServerConnectionCount()
+    {
+        const int clientCount = 200;
+        using var origin = new CountingTlsOrigin();
+        using var proxy = new OwnedProxy(false, enableHttp2: true, enablePrefetch: true, connectTimeoutSeconds: 5);
+        var startCount = proxy.Proxy.ServerConnectionCount;
+        var unobserved = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            unobserved.Add(e.Exception);
+            e.SetObserved();
         };
-        var request = new Request { Method = "GET", Host = "app.test" };
-        request.RequestUriString8 = (ByteString)"/secure";
-        mirror.TryEnqueue(new MirrorConfig { ClusterId = "m" }, request,
-            new DestinationConfig { Id = "d", Address = "127.0.0.1", Port = origin.Port, UseHttps = true });
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            var clients = new Task[clientCount];
+            for (var i = 0; i < clients.Length; i++)
+            {
+                clients[i] = Task.Run(async () =>
+                {
+                    using var client = new TcpClient();
+                    await client.ConnectAsync(IPAddress.Loopback, proxy.Port).ConfigureAwait(false);
+                    using var stream = client.GetStream();
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        $"CONNECT 127.0.0.1:{origin.Port} HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"))
+                        .ConfigureAwait(false);
+                    var headers = await ReadHeadersAsync(stream, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                    Assert.IsTrue(headers.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), headers);
+                });
+            }
 
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (mirror.FailedForTests == 0 && DateTime.UtcNow < deadline)
-            await Task.Delay(20);
+            await Task.WhenAll(clients);
+            Assert.IsTrue(await WaitForConditionAsync(() => origin.Accepted > 0, TimeSpan.FromSeconds(5)),
+                "the CONNECT probes/prefetches must reach the origin");
+            Assert.IsTrue(await WaitForStableAsync(() => origin.OpenConnections == 0 &&
+                                                         proxy.Proxy.ServerConnectionCount == startCount,
+                    TimeSpan.FromSeconds(25)),
+                $"origin accepted {origin.Accepted}, open {origin.OpenConnections}, server count " +
+                $"{proxy.Proxy.ServerConnectionCount} (start {startCount})");
 
-        Assert.AreEqual(1, mirror.FailedForTests);
-        Assert.IsTrue(await origin.WaitForAnyClosedAsync(TimeSpan.FromSeconds(3)),
-            "the mirror origin socket must be closed when the handshake budget expires");
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Delay(100);
+            Assert.AreEqual(0, unobserved.Count, string.Join(Environment.NewLine, unobserved));
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    private static async Task<bool> WaitForConditionAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return true;
+            await Task.Delay(25);
+        }
+
+        return condition();
+    }
+
+    private static async Task<bool> WaitForStableAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        long stableSince = 0;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                if (stableSince == 0) stableSince = Environment.TickCount64;
+                else if (Environment.TickCount64 - stableSince >= 500) return true;
+            }
+            else
+            {
+                stableSince = 0;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return false;
     }
 
     [TestMethod]
@@ -378,7 +594,8 @@ public class OriginTlsHandshakeTimeoutTests
         private readonly ProxyServer proxy;
 
         internal OwnedProxy(bool useManagedTls, bool enableHttp2, bool enablePrefetch, int connectTimeoutSeconds,
-            bool registerTestValidation = true, Action<ProxyServer>? configure = null)
+            bool registerTestValidation = true, Action<ProxyServer>? configure = null,
+            Action<ExplicitProxyEndPoint>? configureEndPoint = null)
         {
             proxy = new ProxyServer(false, false, false);
             proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
@@ -399,16 +616,174 @@ public class OriginTlsHandshakeTimeoutTests
             }
 
             configure?.Invoke(proxy);
-            proxy.AddEndPoint(new ExplicitProxyEndPoint(IPAddress.Loopback, 0));
+            var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0);
+            configureEndPoint?.Invoke(endPoint);
+            proxy.AddEndPoint(endPoint);
             proxy.Start();
         }
 
         internal int Port => proxy.ProxyEndPoints[0].Port;
 
+        internal ProxyServer Proxy => proxy;
+
         public void Dispose()
         {
             proxy.Stop();
             proxy.Dispose();
+        }
+    }
+
+    private sealed class PlainHttpOrigin : IDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource cts = new();
+
+        internal PlainHttpOrigin()
+        {
+            listener.Start();
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        internal int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+            }
+            catch (Exception)
+            {
+                // listener stopped
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    var stream = client.GetStream();
+                    var buffer = new byte[4096];
+                    var head = new MemoryStream();
+                    while (head.Length < 65536)
+                    {
+                        var read = await stream.ReadAsync(buffer, cts.Token);
+                        if (read <= 0) return;
+                        head.Write(buffer, 0, read);
+                        var bytes = head.GetBuffer();
+                        var length = (int)head.Length;
+                        if (length >= 4 && bytes[length - 4] == '\r' && bytes[length - 3] == '\n' &&
+                            bytes[length - 2] == '\r' && bytes[length - 1] == '\n')
+                            break;
+                    }
+
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"), cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                }
+            }
+            catch (Exception)
+            {
+                // connection reset or cancelled
+            }
+        }
+
+        public void Dispose()
+        {
+            cts.Cancel();
+            listener.Stop();
+            cts.Dispose();
+        }
+    }
+
+    private sealed class CountingTlsOrigin : IDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource cts = new();
+        private readonly X509Certificate2 certificate = TestCertificateAuthority.ServerCertificate;
+        private int accepted;
+        private int open;
+        private int handshaken;
+
+        internal CountingTlsOrigin()
+        {
+            listener.Start();
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        internal int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        internal int Accepted => Volatile.Read(ref accepted);
+
+        internal int OpenConnections => Volatile.Read(ref open);
+
+        internal int Handshaken => Volatile.Read(ref handshaken);
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    Interlocked.Increment(ref accepted);
+                    Interlocked.Increment(ref open);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+            }
+            catch (Exception)
+            {
+                // listener stopped
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    using var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = certificate,
+                        EnabledSslProtocols = SslProtocols.None,
+                        ApplicationProtocols = new()
+                        {
+                            SslApplicationProtocol.Http11,
+                            SslApplicationProtocol.Http2
+                        },
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                    }, cts.Token);
+                    Interlocked.Increment(ref handshaken);
+                    var buffer = new byte[1024];
+                    while (await ssl.ReadAsync(buffer, cts.Token) > 0)
+                    {
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // connection reset or cancelled
+            }
+            finally
+            {
+                Interlocked.Decrement(ref open);
+            }
+        }
+
+        public void Dispose()
+        {
+            cts.Cancel();
+            listener.Stop();
+            certificate.Dispose();
+            cts.Dispose();
         }
     }
 

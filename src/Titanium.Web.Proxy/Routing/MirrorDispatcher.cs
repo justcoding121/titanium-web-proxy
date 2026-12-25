@@ -15,7 +15,6 @@ using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Http;
-using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Routing;
 
@@ -54,9 +53,6 @@ internal sealed class MirrorDispatcher : IDisposable
     internal Func<bool>? ManagedTls { get; set; }
 
     internal Func<TlsStreamOptions?>? ManagedTlsOptions { get; set; }
-
-    /// <summary>Per-phase timeout for the mirror connection; unset keeps <see cref="SendTimeout" />.</summary>
-    internal Func<TimeSpan>? ConnectTimeout { get; set; }
 
     /// <summary>Test sink. When set, nothing is queued.</summary>
     internal Action<string, string, string>? Observed { get; set; }
@@ -324,8 +320,7 @@ internal sealed class MirrorDispatcher : IDisposable
             }
             else
             {
-                await SendAsync(work, shutdownToken, ManagedTls?.Invoke() == true, ManagedTlsOptions?.Invoke(),
-                    ConnectTimeout?.Invoke() ?? SendTimeout).ConfigureAwait(false);
+                await SendAsync(work, shutdownToken, ManagedTls?.Invoke() == true, ManagedTlsOptions?.Invoke()).ConfigureAwait(false);
             }
 
             Interlocked.Increment(ref sent);
@@ -342,49 +337,28 @@ internal sealed class MirrorDispatcher : IDisposable
         }
     }
 
-    private static async Task SendAsync(MirrorWork work, CancellationToken stopping, bool useManagedTls,
-        TlsStreamOptions? tlsOptions, TimeSpan phaseTimeout)
+    private static async Task SendAsync(MirrorWork work, CancellationToken stopping, bool useManagedTls, TlsStreamOptions? tlsOptions)
     {
         using var client = new TcpClient();
-        using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(stopping))
-        {
-            connectTimeout.CancelAfter(phaseTimeout);
-            await client.ConnectAsync(work.Host, work.Port, connectTimeout.Token).ConfigureAwait(false);
-        }
-
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        timeout.CancelAfter(SendTimeout);
+        await client.ConnectAsync(work.Host, work.Port, timeout.Token).ConfigureAwait(false);
         Stream stream = client.GetStream();
         if (work.UseHttps)
         {
-            using var handshakeBudget = new ConnectHandshakeBudget(stopping, phaseTimeout);
             if (useManagedTls)
             {
                 var managed = new TlsStream(stream, leaveInnerStreamOpen: false, tlsOptions);
                 stream = managed;
-                await ConnectHandshakeBudget.AwaitHandshakeAsync(
-                    managed.AuthenticateAsClientAsync(
-                        new SslClientAuthenticationOptions { TargetHost = work.Host }, handshakeBudget.Token),
-                    handshakeBudget,
-                    () =>
-                    {
-                        try { managed.Dispose(); } catch { }
-                        try { client.Dispose(); } catch { }
-                    },
-                    work.Host, work.Port, phaseTimeout, FormatTimeout(phaseTimeout)).ConfigureAwait(false);
+                await managed.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions { TargetHost = work.Host }, timeout.Token).ConfigureAwait(false);
             }
             else
             {
-                var secure = new SslStream(stream, false);
-                stream = secure;
-                await ConnectHandshakeBudget.AwaitHandshakeAsync(
-                    secure.AuthenticateAsClientAsync(
-                        new SslClientAuthenticationOptions { TargetHost = work.Host }, handshakeBudget.Token),
-                    handshakeBudget,
-                    () =>
-                    {
-                        try { secure.Dispose(); } catch { }
-                        try { client.Dispose(); } catch { }
-                    },
-                    work.Host, work.Port, phaseTimeout, FormatTimeout(phaseTimeout)).ConfigureAwait(false);
+            var secure = new SslStream(stream, false);
+            stream = secure;
+            await secure.AuthenticateAsClientAsync(
+                new SslClientAuthenticationOptions { TargetHost = work.Host }, timeout.Token).ConfigureAwait(false);
             }
         }
 
@@ -409,20 +383,13 @@ internal sealed class MirrorDispatcher : IDisposable
             payload = combined;
         }
 
-        using var operationTimeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        operationTimeout.CancelAfter(phaseTimeout);
-        await stream.WriteAsync(payload, operationTimeout.Token).ConfigureAwait(false);
+        await stream.WriteAsync(payload, timeout.Token).ConfigureAwait(false);
         var sink = new byte[256];
-        while (await stream.ReadAsync(sink, operationTimeout.Token).ConfigureAwait(false) > 0)
+        while (await stream.ReadAsync(sink, timeout.Token).ConfigureAwait(false) > 0)
         {
             // The mirror does not use the origin's response. Drain it so the origin can finish.
         }
     }
-
-    private static string FormatTimeout(TimeSpan timeout)
-        => timeout.TotalSeconds >= 1
-            ? $"{timeout.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}s"
-            : $"{(int)timeout.TotalMilliseconds}ms";
 
     /// <summary>One route's queue and workers.</summary>
     private sealed class Lane

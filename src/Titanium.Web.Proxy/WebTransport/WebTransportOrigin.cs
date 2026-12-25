@@ -17,7 +17,7 @@ internal static class WebTransportOrigin
 {
     public static async Task<WebTransportOriginSession?> OpenHttp11Async(
         string host, int port, bool https, string path, CancellationToken cancellationToken, bool useManagedTls = false, TlsStreamOptions? tlsOptions = null,
-        int connectTimeoutSeconds = 20)
+        TimeSpan? connectTimeout = null)
     {
         if (HttpHeaderHasDelimiter(path) || HttpHeaderHasDelimiter(host))
         {
@@ -27,12 +27,16 @@ internal static class WebTransportOrigin
         var tcp = new TcpClient();
         try
         {
-            await tcp.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+            using (var connectBudget = new ConnectHandshakeBudget(cancellationToken, connectTimeout))
+            {
+                await tcp.ConnectAsync(host, port, connectBudget.Token).ConfigureAwait(false);
+            }
+
             Stream stream = tcp.GetStream();
             if (https)
             {
-                var handshakeTimeout = TimeSpan.FromSeconds(connectTimeoutSeconds);
-                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
+                var effectiveTimeout = ConnectHandshakeBudget.FormatTimeout(connectTimeout);
+                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, connectTimeout);
                 if (useManagedTls)
                 {
                     var managed = new TlsStream(stream, leaveInnerStreamOpen: false, tlsOptions);
@@ -49,7 +53,7 @@ internal static class WebTransportOrigin
                             try { managed.Dispose(); } catch { }
                             try { tcp.Dispose(); } catch { }
                         },
-                        host, port, handshakeTimeout, $"{connectTimeoutSeconds}s").ConfigureAwait(false);
+                        host, port, connectTimeout, effectiveTimeout).ConfigureAwait(false);
                     stream = managed;
                 }
                 else
@@ -68,7 +72,7 @@ internal static class WebTransportOrigin
                         try { ssl.Dispose(); } catch { }
                         try { tcp.Dispose(); } catch { }
                     },
-                    host, port, handshakeTimeout, $"{connectTimeoutSeconds}s").ConfigureAwait(false);
+                    host, port, connectTimeout, effectiveTimeout).ConfigureAwait(false);
                 stream = ssl;
                 }
             }

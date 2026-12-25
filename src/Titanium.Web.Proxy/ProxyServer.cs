@@ -231,7 +231,6 @@ public partial class ProxyServer : IDisposable
             {
                 ManagedTls = () => UseManagedTlsStack,
                 ManagedTlsOptions = ManagedTlsOptions,
-                ConnectTimeout = () => TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds)),
             };
             var raced = Interlocked.CompareExchange(ref mirrorDispatcher, created, null);
             if (raced is not null)
@@ -1300,7 +1299,8 @@ public partial class ProxyServer : IDisposable
     ///     platform stack), a TLS handshake with an HTTPS upstream proxy, and an upstream proxy's
     ///     <c>CONNECT</c> answer. Time spent in a user certificate validation or client certificate
     ///     selection callback does not count against the handshake budget. On expiry the socket is
-    ///     closed and the connection fails like a TCP connect timeout.
+    ///     closed and the connection fails like a TCP connect timeout. Zero or negative disables the
+    ///     connect timeout.
     ///     Default value is 20 seconds.
     /// </summary>
     public int ConnectTimeOutSeconds { get; set; } = 20;

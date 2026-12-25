@@ -43,6 +43,13 @@ public partial class ProxyServer
             cancellationToken);
 
         Task<TcpServerConnection?>? prefetchConnectionTask = null;
+        Task? backgroundTasks = null;
+        void TrackBackground(Task? task)
+        {
+            if (task is null || task.IsCompletedSuccessfully) return;
+            backgroundTasks = backgroundTasks is null ? task : Task.WhenAll(backgroundTasks, task);
+        }
+
         var closeServerConnection = false;
 
         TunnelConnectSessionEventArgs? connectArgs = null;
@@ -260,7 +267,7 @@ public partial class ProxyServer
                     {
                         clientOffersHttp2 = false;
                         http2Supported = false;
-                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                         deferredHttp2Negotiation = null;
                     }
                     else if (h3RouteAtConnect.UseH3)
@@ -268,7 +275,7 @@ public partial class ProxyServer
                         // Offer h2 to the client (the bridge translates h2 streams onto QUIC).
                         http2Supported = clientOffersHttp2;
                         requiresH3Bridge = true;
-                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                         deferredHttp2Negotiation = null;
                     }
                     else if (EnableHttp2)
@@ -280,7 +287,7 @@ public partial class ProxyServer
                         {
                             if (!clientOffersHttp2)
                             {
-                                AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                                TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                                 deferredHttp2Negotiation = null;
                             }
                         }
@@ -295,7 +302,7 @@ public partial class ProxyServer
                     }
                     else
                     {
-                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                         deferredHttp2Negotiation = null;
                     }
 
@@ -328,7 +335,7 @@ public partial class ProxyServer
                                 var doomedPrefetch = prefetchConnectionTask;
                                 prefetchConnectionTask = null;
                                 if (doomedPrefetch != null)
-                                    _ = TcpConnectionFactory.Release(doomedPrefetch, true);
+                                    TrackBackground(TcpConnectionFactory.Release(doomedPrefetch, true));
                                 sendRawData = true;
                                 connectArgs.DecryptSsl = false;
                                 if (connectArgs.HttpClient.ConnectRequest != null)
@@ -474,7 +481,7 @@ public partial class ProxyServer
                     {
                         if (sslStream != null) await sslStream.DisposeAsync();
 
-                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                         deferredHttp2Negotiation = null;
 
                         ProxyLog.BrowserHandshakeFailed(logger, connectHostname, e);
@@ -500,6 +507,7 @@ public partial class ProxyServer
                         requiresHttp11Bridge = applied.RequiresHttp11Bridge;
                         requiresH2OriginBridge = applied.RequiresH2OriginBridge;
                         prefetchConnectionTask = applied.Prefetch;
+                        TrackBackground(applied.Background);
                         deferredHttp2Negotiation = null;
                         connectTiming?.MarkHttp2ProbeCompleted();
                     }
@@ -557,7 +565,7 @@ public partial class ProxyServer
                 // Hostname is excluded or it is not an HTTPS connect
                 if (sendRawData)
                 {
-                    AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                    TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                     deferredHttp2Negotiation = null;
 
                     // create new connection to server.
@@ -873,14 +881,21 @@ public partial class ProxyServer
         }
         finally
         {
+            var closePrefetch = closeServerConnection || clientStream.IsClosed ||
+                                cancellationTokenSource.IsCancellationRequested;
             if (!cancellationTokenSource.IsCancellationRequested) await cancellationTokenSource.CancelAsync();
-            ReturnSessionCancellation(cancellationTokenSource);
-
-            AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
-            await TcpConnectionFactory.Release(prefetchConnectionTask, closeServerConnection);
-
-            await clientStream.DisposeAsync();
-            connectArgs?.Dispose();
+            try
+            {
+                await TcpConnectionFactory.Release(prefetchConnectionTask, closePrefetch);
+                TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
+                if (backgroundTasks != null) await backgroundTasks;
+                await clientStream.DisposeAsync();
+                connectArgs?.Dispose();
+            }
+            finally
+            {
+                ReturnSessionCancellation(cancellationTokenSource);
+            }
         }
     }
 }

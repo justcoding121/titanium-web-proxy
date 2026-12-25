@@ -211,9 +211,10 @@ public partial class ProxyServer
                 path = "/";
             }
 
+            var (connectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, session);
             var opened = await WebTransportOrigin.OpenHttp11Async(
                 endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-                path, ctx.CancellationToken, UseManagedTlsStack, ManagedTlsOptions(), ConnectTimeOutSeconds).ConfigureAwait(false);
+                path, ctx.CancellationToken, UseManagedTlsStack, ManagedTlsOptions(), connectTimeout).ConfigureAwait(false);
             if (opened is null)
             {
                 session.GenericResponse("webtransport origin upgrade failed", HttpStatusCode.BadGateway);
@@ -329,9 +330,10 @@ public partial class ProxyServer
             path = "/";
         }
 
+        var (connectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, null);
         var opened = await WebTransportOrigin.OpenHttp11Async(
             endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-            path, cancellationToken, UseManagedTlsStack, ManagedTlsOptions(), ConnectTimeOutSeconds).ConfigureAwait(false);
+            path, cancellationToken, UseManagedTlsStack, ManagedTlsOptions(), connectTimeout).ConfigureAwait(false);
         if (opened is null)
         {
             await WriteHttp11StatusAsync(clientStream, 502, "Bad Gateway", cancellationToken).ConfigureAwait(false);

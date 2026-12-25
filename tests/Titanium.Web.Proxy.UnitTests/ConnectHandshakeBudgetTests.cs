@@ -1,0 +1,176 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.Helpers;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+public class ConnectHandshakeBudgetTests
+{
+    [TestMethod]
+    public void ResolveTimeout_NormalizesZeroNegativeAndLongValues()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var session = MakeSession(proxy);
+
+        proxy.ConnectTimeOutSeconds = 7;
+        var server = ConnectHandshakeBudget.ResolveTimeout(proxy, null);
+        Assert.AreEqual(TimeSpan.FromSeconds(7), server.Configured);
+        Assert.AreEqual("7s", server.Display);
+
+        proxy.ConnectTimeOutSeconds = 0;
+        Assert.IsNull(ConnectHandshakeBudget.ResolveTimeout(proxy, null).Configured);
+        proxy.ConnectTimeOutSeconds = -5;
+        Assert.IsNull(ConnectHandshakeBudget.ResolveTimeout(proxy, null).Configured);
+        proxy.ConnectTimeOutSeconds = 60 * 24 * 60 * 60;
+        var longServer = ConnectHandshakeBudget.ResolveTimeout(proxy, null);
+        Assert.AreEqual(TimeSpan.FromDays(60), longServer.Configured);
+        Assert.AreEqual("5184000s", longServer.Display);
+
+        session.ConnectTimeout = TimeSpan.Zero;
+        Assert.IsNull(ConnectHandshakeBudget.ResolveTimeout(proxy, session).Configured);
+        session.ConnectTimeout = TimeSpan.FromMilliseconds(-1);
+        Assert.IsNull(ConnectHandshakeBudget.ResolveTimeout(proxy, session).Configured);
+        session.ConnectTimeout = TimeSpan.FromSeconds(-5);
+        Assert.IsNull(ConnectHandshakeBudget.ResolveTimeout(proxy, session).Configured);
+        session.ConnectTimeout = TimeSpan.FromMilliseconds(250);
+        var millis = ConnectHandshakeBudget.ResolveTimeout(proxy, session);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(250), millis.Configured);
+        Assert.AreEqual("250ms", millis.Display);
+        session.ConnectTimeout = TimeSpan.FromDays(60);
+        var longSession = ConnectHandshakeBudget.ResolveTimeout(proxy, session);
+        Assert.AreEqual(TimeSpan.FromDays(60), longSession.Configured);
+        Assert.AreEqual("5184000s", longSession.Display);
+    }
+
+    [TestMethod]
+    public void FormatTimeout_CoversDisabledAndFractionalValues()
+    {
+        Assert.AreEqual("no limit", ConnectHandshakeBudget.FormatTimeout(null));
+        Assert.AreEqual("no limit", ConnectHandshakeBudget.FormatTimeout(TimeSpan.Zero));
+        Assert.AreEqual("no limit", ConnectHandshakeBudget.FormatTimeout(TimeSpan.FromSeconds(-1)));
+        Assert.AreEqual("250ms", ConnectHandshakeBudget.FormatTimeout(TimeSpan.FromMilliseconds(250)));
+        Assert.AreEqual("1.5s", ConnectHandshakeBudget.FormatTimeout(TimeSpan.FromMilliseconds(1500)));
+    }
+
+    [TestMethod]
+    public void ConnectHandshakeBudget_NonPositiveAndLongTimeouts_NeverExpireImmediately()
+    {
+        TimeSpan?[] timeouts =
+        {
+            null,
+            TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(-1),
+            TimeSpan.FromSeconds(-5),
+            TimeSpan.FromDays(60)
+        };
+
+        foreach (var timeout in timeouts)
+        {
+            using var budget = new ConnectHandshakeBudget(CancellationToken.None, timeout);
+            budget.BeginCallback();
+            budget.EndCallback();
+            Assert.IsFalse(budget.Expired, $"expired immediately for {timeout}");
+            Assert.IsFalse(budget.Token.IsCancellationRequested, $"cancelled immediately for {timeout}");
+        }
+    }
+
+    [TestMethod]
+    public async Task AwaitHandshake_ClientCancellation_ClosesTransportAndThrowsOce()
+    {
+        using var clientCts = new CancellationTokenSource();
+        using var budget = new ConnectHandshakeBudget(clientCts.Token, TimeSpan.FromSeconds(30));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshake = Task.Run(async () =>
+        {
+            started.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, budget.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled.TrySetResult();
+                throw;
+            }
+        });
+
+        await started.Task;
+        var closed = 0;
+        var awaiting = ConnectHandshakeBudget.AwaitHandshakeAsync(handshake, budget,
+            () => Interlocked.Increment(ref closed), "host", 443, TimeSpan.FromSeconds(30), "30s");
+
+        clientCts.Cancel();
+        var exception = await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => awaiting);
+        Assert.AreEqual(1, closed, exception.ToString());
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(budget.Expired);
+    }
+
+    [TestMethod]
+    public async Task AwaitHandshake_ClientCancellation_CloseFailureStillObservesHandshakeFailure()
+    {
+        using var clientCts = new CancellationTokenSource();
+        using var budget = new ConnectHandshakeBudget(clientCts.Token, TimeSpan.FromSeconds(30));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshake = Task.Run(async () =>
+        {
+            await gate.Task;
+            throw new IOException("handshake failed after cancel");
+        });
+
+        var awaiting = ConnectHandshakeBudget.AwaitHandshakeAsync(handshake, budget,
+            () => throw new InvalidOperationException("close failed"), "host", 443,
+            TimeSpan.FromSeconds(30), "30s");
+        clientCts.Cancel();
+        await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => awaiting);
+
+        gate.SetResult();
+        try
+        {
+            await handshake;
+        }
+        catch (IOException)
+        {
+        }
+
+        await Task.Delay(50);
+    }
+
+    [TestMethod]
+    public async Task ConnectHandshakeBudget_ExpiresAndClosesTransport()
+    {
+        var timeout = TimeSpan.FromMilliseconds(50);
+        using var budget = new ConnectHandshakeBudget(CancellationToken.None, timeout);
+        var handshake = Task.Delay(Timeout.InfiniteTimeSpan, budget.Token);
+        var closed = 0;
+
+        var exception = await Assert.ThrowsExceptionAsync<Titanium.Web.Proxy.Exceptions.ProxyTimeoutException>(() =>
+            ConnectHandshakeBudget.AwaitHandshakeAsync(handshake, budget,
+                () => Interlocked.Increment(ref closed),
+                "127.0.0.1", 443, timeout, "50ms"));
+
+        Assert.AreEqual(1, closed);
+        Assert.AreEqual(Titanium.Web.Proxy.Exceptions.ProxyTimeoutKind.Connect, exception.Kind);
+        Assert.AreEqual(timeout, exception.ConfiguredTimeout);
+    }
+
+    private static SessionEventArgs MakeSession(ProxyServer proxy)
+    {
+        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false);
+        var connection = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        var cts = new CancellationTokenSource();
+        var clientStream = new HttpClientStream(proxy, connection, Stream.Null, proxy.BufferPool, cts.Token);
+        return new SessionEventArgs(proxy, endPoint, clientStream, null, cts);
+    }
+}

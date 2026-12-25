@@ -369,7 +369,8 @@ public partial class ProxyServer
             : cluster.Destinations.Count;
         var attempts = Math.Min(MaxPassthroughAttempts, eligible);
         var tried = new List<string>(attempts);
-        relayOptions.ConnectTimeout = TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds));
+        var (relayConnectTimeout, _) = ConnectHandshakeBudget.ResolveTimeout(this, null);
+        relayOptions.ConnectTimeout = relayConnectTimeout ?? TimeSpan.Zero;
 
         for (var attempt = 0; attempt < attempts; attempt++)
         {
@@ -424,16 +425,8 @@ public partial class ProxyServer
         Stream? transport = null;
         try
         {
-            if (options.ConnectTimeout > TimeSpan.Zero)
-            {
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                connectCts.CancelAfter(options.ConnectTimeout);
-                await socket.ConnectAsync(host, port, connectCts.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-            }
+            using var connectBudget = new ConnectHandshakeBudget(cancellationToken, options.ConnectTimeout);
+            await socket.ConnectAsync(host, port, connectBudget.Token).ConfigureAwait(false);
 
             transport = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
                 socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers());
@@ -450,8 +443,8 @@ public partial class ProxyServer
             }
 
             RejectUpstreamFingerprint(cluster.HttpClient);
-            var handshakeTimeout = TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds));
-            var effectiveTimeoutSecs = $"{Math.Max(1, ConnectTimeOutSeconds)}s";
+            var (handshakeTimeout, effectiveTimeoutSecs) =
+                ConnectHandshakeBudget.ResolveTimeout(this, null);
             if (UseManagedTlsStack)
             {
                 var managedMaterial = UpstreamTlsMaterial.For(cluster.HttpClient);

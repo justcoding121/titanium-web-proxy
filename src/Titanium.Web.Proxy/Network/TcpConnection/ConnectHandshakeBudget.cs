@@ -9,8 +9,11 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 
 internal sealed class ConnectHandshakeBudget : IDisposable
 {
+    // System.Threading.Timer rejects due times above uint.MaxValue - 1 ms (~49.7 days).
+    private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     private readonly CancellationTokenSource _cts;
-    private readonly Timer _timer;
+    private readonly Timer? _timer;
     private readonly Lock _gate = new();
     private long _deadline;
     private long _callbackStarted;
@@ -18,13 +21,17 @@ internal sealed class ConnectHandshakeBudget : IDisposable
     private bool _expired;
     private bool _disposed;
 
-    internal ConnectHandshakeBudget(CancellationToken cancellationToken, TimeSpan configuredTimeout)
+    internal ConnectHandshakeBudget(CancellationToken cancellationToken, TimeSpan? configuredTimeout)
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _deadline = Stopwatch.GetTimestamp() + ToStopwatchTicks(configuredTimeout);
-        var dueTime = configuredTimeout <= TimeSpan.Zero ? TimeSpan.Zero : configuredTimeout;
-        _timer = new Timer(static state => ((ConnectHandshakeBudget)state!).OnTimer(), this,
-            dueTime, Timeout.InfiniteTimeSpan);
+        if (configuredTimeout is { } timeout && timeout > TimeSpan.Zero)
+        {
+            var now = Stopwatch.GetTimestamp();
+            var delta = ToStopwatchTicks(timeout);
+            _deadline = delta >= long.MaxValue - now ? long.MaxValue : now + delta;
+            _timer = new Timer(static state => ((ConnectHandshakeBudget)state!).OnTimer(), this,
+                ClampTimerDue(timeout), Timeout.InfiniteTimeSpan);
+        }
     }
 
     internal CancellationToken Token => _cts.Token;
@@ -42,6 +49,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
 
     internal void BeginCallback()
     {
+        if (_timer is null) return;
         lock (_gate)
         {
             if (_disposed || _expired) return;
@@ -55,6 +63,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
 
     internal void EndCallback()
     {
+        if (_timer is null) return;
         lock (_gate)
         {
             if (_callbackDepth == 0) return;
@@ -63,7 +72,8 @@ internal sealed class ConnectHandshakeBudget : IDisposable
 
             var now = Stopwatch.GetTimestamp();
             _deadline += now - _callbackStarted;
-            _timer.Change(Stopwatch.GetElapsedTime(now, _deadline), Timeout.InfiniteTimeSpan);
+            var remaining = Stopwatch.GetElapsedTime(now, _deadline);
+            _timer.Change(ClampTimerDue(remaining), Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -80,24 +90,46 @@ internal sealed class ConnectHandshakeBudget : IDisposable
         }
     }
 
-    internal static (TimeSpan Configured, string Display) ResolveTimeout(ProxyServer proxyServer,
+    /// <summary>
+    ///     Converts <see cref="SessionEventArgsBase.ConnectTimeout" /> (or the server default) into the
+    ///     effective connect limit. Zero and negative values disable the limit; a positive value is kept
+    ///     as a <see cref="TimeSpan" /> so very long limits never overflow milliseconds arithmetic.
+    /// </summary>
+    internal static (TimeSpan? Configured, string Display) ResolveTimeout(ProxyServer proxyServer,
         SessionEventArgsBase? sessionArgs)
     {
-        var connectTimeoutMs = (int)(sessionArgs?.ConnectTimeout?.TotalMilliseconds
-            ?? proxyServer.ConnectTimeOutSeconds * 1000.0);
-        var effectiveTimeoutSecs = sessionArgs?.ConnectTimeout.HasValue == true
-            ? $"{sessionArgs.ConnectTimeout.Value.TotalSeconds:0.#}s"
-            : $"{proxyServer.ConnectTimeOutSeconds}s";
-        return (TimeSpan.FromMilliseconds(connectTimeoutMs), effectiveTimeoutSecs);
+        TimeSpan? configured;
+        TimeSpan raw;
+        if (sessionArgs?.ConnectTimeout is { } sessionTimeout)
+        {
+            raw = sessionTimeout;
+            configured = sessionTimeout > TimeSpan.Zero ? sessionTimeout : null;
+        }
+        else
+        {
+            var serverSeconds = proxyServer.ConnectTimeOutSeconds;
+            raw = TimeSpan.FromSeconds(serverSeconds);
+            configured = serverSeconds > 0 ? raw : null;
+        }
+
+        return (configured, FormatTimeout(raw));
+    }
+
+    internal static string FormatTimeout(TimeSpan? timeout)
+    {
+        if (timeout is not { } value || value <= TimeSpan.Zero) return "no limit";
+        if (value.TotalSeconds >= 1)
+            return $"{value.TotalSeconds:0.###}s";
+        return $"{value.TotalMilliseconds:0.###}ms";
     }
 
     internal static Task AwaitHandshakeAsync(Task task, ConnectHandshakeBudget budget, Action closeTransport,
-        string hostname, int port, TimeSpan configuredTimeout, string effectiveTimeoutSecs)
+        string hostname, int port, TimeSpan? configuredTimeout, string effectiveTimeoutSecs)
         => AwaitHandshakeCoreAsync(task, budget, closeTransport, hostname, port, configuredTimeout,
             effectiveTimeoutSecs);
 
     internal static async Task<T> AwaitHandshakeAsync<T>(Task<T> task, ConnectHandshakeBudget budget,
-        Action closeTransport, string hostname, int port, TimeSpan configuredTimeout, string effectiveTimeoutSecs)
+        Action closeTransport, string hostname, int port, TimeSpan? configuredTimeout, string effectiveTimeoutSecs)
     {
         await AwaitHandshakeCoreAsync(task, budget, closeTransport, hostname, port, configuredTimeout,
             effectiveTimeoutSecs).ConfigureAwait(false);
@@ -105,7 +137,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
     }
 
     private static async Task AwaitHandshakeCoreAsync(Task task, ConnectHandshakeBudget budget,
-        Action closeTransport, string hostname, int port, TimeSpan configuredTimeout, string effectiveTimeoutSecs)
+        Action closeTransport, string hostname, int port, TimeSpan? configuredTimeout, string effectiveTimeoutSecs)
     {
         try
         {
@@ -123,16 +155,27 @@ internal sealed class ConnectHandshakeBudget : IDisposable
             }
 
             Observe(task);
+            var timeout = configuredTimeout ?? TimeSpan.Zero;
             throw new ProxyTimeoutException(
                 $"Timed out connecting to {hostname}:{port} after {effectiveTimeoutSecs}.",
                 ProxyTimeoutKind.Connect)
             {
-                ConfiguredTimeout = configuredTimeout,
-                ObservedElapsed = configuredTimeout
+                ConfiguredTimeout = timeout,
+                ObservedElapsed = timeout
             };
         }
         catch
         {
+            // Client cancellation or a handshake failure: close the transport so the still-running
+            // handshake task cannot keep a socket alive after this wait has returned.
+            try
+            {
+                closeTransport();
+            }
+            catch
+            {
+            }
+
             Observe(task);
             throw;
         }
@@ -150,7 +193,16 @@ internal sealed class ConnectHandshakeBudget : IDisposable
     private static long ToStopwatchTicks(TimeSpan timeout)
     {
         if (timeout <= TimeSpan.Zero) return 0;
-        return (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+        var seconds = timeout.TotalSeconds;
+        var maxSeconds = long.MaxValue / (double)Stopwatch.Frequency;
+        if (seconds >= maxSeconds) return long.MaxValue / 2;
+        return (long)(seconds * Stopwatch.Frequency);
+    }
+
+    private static TimeSpan ClampTimerDue(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero) return TimeSpan.Zero;
+        return delay > MaxTimerDelay ? MaxTimerDelay : delay;
     }
 
     private void OnTimer()
@@ -169,7 +221,8 @@ internal sealed class ConnectHandshakeBudget : IDisposable
             }
             else
             {
-                _timer.Change(Stopwatch.GetElapsedTime(now, _deadline), Timeout.InfiniteTimeSpan);
+                _timer!.Change(ClampTimerDue(Stopwatch.GetElapsedTime(now, _deadline)),
+                    Timeout.InfiniteTimeSpan);
             }
         }
 
@@ -195,7 +248,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
             _disposed = true;
         }
 
-        _timer.Dispose();
+        _timer?.Dispose();
         _cts.Dispose();
     }
 }
