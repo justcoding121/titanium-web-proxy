@@ -541,6 +541,8 @@ internal static class H3OneThreadHttp3
 
     private sealed class Request
     {
+        private const int SmallResponseBytes = 4096;
+
         private readonly Conn _conn;
         private readonly ManagedQuicStream _stream;
         private byte[]? _hdrBuf;
@@ -929,6 +931,7 @@ internal static class H3OneThreadHttp3
             }
 
             int budget = 65536;
+            bool originBlocked = false;
             if (!_headersParsed)
             {
                 int room = _originBuf!.Length - _originFilled;
@@ -938,6 +941,7 @@ internal static class H3OneThreadHttp3
                     _conn.Loop.NoteRecv();
                     if (n < 0)
                     {
+                        originBlocked = true;
                         break;
                     }
 
@@ -1006,12 +1010,15 @@ internal static class H3OneThreadHttp3
                 _payloadFilled = leftover;
                 _originFilled = leftover;
             }
-            else
+
+            if (_contentLength >= 0 && !originBlocked)
             {
+                long remain = _contentLength - _bodySent - _payloadFilled;
                 int room = H3DataWire.MaxPayload - _payloadFilled;
-                while (budget > 0 && room > 0)
+                int want = (int)Math.Min(Math.Min(remain, room), budget);
+                while (want > 0)
                 {
-                    int n = Recv(_fd, _originBuf.AsSpan(H3DataWire.HeaderReserve + _payloadFilled, Math.Min(budget, room)));
+                    int n = Recv(_fd, _originBuf.AsSpan(H3DataWire.HeaderReserve + _payloadFilled, want));
                     _conn.Loop.NoteRecv();
                     if (n < 0)
                     {
@@ -1030,8 +1037,7 @@ internal static class H3OneThreadHttp3
                     }
 
                     _payloadFilled += n;
-                    budget -= n;
-                    room -= n;
+                    want -= n;
                 }
             }
 
@@ -1043,8 +1049,13 @@ internal static class H3OneThreadHttp3
             if (!_clientHeadersWritten)
             {
                 bool whole = _contentLength >= 0 && _payloadFilled >= _contentLength;
-                if (whole && _contentLength <= H3DataWire.MaxPayload)
+                if (_contentLength >= 0 && _contentLength <= SmallResponseBytes)
                 {
+                    if (!whole)
+                    {
+                        return false;
+                    }
+
                     return WritePackedSmallBody();
                 }
 
@@ -1100,8 +1111,21 @@ internal static class H3OneThreadHttp3
         {
             int payload = (int)_contentLength;
             int packed = 16 + _qpackLen + (payload > 0 ? 16 + payload : 0);
-            byte[] wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
-            NotePoolRent(wire);
+            byte[] wire;
+            Action<byte[]> returnWire;
+            if (_hdrBuf is not null && packed <= _hdrBuf.Length)
+            {
+                wire = _hdrBuf;
+                _hdrBuf = null;
+                returnWire = ReturnOwnedHeader;
+            }
+            else
+            {
+                wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
+                NotePoolRent(wire);
+                returnWire = ReturnPoolOwned;
+            }
+
             int n = Http3FrameCodec.WriteHeader(wire, Http3FrameType.Headers, (ulong)_qpackLen);
             _qpack.AsSpan(0, _qpackLen).CopyTo(wire.AsSpan(n));
             n += _qpackLen;
@@ -1116,7 +1140,7 @@ internal static class H3OneThreadHttp3
             _bodySent = payload;
             _payloadFilled = 0;
             _writeLast = true;
-            return BeginWrite(wire, 0, n, last: true, rented: true);
+            return BeginWrite(wire, 0, n, last: true, returnWire);
         }
 
         private bool WriteClientHeaders()
@@ -1159,6 +1183,11 @@ internal static class H3OneThreadHttp3
         private bool BeginWrite(byte[] buffer, int offset, int length, bool last, bool rented)
         {
             Action<byte[]> returnBuffer = rented ? ReturnPoolOwned : ReturnOwnedOrigin;
+            return BeginWrite(buffer, offset, length, last, returnBuffer);
+        }
+
+        private bool BeginWrite(byte[] buffer, int offset, int length, bool last, Action<byte[]> returnBuffer)
+        {
             var pending = _stream.WriteOwnedAsync(buffer, offset, length, completeWrites: last, returnBuffer, CancellationToken.None);
             if (!pending.IsCompleted)
             {
@@ -1172,6 +1201,8 @@ internal static class H3OneThreadHttp3
         }
 
         private void ReturnOwnedOrigin(byte[] buffer) => _conn.LoopState.ReturnOrigin(buffer);
+
+        private void ReturnOwnedHeader(byte[] buffer) => _conn.LoopState.ReturnHeader(buffer);
 
         private void ArmWrite(ValueTask pending, bool last)
         {
