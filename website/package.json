@@ -15,7 +15,7 @@
     "markdown-it": "^15.0.3"
   },
   "overrides": {
-    "vite": "^6.4.4",
+    "vite": "^6.4.6",
     "esbuild": "^0.25.0"
   }
 }
