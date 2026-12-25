@@ -126,6 +126,42 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task CoalescedFlushesDoNotDeadlockTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        Task flood = Task.Run(() =>
+        {
+            for (int i = 0; i < 2000; i++)
+            {
+                pair.Server.SessionForTest.ScheduleFlush();
+            }
+        });
+        var postedFromLoop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() =>
+        {
+            for (int i = 0; i < ManagedQuicListener.OneThreadPostCapacity + 8; i++)
+            {
+                pair.Server.SessionForTest.ScheduleFlush();
+                loop.Post(() => { });
+            }
+
+            postedFromLoop.TrySetResult(true);
+        });
+        hold.Set();
+        await flood.WaitAsync(TimeSpan.FromSeconds(10));
+        await postedFromLoop.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await pair.Server.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task EarlierDeadlineFromAnotherThreadShortensTheWait()
     {
         RequireLinuxLoop();
