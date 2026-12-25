@@ -628,12 +628,13 @@ public class Http3BridgeTests
                 QuicHttp3OriginServer? origin = null;
                 try
                 {
-                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    // UDP picks the port. Windows hands out TCP ports in order, so starting from TCP
+                    // can walk through a block of ports that UDP already holds and use up every attempt.
+                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, origin.Port);
                     v6.Start();
-                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
-                    v4 = new TcpListener(IPAddress.Loopback, port);
+                    v4 = new TcpListener(IPAddress.Loopback, origin.Port);
                     v4.Start();
-                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
                     return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 }, holdTcpConnections);
                 }
                 catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
@@ -734,12 +735,13 @@ public class Http3BridgeTests
                 QuicHttp3OriginServer? origin = null;
                 try
                 {
-                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    // UDP picks the port. Windows hands out TCP ports in order, so starting from TCP
+                    // can walk through a block of ports that UDP already holds and use up every attempt.
+                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, origin.Port);
                     v6.Start();
-                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
-                    v4 = new TcpListener(IPAddress.Loopback, port);
+                    v4 = new TcpListener(IPAddress.Loopback, origin.Port);
                     v4.Start();
-                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
                     return new QuicOriginWithTcpFallback(origin, new[] { v6, v4 });
                 }
                 catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
