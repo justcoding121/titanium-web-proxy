@@ -1436,6 +1436,7 @@ public sealed partial class ManagedQuicListener
                         _owned.Remove(tracked);
                     }
 
+                    DirtyDeadline(tracked);
                     _owner.Forget(tracked.Key, tracked);
                     continue;
                 }
@@ -1469,6 +1470,7 @@ public sealed partial class ManagedQuicListener
                             _owned.Remove(tracked);
                         }
 
+                        DirtyDeadline(tracked);
                         _owner.Forget(tracked.Key, tracked);
                     }
                     else
@@ -1524,9 +1526,20 @@ public sealed partial class ManagedQuicListener
                 _owned.Remove(tracked);
             }
 
+            DirtyDeadline(tracked);
+        }
+
+        private void DirtyDeadline(Tracked tracked)
+        {
+            bool empty;
+            lock (_owned)
+            {
+                empty = _owned.Count == 0;
+            }
+
             lock (_deadlineGate)
             {
-                if (ReferenceEquals(_minHolder, tracked))
+                if (empty || ReferenceEquals(_minHolder, tracked))
                 {
                     _deadlineDirty = 1;
                 }

@@ -798,6 +798,27 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task IdleLoopAfterTheLastConnectionClosesDoesNotSpin()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        // A due deadline left in the loop cache after the last connection is forgotten must not keep timeout at 0.
+        listener.ArmOwnedDeadlineForTest(pair.Server, DateTime.UtcNow.Ticks);
+        await Task.Delay(40);
+        await pair.DisposeAsync();
+        await Task.Delay(80);
+        int waits = loop.EpollWaitCountForTest;
+        await Task.Delay(1000);
+        int idleWaits = loop.EpollWaitCountForTest - waits;
+        Assert.IsTrue(idleWaits < 80, "an idle loop after the last connection closes must sleep, waits=" + idleWaits);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task IdleLoopAfterIncompleteSendDoesNotSpin()
     {
         RequireLinuxLoop();
