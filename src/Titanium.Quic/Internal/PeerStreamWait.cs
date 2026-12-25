@@ -17,6 +17,8 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
 
     private int _armed;
 
+    private bool _resumeInline = true;
+
     internal PeerStreamWait()
     {
         _core.RunContinuationsAsynchronously = true;
@@ -24,23 +26,25 @@ internal sealed class PeerStreamWait : IValueTaskSource<ulong>
 
     internal bool IsArmed => Volatile.Read(ref _armed) != 0;
 
-    internal ValueTask<ulong> Arm()
+    internal ValueTask<ulong> Arm(bool resumeInline = true)
     {
         _core.Reset();
-        _core.RunContinuationsAsynchronously = true;
+        _resumeInline = resumeInline;
+        _core.RunContinuationsAsynchronously = !resumeInline;
         Volatile.Write(ref _armed, 1);
         return new ValueTask<ulong>(this, _core.Version);
     }
 
-    internal bool TryComplete(ulong id, bool resumeInline = true)
+    internal bool TryComplete(ulong id, bool? resumeInline = null)
     {
         if (Interlocked.Exchange(ref _armed, 0) == 0)
             return false;
 
         // The caller has already dropped the connection lock. Inline resume keeps a steady request
         // off the thread pool, including the one-thread loop now that HTTP runs there. The listener
-        // thread and cancel or failure keep the async path.
-        _core.RunContinuationsAsynchronously = !resumeInline;
+        // thread and cancel or failure keep the async path. A waiter on the loop opts in only when
+        // its continuation is product code; a user callback must not run on the loop thread.
+        _core.RunContinuationsAsynchronously = !(resumeInline ?? _resumeInline);
         _core.SetResult(id);
         return true;
     }
