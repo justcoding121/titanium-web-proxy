@@ -241,6 +241,31 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task ALaterDeadlineDoesNotWakeTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await EchoOnce(pair);
+        await Task.Delay(300);
+        object? tracked = listener.TrackedForTest(pair.Server);
+        Assert.IsNotNull(tracked, "the live connection has a tracked entry");
+        int wakesBefore = loop.WakeCountForTest;
+        for (int i = 0; i < 100; i++)
+        {
+            loop.NoteDeadlineForTest(tracked, DateTime.UtcNow.AddHours(1).Ticks + i);
+        }
+
+        int wakes = loop.WakeCountForTest - wakesBefore;
+        Assert.IsTrue(wakes < 5, "a deadline that moves later needs no wake, wakes=" + wakes);
+        loop.NoteDeadlineForTest(tracked, DateTime.UtcNow.AddMilliseconds(100).Ticks);
+        Assert.IsTrue(loop.WakeCountForTest > wakesBefore + wakes, "an earlier deadline wakes the loop");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task CachedDeadlineStillWakesWithSeveralOwnedConnections()
     {
         RequireLinuxLoop();

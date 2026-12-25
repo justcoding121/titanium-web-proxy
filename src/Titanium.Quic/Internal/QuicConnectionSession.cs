@@ -508,6 +508,9 @@ internal sealed class QuicConnectionSession : IDisposable
         internal PathInfo Path { get; } = path;
     }
 
+    /// <summary>The same answer as <see cref="IsDisposed" />, read without the gate.</summary>
+    internal bool DisposedFast => Volatile.Read(ref _disposedFlag) != 0;
+
     /// <summary>True once the owner disposed this session. A listener drops such a session instead of driving it.</summary>
     internal bool IsDisposed
     {

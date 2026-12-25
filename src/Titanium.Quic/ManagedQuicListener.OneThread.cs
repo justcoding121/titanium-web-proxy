@@ -217,11 +217,13 @@ public sealed partial class ManagedQuicListener
         }
     }
 
-    private static void WakeOneThreadLoop(Tracked tracked)
+    // The deadline is stored before the wake: a loop woken first could compute its next wait from the old deadline and
+    // sleep past the new one. The loop's own thread needs no wake, because every turn computes the wait again.
+    private static void PublishLoopDeadline(Tracked tracked, long dueTicks)
     {
         if (tracked.Loop is OneThreadLoop loop)
         {
-            loop.Wake();
+            loop.PublishDeadline(tracked, dueTicks);
         }
     }
 
@@ -468,27 +470,40 @@ public sealed partial class ManagedQuicListener
             }
         }
 
-        internal void NoteDeadline(Tracked tracked, long dueTicks)
+        internal void PublishDeadline(Tracked tracked, long dueTicks)
+        {
+            if (NoteDeadline(tracked, dueTicks) && !IsCurrent)
+            {
+                Wake();
+            }
+        }
+
+        /// <summary>Stores a connection's new deadline. True when it is the earliest one, so a loop that already waits must be woken.</summary>
+        internal bool NoteDeadline(Tracked tracked, long dueTicks)
         {
             lock (_deadlineGate)
             {
                 if (!tracked.OnLoop)
                 {
-                    return;
+                    return false;
                 }
 
                 if (dueTicks == 0 || (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin))
                 {
+                    // The loop wakes at the old, earlier deadline and recomputes. It needs no extra wake for that.
                     _deadlineDirty = 1;
-                    return;
+                    return false;
                 }
 
-                if (dueTicks < _cachedMin)
+                if (dueTicks >= _cachedMin)
                 {
-                    _cachedMin = dueTicks;
-                    _minHolder = tracked;
-                    _deadlineDirty = 0;
+                    return false;
                 }
+
+                _cachedMin = dueTicks;
+                _minHolder = tracked;
+                _deadlineDirty = 0;
+                return true;
             }
         }
 
@@ -561,12 +576,9 @@ public sealed partial class ManagedQuicListener
             _running.TrySetResult(true);
         }
 
-        /// <summary>Test hook. Calls the deadline publication path for a tracked connection, live or removed, and wakes the loop as a publisher does.</summary>
-        internal void NoteDeadlineForTest(object tracked, long dueTicks)
-        {
-            NoteDeadline((Tracked)tracked, dueTicks);
-            Wake();
-        }
+        /// <summary>Test hook. Calls the deadline publication path for a tracked connection, live or removed, as a session does.</summary>
+        internal void NoteDeadlineForTest(object tracked, long dueTicks) =>
+            PublishDeadline((Tracked)tracked, dueTicks);
 
         /// <summary>Test hook. Arms UDP EPOLLOUT so a missing disarm can be observed.</summary>
         internal void ArmWritableForTest()
@@ -978,8 +990,8 @@ public sealed partial class ManagedQuicListener
                     {
                         Tracked tracked = _owned[i];
                         // Never take a session gate here: a session publishes its deadline under its gate and then
-                        // waits for _deadlineGate, so that would be a deadlock. FastClosed also covers a disposed session.
-                        if (tracked.Removed || tracked.Session.FastClosed)
+                        // waits for _deadlineGate, so that would be a deadlock. A closed session that is not disposed may still have a timer.
+                        if (tracked.Removed || tracked.Session.DisposedFast)
                         {
                             continue;
                         }
@@ -1076,7 +1088,7 @@ public sealed partial class ManagedQuicListener
             for (int i = 0; i < snapshot.Length; i++)
             {
                 QuicConnectionSession session = snapshot[i].Session;
-                if (!session.LoopFlushPending || session.IsDisposed)
+                if (!session.LoopFlushPending || session.DisposedFast)
                 {
                     continue;
                 }
@@ -1198,7 +1210,7 @@ public sealed partial class ManagedQuicListener
             {
                 QuicConnectionSession session = snapshot[i];
                 session.ClearLoopDirty();
-                if (session.IsDisposed)
+                if (session.DisposedFast)
                 {
                     continue;
                 }
@@ -1366,7 +1378,7 @@ public sealed partial class ManagedQuicListener
             for (int i = 0; i < snapshot.Length; i++)
             {
                 QuicConnectionSession session = snapshot[i];
-                if (session.IsDisposed)
+                if (session.DisposedFast)
                 {
                     _pendingSends.Remove(session);
                     continue;
@@ -1423,7 +1435,7 @@ public sealed partial class ManagedQuicListener
             for (int i = 0; i < snapshot.Length; i++)
             {
                 Tracked tracked = snapshot[i];
-                if (tracked.Session.IsDisposed || tracked.Removed)
+                if (tracked.Session.DisposedFast || tracked.Removed)
                 {
                     RemoveOwned(tracked);
                     _owner.Forget(tracked.Key, tracked);
