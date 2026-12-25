@@ -29,6 +29,9 @@ public sealed partial class ManagedQuicListener
     /// <summary>Test hook. How many one-thread loops this listener started, or 0.</summary>
     internal int OneThreadLoopCountForTest => _oneThreadLoops?.Length ?? 0;
 
+    /// <summary>Test hook. How many connections the listener still maps.</summary>
+    internal int ConnectionCountForTest => _connections.Count;
+
     /// <summary>Test hook. The loop that owns <paramref name="connection"/>, or null.</summary>
     internal static OneThreadLoop? LoopForTest(ManagedQuicConnection connection) =>
         connection.SessionForTest.OneThreadLoop as OneThreadLoop;
@@ -52,6 +55,9 @@ public sealed partial class ManagedQuicListener
 
     /// <summary>Test hook. The next FinishOnLoop throws so exception isolation can be observed.</summary>
     internal static bool ThrowOnNextFinishForTest;
+
+    /// <summary>Test hook. The next pending-send flush throws so the walk cannot skip the following connection.</summary>
+    internal static bool ThrowOnNextPendingFlushForTest;
 
     /// <summary>Test hook. The next epoll wait returns this errno instead of calling the kernel. Zero means off.</summary>
     internal static int FailNextEpollWaitErrnoForTest;
@@ -165,6 +171,7 @@ public sealed partial class ManagedQuicListener
         private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
+        private readonly List<QuicConnectionSession> _pendingSends = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
@@ -184,6 +191,11 @@ public sealed partial class ManagedQuicListener
         private long _lastWaitTimeoutMs = -1;
         private int _wakeCount;
         private int _loopThreadId;
+        private int _turns;
+        private int _udpOutArmed;
+        private int _timeoutWalks;
+        private int _originCtl;
+        private int _wakePending;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -199,6 +211,12 @@ public sealed partial class ManagedQuicListener
         internal long LastWaitTimeoutMsForTest => Volatile.Read(ref _lastWaitTimeoutMs);
 
         internal int WakeCountForTest => Volatile.Read(ref _wakeCount);
+
+        internal int TurnCountForTest => Volatile.Read(ref _turns);
+
+        internal int TimeoutWalkCountForTest => Volatile.Read(ref _timeoutWalks);
+
+        internal int OriginCtlCountForTest => Volatile.Read(ref _originCtl);
 
         internal int PostedCountForTest => Volatile.Read(ref _posted);
 
@@ -226,13 +244,45 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            if (_origins.ContainsKey(fd))
+            {
+                _origins[fd] = onReady;
+                return;
+            }
+
             _origins[fd] = onReady;
-            uint events = (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
-                | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup);
+            uint events = OriginEvents(write: false);
+            Interlocked.Increment(ref _originCtl);
             if (LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, events, (ulong)fd) != 0)
             {
+                Interlocked.Increment(ref _originCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, events, (ulong)fd);
             }
+        }
+
+        /// <summary>Changes the origin handler without touching epoll when the socket is already registered.</summary>
+        internal void SetOriginHandler(int fd, Action<uint> onReady)
+        {
+            ArgumentNullException.ThrowIfNull(onReady);
+            if (_origins.ContainsKey(fd))
+            {
+                _origins[fd] = onReady;
+                return;
+            }
+
+            WatchOrigin(fd, onReady);
+        }
+
+        /// <summary>Asks for origin EPOLLOUT only after a send would block, or drops it when the send finishes.</summary>
+        internal void ModifyOrigin(int fd, bool write)
+        {
+            if (_epoll < 0 || fd <= 1 || !_origins.ContainsKey(fd))
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _originCtl);
+            _ = LinuxEpollNative.Control(_epoll, EpollCtlMod, fd, OriginEvents(write), (ulong)fd);
         }
 
         /// <summary>Removes an origin socket from this loop so today's relay can read it.</summary>
@@ -241,8 +291,21 @@ public sealed partial class ManagedQuicListener
             _origins.Remove(fd);
             if (_epoll >= 0 && fd > 1)
             {
+                Interlocked.Increment(ref _originCtl);
                 _ = LinuxEpollNative.Control(_epoll, EpollCtlDel, fd, 0, 0);
             }
+        }
+
+        private static uint OriginEvents(bool write)
+        {
+            uint events = (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollErr
+                | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup) | LinuxEpollNative.EpollEt;
+            if (write)
+            {
+                events |= (uint)LinuxEpollNative.EpollOut;
+            }
+
+            return events;
         }
 
         internal bool IsCurrent =>
@@ -358,7 +421,6 @@ public sealed partial class ManagedQuicListener
                 // The loop never waits on its own queue. A full queue still accepts work from this thread.
                 _posts.Enqueue(work);
                 Interlocked.Increment(ref _posted);
-                Wake();
                 return;
             }
 
@@ -456,6 +518,11 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            if (Interlocked.Exchange(ref _wakePending, 1) != 0)
+            {
+                return;
+            }
+
             Interlocked.Increment(ref _wakeCount);
             ulong one = 1;
             unsafe
@@ -543,7 +610,14 @@ public sealed partial class ManagedQuicListener
             {
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
+                    Interlocked.Increment(ref _turns);
+                    DrainPosts();
                     int timeout = TimeoutMs();
+                    if (!_posts.IsEmpty)
+                    {
+                        timeout = 0;
+                    }
+
                     Volatile.Write(ref _lastWaitTimeoutMs, timeout);
                     int count;
                     unsafe
@@ -573,6 +647,7 @@ public sealed partial class ManagedQuicListener
                     }
 
                     DrainWake();
+                    Volatile.Write(ref _wakePending, 0);
                     DrainPosts();
                     DrainCoalescedFlushes();
                     bool udpReady = count == 0;
@@ -611,6 +686,9 @@ public sealed partial class ManagedQuicListener
 
                     RunTimeouts();
                     FlushPendingSends();
+                    DisarmWritableIfIdle();
+                    DrainPosts();
+                    DrainCoalescedFlushes();
                 }
             }
             finally
@@ -663,7 +741,7 @@ public sealed partial class ManagedQuicListener
                 for (int i = 0; i < _owned.Count; i++)
                 {
                     Tracked tracked = _owned[i];
-                    if (tracked.Removed || tracked.Session.IsDisposed)
+                    if (tracked.Removed || tracked.Session.IsDisposed || tracked.Session.FastClosed)
                     {
                         continue;
                     }
@@ -884,6 +962,7 @@ public sealed partial class ManagedQuicListener
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
+                NotePendingSend(session);
                 ArmWritable();
                 return;
             }
@@ -896,6 +975,9 @@ public sealed partial class ManagedQuicListener
             {
                 // The session records the failure. The loop stays up.
             }
+
+            NotePendingSend(session);
+            DisarmWritableIfIdle();
         }
 
         private void ArmWritable()
@@ -911,31 +993,102 @@ public sealed partial class ManagedQuicListener
                 _udp,
                 (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollOut),
                 0);
+            Volatile.Write(ref _udpOutArmed, 1);
+        }
+
+        private void DisarmWritableIfIdle()
+        {
+            if (Volatile.Read(ref _udpOutArmed) == 0 || _epoll < 0 || _udp < 0)
+            {
+                return;
+            }
+
+            lock (_owned)
+            {
+                if (_pendingSends.Count > 0)
+                {
+                    return;
+                }
+            }
+
+            _ = LinuxEpollNative.Control(
+                _epoll,
+                EpollCtlMod,
+                _udp,
+                (uint)LinuxEpollNative.EpollIn,
+                0);
+            Volatile.Write(ref _udpOutArmed, 0);
+        }
+
+        private void NotePendingSend(QuicConnectionSession session)
+        {
+            if (!session.HasPendingTransmit)
+            {
+                _pendingSends.Remove(session);
+                return;
+            }
+
+            if (!_pendingSends.Contains(session))
+            {
+                _pendingSends.Add(session);
+            }
         }
 
         private void FlushPendingSends()
         {
+            QuicConnectionSession[] snapshot;
             lock (_owned)
             {
-                for (int i = 0; i < _owned.Count; i++)
+                snapshot = _pendingSends.ToArray();
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                QuicConnectionSession session = snapshot[i];
+                if (session.IsDisposed)
                 {
-                    Tracked tracked = _owned[i];
-                    if (tracked.Session.IsDisposed)
+                    _pendingSends.Remove(session);
+                    continue;
+                }
+
+                try
+                {
+                    if (ThrowOnNextPendingFlushForTest)
                     {
-                        continue;
+                        ThrowOnNextPendingFlushForTest = false;
+                        throw new InvalidOperationException("pending flush fault");
                     }
 
-                    try
+                    if (session.HasPendingTransmit)
                     {
-                        if (tracked.Session.HasPendingTransmitForTest)
+                        FlushOwned(session);
+                    }
+                    else
+                    {
+                        _pendingSends.Remove(session);
+                    }
+                }
+                catch (Exception)
+                {
+                    Tracked? owner = null;
+                    lock (_owned)
+                    {
+                        for (int j = 0; j < _owned.Count; j++)
                         {
-                            FlushOwned(tracked.Session);
+                            if (ReferenceEquals(_owned[j].Session, session))
+                            {
+                                owner = _owned[j];
+                                break;
+                            }
                         }
                     }
-                    catch (Exception)
+
+                    if (owner is not null)
                     {
-                        CloseOwned(tracked);
+                        CloseOwned(owner);
                     }
+
+                    _pendingSends.Remove(session);
                 }
             }
         }
@@ -943,6 +1096,7 @@ public sealed partial class ManagedQuicListener
         private void RunTimeouts()
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            long nowTicks = now.UtcTicks;
             Tracked[] snapshot;
             lock (_owned)
             {
@@ -959,11 +1113,20 @@ public sealed partial class ManagedQuicListener
                         _owned.Remove(tracked);
                     }
 
+                    _owner.Forget(tracked.Key, tracked);
+                    continue;
+                }
+
+                long due = tracked.Session.NextTimeoutTicksFast();
+                bool handshakeDue = !tracked.Connection.HandshakeCompleted && tracked.Deadline.UtcTicks <= nowTicks;
+                if ((due == 0 || due > nowTicks) && !handshakeDue)
+                {
                     continue;
                 }
 
                 try
                 {
+                    Interlocked.Increment(ref _timeoutWalks);
                     tracked.Session.Timeout(now, out bool flush, out bool notify);
                     if (flush)
                     {
@@ -978,6 +1141,12 @@ public sealed partial class ManagedQuicListener
                     if (_owner.Expire(tracked))
                     {
                         FlushOwned(tracked.Session);
+                        lock (_owned)
+                        {
+                            _owned.Remove(tracked);
+                        }
+
+                        _owner.Forget(tracked.Key, tracked);
                     }
                     else
                     {

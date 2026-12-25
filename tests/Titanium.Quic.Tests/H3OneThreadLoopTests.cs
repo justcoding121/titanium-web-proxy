@@ -28,8 +28,10 @@ public sealed class H3OneThreadLoopTests
         H3OneThreadGate.FailStartForTest = false;
         H3OneThreadGate.FailDescriptorsForTest = false;
         ManagedQuicListener.ThrowOnNextFinishForTest = false;
+        ManagedQuicListener.ThrowOnNextPendingFlushForTest = false;
         ManagedQuicListener.FailNextEpollWaitErrnoForTest = 0;
         QuicConnectionSession.IncompleteFlushForTest = null;
+        QuicConnectionSession.HidePendingTransmitForTest = false;
     }
 
     [TestMethod]
@@ -491,6 +493,142 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task UnfinishedHandshakeDoesNotKeepTheLoopAwake()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        var stall = new TaskCompletionSource<ManagedQuicServerConnectionOptions>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            HandshakeTimeout = TimeSpan.FromMilliseconds(400),
+            ConnectionOptionsCallback = (_, _, _) => new ValueTask<ManagedQuicServerConnectionOptions>(stall.Task),
+        });
+        try
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+            {
+                RemoteEndPoint = listener.LocalEndPoint,
+                HandshakeTimeout = TimeSpan.FromSeconds(2),
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+                },
+            }, cancel.Token);
+        }
+        catch (Exception)
+        {
+        }
+
+        stall.TrySetCanceled();
+        await Task.Delay(600);
+        Assert.AreEqual(0, listener.ConnectionCountForTest, "an expired handshake must leave the listener map");
+        ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+        await Task.Delay(50);
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(250);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "an expired handshake must not keep the wait at 0, turns=" + idleTurns);
+    }
+
+    [TestMethod]
+    [Timeout(120000)]
+    public async Task ClosedConnectionsLeaveTheListenerMap()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        for (int i = 0; i < 1000; i++)
+        {
+            await using Pair pair = await Connect(listener);
+            await EchoOnce(pair);
+        }
+
+        await Task.Delay(400);
+        Assert.AreEqual(0, listener.ConnectionCountForTest, "closed connections must leave the listener map, left=" + listener.ConnectionCountForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IdleTurnDoesNotTimeoutEveryOwnedConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        var pairs = new Pair[8];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            pairs[i] = await Connect(listener);
+        }
+
+        try
+        {
+            ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+            await Task.Delay(80);
+            int walks = loop.TimeoutWalkCountForTest;
+            int turns = loop.TurnCountForTest;
+            await Task.Delay(200);
+            int walkDelta = loop.TimeoutWalkCountForTest - walks;
+            int turnDelta = Math.Max(1, loop.TurnCountForTest - turns);
+            Assert.IsTrue(
+                walkDelta * 2 <= turnDelta * pairs.Length,
+                "an idle turn must not take every session gate, walks=" + walkDelta + " turns=" + turnDelta);
+        }
+        finally
+        {
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                await pairs[i].DisposeAsync();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PendingTransmitFlushUsesProductState()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession.HidePendingTransmitForTest = true;
+        await pair.Server.PingAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PendingFlushFaultDoesNotSkipTheNextConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        await using Pair second = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
+        Task pingFirst = first.Server.PingAsync().AsTask();
+        Task pingSecond = second.Server.PingAsync().AsTask();
+        ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
+        int turns = loop.TurnCountForTest;
+        hold.Set();
+        await pingSecond.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(loop.TurnCountForTest - turns <= 3, "the next connection must flush on the same turn as the fault");
+        try
+        {
+            await pingFirst.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task LoopRunsFlushWorkAndSurvivesAPostedFault()
     {
         RequireLinuxLoop();
@@ -537,6 +675,28 @@ public sealed class H3OneThreadLoopTests
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IdleLoopAfterIncompleteSendDoesNotSpin()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        Task ping = pair.Server.PingAsync().AsTask();
+        await Task.Delay(40);
+        pending.TrySetResult(true);
+        await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await Task.Delay(50);
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(250);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "an idle loop after one incomplete send must sleep, turns=" + idleTurns);
     }
 
     [TestMethod]

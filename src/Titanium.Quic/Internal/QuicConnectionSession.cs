@@ -122,7 +122,7 @@ internal sealed class QuicConnectionSession : IDisposable
     internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
 
     /// <summary>True when the core still has a packet staged.</summary>
-    internal bool HasPendingTransmitForTest
+    internal bool HasPendingTransmit
     {
         get
         {
@@ -132,6 +132,12 @@ internal sealed class QuicConnectionSession : IDisposable
             }
         }
     }
+
+    /// <summary>Test hook. When true, <see cref="HasPendingTransmitForTest"/> reports no staged packet.</summary>
+    internal static bool HidePendingTransmitForTest;
+
+    /// <summary>Test hook. Same as <see cref="HasPendingTransmit"/> unless a test hides the staged packet.</summary>
+    internal bool HasPendingTransmitForTest => !HidePendingTransmitForTest && HasPendingTransmit;
 
     internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
 

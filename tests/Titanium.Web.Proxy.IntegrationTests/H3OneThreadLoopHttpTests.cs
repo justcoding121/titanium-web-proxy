@@ -292,6 +292,55 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task WarmSmallRequest_DoesNotCtlOrWake()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        await Task.Delay(40);
+        int ctl = H3OneThreadHttpDriver.OriginCtlCountForTest;
+        int wakes = H3OneThreadHttpDriver.OriginWakeCountForTest;
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.AreEqual(ctl, H3OneThreadHttpDriver.OriginCtlCountForTest, "a warm small request must not call epoll_ctl");
+        Assert.AreEqual(wakes, H3OneThreadHttpDriver.OriginWakeCountForTest, "a warm small request must not write the eventfd");
+        Assert.AreEqual(1, origin.Accepts, "the pooled origin connection must be reused");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginLeftoverBytes_AreNotReused()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/leftover");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        await Task.Delay(80);
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "unsolicited origin bytes must drop the pooled connection");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PausedLargeResponse_Resumes()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/big");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual(262144, response.Body.Length);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, "a paused large response must finish on the loop");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task Shutdown_DuringARelay_DoesNotHang()
     {
         await using var origin = CleartextOrigin.Start();
@@ -509,6 +558,18 @@ public sealed class H3OneThreadLoopHttpTests
                         await Write(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
                         await Task.Delay(2000, _cts.Token);
                         await Write(stream, "2\r\nok\r\n0\r\n\r\n");
+                    }
+                    else if (text.Contains(" /leftover ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-getXXXX");
+                    }
+                    else if (text.Contains(" /big ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[262144];
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        await stream.WriteAsync(body.AsMemory(0, 1024), _cts.Token);
+                        await Task.Delay(40, _cts.Token);
+                        await stream.WriteAsync(body.AsMemory(1024), _cts.Token);
                     }
                     else
                     {
