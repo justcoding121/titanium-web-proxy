@@ -99,10 +99,18 @@ public class AdsClientIntegrationTests
         client.Start(cts.Token);
         await AdsPhase.Wait(nacked.Task, TimeSpan.FromSeconds(15), "ValidateSnapshot NACK");
 
-        // After NACK the type is cleared from the store.
-        await Task.Delay(200);
+        bool HasRejectedResources() =>
+            client.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters) && clusters.Count > 0;
+
+        // Wait for the observable end state: the NACK reached the server and the rejected type was cleared.
+        var settled = SpinWait.SpinUntil(
+            () => server.State.Nacks.Contains("reject for coverage") && !HasRejectedResources(),
+            TimeSpan.FromSeconds(10));
+        Assert.IsTrue(
+            settled,
+            $"Expected NACK to be sent and the rejected type cleared; nackCount={server.State.Nacks.Count}; storePresent={HasRejectedResources()}.");
         Assert.IsFalse(
-            client.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters) && clusters.Count > 0,
+            HasRejectedResources(),
             "NACK must ClearType so bad resources are not applied.");
         Assert.AreNotEqual(AdsConnectionState.Synced, client.State,
             "A rejected snapshot must not mark the client Synced.");
