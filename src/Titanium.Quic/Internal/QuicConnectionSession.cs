@@ -1843,6 +1843,35 @@ internal sealed class QuicConnectionSession : IDisposable
     // the receive drain for this connection runs on the shared receive reactor instead of a thread-pool work item per burst.
     private const int LargeResponseWriteBytes = 16 * 1024;
 
+    private QuicException ConnectionClosedException()
+    {
+        string why = _core.ClosedByStatelessReset
+            ? "a stateless reset"
+            : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+        return new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+    }
+
+    // The caller holds _gate and the core refused the write without back-pressure.
+    private void ThrowWriteRefused(ulong streamId)
+    {
+        if (_core.TryGetPeerStop(streamId, out long peerStop))
+        {
+            throw ManagedQuicStream.StreamAbortedException(peerStop);
+        }
+
+        if (_core.TryGetLocalReset(streamId, out long resetError))
+        {
+            throw ManagedQuicStream.StreamAbortedException(resetError);
+        }
+
+        if (_core.IsClosed)
+        {
+            throw ConnectionClosedException();
+        }
+
+        throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data)
     {
@@ -1861,10 +1890,7 @@ internal sealed class QuicConnectionSession : IDisposable
             {
                 if (_core.IsClosed)
                 {
-                    string why = _core.ClosedByStatelessReset
-                        ? "a stateless reset"
-                        : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                    throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                    throw ConnectionClosedException();
                 }
 
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
@@ -1882,7 +1908,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
                 if (queued != (ownedLength > 0 ? ownedLength : data.Length) && !_core.StreamSendBlocked)
                 {
-                    throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                    ThrowWriteRefused(streamId);
                 }
             }
         }
@@ -1917,10 +1943,7 @@ internal sealed class QuicConnectionSession : IDisposable
             {
                 if (_core.IsClosed)
                 {
-                    string why = _core.ClosedByStatelessReset
-                        ? "a stateless reset"
-                        : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                    throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                    throw ConnectionClosedException();
                 }
 
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
@@ -1938,7 +1961,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
                 if (queued != data.Length && !_core.StreamSendBlocked)
                 {
-                    throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                    ThrowWriteRefused(streamId);
                 }
 
                 PublishNextTimeoutLocked();
@@ -2018,10 +2041,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     {
                         if (_core.IsClosed)
                         {
-                            string why = _core.ClosedByStatelessReset
-                                ? "a stateless reset"
-                                : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                            throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                            throw ConnectionClosedException();
                         }
 
                         stream?.ThrowIfSendClosed();
@@ -2062,7 +2082,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
                         if (queued != length && !_core.StreamSendBlocked)
                         {
-                            throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                            ThrowWriteRefused(streamId);
                         }
 
                         PublishNextTimeoutLocked();
@@ -2819,7 +2839,7 @@ internal sealed class QuicConnectionSession : IDisposable
         int queued = _core.QueueOutgoing(streamId, data, completeWrites);
         if (data.Length > 0 && queued != data.Length && !_core.StreamSendBlocked)
         {
-            throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+            ThrowWriteRefused(streamId);
         }
 
         PublishNextTimeoutLocked();
