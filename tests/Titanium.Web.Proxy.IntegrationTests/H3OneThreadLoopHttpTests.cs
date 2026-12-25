@@ -663,12 +663,27 @@ public sealed class H3OneThreadLoopHttpTests
     public async Task RelayBuffers_AreReturnedOnce()
     {
         await using var origin = CleartextOrigin.Start();
-        using var started = StartProxy(origin.Port);
-        await using var client = await Connect(started.Port);
-        var response = await client.SendAsync("GET", Authority(origin.Port), "/big");
-        Assert.AreEqual(200, response.StatusCode, response.TextBody);
-        Assert.AreEqual(262144, response.Body.Length);
-        Assert.IsTrue(H3OneThreadHttpDriver.RelayBuffersRentedForTest > 0, "the streamed body must rent relay buffers");
+        using (var started = StartProxy(origin.Port))
+        {
+            await using var client = await Connect(started.Port);
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/big");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual(262144, response.Body.Length);
+            Assert.IsTrue(H3OneThreadHttpDriver.RelayBuffersRentedForTest > 0, "the streamed body must rent relay buffers");
+
+            // The client can hold the whole body before the loop has finished the write that delivered its end.
+            for (int i = 0; i < 500 && H3OneThreadHttpDriver.RelayBuffersReturnedForTest < H3OneThreadHttpDriver.RelayBuffersRentedForTest; i++)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(
+                H3OneThreadHttpDriver.RelayBuffersRentedForTest,
+                H3OneThreadHttpDriver.RelayBuffersReturnedForTest,
+                "each relay buffer must return while the connection is still open");
+        }
+
+        // A second return would show up once everything has been torn down.
         Assert.AreEqual(
             H3OneThreadHttpDriver.RelayBuffersRentedForTest,
             H3OneThreadHttpDriver.RelayBuffersReturnedForTest,
