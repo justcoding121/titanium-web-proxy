@@ -61,7 +61,8 @@ public sealed class QuicLossEdgeTests
 
         Assert.IsTrue(pmtu.OnAck(QuicPacketKind.OneRtt, 3, TimeSpan.Zero, Range(0), 1, Now));
         CollectionAssert.AreEqual(new ulong[] { 0 }, pmtu.LostPmtu.ToArray());
-        Assert.AreEqual(13200L, pmtu.Controller.CongestionWindow);
+        // RFC 9002 section 7.8: 2,400 bytes in flight do not use a window of 12,000, so it must not grow.
+        Assert.AreEqual(12000L, pmtu.Controller.CongestionWindow);
 
         var acked = new QuicLossRecovery(new QuicNewReno());
         acked.OnPacketSent(QuicPacketKind.OneRtt, 4, 1200, Now, QuicPlaintextSpans.FromCopy([4], 1, pooled: false), pmtu: true);
