@@ -341,7 +341,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
-        Volatile.Write(ref _wakeClosed, 1);
+        // A full fence: EnsureWake stores _wake and then reads _wakeClosed, and this side does the opposite. With a plain
+        // volatile write both sides could read the old value, and a timer created during the close would stay armed.
+        Interlocked.Exchange(ref _wakeClosed, 1);
         Volatile.Read(ref _wake)?.Dispose();
         for (int i = 0; i < _shards.Length; i++)
         {
