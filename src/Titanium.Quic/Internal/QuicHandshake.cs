@@ -2246,7 +2246,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
 
             QuicPlaintextSpans retransmit = QuicPlaintextSpans.FromCopy(_buffers, copy, payload.Length, copyPooled);
-            var single = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
+            var single = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0, null);
             int result = SealReserved(kind, protector, MemoryMarshal.CreateReadOnlySpan(ref single, 1), minimumDatagram, extras, ref buffer, retransmit);
             if (result == 0)
             {

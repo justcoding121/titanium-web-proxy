@@ -184,8 +184,8 @@ public sealed class QuicPacketProtectorTests
             int singleWritten = QuicPackets.SealShort(single, DestinationId, 0x0201, contiguous, protector);
 
             QuicPlaintextSpan[] spans = new QuicPlaintextSpan[2];
-            spans[0] = new QuicPlaintextSpan(header, 0, header.Length, null, 0);
-            spans[1] = new QuicPlaintextSpan(payload, 0, payload.Length, null, 0);
+            spans[0] = new QuicPlaintextSpan(header, 0, header.Length, null, 0, null);
+            spans[1] = new QuicPlaintextSpan(payload, 0, payload.Length, null, 0, null);
             byte[] multi = new byte[128];
             int multiWritten = QuicPackets.SealShort(multi, DestinationId, 0x0201, spans, protector);
 

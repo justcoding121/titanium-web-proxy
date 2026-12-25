@@ -104,7 +104,7 @@ internal sealed class QuicPacketProtector : IDisposable
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<byte> plaintext)
     {
         byte[] copy = plaintext.ToArray();
-        var span = new QuicPlaintextSpan(copy, 0, plaintext.Length, null, 0);
+        var span = new QuicPlaintextSpan(copy, 0, plaintext.Length, null, 0, null);
         return Seal(destination, headerLength, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1));
     }
 
@@ -525,7 +525,7 @@ internal static class QuicPackets
         int minimumDatagram)
     {
         byte[] copy = payload.ToArray();
-        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
+        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0, null);
         return SealLong(destination, kind, ids, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1), protector, minimumDatagram);
     }
 
@@ -625,7 +625,7 @@ internal static class QuicPackets
         }
 
         padded[payloadLength..].Clear();
-        var single = new QuicPlaintextSpan(rented, 0, plainLength, null, 0);
+        var single = new QuicPlaintextSpan(rented, 0, plainLength, null, 0, null);
         int result = protector.Seal(destination, at, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref single, 1));
         CryptographicOperations.ZeroMemory(padded);
         ArrayPool<byte>.Shared.Return(rented);
@@ -641,7 +641,7 @@ internal static class QuicPackets
         bool keyPhase = false)
     {
         byte[] copy = payload.ToArray();
-        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0);
+        var span = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0, null);
         return SealShort(destination, destinationId, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref span, 1), protector, keyPhase);
     }
 

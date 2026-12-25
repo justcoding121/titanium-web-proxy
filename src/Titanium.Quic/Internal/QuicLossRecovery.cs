@@ -491,16 +491,12 @@ internal sealed class QuicLossRecovery
         List<Flight> flight = _flight[space];
         bool ascending = _flightAscending[space];
         int count = flight.Count;
+        int limit = ascending ? UpperBound(CollectionsMarshal.AsSpan(flight), count, largest) : count;
         int write = 0;
         int read = 0;
-        for (; read < count; read++)
+        for (; read < limit; read++)
         {
             Flight packet = flight[read];
-            if (ascending && packet.Number > largest)
-            {
-                // The flight is ascending, so every remaining packet is above largest and MarkLost would return false.
-                break;
-            }
 
             if (MarkLost(packet, largest, lostBefore, delay, ref next))
             {
@@ -520,6 +516,46 @@ internal sealed class QuicLossRecovery
         MarkAscendingIfEmpty(space, flight);
 
         return next;
+    }
+
+    private static int LowerBound(ReadOnlySpan<Flight> packets, int count, ulong number)
+    {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (packets[mid].Number < number)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
+
+    private static int UpperBound(ReadOnlySpan<Flight> packets, int count, ulong number)
+    {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (packets[mid].Number <= number)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
     }
 
     private static bool MarkLost(Flight packet, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, ref DateTimeOffset? next)
@@ -916,21 +952,20 @@ internal sealed class QuicLossRecovery
 
         bool ascending = _flightAscending[space];
         ulong firstStart = largest - ranges[0].Length;
+        if (ascending && rangeCount <= QuicFrameReader.MaxAckRanges)
+        {
+            RemoveAckedAscending(flight, largest, ranges, rangeCount, ref acked);
+            return;
+        }
+
         if (rangeCount == 1)
         {
-            // Common case: single contiguous ACK range [firstStart..largest]. Two comparisons per flight packet, zero allocation.
+            // Non-ascending common case: single contiguous ACK range [firstStart..largest].
             int count = flight.Count;
             int write = 0;
-            int read = 0;
-            for (; read < count; read++)
+            for (int read = 0; read < count; read++)
             {
                 Flight packet = flight[read];
-                if (ascending && packet.Number > largest)
-                {
-                    // The flight is ascending, so every remaining packet is above the range and survives.
-                    break;
-                }
-
                 if (packet.Number >= firstStart && packet.Number <= largest)
                 {
                     ProcessAcked(in packet, ref acked);
@@ -945,7 +980,7 @@ internal sealed class QuicLossRecovery
                 write++;
             }
 
-            CompactSurvivorTail(flight, read, write, count);
+            CompactSurvivorTail(flight, count, write, count);
             MarkAscendingIfEmpty(space, flight);
 
             return;
@@ -958,8 +993,79 @@ internal sealed class QuicLossRecovery
             smallest = rangeEnd - ranges[i].Length;
         }
 
-        CompactAcked(flight, smallest, ranges, rangeCount, ref acked, ascending);
+        CompactAcked(flight, smallest, ranges, rangeCount, ref acked, ascending: false);
         MarkAscendingIfEmpty(space, flight);
+    }
+
+    // Ascending flight: every acknowledged range is found by binary search and the survivors between and after the
+    // ranges are compacted down once. Ranges arrive newest first; walking them from the last one up processes the
+    // acknowledged packets in ascending number order, as the whole-flight scan did.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void RemoveAckedAscending(
+        List<Flight> flight,
+        ulong largest,
+        ReadOnlySpan<QuicAckRange> ranges,
+        int rangeCount,
+        ref AckedSummary acked)
+    {
+        Span<Flight> packets = CollectionsMarshal.AsSpan(flight);
+        int count = packets.Length;
+        Span<ulong> starts = stackalloc ulong[rangeCount];
+        Span<ulong> ends = stackalloc ulong[rangeCount];
+        ulong end = largest;
+        ulong start = 0;
+        for (int i = 0; i < rangeCount; i++)
+        {
+            if (i > 0)
+            {
+                end = start - ranges[i].Gap - 2;
+            }
+
+            start = end - ranges[i].Length;
+            starts[i] = start;
+            ends[i] = end;
+        }
+
+        int write = 0;
+        int previous = 0;
+        for (int i = rangeCount - 1; i >= 0; i--)
+        {
+            int lo = LowerBound(packets, count, starts[i]);
+            int hi = UpperBound(packets, count, ends[i]);
+            for (int k = lo; k < hi; k++)
+            {
+                ProcessAcked(in packets[k], ref acked);
+            }
+
+            int gap = lo - previous;
+            if (gap > 0)
+            {
+                if (write != previous)
+                {
+                    packets.Slice(previous, gap).CopyTo(packets.Slice(write));
+                }
+
+                write += gap;
+            }
+
+            previous = hi;
+        }
+
+        int tail = count - previous;
+        if (tail > 0)
+        {
+            if (write != previous)
+            {
+                packets.Slice(previous, tail).CopyTo(packets.Slice(write));
+            }
+
+            write += tail;
+        }
+
+        if (write < count)
+        {
+            flight.RemoveRange(write, count - write);
+        }
     }
 
     // One forward pass. Survivors stay in packet-number order and acknowledged packets are processed in place as they
