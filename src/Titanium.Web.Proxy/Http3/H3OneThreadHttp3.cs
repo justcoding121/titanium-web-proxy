@@ -68,6 +68,7 @@ internal static class H3OneThreadHttp3
         }
 
         loop.NoteClient();
+        loop.NotePostStart();
         loop.Post(conn.Start);
         return true;
     }
@@ -78,6 +79,7 @@ internal static class H3OneThreadHttp3
         {
             if (!ReferenceEquals(H3OneThreadGate.CurrentLoop, conn.Loop))
             {
+                conn.Loop.NotePostPump();
                 conn.Loop.Post(conn.Pump);
                 return;
             }
@@ -366,6 +368,7 @@ internal static class H3OneThreadHttp3
 
         private void OnReadDone()
         {
+            _conn.Loop.NotePostUni();
             _conn.Loop.Post(() =>
             {
                 _conn.Loop.AssertOnLoop();
@@ -618,6 +621,7 @@ internal static class H3OneThreadHttp3
             }
 
             TcpServerConnection? captured = connection;
+            _conn.Loop.NotePostDial();
             _conn.Loop.Post(() =>
             {
                 _conn.Loop.AssertOnLoop();
@@ -652,6 +656,7 @@ internal static class H3OneThreadHttp3
             _origin = origin;
             origin.TcpSocket.Blocking = false;
             _fd = (int)origin.TcpSocket.Handle;
+            _conn.Loop.NoteCtlAttach();
             _conn.Loop.Register(_fd, OnOriginReady);
             _conn.Loop.NoteOrigin(1);
             _originBuf = _conn.LoopState.RentOrigin();
@@ -683,6 +688,7 @@ internal static class H3OneThreadHttp3
             if (!TrySend(_fd, _originReq.AsSpan(_originReqSent, _originReqLen - _originReqSent), out int sent))
             {
                 _originReqSent += sent;
+                _conn.Loop.NoteCtlWriteBlock();
                 _conn.Loop.Modify(_fd, read: false, write: true);
                 return false;
             }
@@ -691,6 +697,7 @@ internal static class H3OneThreadHttp3
             ArrayPool<byte>.Shared.Return(_originReq);
             _originReq = null;
             _wroteRequest = true;
+            _conn.Loop.NoteCtlWriteDone();
             _conn.Loop.Modify(_fd, read: true, write: false);
             _conn.Loop.NoteSend();
             return true;
@@ -937,6 +944,7 @@ internal static class H3OneThreadHttp3
             _pauseOrigin = true;
             if (_fd >= 0)
             {
+                _conn.Loop.NoteCtlPauseWrite();
                 _conn.Loop.Modify(_fd, read: false, write: false);
             }
 
@@ -945,6 +953,7 @@ internal static class H3OneThreadHttp3
 
         private void OnWriteDone()
         {
+            _conn.Loop.NotePostWriteDone();
             _conn.Loop.Post(() =>
             {
                 _conn.Loop.AssertOnLoop();
@@ -960,6 +969,7 @@ internal static class H3OneThreadHttp3
 
         private void OnReadDone()
         {
+            _conn.Loop.NotePostReadDone();
             _conn.Loop.Post(() =>
             {
                 _conn.Loop.AssertOnLoop();
@@ -991,6 +1001,7 @@ internal static class H3OneThreadHttp3
                 _pauseOrigin = false;
                 if (_fd >= 0)
                 {
+                    _conn.Loop.NoteCtlResumeWrite();
                     _conn.Loop.Modify(_fd, read: true, write: false);
                 }
 
@@ -1024,6 +1035,7 @@ internal static class H3OneThreadHttp3
                 _pauseOrigin = true;
                 if (_fd >= 0)
                 {
+                    _conn.Loop.NoteCtlPauseFlush();
                     _conn.Loop.Modify(_fd, read: false, write: false);
                 }
 
@@ -1035,6 +1047,7 @@ internal static class H3OneThreadHttp3
             _pauseOrigin = false;
             if (_fd >= 0)
             {
+                _conn.Loop.NoteCtlResumeFlush();
                 _conn.Loop.Modify(_fd, read: true, write: false);
             }
 
@@ -1156,6 +1169,7 @@ internal static class H3OneThreadHttp3
         {
             if (_fd >= 0)
             {
+                _conn.Loop.NoteCtlRelease();
                 _conn.Loop.Unregister(_fd);
                 _conn.Loop.NoteOrigin(-1);
                 _fd = -1;

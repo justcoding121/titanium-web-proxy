@@ -107,6 +107,30 @@ public sealed partial class ManagedQuicListener
         private long _posted;
         private long _placedRecvs;
         private long _lastDumpTicks;
+        private long _ctlAdd;
+        private long _ctlMod;
+        private long _ctlDel;
+        private long _wakeWrites;
+        private long _postsSelf;
+        private long _postsOther;
+        private long _regWake;
+        private long _ctlAttach;
+        private long _ctlWriteBlock;
+        private long _ctlWriteDone;
+        private long _ctlPauseWrite;
+        private long _ctlResumeWrite;
+        private long _ctlPauseFlush;
+        private long _ctlResumeFlush;
+        private long _ctlRelease;
+        private long _postStart;
+        private long _postPump;
+        private long _postDial;
+        private long _postWriteDone;
+        private long _postReadDone;
+        private long _postUni;
+        private long _sendsAtTurn;
+        private long _sendsInTurns;
+        private long _turnsWithSend;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -168,6 +192,34 @@ public sealed partial class ManagedQuicListener
 
         internal void NoteSend() => Interlocked.Increment(ref _sends);
 
+        internal void NoteCtlAttach() => Interlocked.Increment(ref _ctlAttach);
+
+        internal void NoteCtlWriteBlock() => Interlocked.Increment(ref _ctlWriteBlock);
+
+        internal void NoteCtlWriteDone() => Interlocked.Increment(ref _ctlWriteDone);
+
+        internal void NoteCtlPauseWrite() => Interlocked.Increment(ref _ctlPauseWrite);
+
+        internal void NoteCtlResumeWrite() => Interlocked.Increment(ref _ctlResumeWrite);
+
+        internal void NoteCtlPauseFlush() => Interlocked.Increment(ref _ctlPauseFlush);
+
+        internal void NoteCtlResumeFlush() => Interlocked.Increment(ref _ctlResumeFlush);
+
+        internal void NoteCtlRelease() => Interlocked.Increment(ref _ctlRelease);
+
+        internal void NotePostStart() => Interlocked.Increment(ref _postStart);
+
+        internal void NotePostPump() => Interlocked.Increment(ref _postPump);
+
+        internal void NotePostDial() => Interlocked.Increment(ref _postDial);
+
+        internal void NotePostWriteDone() => Interlocked.Increment(ref _postWriteDone);
+
+        internal void NotePostReadDone() => Interlocked.Increment(ref _postReadDone);
+
+        internal void NotePostUni() => Interlocked.Increment(ref _postUni);
+
         internal void SetHttpStats(int openOrigins, int idleOrigins, int listed, int zombies)
         {
             _openOrigins = openOrigins;
@@ -210,6 +262,15 @@ public sealed partial class ManagedQuicListener
 
         internal void Post(Action work)
         {
+            if (H3OneThreadGate.OnLoop && ReferenceEquals(H3OneThreadGate.CurrentLoop, this))
+            {
+                Interlocked.Increment(ref _postsSelf);
+            }
+            else
+            {
+                Interlocked.Increment(ref _postsOther);
+            }
+
             _posts.Enqueue(work);
             Wake();
         }
@@ -223,10 +284,16 @@ public sealed partial class ManagedQuicListener
                 int added = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
                 if (added != 0)
                 {
+                    Interlocked.Increment(ref _ctlMod);
                     _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
+                }
+                else
+                {
+                    Interlocked.Increment(ref _ctlAdd);
                 }
             }
 
+            Interlocked.Increment(ref _regWake);
             Wake();
         }
 
@@ -248,6 +315,7 @@ public sealed partial class ManagedQuicListener
                 ev |= (uint)LinuxEpollNative.EpollOut;
             }
 
+            Interlocked.Increment(ref _ctlMod);
             _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, ev, Pack(fd, reg.Generation));
         }
 
@@ -256,6 +324,7 @@ public sealed partial class ManagedQuicListener
             _fds.Remove(fd);
             if (_epoll >= 0)
             {
+                Interlocked.Increment(ref _ctlDel);
                 _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlDel, fd, 0, 0);
             }
         }
@@ -285,7 +354,30 @@ public sealed partial class ManagedQuicListener
                 + " recvs=" + Interlocked.Read(ref _recvs)
                 + " sends=" + Interlocked.Read(ref _sends)
                 + " busy_ms=" + busyMs.ToString("0.0", CultureInfo.InvariantCulture)
-                + " wait_ms=" + waitMs.ToString("0.0", CultureInfo.InvariantCulture);
+                + " wait_ms=" + waitMs.ToString("0.0", CultureInfo.InvariantCulture)
+                + " ctl_add=" + Interlocked.Read(ref _ctlAdd)
+                + " ctl_mod=" + Interlocked.Read(ref _ctlMod)
+                + " ctl_del=" + Interlocked.Read(ref _ctlDel)
+                + " wake=" + Interlocked.Read(ref _wakeWrites)
+                + " posts_self=" + Interlocked.Read(ref _postsSelf)
+                + " posts_other=" + Interlocked.Read(ref _postsOther)
+                + " reg_wake=" + Interlocked.Read(ref _regWake)
+                + " ctl_attach=" + Interlocked.Read(ref _ctlAttach)
+                + " ctl_wblock=" + Interlocked.Read(ref _ctlWriteBlock)
+                + " ctl_wdone=" + Interlocked.Read(ref _ctlWriteDone)
+                + " ctl_pw=" + Interlocked.Read(ref _ctlPauseWrite)
+                + " ctl_rw=" + Interlocked.Read(ref _ctlResumeWrite)
+                + " ctl_pf=" + Interlocked.Read(ref _ctlPauseFlush)
+                + " ctl_rf=" + Interlocked.Read(ref _ctlResumeFlush)
+                + " ctl_rel=" + Interlocked.Read(ref _ctlRelease)
+                + " post_start=" + Interlocked.Read(ref _postStart)
+                + " post_pump=" + Interlocked.Read(ref _postPump)
+                + " post_dial=" + Interlocked.Read(ref _postDial)
+                + " post_wdone=" + Interlocked.Read(ref _postWriteDone)
+                + " post_rdone=" + Interlocked.Read(ref _postReadDone)
+                + " post_uni=" + Interlocked.Read(ref _postUni)
+                + " sends_in_turns=" + Interlocked.Read(ref _sendsInTurns)
+                + " turns_send=" + Interlocked.Read(ref _turnsWithSend);
             Console.Error.WriteLine(line);
             try
             {
@@ -310,6 +402,7 @@ public sealed partial class ManagedQuicListener
             }
 
             ulong one = 1;
+            Interlocked.Increment(ref _wakeWrites);
             _ = LinuxEpollNative.Write(_wake, (byte*)&one, 8);
         }
 
@@ -397,6 +490,15 @@ public sealed partial class ManagedQuicListener
                     }
 
                     Interlocked.Add(ref _busyTicks, Stopwatch.GetTimestamp() - busyStart);
+                    long sendsNow = Interlocked.Read(ref _sends);
+                    long sendsDelta = sendsNow - _sendsAtTurn;
+                    if (sendsDelta > 0)
+                    {
+                        Interlocked.Increment(ref _turnsWithSend);
+                        Interlocked.Add(ref _sendsInTurns, sendsDelta);
+                    }
+
+                    _sendsAtTurn = sendsNow;
                 }
             }
             catch (Exception ex)
