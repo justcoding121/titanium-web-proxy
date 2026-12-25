@@ -85,6 +85,23 @@ public class TcpTlsTerminateTests
 
     [TestMethod]
     [Timeout(60 * 1000)]
+    public async Task UpstreamHttps_PlatformStack_AcceptsWhenClusterAllowsAny()
+    {
+        await using var origin = TlsOrigin.Start("origin-platform");
+        await using var accepting = await TerminateRig.StartWithStackAsync(false,
+            endPoint => endPoint.PassthroughDefaultClusterId = "accept",
+            new ClusterConfig
+            {
+                Id = "accept",
+                Destinations = [Destination("o1", "127.0.0.1", origin.Port, useHttps: true)],
+                HttpClient = new ClusterHttpClientConfig { AcceptAnyServerCertificate = true },
+            });
+
+        Assert.AreEqual("origin-platform:ok", await RoundTripAsync(accepting.Port, "a.example.com", "ok"));
+    }
+
+    [TestMethod]
+    [Timeout(60 * 1000)]
     public async Task SniRoutes_MapEachNameToItsCluster_AndNoRouteCloses()
     {
         // Bug class: SNI table ignored or wrong precedence on terminate listeners.
@@ -693,16 +710,24 @@ public class TcpTlsTerminateTests
 
         public static Task<TerminateRig> StartAsync(
             Action<TransparentProxyEndPoint> configure, params ClusterConfig[] clusters) =>
-            StartCoreAsync(port: 0, configure, clusters);
+            StartCoreAsync(port: 0, useManagedTls: true, configure, clusters);
+
+        public static Task<TerminateRig> StartWithStackAsync(
+            bool useManagedTls, Action<TransparentProxyEndPoint> configure, params ClusterConfig[] clusters) =>
+            StartCoreAsync(port: 0, useManagedTls, configure, clusters);
 
         public static Task<TerminateRig> StartOnPortAsync(
             int port, Action<TransparentProxyEndPoint> configure, params ClusterConfig[] clusters) =>
-            StartCoreAsync(port, configure, clusters);
+            StartCoreAsync(port, useManagedTls: true, configure, clusters);
 
         private static async Task<TerminateRig> StartCoreAsync(
-            int port, Action<TransparentProxyEndPoint> configure, params ClusterConfig[] clusters)
+            int port, bool useManagedTls, Action<TransparentProxyEndPoint> configure, params ClusterConfig[] clusters)
         {
-            var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+            var proxy = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = false,
+                UseManagedTlsStack = useManagedTls
+            };
             proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
             proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
             var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, port, decryptSsl: false)
