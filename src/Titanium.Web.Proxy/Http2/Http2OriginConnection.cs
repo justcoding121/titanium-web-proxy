@@ -1827,6 +1827,9 @@ internal sealed partial class Http2OriginConnection : IDisposable
     {
         if (faulted) return;
         faulted = true;
+        // A volatile write followed by a volatile read of the stream tables may reorder; a full
+        // fence pairs with the request-side fence so a registration is either seen here or sees faulted.
+        Interlocked.MemoryBarrier();
 
         if (report)
         {

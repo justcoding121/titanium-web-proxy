@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -10,6 +12,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Http2.Hpack;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
@@ -101,6 +104,104 @@ public class Http2OriginRegisterAfterFaultTests
             await second.WaitAsync(TimeSpan.FromSeconds(2)));
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task DirectH1_FailedRegisteredExchange_IsNotReturnedToPool()
+    {
+        var drained = DrainPool();
+        try
+        {
+            await using var peer = await OneStreamPeer.StartAsync();
+            using var proxy = new ProxyServer(false, false, false);
+            using var origin = await peer.ConnectAsync(proxy);
+
+            var first = SendDirectGet(origin).AsTask();
+            await peer.FirstHeadersSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var old = GetRegisteredDirect(origin, 1);
+
+            peer.CloseConnection();
+            await AssertFirstFailsAsync(first);
+
+            var next = DirectH1PendingStream.Rent();
+            try
+            {
+                Assert.AreNotSame(old, next,
+                    "A failed registered exchange must not return its pending object to the pool.");
+                next.Prepare(false);
+                next.AddHeader((ByteString)":status", (ByteString)"200", false);
+                next.AddHeader((ByteString)"content-length", (ByteString)"0", false);
+                next.FinishHeaders(true);
+                old.Fail(new IOException("late failure"));
+                Assert.IsTrue(await next.WaitAsync(),
+                    "A late failure on the old pending object must not touch the next request.");
+                Assert.AreEqual(200, next.Status);
+            }
+            finally
+            {
+                next.Return();
+            }
+        }
+        finally
+        {
+            foreach (var pending in drained)
+                pending.Return();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task DirectH1_NormalExchange_ReturnsPendingToPool()
+    {
+        var drained = DrainPool();
+        try
+        {
+            await using var peer = await OneStreamPeer.StartAsync(respondOk: true);
+            using var proxy = new ProxyServer(false, false, false);
+            using var origin = await peer.ConnectAsync(proxy);
+
+            var send = SendDirectGet(origin).AsTask();
+            await peer.FirstHeadersSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var pending = GetRegisteredDirect(origin, 1);
+            peer.AllowResponse();
+            var result = await send.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsNotNull(result.Exchange);
+            Assert.AreEqual(200, result.Status);
+
+            var next = DirectH1PendingStream.Rent();
+            try
+            {
+                Assert.AreSame(pending, next,
+                    "A normal exchange must return its pending object to the pool.");
+            }
+            finally
+            {
+                next.Return();
+            }
+        }
+        finally
+        {
+            foreach (var pending in drained)
+                pending.Return();
+        }
+    }
+
+    private static DirectH1PendingStream GetRegisteredDirect(Http2OriginConnection origin, int streamId)
+    {
+        var tryGet = typeof(Http2OriginConnection).GetMethod("TryGetDirect",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var args = new object?[] { streamId, null };
+        Assert.IsTrue((bool)tryGet.Invoke(origin, args)!);
+        return (DirectH1PendingStream)args[1]!;
+    }
+
+    private static List<DirectH1PendingStream> DrainPool()
+    {
+        var drained = new List<DirectH1PendingStream>();
+        while (DirectH1PendingStream.PooledForTests > 0)
+            drained.Add(DirectH1PendingStream.Rent());
+        return drained;
+    }
+
     private static Request NewGet(string path) => new()
     {
         Method = "GET",
@@ -147,20 +248,24 @@ public class Http2OriginRegisterAfterFaultTests
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _cts = new();
         private readonly TaskCompletionSource _firstHeaders = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _allowResponse = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _serve;
         private Socket? _socket;
         private int _port;
+        private bool _respondOk;
 
         internal TaskCompletionSource FirstHeadersSeen => _firstHeaders;
 
-        internal static Task<OneStreamPeer> StartAsync()
+        internal static Task<OneStreamPeer> StartAsync(bool respondOk = false)
         {
-            var peer = new OneStreamPeer();
+            var peer = new OneStreamPeer { _respondOk = respondOk };
             peer._listener.Start();
             peer._port = ((IPEndPoint)peer._listener.LocalEndpoint).Port;
             peer._serve = peer.ServeAsync();
             return Task.FromResult(peer);
         }
+
+        internal void AllowResponse() => _allowResponse.TrySetResult();
 
         internal async Task<Http2OriginConnection> ConnectAsync(ProxyServer proxy)
         {
@@ -217,7 +322,14 @@ public class Http2OriginRegisterAfterFaultTests
                     if (length > 0 && !await TryReadExactAsync(stream, new byte[length]))
                         return;
                     if (type == 1 && streamId != 0)
+                    {
                         _firstHeaders.TrySetResult();
+                        if (_respondOk)
+                        {
+                            await _allowResponse.Task.WaitAsync(_cts.Token);
+                            await WriteFrameAsync(stream, 1, 0x5, streamId, new byte[] { 0x88 });
+                        }
+                    }
                 }
             }
             catch (Exception)
