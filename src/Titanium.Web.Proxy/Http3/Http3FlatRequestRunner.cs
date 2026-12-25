@@ -876,17 +876,11 @@ internal sealed class H3FlatRequestRunner
                         filled += read;
                         if (filled == frameBytes)
                         {
-                            if (filled >= OwnedRelayWriteThreshold)
-                            {
-                                handedOff = true;
-                                await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
-                                buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
-                                handedOff = false;
-                            }
-                            else
-                            {
-                                await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
-                            }
+                            // A full frame is at least OwnedRelayWriteThreshold, so it always takes the owned-relay path.
+                            handedOff = true;
+                            await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                            buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                            handedOff = false;
 
                             filled = 0;
                         }
