@@ -3862,11 +3862,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
-        long room = cursor.FrameRoom - cursor.PacketAt - header;
-        if (cursor.Headroom - room < 0)
-        {
-            room += cursor.Headroom - room;
-        }
+        // The window bounds the whole packet, so what the packet already holds counts against it as well.
+        long room = Math.Min(cursor.FrameRoom, cursor.Headroom) - cursor.PacketAt - header;
 
         if (room <= 0)
         {
@@ -3903,7 +3900,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // bytes leave the queue only when this packet is sealed. A packet that ends up carrying nothing but an
         // acknowledgement is exempt from the window, as it always was; a packet that carries stream bytes is
         // bounded by the window below.
-        if (cursor.Headroom <= 0)
+        if (cursor.Headroom <= cursor.AckLength + Math.Min(_controlLength, cursor.FrameRoom - cursor.AckLength) + StreamFrameHeaderMaximum)
         {
             ReturnUnsent(ready, index, at);
             return false;
@@ -3974,14 +3971,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
             cursor.Dirty = packetAt;
         }
 
-        if (SealCursorPacket(ref cursor) == 0)
+        int sealedLength = SealCursorPacket(ref cursor);
+        if (sealedLength == 0)
         {
             // The connection is closing (a key limit or a closed core). The frames the packet already holds
             // have left the flow's hand-out cursor, and nothing more can be sent on this connection.
             return false;
         }
 
-        cursor.Held += packetAt;
+        // The window counts whole packets. Counting only the frames would seal one packet more than the window releases at the
+        // end of a batch, and acknowledgements with higher numbers would then leave before it.
+        cursor.Held += sealedLength;
         if (cursor.AckLength > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
