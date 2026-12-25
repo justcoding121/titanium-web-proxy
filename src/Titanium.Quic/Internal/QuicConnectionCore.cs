@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Titanium.Quic;
 
@@ -329,9 +330,24 @@ internal sealed partial class QuicConnectionCore
             _loss.HandshakeConfirmed = true;
         }
     }
+    private int _diagnosticPacketsSent;
+
+    private int _diagnosticPacketsReceived;
+
+    internal int PacketsSentForDiagnostics => Volatile.Read(ref _diagnosticPacketsSent);
+
+    internal int PacketsReceivedForDiagnostics => Volatile.Read(ref _diagnosticPacketsReceived);
+
+    internal int UnacknowledgedPackets => _loss.InFlight;
+
+    internal int ProbeCount => _loss.PtoCount;
+
+    internal string StreamDiagnostics(ulong streamId, long appOffset, int readAhead) => _flow.StreamDiagnostics(streamId, appOffset, readAhead);
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void HandleDatagram(DateTimeOffset now, ReadOnlySpan<byte> datagram, in PathInfo path)
     {
+        Interlocked.Increment(ref _diagnosticPacketsReceived);
         _now = now;
         ConfirmServerHandshake();
 
@@ -783,6 +799,7 @@ internal sealed partial class QuicConnectionCore
 
     private void NoteSent(Staged staged, int pathIndex, out PathInfo path)
     {
+        Interlocked.Increment(ref _diagnosticPacketsSent);
         PathState state = _paths[pathIndex];
         state.Sent += staged.Length;
         _paths[pathIndex] = state;

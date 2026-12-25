@@ -1,0 +1,115 @@
+name: echo-hang-spike
+
+# Throwaway experiment: repeat QuicParityGuardTests.BulkEcho_DoesNotGetMoreExpensiveAsTheConnectionLives
+# in a loop for up to 25 minutes on four parallel jobs plus one all-cores-busy variant, counting passes and hangs.
+# Same runner, build, runsettings and filters as managed-stack.yml's advisory perf job.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: repeat (index ${{ matrix.index }}, load ${{ matrix.load }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - index: 1
+            load: false
+          - index: 2
+            load: false
+          - index: 3
+            load: false
+          - index: 4
+            load: false
+          - index: 1
+            load: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      - name: Build QUIC tests
+        shell: pwsh
+        run: |
+          dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Repeat BulkEcho
+        shell: bash
+        env:
+          LOAD: ${{ matrix.load }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          set -u
+          outdir="artifacts/echo-hang"
+          mkdir -p "$outdir"
+          passes=0
+          hangs=0
+          other=0
+          repeats=0
+          start=$(date +%s)
+          deadline=$((start + 25 * 60))
+          pids=()
+          cleanup() {
+            for pid in "${pids[@]:-}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+          if [ "$LOAD" = "true" ]; then
+            cores=$(nproc)
+            for i in $(seq 1 "$cores"); do
+              (while :; do :; done) &
+              pids+=("$!")
+            done
+            echo "load: started ${#pids[@]} busy loops on $cores cores"
+          fi
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            repeats=$((repeats + 1))
+            log="$outdir/repeat-$repeats.log"
+            timeout 90s dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj \
+              --configuration Release --no-build --nologo \
+              --settings tests/test.perf.runsettings \
+              --filter "FullyQualifiedName~QuicParityGuardTests.BulkEcho_DoesNotGetMoreExpensiveAsTheConnectionLives" \
+              > "$log" 2>&1
+            code=$?
+            if [ "$code" -eq 0 ]; then
+              passes=$((passes + 1))
+              rm -f "$log"
+            elif grep -q "HANG_DIAG" "$log"; then
+              hangs=$((hangs + 1))
+              echo "=== HANG repeat $repeats ==="
+              grep -E "HANG_DIAG|Failed BulkEcho|Error Message|OperationCanceledException" "$log" || true
+            else
+              other=$((other + 1))
+              echo "=== OTHER FAILURE repeat $repeats exit $code ==="
+              tail -n 40 "$log" || true
+            fi
+            elapsed=$(( $(date +%s) - start ))
+            echo "progress index=$INDEX load=$LOAD repeats=$repeats passes=$passes hangs=$hangs other=$other elapsed=${elapsed}s"
+          done
+          echo "SUMMARY branch=${GITHUB_REF_NAME} index=$INDEX load=$LOAD repeats=$repeats passes=$passes hangs=$hangs other=$other"
+          {
+            echo "### echo-hang ${GITHUB_REF_NAME} index=$INDEX load=$LOAD"
+            echo "repeats=$repeats passes=$passes hangs=$hangs other=$other"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: echo-hang-${{ github.run_id }}-${{ matrix.index }}-${{ matrix.load }}
+          path: artifacts/echo-hang/**
+          if-no-files-found: ignore
+          retention-days: 7

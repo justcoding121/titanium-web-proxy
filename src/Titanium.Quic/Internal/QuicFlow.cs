@@ -161,6 +161,32 @@ internal sealed class QuicFlow
 
     private ulong _dataReceived;
 
+    internal string StreamDiagnostics(ulong streamId, long appOffset, int readAhead)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return "stream=" + streamId + " absent readAhead=" + readAhead;
+        }
+
+        long consumed = appOffset < 0 ? 0 : appOffset;
+        long waiting = stream.Receive.End > consumed ? stream.Receive.End - consumed : 0;
+        long sendCredit = stream.SendLimit > (ulong)Math.Max(0, stream.Send.Credited) ? (long)(stream.SendLimit - (ulong)stream.Send.Credited) : 0;
+        long connSendCredit = _peerMaxData > _dataSent ? (long)(_peerMaxData - _dataSent) : 0;
+        long recvCredit = stream.ReceiveLimit > stream.AppConsumed ? (long)(stream.ReceiveLimit - stream.AppConsumed) : 0;
+        long connRecvCredit = _localMaxData > _consumedAll ? (long)(_localMaxData - _consumedAll) : 0;
+        return "stream=" + streamId
+            + " waitingInStream=" + waiting
+            + " readAhead=" + readAhead
+            + " sendQueuedUncredited=" + stream.Send.Pending
+            + " sendCredit=" + sendCredit
+            + " connSendCredit=" + connSendCredit
+            + " recvCredit=" + recvCredit
+            + " connRecvCredit=" + connRecvCredit
+            + " peerFinished=" + stream.PeerFinished
+            + " reset=" + stream.Reset
+            + " handedOff=" + stream.HandedOff;
+    }
+
     internal bool SendBlocked { get; private set; }
 
     internal int ResetsDelivered { get; private set; }

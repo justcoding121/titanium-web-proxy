@@ -112,6 +112,11 @@ internal sealed class QuicConnectionSession : IDisposable
     // listener uses it to keep an O(1) lower bound on the earliest deadline across its connections.
     private Action<long>? _nextTimeoutObserver;
 
+    // 1 while the client loop is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
+    private int _receiveWaitForTest;
+
+    internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
+
     // Reads detached by the client wake that is running, woken after the gate drops. Only the client receive loop uses this
     // one, and it is the only thread that runs a wake, so no second caller can be inside it.
     private readonly List<ManagedQuicStream.ReadOp> _directWakes = new(8);
@@ -226,6 +231,50 @@ internal sealed class QuicConnectionSession : IDisposable
                 + " error=0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture)
                 + " statelessReset=" + _core.ClosedByStatelessReset
                 + " detail=" + _core.HandshakeCloseDetail();
+        }
+    }
+
+    /// <summary>Describes the connection state for a test that has already hung.</summary>
+    internal string HangDiagnostics(ulong streamId, int readAhead)
+    {
+        DateTimeOffset now = TimeProvider.System.GetUtcNow();
+        long ticks = Volatile.Read(ref _nextTimeoutTicks);
+        int receiveWait = Volatile.Read(ref _receiveWaitForTest);
+        int actorState = Volatile.Read(ref _actorState);
+        int flushPosted = Volatile.Read(ref _flushPosted);
+        bool dirty = Volatile.Read(ref _dirtyHead) is not null;
+        lock (_gate)
+        {
+            string published = ticks == 0
+                ? "none"
+                : new DateTimeOffset(ticks, TimeSpan.Zero).ToString("o") + " pastMs=" + (long)(now - new DateTimeOffset(ticks, TimeSpan.Zero)).TotalMilliseconds;
+            DateTimeOffset? coreNext = _core.NextTimeout();
+            string coreDue = coreNext is DateTimeOffset due
+                ? due.ToString("o") + " pastMs=" + (long)(now - due).TotalMilliseconds
+                : "none";
+            long appOffset = 0;
+            if (_streamsById.TryGetValue(streamId, out ManagedQuicStream? stream))
+            {
+                appOffset = stream.ReadOffset;
+            }
+
+            return "closed=" + _core.IsClosed
+                + " error=0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture)
+                + " publishedNext=" + published
+                + " coreNext=" + coreDue
+                + " receiveWait=" + receiveWait
+                + " bytesInFlight=" + _core.BytesInFlight
+                + " unackedPackets=" + _core.UnacknowledgedPackets
+                + " ptoProbes=" + _core.ProbeCount
+                + " packetsSent=" + _core.PacketsSentForDiagnostics
+                + " packetsReceived=" + _core.PacketsReceivedForDiagnostics
+                + " flushQueued=" + (flushPosted != 0 || actorState == ActorScheduled)
+                + " flushActive=" + (actorState == ActorRunning || actorState == ActorRunningMore)
+                + " flushPosted=" + flushPosted
+                + " actorState=" + actorState
+                + " dirty=" + dirty
+                + " pendingTransmit=" + _core.HasPendingTransmit()
+                + " " + _core.StreamDiagnostics(streamId, appOffset, readAhead);
         }
     }
 
@@ -3883,6 +3932,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     ValueTask<UdpReceived> pending = carried;
                     MarkReceiveConsumed(ref hasCarried);
                     ClientLoop taken = await TakeClientDatagramAsync(race, pending, inlineCount, cancellationToken).ConfigureAwait(false);
+                    Volatile.Write(ref _receiveWaitForTest, 0);
                     immediate = taken.Immediate;
                     inlineCount = taken.InlineCount;
                     carried = taken.Carried;
@@ -3987,15 +4037,26 @@ internal sealed class QuicConnectionSession : IDisposable
             ready = false;
         }
 
+        if (!ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, raceFor is null ? 1 : 2);
+        }
+
         if (raceFor is TimeSpan raceDelay
             && !ready
             && !await race.WaitForReceiveAsync(carried, raceDelay, cancellationToken).ConfigureAwait(false)
             && !race.Ready
             && !_transport.DatagramPending)
         {
+            Volatile.Write(ref _receiveWaitForTest, 0);
             Timeout(TimeProvider.System.GetUtcNow());
             await FlushAsync(cancellationToken).ConfigureAwait(false);
             return new ClientLoop(true, immediate, inlineCount, carried, true);
+        }
+
+        if (raceFor is not null || ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, 0);
         }
 
         return new ClientLoop(false, immediate, inlineCount, carried, true);

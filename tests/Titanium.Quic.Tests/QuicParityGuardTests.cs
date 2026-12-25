@@ -24,7 +24,7 @@ public sealed class QuicParityGuardTests
 {
     [TestMethod]
     [TestCategory("Perf")]
-    [Timeout(180000)]
+    [Timeout(35000)]
     public async Task BulkEcho_DoesNotGetMoreExpensiveAsTheConnectionLives()
     {
         const int bytes = 64 * 1024;
@@ -34,7 +34,7 @@ public sealed class QuicParityGuardTests
         var clientReceived = new byte[bytes];
         var serverReceived = new byte[bytes];
         using X509Certificate2 certificate = Certificate();
-        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(150));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
             ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
@@ -57,21 +57,35 @@ public sealed class QuicParityGuardTests
         Task echo = Echo(inbound, serverReceived, bytes, groups * perGroup, cancel.Token);
         var allocated = new long[groups];
         var ticks = new long[groups];
-        for (int group = 0; group < groups; group++)
+        try
         {
-            long beforeBytes = GC.GetTotalAllocatedBytes(precise: true);
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            for (int i = 0; i < perGroup; i++)
+            for (int group = 0; group < groups; group++)
             {
-                await WriteAndRead(outbound, payload, clientReceived, cancel.Token);
+                long beforeBytes = GC.GetTotalAllocatedBytes(precise: true);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < perGroup; i++)
+                {
+                    await WriteAndRead(outbound, payload, clientReceived, cancel.Token);
+                }
+
+                watch.Stop();
+                allocated[group] = GC.GetTotalAllocatedBytes(precise: true) - beforeBytes;
+                ticks[group] = watch.ElapsedTicks;
             }
 
-            watch.Stop();
-            allocated[group] = GC.GetTotalAllocatedBytes(precise: true) - beforeBytes;
-            ticks[group] = watch.ElapsedTicks;
+            await echo;
+        }
+        catch (OperationCanceledException)
+        {
+            string diagnostics = "HANG_DIAG client{" + outbound.HangDiagnostics()
+                + "} server{" + inbound.HangDiagnostics()
+                + "} " + listener.HangDiagnosticsForTest()
+                + " echoCompleted=" + echo.IsCompleted + " echoStatus=" + (echo.IsCompleted ? echo.Status.ToString() : "pending")
+                + " serverStreamClose{" + inbound.CloseDiagnostics() + "} clientStreamClose{" + outbound.CloseDiagnostics() + "}";
+            Console.WriteLine(diagnostics);
+            Assert.Fail(diagnostics);
         }
 
-        await echo;
         Assert.IsTrue(allocated[3] <= allocated[0] * 11 / 10, "last group allocated " + allocated[3] + " bytes, first group " + allocated[0]);
         Assert.IsTrue(ticks[3] <= Math.Max(ticks[0], 1) * 11 / 10, "last group took " + ticks[3] + " ticks, first group " + ticks[0]);
     }

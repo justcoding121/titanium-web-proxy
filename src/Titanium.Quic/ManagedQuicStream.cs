@@ -543,6 +543,17 @@ public sealed class ManagedQuicStream : Stream
 
     internal string CloseDiagnostics() => _session.CloseDiagnostics();
 
+    internal string HangDiagnostics()
+    {
+        int readAhead;
+        lock (_readGate)
+        {
+            readAhead = _readAheadEnd - _readAheadStart;
+        }
+
+        return _session.HangDiagnostics((ulong)Id, readAhead);
+    }
+
     /// <summary>Test hook. Moves this stream's receive offset to <paramref name="offset"/> without moving that many bytes on the wire.</summary>
     internal void FastForwardReceiveForTest(long offset, ulong ahead)
     {

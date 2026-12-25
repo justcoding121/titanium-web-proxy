@@ -63,6 +63,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private volatile bool _deadlineDirty;
 
+    // 1 while a shard is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
+    private int _receiveWaitForTest;
+
+    internal int ReceiveWaitForTest => Volatile.Read(ref _receiveWaitForTest);
+
+    internal string HangDiagnosticsForTest()
+    {
+        lock (_deadlineGate)
+        {
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            long earliest = _cachedMin;
+            string earliestText = earliest == long.MaxValue
+                ? "none"
+                : new DateTimeOffset(earliest, TimeSpan.Zero).ToString("o") + " pastMs=" + (long)(now - new DateTimeOffset(earliest, TimeSpan.Zero)).TotalMilliseconds;
+            return "listenerReceiveWait=" + ReceiveWaitForTest
+                + " listenerEarliestNext=" + earliestText
+                + " listenerDeadlineDirty=" + _deadlineDirty;
+        }
+    }
+
     // How many live connections use each destination connection ID length. A short header omits the length, so the
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
@@ -519,15 +539,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
         // already queued, and the acknowledgement in it is what opens the congestion window. race is set only on
         // the not-ready branches above, so a second ready check would always be false here.
+        if (!ready)
+        {
+            Volatile.Write(ref _receiveWaitForTest, race is null ? 1 : 2);
+        }
+
         if (race is TimeSpan delay
             && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
             && !receiveRace.Ready
             && !shard.Transport.DatagramPending)
         {
+            Volatile.Write(ref _receiveWaitForTest, 0);
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
             return new ListenerStep(true, immediate, carried, true);
         }
 
+        Volatile.Write(ref _receiveWaitForTest, race is null && !ready ? 1 : 0);
         return new ListenerStep(false, immediate, carried, true);
     }
 
@@ -553,6 +580,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         UdpReceived received = useWatch
             ? receiveRace.Take()
             : await pending.ConfigureAwait(false);
+        Volatile.Write(ref _receiveWaitForTest, 0);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
