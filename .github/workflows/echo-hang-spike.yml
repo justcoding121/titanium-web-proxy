@@ -4,6 +4,10 @@ name: echo-hang-spike
 # in a loop for up to 25 minutes on four parallel jobs plus one all-cores-busy variant, counting passes and hangs.
 # Same runner, build, runsettings and filters as managed-stack.yml's advisory perf job.
 on:
+  push:
+    branches:
+      - spike/echo-hang
+      - spike/echo-hang-fixed
   workflow_dispatch:
 
 permissions:
