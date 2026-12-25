@@ -336,6 +336,93 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
+    [Timeout(20000)]
+    public async Task ATimerFlushStillReadsWhileTheSendIsHeld()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        var connected = await ConnectWithStallTransport(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
+        StallSendUntilReceiveTransport transport = connected.Transport;
+        await using ManagedQuicConnection server = await accept;
+        await using ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        var payload = new byte[8192];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)((i * 7) + 3);
+        }
+
+        transport.FailNextSend(minimumDatagrams: 2);
+        Task<byte[]> received = ReceiveOneAsync(server, payload.Length, cancel.Token);
+        await outbound.WriteAsync(payload, cancel.Token);
+        await outbound.CompleteWritesAsync(cancel.Token);
+        DateTimeOffset faultUntil = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (transport.SendFaults == 0 && DateTimeOffset.UtcNow < faultUntil)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.SendFaults > 0, "the injected send fault was not used");
+        DateTimeOffset parkedUntil = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (client.SessionForTest.ReceiveWaitForTest == 0 && DateTimeOffset.UtcNow < parkedUntil)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        transport.StallSendsUntilReceive();
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTimeOffset.UtcNow < giveUp)
+        {
+            DateTimeOffset? due = client.SessionForTest.NextTimeout();
+            if (due is DateTimeOffset deadline && deadline <= DateTimeOffset.UtcNow)
+            {
+                break;
+            }
+
+            await Task.Delay(10, cancel.Token);
+        }
+
+        DateTimeOffset stuckUntil = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+        DateTimeOffset? zeroSince = null;
+        while (DateTimeOffset.UtcNow < stuckUntil)
+        {
+            if (client.SessionForTest.ReceiveWaitForTest == 0)
+            {
+                zeroSince ??= DateTimeOffset.UtcNow;
+                if (DateTimeOffset.UtcNow - zeroSince.Value >= TimeSpan.FromMilliseconds(100))
+                {
+                    break;
+                }
+            }
+            else
+            {
+                zeroSince = null;
+            }
+
+            await Task.Delay(10, cancel.Token);
+        }
+
+        int receivesBefore = transport.ReceiveCalls;
+        WakeReceive(client.LocalEndPoint);
+        DateTimeOffset readUntil = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+        while (transport.ReceiveCalls == receivesBefore && DateTimeOffset.UtcNow < readUntil)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.ReceiveCalls > receivesBefore, "the client receive loop did not read while its send was held");
+        transport.ReleaseSends();
+        byte[] actual = await received.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        CollectionAssert.AreEqual(payload, actual, "the client did not read while its timer flush was held on a send");
+        Assert.IsFalse(client.SessionForTest.IsClosed, "the held send closed the client connection");
+        Assert.IsFalse(server.SessionForTest.IsClosed, "the held send closed the server connection");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
     public async Task AClosingPostedFlushSocketFaultEndsQuietly()
     {
         using X509Certificate2 certificate = Certificate();
@@ -1783,6 +1870,168 @@ public sealed class QuicListenerFaultContainmentTests
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
             }),
         });
+
+    private static async Task<(ManagedQuicConnection Connection, StallSendUntilReceiveTransport Transport)> ConnectWithStallTransport(
+        IPEndPoint remote,
+        CancellationToken cancellationToken)
+    {
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 512 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new StallSendUntilReceiveTransport(inner);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
+        try
+        {
+            core.UseServerCertificateValidation(QuicTestCertificates.Accept);
+            core.UseRevocationMode(X509RevocationMode.NoCheck);
+            byte[] localId = QuicConnectionSession.NewConnectionId();
+            core.StartClient(
+                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
+                localId,
+                QuicConnectionSession.NewConnectionId(),
+                QuicConnectionSession.Parameters(client: true, localId, 16, 16, 0, 0),
+                default,
+                "localhost",
+                QuicConnectionSession.ProtocolNames(null));
+            session.StartClientLoop();
+            var connection = new ManagedQuicConnection(session);
+            await session.Handshake.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return (connection, transport);
+        }
+        catch
+        {
+            await session.StopAsync().ConfigureAwait(false);
+            session.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class StallSendUntilReceiveTransport : IUdpPacketTransport, IBatchReceiveUdpTransport
+    {
+        private readonly IUdpPacketTransport _inner;
+
+        private readonly IBatchReceiveUdpTransport? _batch;
+
+        private readonly TaskCompletionSource _sendStalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly TaskCompletionSource _sendRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _stall;
+
+        private int _receiveCalls;
+
+        private int _failNextSend;
+
+        private int _failNextSendMinCount = 1;
+
+        private int _sendFaults;
+
+        internal StallSendUntilReceiveTransport(IUdpPacketTransport inner)
+        {
+            _inner = inner;
+            _batch = inner as IBatchReceiveUdpTransport;
+        }
+
+        internal Task SendStalled => _sendStalled.Task;
+
+        internal int ReceiveCalls => Volatile.Read(ref _receiveCalls);
+
+        internal int SendFaults => Volatile.Read(ref _sendFaults);
+
+        internal void FailNextSend(int minimumDatagrams = 1)
+        {
+            Volatile.Write(ref _failNextSendMinCount, minimumDatagrams);
+            Volatile.Write(ref _failNextSend, 1);
+        }
+
+        public IPEndPoint LocalEndpoint => _inner.LocalEndpoint;
+
+        public int MaximumDatagramSize => _inner.MaximumDatagramSize;
+
+        public bool DatagramPending => _inner.DatagramPending;
+
+        public bool IsClosed => _inner.IsClosed;
+
+        public int ReceiveBufferBytes => _inner.ReceiveBufferBytes;
+
+        public int SendBufferBytes => _inner.SendBufferBytes;
+
+        public bool HasBufferedDatagrams => _batch?.HasBufferedDatagrams ?? false;
+
+        internal void StallSendsUntilReceive() => Volatile.Write(ref _stall, 1);
+
+        internal void ReleaseSends() => _sendRelease.TrySetResult();
+
+        public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            ThrowIfArmed(1);
+            await HoldSendAsync(cancellationToken).ConfigureAwait(false);
+            return await _inner.SendAsync(datagram, destination, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            ThrowIfArmed(datagrams.Length);
+            await HoldSendAsync(cancellationToken).ConfigureAwait(false);
+            return await _inner.SendBatchAsync(datagrams, destination, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            UdpReceived received = await _inner.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _receiveCalls);
+            return received;
+        }
+
+        public int ReceiveQueued(int limit)
+        {
+            int queued = _inner.ReceiveQueued(limit);
+            if (queued > 0)
+            {
+                Interlocked.Add(ref _receiveCalls, queued);
+            }
+
+            return queued;
+        }
+
+        public void ReleaseQueued() => _inner.ReleaseQueued();
+
+        public ReadOnlySpan<byte> QueuedDatagram(int index) => _inner.QueuedDatagram(index);
+
+        public IPEndPoint QueuedRemote(int index) => _inner.QueuedRemote(index);
+
+        public void Dispose()
+        {
+            _sendRelease.TrySetResult();
+            _inner.Dispose();
+        }
+
+        private void ThrowIfArmed(int count)
+        {
+            if (count >= Volatile.Read(ref _failNextSendMinCount)
+                && Interlocked.Exchange(ref _failNextSend, 0) != 0)
+            {
+                Interlocked.Increment(ref _sendFaults);
+                throw new SocketException((int)SocketError.NetworkUnreachable);
+            }
+        }
+
+        private async ValueTask HoldSendAsync(CancellationToken cancellationToken)
+        {
+            if (Volatile.Read(ref _stall) == 0)
+            {
+                return;
+            }
+
+            _sendStalled.TrySetResult();
+            await _sendRelease.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     private static async Task<(ManagedQuicConnection Connection, FaultOnceTransport Transport)> ConnectWithFaultTransport(
         IPEndPoint remote,

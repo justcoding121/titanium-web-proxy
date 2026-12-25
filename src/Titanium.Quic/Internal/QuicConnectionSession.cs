@@ -1110,16 +1110,17 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    private ValueTask FlushOrCloseAsync(CancellationToken cancellationToken)
+    // The receive loop must keep reading while a send is outstanding. A flush that waits here cannot take the
+    // acknowledgement that would finish that send. The listener already posts the send for the same reason.
+    private void RequestFlushOrClose()
     {
         try
         {
-            return FlushAsync(cancellationToken);
+            RequestFlush();
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             CloseAfterFault(error);
-            return default;
         }
     }
 
@@ -4381,7 +4382,21 @@ internal sealed class QuicConnectionSession : IDisposable
                     carried = taken.Carried;
                     hasCarried = taken.HasCarried;
                     ValueTask flush = AcceptClientDatagram(buffer, taken.Received, wakes, ref spare);
-                    await AwaitFlush(flush, cancellationToken).ConfigureAwait(false);
+                    if (!flush.IsCompletedSuccessfully)
+                    {
+                        if (flush.IsCompleted)
+                        {
+                            await AwaitFlush(flush, cancellationToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            ObserveFlush(flush);
+                        }
+                    }
+                    else
+                    {
+                        flush.GetAwaiter().GetResult();
+                    }
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -4461,13 +4476,13 @@ internal sealed class QuicConnectionSession : IDisposable
         bool ready = race.Watching ? race.Ready : carried.IsCompleted;
         if (ready)
         {
-            (immediate, inlineCount) = await ApplyReadyClientTimerAsync(timerDue, now, inlineCount, cancellationToken).ConfigureAwait(false);
+            (immediate, inlineCount) = ApplyReadyClientTimer(timerDue, now, inlineCount);
         }
         else if (timerDue && immediate < MaxImmediateTimeouts)
         {
             immediate++;
             TimeoutOrClose(now);
-            await FlushOrCloseAsync(cancellationToken).ConfigureAwait(false);
+            RequestFlushOrClose();
             return new ClientLoop(true, immediate, inlineCount, carried, true);
         }
         else if (timerDue)
@@ -4493,7 +4508,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             Volatile.Write(ref _receiveWaitForTest, 0);
             TimeoutOrClose(TimeProvider.System.GetUtcNow());
-            await FlushOrCloseAsync(cancellationToken).ConfigureAwait(false);
+            RequestFlushOrClose();
             return new ClientLoop(true, immediate, inlineCount, carried, true);
         }
 
@@ -4525,7 +4540,7 @@ internal sealed class QuicConnectionSession : IDisposable
         return null;
     }
 
-    private async Task<(int Immediate, int InlineCount)> ApplyReadyClientTimerAsync(bool timerDue, DateTimeOffset now, int inlineCount, CancellationToken cancellationToken)
+    private (int Immediate, int InlineCount) ApplyReadyClientTimer(bool timerDue, DateTimeOffset now, int inlineCount)
     {
         if (timerDue)
         {
@@ -4534,12 +4549,8 @@ internal sealed class QuicConnectionSession : IDisposable
             // and idle would stall for the whole burst. Timeout reads NextTimeout under the gate and does not cancel
             // the datagram already copied into the buffer.
             TimeoutOrClose(now);
-            ValueTask flushed = FlushOrCloseAsync(cancellationToken);
-            if (!flushed.IsCompletedSuccessfully)
-            {
-                inlineCount = 0;
-                await AwaitFlush(flushed, cancellationToken).ConfigureAwait(false);
-            }
+            RequestFlushOrClose();
+            inlineCount = 0;
         }
 
         return (0, inlineCount);
