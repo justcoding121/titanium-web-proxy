@@ -103,9 +103,15 @@ public class AdsClientIntegrationTests
             client.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters) && clusters.Count > 0;
 
         // Wait for the observable end state: the NACK reached the server and the rejected type was cleared.
-        var settled = SpinWait.SpinUntil(
-            () => server.State.Nacks.Contains("reject for coverage") && !HasRejectedResources(),
-            TimeSpan.FromSeconds(10));
+        // The wait yields, because the client may need this thread to send the NACK.
+        bool Settled() => server.State.Nacks.Contains("reject for coverage") && !HasRejectedResources();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (!Settled() && waited.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            await Task.Delay(10);
+        }
+
+        var settled = Settled();
         Assert.IsTrue(
             settled,
             $"Expected NACK to be sent and the rejected type cleared; nackCount={server.State.Nacks.Count}; storePresent={HasRejectedResources()}.");
