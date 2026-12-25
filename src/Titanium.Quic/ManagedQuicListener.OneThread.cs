@@ -398,6 +398,30 @@ public sealed partial class ManagedQuicListener
             _running.TrySetResult(true);
         }
 
+        /// <summary>Test hook. Arms UDP EPOLLOUT so a missing disarm can be observed.</summary>
+        internal void ArmWritableForTest()
+        {
+            var done = new ManualResetEventSlim(false);
+            Post(() =>
+            {
+                ArmWritable();
+                done.Set();
+            });
+            if (!done.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("The loop did not arm UDP writability.");
+            }
+        }
+
+        /// <summary>Test hook. Shrinks the UDP send buffer so a later flush can stay pending.</summary>
+        internal void SetSendBufferForTest(int bytes)
+        {
+            if (_shard.Transport is UdpSocketTransport udp)
+            {
+                udp.Socket.SendBufferSize = bytes;
+            }
+        }
+
         /// <summary>Test hook. Parks the loop until <paramref name="released"/> is set.</summary>
         internal void HoldForTest(ManualResetEventSlim released)
         {
@@ -823,8 +847,16 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        /// <summary>Test hook. Leaves coalesced flushes pending so a retry must use product transmit state.</summary>
+        internal static bool SkipCoalescedFlushForTest;
+
         private void DrainCoalescedFlushes()
         {
+            if (SkipCoalescedFlushForTest)
+            {
+                return;
+            }
+
             Tracked[] snapshot;
             lock (_owned)
             {
