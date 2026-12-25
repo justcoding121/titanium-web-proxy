@@ -571,6 +571,11 @@ public partial class ProxyServer
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Error accepting QUIC connection on {EndPoint}", endPoint.ProxyEndPoint);
+                if (listener.HasFailed)
+                {
+                    break;
+                }
+
                 continue;
             }
 
