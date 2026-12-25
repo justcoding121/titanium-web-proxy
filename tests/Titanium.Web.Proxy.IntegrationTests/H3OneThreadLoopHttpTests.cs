@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Http3;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
@@ -58,6 +59,11 @@ public sealed class H3OneThreadLoopHttpTests
         Interlocked.Exchange(ref H3OneThreadHttpDriver.LoopCompletions, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.HandoffsBeforeWrite, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.HandoffsAfterHead, 0);
+        Interlocked.Exchange(ref H3OneThreadHttpDriver.RelayOutstandingBytesForTest, 0);
+        Interlocked.Exchange(ref H3OneThreadHttpDriver.RelayBuffersRentedForTest, 0);
+        Interlocked.Exchange(ref H3OneThreadHttpDriver.RelayBuffersReturnedForTest, 0);
+        Interlocked.Exchange(ref H3OneThreadHttpDriver.OriginBodyReadsForTest, 0);
+        Interlocked.Exchange(ref H3OneThreadHttpDriver.FirstBodyWriteForTest, 0);
     }
 
     [TestCleanup]
@@ -372,6 +378,110 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task FirstBodyBytes_ReachTheClientWhileTheOriginHoldsTheRest()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/hold-rest");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+        Assert.IsNotNull(first);
+        Assert.IsTrue(first!.Length > 0, "the first origin bytes must reach the client");
+        Assert.IsTrue(origin.HoldRestWaiting, "the origin must still be holding the rest of the body");
+        origin.ReleaseHoldRest();
+        var total = first.Length;
+        while (total < 262144)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientThatDoesNotRead_KeepsTheBufferedAmountBounded()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/flood");
+        await Task.Delay(1500);
+        Assert.IsTrue(
+            origin.FloodBytesWritten < 4 * 1024 * 1024,
+            "a client that does not read must stop the origin before the whole body is buffered, wrote="
+            + origin.FloodBytesWritten);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.RelayOutstandingBytesForTest <= 2 * 65536,
+            "outstanding relay bytes=" + H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginThatBreaksOffAfterHalfTheBody_AbortsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/half");
+            Assert.Fail("an origin that ends after half the body must abort, got status " + response.StatusCode
+                + " bytes=" + response.Body.Length);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException)
+        {
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_StopsTheOriginRead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var stream = await client.StartGetAsync(Authority(origin.Port), "/hold-rest");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+        Assert.IsNotNull(first);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        var readsAfterReset = H3OneThreadHttpDriver.OriginBodyReadsForTest;
+        origin.ReleaseHoldRest();
+        await Task.Delay(400);
+        Assert.AreEqual(
+            readsAfterReset,
+            H3OneThreadHttpDriver.OriginBodyReadsForTest,
+            "a client reset must stop the origin body read");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task RelayBuffers_AreReturnedOnce()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/big");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual(262144, response.Body.Length);
+        Assert.IsTrue(H3OneThreadHttpDriver.RelayBuffersRentedForTest > 0, "the streamed body must rent relay buffers");
+        Assert.AreEqual(
+            H3OneThreadHttpDriver.RelayBuffersRentedForTest,
+            H3OneThreadHttpDriver.RelayBuffersReturnedForTest,
+            "each relay buffer must return once");
+        Assert.AreEqual(0, H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task Shutdown_DuringARelay_DoesNotHang()
     {
         await using var origin = CleartextOrigin.Start();
@@ -457,6 +567,9 @@ public sealed class H3OneThreadLoopHttpTests
         private int _accepts;
         private int _served;
         private int _lastPostBytes;
+        private int _floodBytesWritten;
+        private int _holdRestWaiting;
+        private readonly ManualResetEventSlim _holdRest = new(false);
 
         private CleartextOrigin(TcpListener listener, bool closeAfterFirst)
         {
@@ -472,6 +585,12 @@ public sealed class H3OneThreadLoopHttpTests
 
         internal int LastPostBytes => Volatile.Read(ref _lastPostBytes);
 
+        internal int FloodBytesWritten => Volatile.Read(ref _floodBytesWritten);
+
+        internal bool HoldRestWaiting => Volatile.Read(ref _holdRestWaiting) != 0;
+
+        internal void ReleaseHoldRest() => _holdRest.Set();
+
         internal static CleartextOrigin Start(bool closeAfterFirst = false)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -482,9 +601,11 @@ public sealed class H3OneThreadLoopHttpTests
         public async ValueTask DisposeAsync()
         {
             _cts.Cancel();
+            _holdRest.Set();
             _listener.Stop();
             await Task.Yield();
             _cts.Dispose();
+            _holdRest.Dispose();
         }
 
         private async Task AcceptLoop()
@@ -601,6 +722,39 @@ public sealed class H3OneThreadLoopHttpTests
                         await stream.WriteAsync(body.AsMemory(0, 1024), _cts.Token);
                         await Task.Delay(40, _cts.Token);
                         await stream.WriteAsync(body.AsMemory(1024), _cts.Token);
+                    }
+                    else if (text.Contains(" /hold-rest ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[262144];
+                        _holdRest.Reset();
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        await stream.WriteAsync(body.AsMemory(0, 1024), _cts.Token);
+                        await stream.FlushAsync(_cts.Token);
+                        Volatile.Write(ref _holdRestWaiting, 1);
+                        _holdRest.Wait(_cts.Token);
+                        Volatile.Write(ref _holdRestWaiting, 0);
+                        await stream.WriteAsync(body.AsMemory(1024), _cts.Token);
+                    }
+                    else if (text.Contains(" /half ", StringComparison.Ordinal))
+                    {
+                        var body = new byte[131072];
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        await stream.WriteAsync(body, _cts.Token);
+                        return;
+                    }
+                    else if (text.Contains(" /flood ", StringComparison.Ordinal))
+                    {
+                        const int total = 4 * 1024 * 1024;
+                        var chunk = new byte[65536];
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n");
+                        var written = 0;
+                        while (written < total)
+                        {
+                            var chunkBytes = Math.Min(chunk.Length, total - written);
+                            await stream.WriteAsync(chunk.AsMemory(0, chunkBytes), _cts.Token);
+                            written += chunkBytes;
+                            Volatile.Write(ref _floodBytesWritten, written);
+                        }
                     }
                     else
                     {

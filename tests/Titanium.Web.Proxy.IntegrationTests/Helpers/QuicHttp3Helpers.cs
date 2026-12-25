@@ -880,6 +880,61 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
         return new H3Tunnel(stream, status, decoded);
     }
 
+    /// <summary>Opens a GET stream and finishes the request writes without reading the response.</summary>
+    public async Task<QuicStream> StartGetAsync(
+        string authority,
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        var stream = await connection.OpenOutboundStreamAsync(
+            QuicStreamType.Bidirectional, cancellationToken);
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", authority),
+            (":path", path)
+        };
+        await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), cancellationToken);
+        stream.CompleteWrites();
+        return stream;
+    }
+
+    public static async Task<int> ReadStatusAsync(QuicStream stream, CancellationToken cancellationToken = default)
+    {
+        var headersFrame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, cancellationToken);
+        if (headersFrame is null || headersFrame.Type != Http3FrameType.Headers)
+            throw new InvalidOperationException("Expected response HEADERS frame.");
+
+        var status = 0;
+        foreach (var (name, value) in QpackDecoder.Decode(headersFrame.Payload.Span))
+        {
+            if (name == ":status" && int.TryParse(value, out var code))
+                status = code;
+        }
+
+        headersFrame.ReturnPayload();
+        return status;
+    }
+
+    public static async Task<byte[]?> ReadNextDataAsync(QuicStream stream, CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 0, cancellationToken);
+            if (frame is null)
+                return null;
+            if (frame.Type == Http3FrameType.Data)
+            {
+                var bytes = frame.Payload.ToArray();
+                frame.ReturnPayload();
+                return bytes;
+            }
+
+            frame.ReturnPayload();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         lifetimeCts.Cancel();
