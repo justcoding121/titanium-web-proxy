@@ -25,7 +25,7 @@ internal sealed class QuicPacer
     /// timeouts to <see cref="QuicLossRecovery.Granularity" />, so a pacing delay below that is not observable
     /// as a delay at all — it only turns one send into two wakeups.
     /// </summary>
-    internal static readonly TimeSpan LanRoundTripFloor = TimeSpan.FromMilliseconds(2);
+    internal static readonly TimeSpan LanRoundTripFloor = TimeSpan.FromHours(1);
 
     /// <summary>Slow-start gain. A window that is opening should still leave as fast as the path takes it.</summary>
     internal const double SlowStartGain = 2.0;
