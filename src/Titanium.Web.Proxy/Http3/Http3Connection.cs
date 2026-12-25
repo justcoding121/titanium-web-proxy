@@ -377,12 +377,10 @@ internal sealed class Http3Connection
                 if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop loop
                     && !loop.IsCurrent)
                 {
-                    Console.WriteLine("loop-post-dispatch");
                     loop.Post(() => DispatchBidirectional(stream, ct));
                 }
                 else
                 {
-                    Console.WriteLine("loop-dispatch-here onLoop=" + Titanium.Quic.H3OneThreadGate.OnLoop);
                     DispatchBidirectional(stream, ct);
                 }
             }
