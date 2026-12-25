@@ -10,18 +10,18 @@ namespace Titanium.Quic;
 /// <summary>Opens a UDP transport. <c>io_uring</c> is used when asked and the probe accepts the kernel.</summary>
 internal static class UdpTransports
 {
-    internal static IUdpPacketTransport Open(IPEndPoint local, int receiveBufferBytes, bool useIoUring = false, int sendBufferBytes = 0)
+    internal static IUdpPacketTransport Open(IPEndPoint local, int receiveBufferBytes, bool useIoUring = false, int sendBufferBytes = 0, bool reusePort = false)
     {
         if (OperatingSystem.IsLinux() && (useIoUring ? LinuxIoUringProbe.TryProbeUdp() : LinuxIoUringProbe.UdpReady))
         {
-            IoUringUdpTransport? fast = IoUringUdpTransport.TryOpen(local, receiveBufferBytes, sendBufferBytes);
+            IoUringUdpTransport? fast = IoUringUdpTransport.TryOpen(local, receiveBufferBytes, sendBufferBytes, reusePort);
             if (fast != null)
             {
                 return fast;
             }
         }
 
-        return new UdpSocketTransport(local, receiveBufferBytes, sendBufferBytes);
+        return new UdpSocketTransport(local, receiveBufferBytes, sendBufferBytes, reusePort);
     }
 }
 
@@ -64,6 +64,9 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
 
     internal int WakePollsQueued => _port.WakePollsQueued;
 
+    /// <summary>The underlying socket, for tests that inspect applied socket options.</summary>
+    internal Socket Socket => _socket;
+
     public int PathProbeLimit
     {
         get
@@ -77,13 +80,16 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
         }
     }
 
-    internal static IoUringUdpTransport? TryOpen(IPEndPoint local, int receiveBufferBytes, int sendBufferBytes = 0)
+    internal static IoUringUdpTransport? TryOpen(IPEndPoint local, int receiveBufferBytes, int sendBufferBytes = 0, bool reusePort = false)
     {
         Socket? socket = null;
         try
         {
             socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-            SocketOptionInterop.SetReusePort(socket);
+            if (reusePort)
+            {
+                SocketOptionInterop.SetReusePort(socket);
+            }
 
             if (receiveBufferBytes > 0)
             {
