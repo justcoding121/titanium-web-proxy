@@ -5325,9 +5325,10 @@ internal sealed class QuicConnectionSession : IDisposable
     /// The steady state reuses one <see cref="PeerStreamWait"/> and, for a repeated caller token, one
     /// registration. A second waiter while one is already parked is still rejected.
     /// </summary>
-    internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken)
+    internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken, bool? resumeInline = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        bool inline = resumeInline ?? Volatile.Read(ref _oneThreadLoop) is null;
         lock (_gate)
         {
             if (_disposed || _core.IsClosed)
@@ -5349,11 +5350,11 @@ internal sealed class QuicConnectionSession : IDisposable
             if (!cancellationToken.CanBeCanceled || connectionToken || _peerStickyToken.Equals(cancellationToken))
             {
                 _peerArmedStop = connectionToken;
-                return _peerWait.Arm();
+                return _peerWait.Arm(inline);
             }
         }
 
-        return AdoptStickyPeerWait(cancellationToken);
+        return AdoptStickyPeerWait(inline, cancellationToken);
     }
 
     /// <summary>How many times a new caller token took the reusable accept registration.</summary>
@@ -5402,7 +5403,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>True while this thread holds the connection lock. Tests use this to prove accept resume is outside it.</summary>
     internal bool IsGateHeldByCurrentThread => Monitor.IsEntered(_gate);
 
-    private ValueTask<ulong> AdoptStickyPeerWait(CancellationToken cancellationToken)
+    private ValueTask<ulong> AdoptStickyPeerWait(bool resumeInline, CancellationToken cancellationToken)
     {
         CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
             static state => ((QuicConnectionSession)state!).OnStickyPeerCancel(), this);
@@ -5431,7 +5432,7 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerStickyToken = cancellationToken;
             _peerStickyAdopts++;
             _peerArmedStop = false;
-            ValueTask<ulong> wait = _peerWait.Arm();
+            ValueTask<ulong> wait = _peerWait.Arm(resumeInline);
             if (cancellationToken.IsCancellationRequested)
             {
                 _peerWait.TryCancel(cancellationToken);
@@ -5484,7 +5485,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <paramref name="resumeInline"/> is false on the listener thread, where a certificate callback
     /// already runs and a request must not start.
     /// </summary>
-    internal void FlushPeerAccept(bool resumeInline = true)
+    internal void FlushPeerAccept(bool? resumeInline = null)
     {
         ulong id = 0;
         bool have = false;
