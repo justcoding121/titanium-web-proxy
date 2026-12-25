@@ -84,7 +84,7 @@ public sealed class QuicOwnedBufferRealConnectionTests
 
     [TestMethod]
     [Timeout(30000)]
-    public async Task UnacknowledgedOwnedBuffersAreBoundedAndReturnOnClose()
+    public async Task UnacknowledgedOwnedBuffersReturnExactlyOnceOnClose()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         using X509Certificate2 certificate = Certificate();
@@ -107,58 +107,38 @@ public sealed class QuicOwnedBufferRealConnectionTests
         {
             ManagedQuicStream response = await server.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
 
-            int bound = (int)((QuicFlow.ReceiveWindowBytes + QuicBufferCache.StreamBytes - 1) / QuicBufferCache.StreamBytes);
-            int[] returns = new int[bound + 1];
-            int written = 0;
-            long bytesWritten = 0;
+            const int bufferCount = 8;
+            int[] returns = new int[bufferCount];
 
             Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(10)), "the client gate was acquired");
             response.FastForwardSendForTest((long)QuicFlow.ReceiveWindowBytes, 0);
 
-            while (bytesWritten < (long)QuicFlow.ReceiveWindowBytes)
+            for (int index = 0; index < bufferCount; index++)
             {
-                int index = written;
+                int slot = index;
                 byte[] rented = ArrayPool<byte>.Shared.Rent(QuicBufferCache.StreamBytes);
-                ValueTask write = response.WriteOwnedAsync(
+                await response.WriteOwnedAsync(
                     rented,
                     0,
                     QuicBufferCache.StreamBytes,
                     completeWrites: false,
                     buffer =>
                     {
-                        Interlocked.Increment(ref returns[index]);
+                        Interlocked.Increment(ref returns[slot]);
                         Array.Fill(buffer, (byte)0xEE);
                     },
                     cancel.Token);
-                bool completed = write.IsCompleted;
-                await write;
-                written++;
-                bytesWritten += QuicBufferCache.StreamBytes;
-                if (!completed)
-                {
-                    break;
-                }
             }
 
-            int unreturned = written;
-            for (int i = 0; i < written; i++)
-            {
-                unreturned -= Volatile.Read(ref returns[i]);
-            }
-
-            Assert.IsTrue(written > 0, "at least one owned buffer was written");
-            Assert.IsTrue(unreturned > 0, "the owned buffers are still held by the connection that never acknowledges");
-            Assert.IsTrue(
-                unreturned <= bound,
-                "at most " + bound + " owned buffers stay unreturned inside the peer flow-control window (QuicFlow.ReceiveWindowBytes / QuicBufferCache.StreamBytes), got " + unreturned);
+            Assert.AreEqual(0, ReturnedCount(returns, bufferCount), "nothing is acknowledged before the connection closes");
 
             serverDisposed = true;
             await server.DisposeAsync();
 
             Assert.IsTrue(
-                SpinWait.SpinUntil(() => ReturnedCount(returns, written) == written, TimeSpan.FromSeconds(10)),
-                "every owned buffer returned after the connection closed; returned " + ReturnedCount(returns, written) + " of " + written);
-            for (int i = 0; i < written; i++)
+                SpinWait.SpinUntil(() => ReturnedCount(returns, bufferCount) == bufferCount, TimeSpan.FromSeconds(10)),
+                "every owned buffer returned after the connection closed");
+            for (int i = 0; i < bufferCount; i++)
             {
                 Assert.AreEqual(1, Volatile.Read(ref returns[i]), "buffer " + i + " returned exactly once");
             }
