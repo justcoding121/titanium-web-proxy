@@ -541,6 +541,28 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task IdleLoopAfterIncompleteSendDoesNotSpin()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QuicConnectionSession.IncompleteFlushForTest = pending.Task;
+        Task ping = pair.Server.PingAsync().AsTask();
+        await Task.Delay(40);
+        pending.TrySetResult(true);
+        await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await Task.Delay(50);
+        int turns = loop.TurnCountForTest;
+        await Task.Delay(250);
+        int idleTurns = loop.TurnCountForTest - turns;
+        Assert.IsTrue(idleTurns < 40, "an idle loop after one incomplete send must sleep, turns=" + idleTurns);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task IncompleteReceiveSendDoesNotParkTheLoop()
     {
         RequireLinuxLoop();
