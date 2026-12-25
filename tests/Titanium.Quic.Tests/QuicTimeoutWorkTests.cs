@@ -66,9 +66,11 @@ public sealed class QuicTimeoutWorkTests
     [TestMethod]
     public async Task AnIdleTimeoutCloseFailsAParkedPeerAcceptOffTheGate()
     {
-        using var core = new QuicConnectionCore();
+        // The idle timeout applies only after the handshake (RFC 9000 section 10.1).
+        using X509Certificate2 certificate = Certificate();
+        using var core = HandshakeClient(certificate, idleTimeoutMs: 1);
         var transport = new CountingTransport();
-        using var session = NewClientSession(core, transport, idleTimeoutMs: 1);
+        using var session = new QuicConnectionSession(core, transport, new IPEndPoint(IPAddress.Loopback, 9), new IPEndPoint(IPAddress.Loopback, 10), ownsTransport: false);
         await session.FlushAsync();
         ValueTask<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None);
         Assert.IsFalse(wait.IsCompleted);
