@@ -130,7 +130,7 @@ public sealed class QuicListenerFaultContainmentTests
     public async Task AFaultedReceiveLoopFailsAPendingAccept()
     {
         using X509Certificate2 certificate = Certificate();
-        ManagedQuicListener listener = await Listen(certificate);
+        ManagedQuicListener listener = ListenSingle(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         listener.FaultNextPassForTest = true;
         Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
@@ -374,7 +374,7 @@ public sealed class QuicListenerFaultContainmentTests
     public async Task AFaultedReceiveLoopFailsEveryPendingAccept()
     {
         using X509Certificate2 certificate = Certificate();
-        ManagedQuicListener listener = await Listen(certificate);
+        ManagedQuicListener listener = ListenSingle(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         Task<ManagedQuicConnection> first = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         Task<ManagedQuicConnection> second = listener.AcceptConnectionAsync(cancel.Token).AsTask();
@@ -766,7 +766,7 @@ public sealed class QuicListenerFaultContainmentTests
     public async Task AShardLoopFaultClosesItsTimerConnectionAndLaterAccepts()
     {
         using X509Certificate2 certificate = Certificate();
-        ManagedQuicListener listener = await Listen(certificate);
+        ManagedQuicListener listener = ListenSingle(certificate);
         try
         {
             using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -1233,6 +1233,12 @@ public sealed class QuicListenerFaultContainmentTests
         catch (OperationCanceledException)
         {
         }
+    }
+
+    private static ManagedQuicListener ListenSingle(X509Certificate2 certificate)
+    {
+        IUdpPacketTransport transport = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        return ListenOver(transport, certificate);
     }
 
     private static ManagedQuicListener ListenOver(IUdpPacketTransport transport, X509Certificate2 certificate, TimeSpan? handshakeTimeout = null) =>
