@@ -219,7 +219,7 @@ public sealed class ProtocolInvariantGapTests
         AssertRejected(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = endpoint,
-            IdleTimeout = TimeSpan.FromMilliseconds(-1),
+            IdleTimeout = TimeSpan.FromMilliseconds(-2),
         });
         AssertRejected(new ManagedQuicClientConnectionOptions
         {
