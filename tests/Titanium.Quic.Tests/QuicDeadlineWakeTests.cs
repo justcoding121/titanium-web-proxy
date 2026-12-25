@@ -85,6 +85,41 @@ public sealed class QuicDeadlineWakeTests
     }
 
     [TestMethod]
+    public void AnOverdueDeadlinePublishedAgainDoesNotPushTheTimerBack()
+    {
+        // An overdue deadline is armed for the retry floor. Every packet may publish it again before that time comes.
+        for (int attempt = 0; attempt < 200; attempt++)
+        {
+            int reads = 0;
+            using var wake = new QuicDeadlineWake(
+                () =>
+                {
+                    Interlocked.Increment(ref reads);
+                    return long.MaxValue;
+                },
+                _ => { });
+            long overdue = DateTimeOffset.UtcNow.UtcTicks - TimeSpan.FromMilliseconds(5).Ticks;
+            wake.Note(overdue);
+            long armed = wake.ArmedForTicks;
+            long start = DateTimeOffset.UtcNow.UtcTicks;
+            while (DateTimeOffset.UtcNow.UtcTicks - start < TimeSpan.TicksPerMillisecond / 10)
+            {
+                Thread.SpinWait(10);
+            }
+
+            wake.Note(overdue);
+            long again = wake.ArmedForTicks;
+            if (DateTimeOffset.UtcNow.UtcTicks < armed && Volatile.Read(ref reads) == 0)
+            {
+                Assert.AreEqual(armed, again);
+                return;
+            }
+        }
+
+        Assert.Inconclusive("the timer fired before the second publish in every attempt");
+    }
+
+    [TestMethod]
     public async Task AFailedFirstDeadlineStillServesTheSecond()
     {
         long earliest = DateTimeOffset.UtcNow.AddMilliseconds(20).UtcTicks;

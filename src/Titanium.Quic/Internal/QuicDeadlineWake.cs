@@ -78,7 +78,14 @@ internal sealed class QuicDeadlineWake : IDisposable
             delayTicks = minimum;
         }
 
-        _armedFor = now + delayTicks;
+        // An overdue deadline is published again with every packet. The time already armed for stays, or it would never come.
+        long target = now + delayTicks;
+        if (target >= _armedFor)
+        {
+            return;
+        }
+
+        _armedFor = target;
         EnsureTimerLocked();
         _timer!.Change(TimeSpan.FromTicks(delayTicks), Timeout.InfiniteTimeSpan);
     }
