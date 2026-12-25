@@ -569,6 +569,92 @@ public sealed class QuicFlowEdgeTests
         Assert.IsTrue(flow.LiveStreamCount >= 1);
     }
 
+    [TestMethod]
+    public void AResetAfterTheFinAndAllBytesDoesNotDiscardTheData()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [1, 2, 3, 4, 5], out ulong error, fin: true));
+        Assert.IsTrue(flow.NoteReset(streamId, 5, 42, out error));
+        Assert.AreEqual(0UL, error);
+        Assert.AreEqual(1, flow.LiveStreamCount, "the stream is still live until its bytes are read");
+
+        byte[] delivered = new byte[5];
+        Assert.AreEqual(5, flow.TakeNewDelivery(streamId, delivered, out bool fin, out bool reset));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5 }, delivered);
+        Assert.IsTrue(fin);
+        Assert.IsFalse(reset);
+        Assert.IsFalse(flow.TryGetPeerReset(streamId, 0, out _));
+        flow.TryExtendReadWindow(streamId, 5, out _, out _);
+        Assert.AreEqual(0, flow.LiveStreamCount);
+        Assert.AreEqual(1, flow.RetiredStreamsRecorded);
+        Assert.AreEqual(0, flow.TakeNewDelivery(streamId, new byte[1], out fin, out reset));
+        Assert.IsTrue(fin);
+        Assert.IsFalse(reset);
+    }
+
+    [TestMethod]
+    public void AResetWithoutAFinStillReportsReset()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [1, 2, 3, 4, 5], out ulong error));
+        Assert.IsTrue(flow.NoteReset(streamId, 5, 42, out error));
+        Assert.AreEqual(0UL, error);
+        Assert.AreEqual(1, flow.ResetsDelivered);
+        Assert.IsTrue(flow.TryGetPeerReset(streamId, 0, out long applicationError));
+        Assert.AreEqual(42L, applicationError);
+    }
+
+    [TestMethod]
+    public void AResetWithAGapBeforeTheFinStillReportsReset()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [1, 2], out ulong error));
+        Assert.IsTrue(flow.AcceptStream(streamId, 3, [4, 5], out error, fin: true));
+        Assert.IsTrue(flow.NoteReset(streamId, 5, 42, out error));
+        Assert.AreEqual(0UL, error);
+        Assert.AreEqual(1, flow.ResetsDelivered);
+        Assert.IsTrue(flow.TryGetPeerReset(streamId, 0, out long applicationError));
+        Assert.AreEqual(42L, applicationError);
+    }
+
+    [TestMethod]
+    public void AResetWithADifferentFinalSizeAfterTheFinIsAFinalSizeError()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [1, 2, 3, 4, 5], out ulong error, fin: true));
+        Assert.IsFalse(flow.NoteReset(streamId, 6, 0, out error));
+        Assert.AreEqual(QuicFlow.FinalSizeError, error);
+        Assert.AreEqual(0, flow.ResetsDelivered);
+    }
+
     private static void RetireClean(QuicFlow flow, ulong streamId)
     {
         Assert.AreEqual(1, flow.Queue(streamId, [1], out _));

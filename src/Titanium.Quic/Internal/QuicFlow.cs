@@ -1060,10 +1060,21 @@ internal sealed class QuicFlow
             return error == 0;
         }
 
+        if (stream.PeerFinished && stream.FinalSize != finalSize)
+        {
+            error = FinalSizeError;
+            return false;
+        }
+
         if (finalSize < stream.ReceivedEnd)
         {
             error = FinalSizeError;
             return false;
+        }
+
+        if (stream.PeerFinished && (ulong)stream.Receive.End >= stream.FinalSize)
+        {
+            return true;
         }
 
         stream.Reset = true;
