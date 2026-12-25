@@ -1,23 +1,8 @@
 name: managed-stack-proxy
 
-# Soft gate. TWP_MANAGED_TLS=1 turns both managed stacks on for the existing proxy suites.
-# A failure here is a triage item (managed bug, parity gap, or a test that assumes the platform stack).
-# The job stays green until that triage is the required gate.
+# Throwaway coverage spike. Never merge this branch.
 
 on:
-  pull_request:
-    branches:
-      - develop
-      - beta
-      - stable
-    paths:
-      - 'src/Titanium.Web.Proxy/**'
-      - 'src/Titanium.Tls/**'
-      - 'src/Titanium.Quic/**'
-      - 'src/Titanium.Net.Compatibility/**'
-      - 'tests/Titanium.Web.Proxy.UnitTests/**'
-      - 'tests/Titanium.Web.Proxy.IntegrationTests/**'
-      - '.github/workflows/managed-stack-proxy.yml'
   workflow_dispatch:
 
 permissions:
@@ -40,33 +25,35 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
-        continue-on-error: true
+      - name: Unit tests with coverage
         env:
           TWP_MANAGED_TLS: "1"
+          TITANIUM_NO_ELEVATE: "1"
+          TITANIUM_SKIP_ROOT_STORE_UI: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --collect:"Code Coverage" \
+            --results-directory artifacts/unit \
             --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
 
-      - name: Integration tests with the managed stack
-        id: integration
-        continue-on-error: true
+      - name: Integration tests with coverage
         env:
           TWP_MANAGED_TLS: "1"
+          TITANIUM_NO_ELEVATE: "1"
+          TITANIUM_SKIP_ROOT_STORE_UI: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
+            --collect:"Code Coverage" \
+            --results-directory artifacts/integration \
             --filter "TestCategory!=Slow"
 
-      - name: Record the soft result
+      - name: Upload coverage
         if: always()
-        run: |
-          {
-            echo "### Managed stack proxy suites"
-            echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
-            echo
-            echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-nopool-proxy
+          path: artifacts/**/*.coverage
+          if-no-files-found: error
+          retention-days: 1
