@@ -641,6 +641,15 @@ public sealed class H3OneThreadLoopTests
         QuicConnectionSession.HidePendingTransmitForTest = true;
         pending.TrySetResult(true);
         await ping.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime flushed = DateTime.UtcNow.AddSeconds(2);
+        while (pair.Server.SessionForTest.HasPendingTransmit && DateTime.UtcNow < flushed)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsFalse(
+            pair.Server.SessionForTest.HasPendingTransmit,
+            "the product flush must send the staged packet even when the test hook hides it");
         Assert.IsTrue(listener.OneThreadActiveForTest, "the product flush must not follow the test hook");
     }
 
