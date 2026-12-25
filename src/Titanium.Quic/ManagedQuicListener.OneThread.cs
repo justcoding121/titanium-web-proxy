@@ -17,7 +17,8 @@ public sealed partial class ManagedQuicListener
     // connection from consuming a whole wake while still batching acknowledgements for a short flight.
     internal const int OneThreadDatagramsPerConnection = 8;
 
-    // Posts waiting for one loop. A writer that finds the queue full waits off the loop; the loop never waits.
+    // Action posts waiting for one loop. No-wait flushes do not use this queue: they coalesce on the session.
+    // A writer that finds this queue full waits off the loop without spinning; the loop never waits.
     internal const int OneThreadPostCapacity = 1024;
 
     private OneThreadLoop[]? _oneThreadLoops;
@@ -149,6 +150,7 @@ public sealed partial class ManagedQuicListener
         private readonly UdpShard _shard;
         private readonly int _index;
         private readonly ConcurrentQueue<Action> _posts = new();
+        private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
@@ -259,26 +261,26 @@ public sealed partial class ManagedQuicListener
         internal void Post(Action work)
         {
             ArgumentNullException.ThrowIfNull(work);
-            if (Volatile.Read(ref _stop) != 0)
+            if (IsCurrent)
             {
-                work();
+                // The loop never waits on its own queue. A full queue still accepts work from this thread.
+                _posts.Enqueue(work);
+                Interlocked.Increment(ref _posted);
+                Wake();
                 return;
             }
 
-            SpinWait wait = default;
-            while (Interlocked.Increment(ref _posted) > OneThreadPostCapacity)
+            lock (_postGate)
             {
-                Interlocked.Decrement(ref _posted);
-                if (Volatile.Read(ref _stop) != 0)
+                while (Volatile.Read(ref _posted) >= OneThreadPostCapacity && Volatile.Read(ref _stop) == 0)
                 {
-                    work();
-                    return;
+                    Monitor.Wait(_postGate);
                 }
 
-                wait.SpinOnce();
+                _posts.Enqueue(work);
+                Interlocked.Increment(ref _posted);
             }
 
-            _posts.Enqueue(work);
             Wake();
         }
 
@@ -286,7 +288,12 @@ public sealed partial class ManagedQuicListener
         {
             if (!wait)
             {
-                Post(() => FlushOwned(session));
+                // One pending flag per session. Extra writers coalesce, and this path allocates nothing.
+                if (session.TryMarkLoopFlushPending())
+                {
+                    Wake();
+                }
+
                 return default;
             }
 
@@ -445,6 +452,7 @@ public sealed partial class ManagedQuicListener
 
                     DrainWake();
                     DrainPosts();
+                    DrainCoalescedFlushes();
                     bool udpReady = count == 0;
                     for (int i = 0; i < count; i++)
                     {
@@ -482,6 +490,7 @@ public sealed partial class ManagedQuicListener
             finally
             {
                 DrainPosts();
+                DrainCoalescedFlushes();
                 H3OneThreadGate.OnLoop = false;
                 H3OneThreadGate.CurrentLoop = null;
             }
@@ -558,6 +567,11 @@ public sealed partial class ManagedQuicListener
             while (_posts.TryDequeue(out Action? work))
             {
                 Interlocked.Decrement(ref _posted);
+                lock (_postGate)
+                {
+                    Monitor.PulseAll(_postGate);
+                }
+
                 try
                 {
                     work();
@@ -565,6 +579,34 @@ public sealed partial class ManagedQuicListener
                 catch (Exception)
                 {
                     // A posted callback that faults must not take the loop down.
+                }
+            }
+        }
+
+        private void DrainCoalescedFlushes()
+        {
+            Tracked[] snapshot;
+            lock (_owned)
+            {
+                snapshot = _owned.ToArray();
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                QuicConnectionSession session = snapshot[i].Session;
+                if (!session.LoopFlushPending || session.IsDisposed)
+                {
+                    continue;
+                }
+
+                session.ClearLoopFlushPending();
+                try
+                {
+                    FlushOwned(session);
+                }
+                catch (Exception)
+                {
+                    CloseOwned(snapshot[i]);
                 }
             }
         }
@@ -670,7 +712,11 @@ public sealed partial class ManagedQuicListener
             {
                 // A send that cannot finish now must not park the loop. The continuation posts the rest back here.
                 flush.ContinueWith(
-                    _ => Post(() => FlushOwned(session)),
+                    _ =>
+                    {
+                        session.TryMarkLoopFlushPending();
+                        Wake();
+                    },
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);

@@ -115,6 +115,9 @@ internal sealed class QuicConnectionSession : IDisposable
     // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
     private object? _oneThreadLoop;
 
+    // 1 while a no-wait flush is already posted to the owning loop. Extra writers coalesce onto that one flag.
+    private int _loopFlushPending;
+
     /// <summary>The one-thread loop that owns this session, or null.</summary>
     internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
 
@@ -131,6 +134,15 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
+
+    /// <summary>Marks a coalesced no-wait flush. Returns true when this caller is the one that must wake the loop.</summary>
+    internal bool TryMarkLoopFlushPending() => Interlocked.CompareExchange(ref _loopFlushPending, 1, 0) == 0;
+
+    /// <summary>Clears the coalesced flush flag so a later writer can post again.</summary>
+    internal void ClearLoopFlushPending() => Volatile.Write(ref _loopFlushPending, 0);
+
+    /// <summary>True when a no-wait flush is waiting for the owning loop.</summary>
+    internal bool LoopFlushPending => Volatile.Read(ref _loopFlushPending) != 0;
 
     /// <summary>Test hook. The next loop flush returns this task so an incomplete send can be observed.</summary>
     internal static Task? IncompleteFlushForTest;
