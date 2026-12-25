@@ -246,19 +246,34 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
-    public async Task AnOpenPostedFlushSocketFaultClosesThatSession()
+    public async Task ASendSocketFaultKeepsThatConnectionTransferring()
     {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
-        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         Task<ManagedQuicConnection> accept = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
         await using ManagedQuicConnection server = await accept;
-        client.SessionForTest.NextPostedFlushExceptionForTest = new SocketException();
-        client.SessionForTest.PostedFlushForTest();
-        await WaitClosed(client, cancel.Token);
-        Assert.IsTrue(client.SessionForTest.IsClosed, "an open posted-flush socket fault left the session open");
+        await using ManagedQuicStream first = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await using ManagedQuicStream second = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        client.SessionForTest.NextSendExceptionMinCountForTest = 2;
+        client.SessionForTest.NextSendExceptionForTest = new SocketException((int)SocketError.NetworkUnreachable);
+        var payload = new byte[8192];
+        for (int i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)((i * 7) + 3);
+        }
+
+        Task<byte[]> received = ReceiveOneAsync(server, payload.Length, cancel.Token);
+        await first.WriteAsync(payload, cancel.Token);
+        await first.CompleteWritesAsync(cancel.Token);
+        await WaitSendFaultAsync(client, cancel.Token);
+        byte[] actual = await received.WaitAsync(TimeSpan.FromSeconds(15), cancel.Token);
+        CollectionAssert.AreEqual(payload, actual, "the connection did not transfer its data after the failed send");
+        Assert.IsFalse(client.SessionForTest.IsClosed, "the send socket fault closed the client connection");
+        Assert.IsFalse(server.SessionForTest.IsClosed, "the send socket fault closed the server connection");
         await AssertNewClientConnects(listener, cancel.Token);
+        await client.CloseAsync(0, cancel.Token);
         await server.CloseAsync(0, cancel.Token);
     }
 
@@ -500,6 +515,36 @@ public sealed class QuicListenerFaultContainmentTests
                 Payloads.Add(text);
             }
         }
+    }
+
+    private static async Task WaitSendFaultAsync(ManagedQuicConnection client, CancellationToken cancellationToken)
+    {
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (client.SessionForTest.SendFaultsForTest == 0 && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancellationToken);
+        }
+
+        Assert.IsTrue(client.SessionForTest.SendFaultsForTest > 0, "the injected send fault was not used");
+    }
+
+    private static async Task<byte[]> ReceiveOneAsync(ManagedQuicConnection server, int length, CancellationToken cancellationToken)
+    {
+        await using ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancellationToken);
+        var buffer = new byte[length];
+        int read = 0;
+        while (read < length)
+        {
+            int count = await inbound.ReadAsync(buffer.AsMemory(read), cancellationToken);
+            if (count == 0)
+            {
+                throw new System.IO.EndOfStreamException("The stream ended after " + read + " of " + length + " bytes.");
+            }
+
+            read += count;
+        }
+
+        return buffer;
     }
 
     private static async Task DrainReadyAsync(ManagedQuicListener listener)

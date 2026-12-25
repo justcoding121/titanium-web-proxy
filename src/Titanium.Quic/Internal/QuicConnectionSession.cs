@@ -361,6 +361,28 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next <see cref="PostedFlush"/> throws this exception.</summary>
     internal Exception? NextPostedFlushExceptionForTest { get; set; }
 
+    private Exception? _nextSendExceptionForTest;
+
+    private int _sendFaultsForTest;
+
+    private int _nextSendExceptionMinCountForTest = 1;
+
+    /// <summary>Test hook. The next socket send fails with this exception.</summary>
+    internal Exception? NextSendExceptionForTest
+    {
+        get => Volatile.Read(ref _nextSendExceptionForTest);
+        set => Volatile.Write(ref _nextSendExceptionForTest, value);
+    }
+
+    /// <summary>Test hook. The next socket send fails only when it carries at least this many datagrams.</summary>
+    internal int NextSendExceptionMinCountForTest
+    {
+        get => Volatile.Read(ref _nextSendExceptionMinCountForTest);
+        set => Volatile.Write(ref _nextSendExceptionMinCountForTest, value);
+    }
+
+    internal int SendFaultsForTest => Volatile.Read(ref _sendFaultsForTest);
+
     /// <summary>Test hook. The next <see cref="Close"/> throws.</summary>
     internal bool FaultNextCloseForTest { get; set; }
 
@@ -1896,9 +1918,14 @@ internal sealed class QuicConnectionSession : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             // The receive loop queued this send and does not await it. An exception that leaves this pool item
-            // takes the process down. A disposed, cancelled, or socket fault while closing ends quietly; the same
-            // fault on an open session closes that connection.
-            if (error is OperationCanceledException or ObjectDisposedException or SocketException && IsClosing)
+            // takes the process down. A socket send fault is loss recovery's to retry; a disposed or cancelled
+            // fault while closing ends quietly; the same fault on an open session closes that connection.
+            if (error is SocketException)
+            {
+                return;
+            }
+
+            if (error is OperationCanceledException or ObjectDisposedException && IsClosing)
             {
                 return;
             }
@@ -2783,6 +2810,15 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool TryTransmit(ReadOnlyMemory<byte>[] slices, int count, out ValueTask<int> send, out Exception? error)
     {
+        if (count >= Volatile.Read(ref _nextSendExceptionMinCountForTest)
+            && Interlocked.Exchange(ref _nextSendExceptionForTest, null) is { } sendFault)
+        {
+            Interlocked.Increment(ref _sendFaultsForTest);
+            send = default;
+            error = sendFault;
+            return false;
+        }
+
         try
         {
 #if QUIC_TRACE
@@ -3674,11 +3710,18 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>
     /// Closes this session after an unexpected timeout or flush fault. The timer path uses the same helper.
-    /// Out of memory is left to the caller. A disposed or cancelled fault while closing stays quiet; the same
-    /// fault on an open session closes that connection.
+    /// Out of memory is left to the caller. A failed socket send stays with loss recovery. A disposed or cancelled
+    /// fault while closing stays quiet; the same fault on an open session closes that connection.
     /// </summary>
     internal void CloseAfterFault(Exception exception)
     {
+        // A failed socket send is loss: the packet stays in flight and loss recovery sends it again. On develop every
+        // send path swallowed this socket error and kept the connection open.
+        if (exception is SocketException)
+        {
+            return;
+        }
+
         if (exception is OperationCanceledException or ObjectDisposedException && IsClosing)
         {
             return;
