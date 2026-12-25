@@ -839,10 +839,10 @@ public sealed partial class ManagedQuicListener
         }
 
         /// <summary>Test hook. Leaves coalesced flushes pending so a retry must use product transmit state.</summary>
-        internal static bool SkipCoalescedFlushForTest;
+        internal bool SkipCoalescedFlushForTest;
 
         /// <summary>Test hook. Leaves UDP receives queued so a pending send can only leave through the pending-flush list.</summary>
-        internal static bool SkipUdpDrainForTest;
+        internal bool SkipUdpDrainForTest;
 
         private void DrainCoalescedFlushes()
         {
