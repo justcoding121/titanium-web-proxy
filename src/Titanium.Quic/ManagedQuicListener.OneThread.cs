@@ -1067,15 +1067,9 @@ public sealed partial class ManagedQuicListener
 
         private void FlushPendingSends()
         {
-            QuicConnectionSession[] snapshot;
-            lock (_owned)
+            for (int i = 0; i < _pendingSends.Count; i++)
             {
-                snapshot = _pendingSends.ToArray();
-            }
-
-            for (int i = 0; i < snapshot.Length; i++)
-            {
-                QuicConnectionSession session = snapshot[i];
+                QuicConnectionSession session = _pendingSends[i];
                 if (session.IsDisposed)
                 {
                     _pendingSends.Remove(session);
