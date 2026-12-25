@@ -38,8 +38,8 @@ public class RunCommandRoutesReloadOverloadAndCertBehaviorTests
         var path = Path.Combine(dir, "twp.yaml");
         await File.WriteAllTextAsync(path, RoutesYaml(port, clusterId: "before", destinationPort: 9));
 
-        var stdout = new StringWriter();
-        var stderr = new StringWriter();
+        var stdout = new LockedStringWriter();
+        var stderr = new LockedStringWriter();
         var previousOut = Console.Out;
         var previousErr = Console.Error;
         using var cts = new CancellationTokenSource();
@@ -108,7 +108,7 @@ public class RunCommandRoutesReloadOverloadAndCertBehaviorTests
                   readyzFailsOnCritical: true
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -245,7 +245,7 @@ public class RunCommandRoutesReloadOverloadAndCertBehaviorTests
               localZone: "from-file"
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         try

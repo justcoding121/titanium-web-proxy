@@ -38,7 +38,7 @@ public class RunCommandHttpFlagsAndReloadHelpBehaviorTests
               drainTimeoutSeconds: 0
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try

@@ -59,7 +59,7 @@ public class RunCommandAccessLogStaticAndHealthcheckBehaviorTests
             ctx.Response.Close();
         });
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -140,7 +140,7 @@ public class RunCommandAccessLogStaticAndHealthcheckBehaviorTests
                 sampleRate: 0
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -196,7 +196,7 @@ public class RunCommandAccessLogStaticAndHealthcheckBehaviorTests
               drainTimeoutSeconds: 0
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
