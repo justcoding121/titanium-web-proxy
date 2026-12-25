@@ -1684,6 +1684,115 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _staged[physical] = staged;
     }
 
+    /// <summary>
+    /// Re-seals an overtaken staged packet with the next free packet number under the current key and phase.
+    /// Prefers the shared flight buffer when the packet still fits there, so batched sends stay contiguous.
+    /// </summary>
+    private bool ResealStagedForNumber(int physical, out Staged staged)
+    {
+        staged = _staged[physical];
+        QuicPlaintextSpans? payload = staged.Payload;
+        QuicPacketProtector? protector = Protector(QuicPacketKind.OneRtt, send: true);
+        if (payload is null || protector is null)
+        {
+            return false;
+        }
+
+        byte[] destinationId = DestinationId();
+        ulong number = NextPacketNumber(QuicPacketKind.OneRtt);
+        int newLength = ShortPacketOverhead(destinationId.Length) + payload.TotalLength;
+        bool inPlace = staged.Shared
+            && staged.Buffer is not null
+            && newLength <= staged.Length
+            && staged.Offset >= 0
+            && staged.Offset <= staged.Buffer.Length - newLength;
+        byte[]? rented = null;
+        if (!inPlace)
+        {
+            rented = _buffers.Rent(Math.Max(newLength, staged.Length + 64));
+        }
+
+        var buffer = new SealBuffer(null, false, 0);
+        if (!TryPrepareOneRttSend(QuicPacketKind.OneRtt, ref protector, buffer, out bool keyPhase))
+        {
+            if (rented is not null)
+            {
+                _buffers.Return(rented);
+            }
+
+            return false;
+        }
+
+        int written = inPlace
+            ? QuicPackets.SealShort(staged.Buffer.AsSpan(staged.Offset), destinationId, number, payload.Spans, protector, keyPhase)
+            : QuicPackets.SealShort(rented!, destinationId, number, payload.Spans, protector, keyPhase);
+        if (written == 0)
+        {
+            if (rented is not null)
+            {
+                _buffers.Return(rented);
+            }
+
+            if (inPlace)
+            {
+                RetireStagedAfterFailedReseal(physical);
+            }
+
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
+            }
+
+            return false;
+        }
+
+        bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+        if (counts && !staged.Pmtu)
+        {
+            _stagedCountedBytes += written - staged.Length;
+        }
+
+        if (!inPlace)
+        {
+            if (staged.Shared)
+            {
+                _stagedSharedCount--;
+            }
+            else if (staged.Buffer is not null)
+            {
+                _buffers.Return(staged.Buffer);
+            }
+
+            staged.Buffer = rented!;
+            staged.Offset = 0;
+            staged.Shared = false;
+        }
+
+        staged.Length = written;
+        staged.Number = number;
+        staged.KeyPhase = keyPhase;
+        staged.DestinationId = destinationId;
+        _staged[physical] = staged;
+        AdvancePacketNumber(QuicPacketKind.OneRtt, number);
+        return true;
+    }
+
+    private void RetireStagedAfterFailedReseal(int physical)
+    {
+        Staged staged = _staged[physical];
+        QuicPlaintextSpans? payload = staged.Payload;
+        // The failed in-place seal destroyed the sealed bytes in the shared buffer. The retransmission copy still
+        // holds the plaintext, so hand it back for retransmission instead of dropping the stream bytes.
+        RetireStaged(physical);
+        if (payload is null)
+        {
+            return;
+        }
+
+        Retransmit(QuicPacketKind.OneRtt, payload);
+        payload.Release(_buffers);
+    }
+
     private bool ApplyRetireConnectionIdFrame(in QuicFrame frame)
     {
         if (!_ids.TryRetire(frame.Sequence, out ulong error))
@@ -2605,6 +2714,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 _keys.NoteSealed(number);
             }
 
+            OneRttSealedForTest?.Invoke(number, _keys is not null && _keys.SendPhase);
             _pnApplication++;
             return;
         }
@@ -2613,6 +2723,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     internal bool SendKeyPhase => _keys is not null && _keys.SendPhase;
+
+    /// <summary>Test hook. Called with the number and key phase of every sealed 1-RTT packet.</summary>
+    internal Action<ulong, bool>? OneRttSealedForTest { get; set; }
 
     internal void SetAeadLimitsForTests(ulong confidentiality, ulong integrity)
     {

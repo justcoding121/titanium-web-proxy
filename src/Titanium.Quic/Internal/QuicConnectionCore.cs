@@ -269,6 +269,10 @@ internal sealed partial class QuicConnectionCore
     // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
     private int _prepared = -1;
 
+    // Highest 1-RTT packet number already sent, ACK-only and probes included. A data packet
+    // staged before a higher number left is resealed with a fresh number just before it goes.
+    private ulong _highestSentOneRtt;
+
     // RFC 9002 section 7.7 send pacing. It refuses a data packet whose tokens are not there yet and publishes the
     // time they will be; the connection loop wakes on that deadline and drains again.
     private readonly QuicPacer _pacer = new();
@@ -732,6 +736,28 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
+        if (staged.Kind == QuicPacketKind.OneRtt
+            && staged.Payload is not null
+            && !staged.Probe
+            && !staged.Pmtu
+            && staged.Number < _highestSentOneRtt)
+        {
+            if (!ResealStagedForNumber(chosen, out staged))
+            {
+                return false;
+            }
+
+            // A longer packet number can make the packet longer: the extra bytes must still fit
+            // the budget, the path, the path ceiling and the congestion window, or it stays staged.
+            if (staged.Length > budget
+                || !Fits(staged.Path, staged.Length, out _)
+                || (!staged.Pmtu && !staged.Unreliable && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
+                || !_loss.Allows(staged.Length, staged.Kind))
+            {
+                return false;
+            }
+        }
+
         _prepared = chosen;
         shared = staged.Shared;
         length = staged.Length;
@@ -803,6 +829,11 @@ internal sealed partial class QuicConnectionCore
         state.Sent += staged.Length;
         _paths[pathIndex] = state;
         path = staged.Path;
+        if (staged.Kind == QuicPacketKind.OneRtt && staged.Number > _highestSentOneRtt)
+        {
+            _highestSentOneRtt = staged.Number;
+        }
+
         if (staged.Exempt && !staged.Pmtu && !staged.Probe && QuicPathCounters.Enabled)
         {
             QuicPathCounters.AckOnly();
