@@ -295,7 +295,14 @@ internal sealed partial class QuicConnectionCore
         // A send the congestion window is refusing becomes possible when an acknowledgement arrives
         // or when loss recovery fires. Waking on the smoothed round trip only to retry it keeps a
         // sub-millisecond timer due, and the loop never waits for that acknowledgement.
-        Consider(_idleDeadline, ref soonest);
+        // Idle discard waits until the handshake completes. A short advertised timeout, raised only to three
+        // probe timeouts, can otherwise expire while the peer's Finished is still in flight; the handshake
+        // timeout is what ends a handshake that never finishes.
+        if (HandshakeComplete)
+        {
+            Consider(_idleDeadline, ref soonest);
+        }
+
         Consider(_keepAliveDeadline, ref soonest);
         Consider(AckDeadline, ref soonest);
         // A packet the pacer withheld becomes sendable when its tokens are back, and the loop must wake for it.
@@ -343,6 +350,13 @@ internal sealed partial class QuicConnectionCore
             AcceptDatagram(datagram);
         }
 
+        // The packet that completes the handshake restarts the idle clock from this moment, so a deadline armed
+        // while the handshake was still open cannot fire on the first tick after completion.
+        if (HandshakeComplete)
+        {
+            ArmIdle(_now);
+        }
+
         ArmKeepAlive();
     }
 
@@ -352,7 +366,7 @@ internal sealed partial class QuicConnectionCore
         _now = now;
         ConfirmServerHandshake();
 
-        if (_idleDeadline is DateTimeOffset idle && now >= idle)
+        if (HandshakeComplete && _idleDeadline is DateTimeOffset idle && now >= idle)
         {
             IdleTimedOut = true;
             IsClosed = true;
