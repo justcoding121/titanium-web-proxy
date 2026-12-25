@@ -44,6 +44,34 @@ public sealed class QuicIdleOverflowTests
     }
 
     [TestMethod]
+    public void ASixtyDayPeerIdleTimeoutDoesNotThrow()
+    {
+        using X509Certificate2 certificate = Certificate();
+        Handshake(certificate, clientIdleMs: 60UL * 24 * 60 * 60 * 1000, serverIdleMs: 0, out QuicConnectionCore client, out QuicConnectionCore server);
+        using (client)
+        using (server)
+        {
+            Assert.IsFalse(server.IsClosed, "a peer max_idle_timeout of 60 days closed the server");
+            Assert.IsFalse(client.IsClosed, "a local max_idle_timeout of 60 days closed the client");
+            Assert.IsFalse(server.HandleTimeout(Now + TimeSpan.FromDays(59)) && server.IdleTimedOut);
+        }
+    }
+
+    [TestMethod]
+    public void ATenThousandYearPeerIdleTimeoutDoesNotThrow()
+    {
+        using X509Certificate2 certificate = Certificate();
+        Handshake(certificate, clientIdleMs: 10000UL * 365 * 24 * 60 * 60 * 1000, serverIdleMs: 0, out QuicConnectionCore client, out QuicConnectionCore server);
+        using (client)
+        using (server)
+        {
+            Assert.IsFalse(server.IsClosed, "a peer max_idle_timeout of 10,000 years closed the server");
+            Assert.IsFalse(client.IsClosed, "a local max_idle_timeout of 10,000 years closed the client");
+            Assert.IsFalse(server.HandleTimeout(Now + TimeSpan.FromSeconds(30)) && server.IdleTimedOut);
+        }
+    }
+
+    [TestMethod]
     public void AMaxValueLocalIdleTimeoutDoesNotThrow()
     {
         using X509Certificate2 certificate = Certificate();
