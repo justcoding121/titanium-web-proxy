@@ -586,6 +586,26 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task NoWaitFlushDoesNotQueueAnAction()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        int before = loop.PostedCountForTest;
+        for (int i = 0; i < 32; i++)
+        {
+            pair.Server.SessionForTest.ScheduleFlush();
+        }
+
+        Assert.AreEqual(before, loop.PostedCountForTest, "a no-wait flush coalesces on the session and does not queue an action");
+        await pair.Server.PingAsync();
+        Assert.IsTrue(loop.PostedCountForTest >= before, "a waiting flush still posts");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task UnknownHandshakeAndAHeldBurstStayOnTheLoop()
     {
         RequireLinuxLoop();

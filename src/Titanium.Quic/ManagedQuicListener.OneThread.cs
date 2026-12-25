@@ -195,6 +195,8 @@ public sealed partial class ManagedQuicListener
 
         internal int WakeCountForTest => Volatile.Read(ref _wakeCount);
 
+        internal int PostedCountForTest => Volatile.Read(ref _posted);
+
         internal int OwnedCountForTest
         {
             get
