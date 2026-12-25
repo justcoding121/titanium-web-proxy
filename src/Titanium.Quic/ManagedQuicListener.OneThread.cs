@@ -1154,13 +1154,6 @@ public sealed partial class ManagedQuicListener
                     continue;
                 }
 
-                long due = tracked.Session.NextTimeoutTicksFast();
-                bool handshakeDue = !tracked.Connection.HandshakeCompleted && tracked.Deadline.UtcTicks <= nowTicks;
-                if ((due == 0 || due > nowTicks) && !handshakeDue)
-                {
-                    continue;
-                }
-
                 try
                 {
                     Interlocked.Increment(ref _timeoutWalks);
