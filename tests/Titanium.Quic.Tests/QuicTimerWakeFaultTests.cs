@@ -22,7 +22,9 @@ public sealed class QuicTimerWakeFaultTests
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        var listened = ListenWithTransport(certificate);
+        await using ManagedQuicListener listener = listened.Listener;
+        FaultOnceTransport listenerTransport = listened.Transport;
         await using ManagedQuicConnection clientA = await Connect(listener, cancel.Token);
         await using ManagedQuicConnection serverA = await listener.AcceptConnectionAsync(cancel.Token);
         await using ManagedQuicConnection clientB = await Connect(listener, cancel.Token);
@@ -51,14 +53,15 @@ public sealed class QuicTimerWakeFaultTests
             }
 
             Assert.IsTrue(serverA.SessionForTest.FastClosed, serverA.SessionForTest.CloseDiagnostics());
-            int sentB = serverB.SessionForTest.DatagramsSentForTest;
+            IPEndPoint serverBDestination = clientB.LocalEndPoint;
+            int sentB = listenerTransport.DatagramsSentTo(serverBDestination);
             DateTimeOffset probeLimit = DateTimeOffset.UtcNow.AddSeconds(3);
-            while (serverB.SessionForTest.DatagramsSentForTest <= sentB && DateTimeOffset.UtcNow < probeLimit)
+            while (listenerTransport.DatagramsSentTo(serverBDestination) <= sentB && DateTimeOffset.UtcNow < probeLimit)
             {
                 await Task.Delay(20, cancel.Token);
             }
 
-            Assert.IsTrue(serverB.SessionForTest.DatagramsSentForTest > sentB, "the other connection's timer must still fire");
+            Assert.IsTrue(listenerTransport.DatagramsSentTo(serverBDestination) > sentB, "the other connection's timer must still fire");
             Assert.IsFalse(serverB.SessionForTest.FastClosed, serverB.SessionForTest.CloseDiagnostics());
             Assert.IsTrue(listener.TimeoutPassesForTest > 0);
             Assert.IsTrue(listener.WakeTimeoutPassesForTest > 0);
@@ -118,6 +121,68 @@ public sealed class QuicTimerWakeFaultTests
         Assert.AreEqual(1, await inbound.ReadAsync(got, cancel.Token));
         Assert.AreEqual(2, got[0]);
         Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ATimeoutFaultWakesAParkedClientRead()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        var connected = await ConnectWithFaultTransport(listener, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        await Handshake(client, server, cancel.Token);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        _ = await server.AcceptInboundStreamAsync(cancel.Token);
+        await WaitUntilQuiet(client.SessionForTest, cancel.Token);
+        await WaitUntilParkedClient(client.SessionForTest, cancel.Token);
+
+        byte[] buffer = new byte[1];
+        Task<int> parked = outbound.ReadAsync(buffer, cancel.Token).AsTask();
+        await WaitUntilParkedRead(outbound, cancel.Token);
+
+        var hold = new SemaphoreSlim(0, 1);
+        server.SessionForTest.HoldForTest = hold;
+        try
+        {
+            client.SessionForTest.FaultNextTimeoutForTest = true;
+            await outbound.WriteAsync(new byte[] { 2 }, cancel.Token);
+            await AssertReadEndsWithinFiveSeconds(parked, cancel.Token);
+        }
+        finally
+        {
+            server.SessionForTest.HoldForTest = null;
+            hold.Release();
+            hold.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task APostedFlushFaultWakesAParkedClientRead()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        var connected = await ConnectWithFaultTransport(listener, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        await Handshake(client, server, cancel.Token);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        _ = await server.AcceptInboundStreamAsync(cancel.Token);
+        await WaitUntilQuiet(client.SessionForTest, cancel.Token);
+        await WaitUntilParkedClient(client.SessionForTest, cancel.Token);
+
+        byte[] buffer = new byte[1];
+        Task<int> parked = outbound.ReadAsync(buffer, cancel.Token).AsTask();
+        await WaitUntilParkedRead(outbound, cancel.Token);
+
+        client.SessionForTest.Send((ulong)outbound.Id, new byte[] { 2 });
+        connected.Transport.FailNextSend(new InvalidOperationException("injected send fault"));
+        client.SessionForTest.PostedFlushForTest();
+        await AssertReadEndsWithinFiveSeconds(parked, cancel.Token);
     }
 
     [TestMethod]
@@ -216,11 +281,59 @@ public sealed class QuicTimerWakeFaultTests
         ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
             ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
-            {
-                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
-            }),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(ServerOptions(certificate)),
         }, cancellationToken).AsTask();
+
+    private static ManagedQuicServerConnectionOptions ServerOptions(X509Certificate2 certificate) => new()
+    {
+        ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+    };
+
+    private static (ManagedQuicListener Listener, FaultOnceTransport Transport) ListenWithTransport(X509Certificate2 certificate)
+    {
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 1024 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new FaultOnceTransport(inner);
+        ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => ValueTask.FromResult(ServerOptions(certificate)),
+            TimeSpan.FromSeconds(10));
+        return (listener, transport);
+    }
+
+    private static async Task WaitUntilParkedRead(ManagedQuicStream stream, CancellationToken cancellationToken)
+    {
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (DateTimeOffset.UtcNow < limit)
+        {
+            if (stream.MayTakePrePulledRead)
+            {
+                return;
+            }
+
+            await Task.Delay(10, cancellationToken);
+        }
+
+        throw new AssertFailedException("The read did not park.");
+    }
+
+    private static async Task AssertReadEndsWithinFiveSeconds(Task<int> read, CancellationToken cancellationToken)
+    {
+        Task finished = await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken));
+        Assert.AreSame(read, finished, "the parked read did not end within 5 seconds");
+        try
+        {
+            Assert.AreEqual(0, await read);
+        }
+        catch (Exception exception) when (exception is QuicException or System.IO.IOException or ObjectDisposedException)
+        {
+        }
+    }
 
     private static Task<ManagedQuicConnection> Connect(ManagedQuicListener listener, CancellationToken cancellationToken) =>
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
@@ -272,70 +385,6 @@ public sealed class QuicTimerWakeFaultTests
             await session.StopAsync().ConfigureAwait(false);
             session.Dispose();
             throw;
-        }
-    }
-
-    private sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdpTransport
-    {
-        private readonly IUdpPacketTransport _inner;
-
-        private readonly IBatchReceiveUdpTransport? _batch;
-
-        private int _failNextSend;
-
-        public FaultOnceTransport(IUdpPacketTransport inner)
-        {
-            _inner = inner;
-            _batch = inner as IBatchReceiveUdpTransport;
-        }
-
-        public IPEndPoint LocalEndpoint => _inner.LocalEndpoint;
-
-        public int MaximumDatagramSize => _inner.MaximumDatagramSize;
-
-        public bool DatagramPending => _inner.DatagramPending;
-
-        public int ReceiveBufferBytes => _inner.ReceiveBufferBytes;
-
-        public int SendBufferBytes => _inner.SendBufferBytes;
-
-        public int PathProbeLimit => _inner.PathProbeLimit;
-
-        public bool HasBufferedDatagrams => _batch?.HasBufferedDatagrams ?? false;
-
-        public void FailNextSend() => Volatile.Write(ref _failNextSend, 1);
-
-        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
-        {
-            ThrowIfFaultArmed();
-            return _inner.SendAsync(datagram, destination, cancellationToken);
-        }
-
-        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
-        {
-            ThrowIfFaultArmed();
-            return _inner.SendBatchAsync(datagrams, destination, cancellationToken);
-        }
-
-        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
-            _inner.ReceiveAsync(buffer, cancellationToken);
-
-        public int ReceiveQueued(int limit) => _inner.ReceiveQueued(limit);
-
-        public void ReleaseQueued() => _inner.ReleaseQueued();
-
-        public ReadOnlySpan<byte> QueuedDatagram(int index) => _inner.QueuedDatagram(index);
-
-        public IPEndPoint QueuedRemote(int index) => _inner.QueuedRemote(index);
-
-        public void Dispose() => _inner.Dispose();
-
-        private void ThrowIfFaultArmed()
-        {
-            if (Interlocked.Exchange(ref _failNextSend, 0) != 0)
-            {
-                throw new SocketException((int)SocketError.NetworkUnreachable);
-            }
         }
     }
 

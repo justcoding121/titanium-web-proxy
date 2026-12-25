@@ -58,25 +58,12 @@ public sealed class QuicTimerWakeTests
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
-        {
-            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
-            {
-                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
-            }),
-        }, cancel.Token);
+        var listened = ListenWithTransport(certificate);
+        await using ManagedQuicListener listener = listened.Listener;
+        FaultOnceTransport listenerTransport = listened.Transport;
         Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
-        {
-            RemoteEndPoint = listener.LocalEndPoint,
-            IdleTimeout = idle,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions
-            {
-                TargetHost = "localhost",
-                RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
-            },
-        }, cancel.Token);
+        var connected = await ConnectWithTransport(listener, idle, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
         await using ManagedQuicConnection server = await accepted;
 
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -87,6 +74,8 @@ public sealed class QuicTimerWakeTests
 
         QuicConnectionSession writer = writerIsServer ? server.SessionForTest : client.SessionForTest;
         QuicConnectionSession peer = writerIsServer ? client.SessionForTest : server.SessionForTest;
+        FaultOnceTransport writerTransport = writerIsServer ? listenerTransport : connected.Transport;
+        IPEndPoint writerDestination = writerIsServer ? client.LocalEndPoint : listener.LocalEndPoint;
         await WaitUntilQuiet(writer, idle, cancel.Token);
         int expectWait = idle <= TimeSpan.Zero ? 1 : 2;
         await WaitUntilParked(listener, writer, writerIsServer, expectWait, cancel.Token);
@@ -103,7 +92,7 @@ public sealed class QuicTimerWakeTests
                 Assert.IsTrue(due < DateTimeOffset.UtcNow.AddSeconds(10), "the armed deadline must be earlier than the idle wait the loop already started");
             }
 
-            int sent = writer.DatagramsSentForTest;
+            int sent = writerTransport.DatagramsSentTo(writerDestination);
             DateTimeOffset limit = due + TimeSpan.FromSeconds(2);
             if (limit > DateTimeOffset.UtcNow.AddSeconds(8))
             {
@@ -111,7 +100,7 @@ public sealed class QuicTimerWakeTests
             }
 
             bool woke = false;
-            while (writer.DatagramsSentForTest <= sent && DateTimeOffset.UtcNow < limit)
+            while (writerTransport.DatagramsSentTo(writerDestination) <= sent && DateTimeOffset.UtcNow < limit)
             {
                 int wait = writerIsServer ? listener.ReceiveWaitForTest : writer.ReceiveWaitForTest;
                 if (wait == 0)
@@ -122,7 +111,7 @@ public sealed class QuicTimerWakeTests
                 await Task.Delay(20, cancel.Token);
             }
 
-            if (writer.DatagramsSentForTest > sent)
+            if (writerTransport.DatagramsSentTo(writerDestination) > sent)
             {
                 return true;
             }
@@ -133,7 +122,7 @@ public sealed class QuicTimerWakeTests
             }
 
             Assert.Fail(
-                "the loss probe must leave about when it is due; sent=" + writer.DatagramsSentForTest
+                "the loss probe must leave about when it is due; sent=" + writerTransport.DatagramsSentTo(writerDestination)
                 + " before=" + sent
                 + " due=" + due.ToString("o")
                 + " next=" + (writer.NextTimeout()?.ToString("o") ?? "none"));
@@ -197,6 +186,69 @@ public sealed class QuicTimerWakeTests
             "The receive loop was not parked before the write. wait="
             + (writerIsServer ? listener.ReceiveWaitForTest : writer.ReceiveWaitForTest)
             + " expect=" + expectWait);
+    }
+
+    private static (ManagedQuicListener Listener, FaultOnceTransport Transport) ListenWithTransport(X509Certificate2 certificate)
+    {
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 1024 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new FaultOnceTransport(inner);
+        ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+            TimeSpan.FromSeconds(10));
+        return (listener, transport);
+    }
+
+    private static async Task<(ManagedQuicConnection Connection, FaultOnceTransport Transport)> ConnectWithTransport(
+        ManagedQuicListener listener,
+        TimeSpan idle,
+        CancellationToken cancellationToken)
+    {
+        IPEndPoint remote = listener.LocalEndPoint;
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 512 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new FaultOnceTransport(inner);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
+        try
+        {
+            core.UseServerCertificateValidation(QuicTestCertificates.Accept);
+            core.UseRevocationMode(X509RevocationMode.NoCheck);
+            ulong idleMs = idle <= TimeSpan.Zero ? 0UL : (ulong)idle.TotalMilliseconds;
+            byte[] localId = QuicConnectionSession.NewConnectionId();
+            core.StartClient(
+                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
+                localId,
+                QuicConnectionSession.NewConnectionId(),
+                QuicConnectionSession.Parameters(client: true, localId, 16, 16, idleMs, 0),
+                default,
+                "localhost",
+                QuicConnectionSession.ProtocolNames(null));
+            session.StartClientLoop();
+            var connection = new ManagedQuicConnection(session);
+            await session.Handshake.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return (connection, transport);
+        }
+        catch
+        {
+            await session.StopAsync().ConfigureAwait(false);
+            session.Dispose();
+            throw;
+        }
     }
 
     private static X509Certificate2 Certificate()

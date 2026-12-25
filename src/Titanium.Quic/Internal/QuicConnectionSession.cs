@@ -272,11 +272,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal int ActorInlineRunsForTest => Volatile.Read(ref _actorInlineRuns);
 
-    // Counts datagrams this session offered to the socket. A loss-probe test reads it to see a retransmit leave.
-    private int _datagramsSent;
-
-    internal int DatagramsSentForTest => Volatile.Read(ref _datagramsSent);
-
     // 1 while the client loop is inside a receive wait that has no deadline, 2 while that wait has a deadline, otherwise 0.
     private int _receiveWaitForTest;
 
@@ -1007,13 +1002,22 @@ internal sealed class QuicConnectionSession : IDisposable
 
         try
         {
-            Timeout(now);
-            RequestFlush();
+            Timeout(now, out bool flush, out bool notify);
+            if (flush)
+            {
+                RequestFlush();
+            }
+
+            if (notify)
+            {
+                NotifyStreams();
+            }
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The receive loop closes a live connection on the same fault. The timer thread must not end the process.
             FaultIfAlive(_stop.Token);
+            NotifyStreams();
         }
     }
 
@@ -1891,6 +1895,7 @@ internal sealed class QuicConnectionSession : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             FaultIfAlive(_stop.Token);
+            NotifyStreams();
         }
     }
 
@@ -2769,7 +2774,6 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
             QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
 #endif
-            Interlocked.Add(ref _datagramsSent, count);
             send = count == 1
                 ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
                 : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);
