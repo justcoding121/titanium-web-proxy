@@ -540,6 +540,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryGetPeerStop(ulong streamId, out long applicationError) =>
         _flow.TryGetPeerStop(streamId, out applicationError);
 
+    internal bool TryGetLocalReset(ulong streamId, out long applicationError) =>
+        _flow.TryGetLocalReset(streamId, out applicationError);
+
     internal void NotePeerStopForTest(ulong streamId, long applicationError) =>
         _flow.ForcePeerStopForTest(streamId, applicationError);
 
@@ -3450,6 +3453,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int count = QuicFrameWriter.Write(in reset, default, frame);
         if (count > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, new SealExtras(probe: true)) > 0)
         {
+            _flow.NoteLocalReset(streamId, errorCode);
             _flow.NoteLocalSendClosed(streamId);
             EmitPendingMaxStreams();
         }
