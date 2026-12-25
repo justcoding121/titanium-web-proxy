@@ -184,30 +184,46 @@ public class XdsSnapshotGapBehaviorTests
     public async Task ControlPlaneThatHangsUpAtOnce_IsNotRedialedInATightLoop()
     {
         // Bug class: a clean stream end skipped the backoff, so a server closing every stream was hammered.
-        var state = new FakeAdsState { CloseStreamsImmediately = true };
-        await using var server = new FakeAdsServer(state);
-        await server.StartAsync();
-        await using var client = new AdsClient(new AdsClientOptions
-        {
-            ServerAddress = server.Address,
-            Node = new Node { Id = "hangup", Cluster = "test" },
-            ResourceTypeOrder = [XdsTypeUrls.Cluster],
-            ReconnectDelay = TimeSpan.FromMilliseconds(400),
-        });
+        FakeAdsServer? server = null;
+        AdsClient? client = null;
+        var phase = "init";
+        await AdsPhase.WithStateOnTimeout(
+            async () =>
+            {
+                phase = "start-server";
+                var state = new FakeAdsState { CloseStreamsImmediately = true };
+                await using var s = new FakeAdsServer(state);
+                server = s;
+                await s.StartAsync();
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        client.Start(cts.Token);
+                phase = "start-client";
+                await using var c = new AdsClient(new AdsClientOptions
+                {
+                    ServerAddress = s.Address,
+                    Node = new Node { Id = "hangup", Cluster = "test" },
+                    ResourceTypeOrder = [XdsTypeUrls.Cluster],
+                    ReconnectDelay = TimeSpan.FromMilliseconds(400),
+                });
+                client = c;
 
-        // Wait on the observable end state (a reconnect) instead of a fixed delay, so a loaded
-        // runner cannot sample the window between the first stream and the reconnect.
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (state.StreamCount < 2 && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(100);
-        }
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                c.Start(cts.Token);
 
-        Assert.IsTrue(state.StreamCount >= 2, $"the client should reconnect; streams={state.StreamCount}");
-        Assert.IsTrue(state.StreamCount <= 6, $"reconnects must be paced; streams={state.StreamCount}");
-        Assert.AreNotEqual(AdsConnectionState.Synced, client.State);
+                // Wait on the observable end state (a reconnect) instead of a fixed delay, so a loaded
+                // runner cannot sample the window between the first stream and the reconnect.
+                phase = "wait-reconnect";
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+                while (state.StreamCount < 2 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(100);
+                }
+
+                Assert.IsTrue(state.StreamCount >= 2, $"the client should reconnect; streams={state.StreamCount}");
+                Assert.IsTrue(state.StreamCount <= 6, $"reconnects must be paced; streams={state.StreamCount}");
+                Assert.AreNotEqual(AdsConnectionState.Synced, c.State);
+                phase = "disposing";
+            },
+            TimeSpan.FromSeconds(25),
+            () => $"phase={phase}; address={server?.Address}; streams={server?.State.StreamCount}; clientState={client?.State}");
     }
 }

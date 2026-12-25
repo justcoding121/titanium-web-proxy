@@ -13,34 +13,50 @@ public class AdsClientIntegrationTests
     [Timeout(30_000)]
     public async Task FakeAdsServer_AcksValidCluster()
     {
-        await using var server = new FakeAdsServer();
-        await server.StartAsync();
-        var acked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeAdsServer? server = null;
+        AdsClient? client = null;
+        var phase = "init";
+        await AdsPhase.WithStateOnTimeout(
+            async () =>
+            {
+                phase = "start-server";
+                await using var s = new FakeAdsServer();
+                server = s;
+                await s.StartAsync();
+                var acked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var client = new AdsClient(new AdsClientOptions
-        {
-            ServerAddress = server.Address,
-            Node = new Node { Id = "test", Cluster = "test" },
-            ResourceTypeOrder = [Titanium.Xds.XdsTypeUrls.Cluster],
-            SettleWindow = TimeSpan.FromMilliseconds(50),
-        });
+                phase = "start-client";
+                await using var c = new AdsClient(new AdsClientOptions
+                {
+                    ServerAddress = s.Address,
+                    Node = new Node { Id = "test", Cluster = "test" },
+                    ResourceTypeOrder = [Titanium.Xds.XdsTypeUrls.Cluster],
+                    SettleWindow = TimeSpan.FromMilliseconds(50),
+                });
+                client = c;
 
-        client.ValidateSnapshot += _ =>
-        {
-            acked.TrySetResult();
-            return Task.FromResult(new AdsAckDecision { Ack = true });
-        };
+                c.ValidateSnapshot += _ =>
+                {
+                    acked.TrySetResult();
+                    return Task.FromResult(new AdsAckDecision { Ack = true });
+                };
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        client.Start(cts.Token);
-        await AdsPhase.Wait(acked.Task, TimeSpan.FromSeconds(15), "FakeAdsServer ACK");
-        Assert.IsTrue(client.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters));
-        Assert.IsTrue(clusters.Count > 0);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                c.Start(cts.Token);
+                phase = "wait-ack";
+                await AdsPhase.Wait(acked.Task, TimeSpan.FromSeconds(15), "FakeAdsServer ACK");
+                Assert.IsTrue(c.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters));
+                Assert.IsTrue(clusters.Count > 0);
 
-        var synced = SpinWait.SpinUntil(
-            () => client.State == AdsConnectionState.Synced,
-            TimeSpan.FromSeconds(5));
-        Assert.IsTrue(synced, $"Expected Synced after ACK settle; was {client.State}");
+                phase = "wait-synced";
+                var synced = SpinWait.SpinUntil(
+                    () => c.State == AdsConnectionState.Synced,
+                    TimeSpan.FromSeconds(5));
+                Assert.IsTrue(synced, $"Expected Synced after ACK settle; was {c.State}");
+                phase = "disposing";
+            },
+            TimeSpan.FromSeconds(25),
+            () => $"phase={phase}; address={server?.Address}; streams={server?.State.StreamCount}; clientState={client?.State}");
     }
 
     [TestMethod]
