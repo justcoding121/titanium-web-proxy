@@ -63,8 +63,11 @@ public class ExceptionControlFlowTests
             // On Unix this surfaces as OperationCanceledException; on Windows it may also
             // surface as SocketException (WSAEINTR / WSAENOTSOCK) when the losing socket
             // is cancelled mid-connect. Both are benign and must be excluded.
+            // The Linux origin connect throws the refused losing address from
+            // LinuxOriginConnect; the async rethrow stack does not name the factory.
             if ((e.Exception is OperationCanceledException || e.Exception is System.Net.Sockets.SocketException)
-                && stack.Contains("TcpConnectionFactory", StringComparison.Ordinal))
+                && (stack.Contains("TcpConnectionFactory", StringComparison.Ordinal)
+                    || stack.Contains("LinuxOriginConnect", StringComparison.Ordinal)))
                 return;
 
             var detail = $"{typeName}: {e.Exception.Message}\nStack:\n{stack}";
