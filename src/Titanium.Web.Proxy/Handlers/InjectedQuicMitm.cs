@@ -91,8 +91,10 @@ public partial class ProxyServer
             connection.RemoteEndPoint,
             connection.LocalEndPoint);
 
+        TimeSpan idleTimeout = TimeSpan.Zero;
         if (endPoint is IQuicInboundEndPoint inbound)
         {
+            idleTimeout = inbound.IdleTimeout;
             await inbound.InvokeBeforeQuicAuthenticate(this, eventArgs, Logger).ConfigureAwait(false);
         }
 
@@ -109,6 +111,7 @@ public partial class ProxyServer
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
             MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
+            IdleTimeout = idleTimeout,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,

@@ -88,7 +88,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         IPEndPoint local = ClientLocalEndpoint(options, remote);
         string serverName = ClientServerName(options);
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
-        ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
+        QuicIdleTimeout.TryMilliseconds(options.IdleTimeout, out ulong idleMs);
         // Match the listener receive buffer. The host may clamp it. The size is not on the wire. The send side asks for
         // a burst-sized buffer instead: a client connection sends requests and acknowledgements, not a receive window.
         IUdpPacketTransport transport = UdpTransports.Open(local, ClientReceiveBufferBytes, options.UseIoUring, ClientSendBufferBytes);
@@ -156,7 +156,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "A stream limit is outside the range this connection can advertise.");
         }
 
-        if (options.IdleTimeout < TimeSpan.Zero)
+        if (!QuicIdleTimeout.TryMilliseconds(options.IdleTimeout, out _))
         {
             throw new ArgumentOutOfRangeException(nameof(options), "The idle timeout is negative.");
         }
