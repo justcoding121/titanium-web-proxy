@@ -666,6 +666,8 @@ public sealed unsafe class OpenSslAesGcmTests
     [TestMethod]
     public void ClientHelloTransportParametersAndTheFirstFlightStayByteIdentical()
     {
+        OpenSslAesGcmLibrary.ResetForTest();
+        FailWhereOpenSslIsRequired();
         QuicManagedAesGcm.UseForTest(true);
         FirstFlight used = CaptureFlight(FlightMode.Default);
         FirstFlight off = CaptureFlight(FlightMode.SwitchedOff);
@@ -684,6 +686,8 @@ public sealed unsafe class OpenSslAesGcmTests
     [TestMethod]
     public void AChromeProfileHelloKeepsItsCipherOrderWhenTheLibraryChanges()
     {
+        OpenSslAesGcmLibrary.ResetForTest();
+        FailWhereOpenSslIsRequired();
         QuicManagedAesGcm.UseForTest(true);
         FirstFlight used = CaptureFlight(FlightMode.Default, chrome: true);
         FirstFlight off = CaptureFlight(FlightMode.SwitchedOff, chrome: true);
@@ -996,7 +1000,19 @@ public sealed unsafe class OpenSslAesGcmTests
         OpenSslAesGcmLibrary.ResetForTest();
         if (!OpenSslAesGcmLibrary.Available)
         {
+            FailWhereOpenSslIsRequired();
             Assert.Inconclusive("The system libcrypto seal path is not available.");
+        }
+    }
+
+    // The managed-stack workflow installs OpenSSL. A skip there would leave the seal path unproven.
+    private static void FailWhereOpenSslIsRequired()
+    {
+        if (OperatingSystem.IsLinux()
+            && !OpenSslAesGcmLibrary.Available
+            && string.Equals(Environment.GetEnvironmentVariable("TITANIUM_REQUIRE_ORACLE"), "1", StringComparison.Ordinal))
+        {
+            Assert.Fail("The system libcrypto seal path is required here, but it did not load.");
         }
     }
 
