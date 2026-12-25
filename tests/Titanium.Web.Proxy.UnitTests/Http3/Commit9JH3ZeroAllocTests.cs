@@ -1510,6 +1510,8 @@ public sealed class Commit9JH3ZeroAllocTests
 
         public long PeerMaxDatagramFrameSize => 0;
 
+        public object? OneThreadLoop => null;
+
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
