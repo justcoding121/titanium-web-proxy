@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.EventArguments;
@@ -172,6 +173,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
         {
             if (task.IsCompletedSuccessfully) return;
 
+            await LeaveCancelCall();
             try
             {
                 closeTransport();
@@ -195,6 +197,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
         {
             // Client cancellation or a handshake failure: close the transport so the still-running
             // handshake task cannot keep a socket alive after this wait has returned.
+            await LeaveCancelCall();
             try
             {
                 closeTransport();
@@ -207,6 +210,14 @@ internal sealed class ConnectHandshakeBudget : IDisposable
             throw;
         }
     }
+
+    /// <summary>
+    ///     Moves to the thread pool. A cancelled wait resumes inside the <c>Cancel</c> call, before the later callbacks of the
+    ///     same token. Closing a socket there waits for its pending read, which one of those callbacks has to end first, so the
+    ///     caller of <c>Cancel</c> (a server stop, or the limit's timer) would never return.
+    /// </summary>
+    private static ConfiguredTaskAwaitable LeaveCancelCall() =>
+        Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
     private static void Observe(Task task)
     {

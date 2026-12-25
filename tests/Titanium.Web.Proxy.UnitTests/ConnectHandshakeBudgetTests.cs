@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -15,6 +16,47 @@ namespace Titanium.Web.Proxy.UnitTests;
 [TestClass]
 public class ConnectHandshakeBudgetTests
 {
+    // Closing a socket waits for its pending read, and that read may be ended by a later callback of the same cancellation.
+    // A close inside the Cancel call therefore never returns, and neither does the server stop that made the call.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task CancellationReturnsBeforeTheTransportIsClosed()
+    {
+        using var client = new CancellationTokenSource();
+        using var budget = new ConnectHandshakeBudget(client.Token, null);
+        using var cancelReturned = new ManualResetEventSlim();
+        var closedAfterCancel = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wait = ConnectHandshakeBudget.AwaitHandshakeAsync(handshake.Task, budget,
+            () => closedAfterCancel.TrySetResult(cancelReturned.Wait(TimeSpan.FromSeconds(3))),
+            "origin.test", 443, null, "no limit");
+
+        client.Cancel();
+        cancelReturned.Set();
+
+        Assert.IsTrue(await closedAfterCancel.Task, "The transport was closed inside the Cancel call.");
+        await Assert.ThrowsAsync<OperationCanceledException>(() => wait);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ExpiryReturnsBeforeTheTransportIsClosed()
+    {
+        using var budget = new ConnectHandshakeBudget(CancellationToken.None, TimeSpan.FromMinutes(5));
+        using var expiryReturned = new ManualResetEventSlim();
+        var closedAfterExpiry = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wait = ConnectHandshakeBudget.AwaitHandshakeAsync(handshake.Task, budget,
+            () => closedAfterExpiry.TrySetResult(expiryReturned.Wait(TimeSpan.FromSeconds(3))),
+            "origin.test", 443, TimeSpan.FromMinutes(5), "300s");
+
+        budget.Expire();
+        expiryReturned.Set();
+
+        Assert.IsTrue(await closedAfterExpiry.Task, "The transport was closed inside the Cancel call.");
+        await Assert.ThrowsAsync<ProxyTimeoutException>(() => wait);
+    }
+
     [TestMethod]
     public void ResolveTimeout_NormalizesZeroNegativeAndLongValues()
     {
