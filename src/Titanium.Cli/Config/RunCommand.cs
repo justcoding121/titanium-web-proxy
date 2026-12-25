@@ -32,7 +32,7 @@ using Titanium.Web.Proxy.Udp;
 
 namespace Titanium.Cli.Config;
 
-internal static class RunCommand
+internal static partial class RunCommand
 {
     private const string DefaultBindHost = "0.0.0.0";
 
@@ -1408,6 +1408,8 @@ internal static class RunCommand
                 }
                 if (onReload is not null)
                 {
+                    // Reset an inherited ignore (nohup) right before registration; see ResetInheritedSighupIgnore.
+                    ResetInheritedSighupIgnore();
                     sigHup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, ctx =>
                     {
                         // Cancel default terminate-on-HUP so reload can complete.
@@ -1515,6 +1517,33 @@ internal static class RunCommand
         }
     }
 #pragma warning restore CA1068
+
+    private const int SighupSignalNumber = 1;
+    private static readonly IntPtr SigIgnHandler = new(1);
+    private static readonly IntPtr SigDflHandler = IntPtr.Zero;
+    private static readonly IntPtr SigErrHandler = new(-1);
+
+    /// <summary>
+    ///     nohup starts the process with SIGHUP ignored, and <see cref="PosixSignalRegistration" /> keeps an inherited
+    ///     ignore without reporting failure. Reset an inherited SIG_IGN to SIG_DFL so the reload handler can be
+    ///     installed; any other disposition is left as it was. Call immediately before the SIGHUP registration.
+    ///     From the reset until the registration succeeds SIGHUP has its default terminate action; if the
+    ///     registration throws, that default action stays in effect and a later SIGHUP terminates the process.
+    /// </summary>
+    internal static void ResetInheritedSighupIgnore()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // Query with SIG_IGN first so the process is never left on the default terminate action unless it was ignored.
+        var previous = Signal(SighupSignalNumber, SigIgnHandler);
+        if (previous == SigIgnHandler)
+            _ = Signal(SighupSignalNumber, SigDflHandler);
+        else if (previous != SigErrHandler)
+            _ = Signal(SighupSignalNumber, previous);
+    }
+
+    [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
+    private static partial IntPtr Signal(int signum, IntPtr handler);
 
     /// <summary>
     ///     Warns when the inspection (MITM) root is expired or within 30 days of expiry.

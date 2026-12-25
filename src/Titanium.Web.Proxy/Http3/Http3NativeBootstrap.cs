@@ -26,7 +26,7 @@ namespace Titanium.Web.Proxy.Http3;
 /// SIGTERM from a service manager, and Ctrl+C reach the process that actually runs the proxy.
 /// </para>
 /// </remarks>
-public static class Http3NativeBootstrap
+public static partial class Http3NativeBootstrap
 {
     internal const string ReexecMarkerEnv = "TWP_HTTP3_REEXEC";
     internal const string SkipReexecEnv = "TWP_SKIP_HTTP3_REEXEC";
@@ -330,11 +330,40 @@ public static class Http3NativeBootstrap
         }
 
         // SIGHUP=1, SIGINT=2, SIGTERM=15 on Linux and macOS.
+        // Reset an inherited ignore (nohup) right before SIGHUP registration; see ResetInheritedSighupIgnore.
+        ResetInheritedSighupIgnore();
         Forward(PosixSignal.SIGHUP, 1);
         Forward(PosixSignal.SIGINT, 2);
         Forward(PosixSignal.SIGTERM, 15);
         return new SignalForwarderLease(registrations);
     }
+
+    private const int SighupSignalNumber = 1;
+    private static readonly IntPtr SigIgnHandler = new(1);
+    private static readonly IntPtr SigDflHandler = IntPtr.Zero;
+    private static readonly IntPtr SigErrHandler = new(-1);
+
+    /// <summary>
+    ///     nohup starts the process with SIGHUP ignored, and <see cref="PosixSignalRegistration" /> keeps an inherited
+    ///     ignore without reporting failure. Reset an inherited SIG_IGN to SIG_DFL so the forwarder can be
+    ///     installed; any other disposition is left as it was. Call immediately before the SIGHUP registration.
+    ///     From the reset until the registration succeeds SIGHUP has its default terminate action; if the
+    ///     registration throws, that default action stays in effect and a later SIGHUP terminates the process.
+    /// </summary>
+    internal static void ResetInheritedSighupIgnore()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // Query with SIG_IGN first so the process is never left on the default terminate action unless it was ignored.
+        var previous = Signal(SighupSignalNumber, SigIgnHandler);
+        if (previous == SigIgnHandler)
+            _ = Signal(SighupSignalNumber, SigDflHandler);
+        else if (previous != SigErrHandler)
+            _ = Signal(SighupSignalNumber, previous);
+    }
+
+    [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
+    private static partial IntPtr Signal(int signum, IntPtr handler);
 
     [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
     private static extern int NativeKill(int pid, int sig);

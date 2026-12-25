@@ -25,6 +25,31 @@ public class Http3NativeBootstrapTests
     }
 
     [TestMethod]
+    public void ResetInheritedSighupIgnore_ResetsIgnoredSighupToDefault_AndLeavesDefaultAlone()
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            Assert.Inconclusive("SIGHUP is Unix-only.");
+        }
+
+        var original = SighupProbe.Signal(1, SighupProbe.SigDfl);
+        try
+        {
+            _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
+            Http3NativeBootstrap.ResetInheritedSighupIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+
+            Http3NativeBootstrap.ResetInheritedSighupIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
+        }
+        finally
+        {
+            _ = SighupProbe.Signal(1, original);
+        }
+    }
+
+    [TestMethod]
     public void RemoveStaleBundledOpenSsl_DeletesOnlyThoseLibraries()
     {
         var dir = Path.Combine(Path.GetTempPath(), "twp-stale-ssl-" + Guid.NewGuid().ToString("n"));
@@ -145,5 +170,14 @@ public class Http3NativeBootstrapTests
         Assert.IsFalse(Http3NativeBootstrap.IsTitaniumOpenSslCleanupHost(null));
         Assert.IsFalse(Http3NativeBootstrap.IsTitaniumOpenSslCleanupHost(
             System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name));
+    }
+
+    private static class SighupProbe
+    {
+        internal static readonly IntPtr SigIgn = new(1);
+        internal static readonly IntPtr SigDfl = IntPtr.Zero;
+
+        [DllImport("libc", EntryPoint = "signal", SetLastError = true)]
+        internal static extern IntPtr Signal(int signum, IntPtr handler);
     }
 }

@@ -11,7 +11,7 @@ using Titanium.Web.Proxy.Configuration.Models;
 namespace Titanium.Cli.Tests;
 
 [TestClass]
-public class ConfigReloadTests
+public partial class ConfigReloadTests
 {
     private string _tempDir = null!;
 
@@ -284,6 +284,31 @@ public class ConfigReloadTests
     }
 
     [TestMethod]
+    public void ResetInheritedSighupIgnore_ResetsIgnoredSighupToDefault_AndLeavesDefaultAlone()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP is Unix-only.");
+        }
+
+        var original = SighupProbe.Signal(1, SighupProbe.SigDfl);
+        try
+        {
+            _ = SighupProbe.Signal(1, SighupProbe.SigIgn);
+            RunCommand.ResetInheritedSighupIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
+            _ = SighupProbe.Signal(1, SighupProbe.SigDfl);
+
+            RunCommand.ResetInheritedSighupIgnore();
+            Assert.AreEqual(SighupProbe.SigDfl, SighupProbe.Signal(1, SighupProbe.SigIgn));
+        }
+        finally
+        {
+            _ = SighupProbe.Signal(1, original);
+        }
+    }
+
+    [TestMethod]
     public async Task WaitForShutdownOrReloadAsync_CancelledToken_RegistersWindowsHandlers()
     {
         var path = Path.Combine(_tempDir, "wait-reload.json");
@@ -422,5 +447,14 @@ public class ConfigReloadTests
             }
             """);
         return path;
+    }
+
+    private static partial class SighupProbe
+    {
+        internal static readonly IntPtr SigIgn = new(1);
+        internal static readonly IntPtr SigDfl = IntPtr.Zero;
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "signal", SetLastError = true)]
+        internal static extern IntPtr Signal(int signum, IntPtr handler);
     }
 }

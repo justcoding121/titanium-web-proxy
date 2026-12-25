@@ -76,6 +76,93 @@ public class CliReloadE2ETests
         }
     }
 
+    [TestMethod]
+    [TestCategory("E2E")]
+    public async Task Reload_Cli_UnderIgnoredSighup_ReloadsRouteTransforms()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP config reload is Unix-only; see Reload_Cli_ReloadsRouteTransforms.");
+        }
+
+        using var origin = new EchoOrigin();
+        var listen = CliProcessHarness.GetFreePort();
+        var cfg = WriteTransformsConfig(_tempDir, listen, origin.Port, "/gw");
+        using var harness = new CliProcessHarness();
+        await harness.StartRunAsync(cfg, ignoreInheritedSighup: true);
+        try
+        {
+            await AssertRouteAsync(listen, "/gw/x");
+
+            File.WriteAllText(cfg, BuildTransformsJson(listen, origin.Port, "/v2"));
+
+            using var reloader = new CliProcessHarness();
+            var (code, stdout, stderr) = await reloader.RunOnceAsync(
+                ["reload", "-c", cfg], timeout: TimeSpan.FromSeconds(30));
+            Assert.AreEqual(0, code, stdout + stderr);
+
+            await WaitForRouteAsync(listen, "/v2/x");
+        }
+        finally
+        {
+            harness.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("E2E")]
+    public async Task Run_SIGHUP_UnderIgnoredSighup_ReloadsRouteTransforms()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("SIGHUP config reload is Unix-only; see Reload_Cli_ReloadsRouteTransforms.");
+        }
+
+        using var origin = new EchoOrigin();
+        var listen = CliProcessHarness.GetFreePort();
+        var cfg = WriteTransformsConfig(_tempDir, listen, origin.Port, "/gw");
+        using var harness = new CliProcessHarness();
+        await harness.StartRunAsync(cfg, ignoreInheritedSighup: true);
+        try
+        {
+            await AssertRouteAsync(listen, "/gw/x");
+
+            File.WriteAllText(cfg, BuildTransformsJson(listen, origin.Port, "/v2"));
+            harness.SendSighup();
+            await harness.WaitForOutputAsync("Config reloaded.", TimeSpan.FromSeconds(15));
+
+            await AssertRouteAsync(listen, "/v2/x");
+        }
+        finally
+        {
+            harness.Dispose();
+        }
+    }
+
+    private static async Task AssertRouteAsync(int listenPort, string expectedPath)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        using var response = await http.GetAsync($"http://127.0.0.1:{listenPort}/x");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        StringAssert.Contains(await response.Content.ReadAsStringAsync(), expectedPath);
+    }
+
+    private static async Task WaitForRouteAsync(int listenPort, string expectedPath)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        for (var i = 0; i < 25; i++)
+        {
+            using var response = await http.GetAsync($"http://127.0.0.1:{listenPort}/x");
+            var body = await response.Content.ReadAsStringAsync();
+            if (body.Contains(expectedPath, StringComparison.Ordinal))
+                return;
+            await Task.Delay(200);
+        }
+
+        using var final = await http.GetAsync($"http://127.0.0.1:{listenPort}/x");
+        StringAssert.Contains(await final.Content.ReadAsStringAsync(), expectedPath);
+    }
+
     private static string WriteTransformsConfig(string dir, int listenPort, int originPort, string pathPrefix)
     {
         var path = Path.Combine(dir, $"reload-{listenPort}.json");
