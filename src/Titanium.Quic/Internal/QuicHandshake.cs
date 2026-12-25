@@ -2730,6 +2730,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         Emit(output);
+        if (HandshakeComplete)
+        {
+            ArmIdle(_now);
+        }
+
         return !IsClosed;
     }
 
