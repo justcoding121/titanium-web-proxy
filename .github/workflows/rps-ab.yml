@@ -76,6 +76,14 @@ on:
         description: 'Extra probe arguments for the CANDIDATE side only, space separated (applied after probe_args, so they win)'
         required: false
         default: ''
+      baseline_env:
+        description: 'KEY=VALUE pairs for the BASELINE probe only, comma separated'
+        required: false
+        default: ''
+      candidate_env:
+        description: 'KEY=VALUE pairs for the CANDIDATE probe only, comma separated'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -97,6 +105,8 @@ jobs:
       AB_PROBE_ARGS: ${{ inputs.probe_args }}
       AB_BASELINE_PROBE_ARGS: ${{ inputs.baseline_probe_args }}
       AB_CANDIDATE_PROBE_ARGS: ${{ inputs.candidate_probe_args }}
+      AB_BASELINE_ENV: ${{ inputs.baseline_env }}
+      AB_CANDIDATE_ENV: ${{ inputs.candidate_env }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -209,6 +219,7 @@ jobs:
             --mode "$AB_MODE" --arm-contains "$AB_ARM_CONTAINS" \
             --concurrency "$AB_CONCURRENCY" --duration-sec "$AB_DURATION" \
             --pairs "$AB_PAIRS" --cooldown-sec "$AB_COOLDOWN" --order "$AB_ORDER" \
+            --baseline-env "$AB_BASELINE_ENV" --candidate-env "$AB_CANDIDATE_ENV" \
             "${extra[@]}" --out "$RUNNER_TEMP/ab-out"
 
       - name: Analyze paired deltas
