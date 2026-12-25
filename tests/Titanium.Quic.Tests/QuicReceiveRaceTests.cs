@@ -13,6 +13,66 @@ namespace Titanium.Quic.Tests;
 public sealed class QuicReceiveRaceTests
 {
     [TestMethod]
+    [Timeout(60000)]
+    public void ADatagramThatArrivesWhileTheLoopParksAlwaysWakesIt()
+    {
+        // The wait has no timer, so a wakeup lost between publishing the wait and publishing the datagram is never made good.
+        using var race = new QuicReceiveRace(CancellationToken.None);
+        var received = new UdpReceived(1, new IPEndPoint(IPAddress.Loopback, 9));
+        TaskCompletionSource<UdpReceived>? posted = null;
+        bool stop = false;
+        var completer = new Thread(() =>
+        {
+            int spin = 0;
+            while (!Volatile.Read(ref stop))
+            {
+                TaskCompletionSource<UdpReceived>? next = Interlocked.Exchange(ref posted, null);
+                if (next is not null)
+                {
+                    Thread.SpinWait(spin++ & 31);
+                    next.SetResult(received);
+                }
+            }
+        })
+        { IsBackground = true };
+        completer.Start();
+        try
+        {
+            // Bounded by time: a slow or single-processor machine does fewer rounds instead of running into the limit.
+            var clock = Stopwatch.StartNew();
+            int rounds = 0;
+            for (; clock.ElapsedMilliseconds < 8_000; rounds++)
+            {
+                var source = new TaskCompletionSource<UdpReceived>();
+                Volatile.Write(ref posted, source);
+                ValueTask<bool> wait = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(source.Task), Timeout.InfiniteTimeSpan, CancellationToken.None);
+                long started = clock.ElapsedMilliseconds;
+                for (int spins = 0; !wait.IsCompleted; spins++)
+                {
+                    if ((spins & 1023) == 1023)
+                    {
+                        Thread.Yield();
+                        if (clock.ElapsedMilliseconds - started > 5_000)
+                        {
+                            Assert.Fail($"round {rounds}: the datagram is ready ({race.Ready}) and the wait never completed");
+                        }
+                    }
+                }
+
+                Assert.IsTrue(wait.Result);
+                Assert.AreEqual(1, race.Take().Count);
+            }
+
+            Console.WriteLine($"rounds: {rounds}");
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            completer.Join();
+        }
+    }
+
+    [TestMethod]
     [Timeout(10000)]
     public async Task DataCompletesTheWaitAndLeavesTheReceiveRunnable()
     {

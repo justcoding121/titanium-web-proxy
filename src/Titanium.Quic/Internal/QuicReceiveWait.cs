@@ -90,6 +90,9 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     private readonly long _oneMillisecond;
 
+    // Held while the timer is moved, by a wait or by its own fire. Never held while a wait is completed.
+    private readonly object _timerGate = new();
+
     private CancellationTokenRegistration _registration;
 
     private ManualResetValueTaskSourceCore<bool> _core;
@@ -233,7 +236,10 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         _core.Reset();
         short version = _core.Version;
         int id = Interlocked.Increment(ref _waitSerial);
-        Volatile.Write(ref _activeWait, id);
+        // A full fence, paired with the one in Hook.Invoke. The parked wait is published and the ready flag is read after it;
+        // the completion sets the flag and then looks for a parked wait. With a plain release store the read can pass the
+        // write, both sides miss each other, and a wait without a timer sleeps for good while its datagram is ready.
+        Interlocked.Exchange(ref _activeWait, id);
         Arm(delay);
         if (Volatile.Read(ref _activeWait) != id || Ready || cancellationToken.IsCancellationRequested)
         {
@@ -280,48 +286,48 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
             deadline = long.MaxValue;
         }
 
-        Volatile.Write(ref _waitDeadlineTicks, deadline);
+        // A full fence, paired with the one in OnTimer: either this sees that the timer has fired, or the fire sees this deadline.
+        Interlocked.Exchange(ref _waitDeadlineTicks, deadline);
         long armed = Volatile.Read(ref _armedDeadlineTicks);
         // A deadline that is later than the one already armed is left alone. The fire re-arms when this wait is still in the future,
         // so a 25 ms acknowledgement timer is not reprogrammed on every datagram.
         if (armed == 0 || deadline + _oneMillisecond < armed)
         {
-            _timer.Change(delay, Timeout.InfiniteTimeSpan);
-            Volatile.Write(ref _armedDeadlineTicks, deadline);
+            lock (_timerGate)
+            {
+                _timer.Change(delay, Timeout.InfiniteTimeSpan);
+                Volatile.Write(ref _armedDeadlineTicks, deadline);
+            }
         }
     }
 
     private void OnTimer()
     {
-        if (Volatile.Read(ref _activeWait) == 0)
+        lock (_timerGate)
         {
-            Volatile.Write(ref _armedDeadlineTicks, 0);
-            return;
-        }
-
-        long now = Stopwatch.GetTimestamp();
-        long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
-        if (waitDeadline == long.MaxValue || now + _oneMillisecond < waitDeadline)
-        {
-            if (waitDeadline == long.MaxValue)
+            // Cleared before the wait is read. Clearing it afterwards could wipe out what a wait parked in between relied on,
+            // and that wait would then have no timer at all.
+            Interlocked.Exchange(ref _armedDeadlineTicks, 0);
+            if (Volatile.Read(ref _activeWait) == 0)
             {
-                Volatile.Write(ref _armedDeadlineTicks, 0);
                 return;
             }
 
-            long remain = waitDeadline - now;
-            var remaining = TimeSpan.FromSeconds(remain / (double)Stopwatch.Frequency);
-            if (remaining < TimeSpan.FromMilliseconds(1))
+            long waitDeadline = Volatile.Read(ref _waitDeadlineTicks);
+            if (waitDeadline == long.MaxValue)
             {
-                remaining = TimeSpan.FromMilliseconds(1);
+                return;
             }
 
-            _timer.Change(remaining, Timeout.InfiniteTimeSpan);
-            Volatile.Write(ref _armedDeadlineTicks, waitDeadline);
-            return;
+            long remain = waitDeadline - Stopwatch.GetTimestamp();
+            if (remain > _oneMillisecond)
+            {
+                _timer.Change(TimeSpan.FromSeconds(remain / (double)Stopwatch.Frequency), Timeout.InfiniteTimeSpan);
+                Volatile.Write(ref _armedDeadlineTicks, waitDeadline);
+                return;
+            }
         }
 
-        Volatile.Write(ref _armedDeadlineTicks, 0);
         Signal(data: false);
     }
 
@@ -349,14 +355,23 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
                 return;
             }
 
-            Volatile.Write(ref _race._dataReady, 1);
-            _race.Signal(data: true);
+            // A full fence, paired with the one in Park.
+            Interlocked.Exchange(ref _race._dataReady, 1);
+            int id = Volatile.Read(ref _race._activeWait);
+            // The loop can see the flag, take this receive, and park for the next one before this line. That wait is not this
+            // receive's to end: ended early it leaves the loop waiting for a datagram without its timer. Take moves the generation
+            // before a new wait is published, so a wait read here that belongs to the next receive always shows the move.
+            if (generation == Volatile.Read(ref _race._liveGeneration))
+            {
+                _race.Complete(id, data: true);
+            }
         }
     }
 
-    private void Signal(bool data)
+    private void Signal(bool data) => Complete(Volatile.Read(ref _activeWait), data);
+
+    private void Complete(int id, bool data)
     {
-        int id = Volatile.Read(ref _activeWait);
         if (id == 0 || Interlocked.CompareExchange(ref _activeWait, 0, id) != id)
         {
             return;
