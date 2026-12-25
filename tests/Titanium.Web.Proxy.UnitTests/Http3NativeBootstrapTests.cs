@@ -74,7 +74,7 @@ public class Http3NativeBootstrapTests
                 var before = SighupProbe.Capture();
                 Http3NativeBootstrap.ResetInheritedSighupIgnore();
                 var after = SighupProbe.Capture();
-                CollectionAssert.AreEqual(before, after, "ResetInheritedSighupIgnore changed an installed SIGHUP handler.");
+                SighupProbe.AssertSameAction(before, after);
                 Assert.AreEqual(0, SighupProbe.Kill(Environment.ProcessId, 1));
                 Assert.IsTrue(
                     fired.Wait(TimeSpan.FromSeconds(5)),
@@ -239,5 +239,32 @@ public class Http3NativeBootstrapTests
         }
 
         internal static IntPtr Handler(byte[] state) => MemoryMarshal.Read<IntPtr>(state);
+
+        internal static void AssertSameAction(byte[] before, byte[] after)
+        {
+            Assert.AreEqual(Handler(before), Handler(after), "SIGHUP handler changed.");
+            Assert.AreEqual(
+                BitConverter.ToUInt64(before, 8),
+                BitConverter.ToUInt64(after, 8),
+                "SIGHUP signal mask changed.");
+            if (OperatingSystem.IsMacOS())
+            {
+                Assert.AreEqual(
+                    BitConverter.ToUInt32(before, 12),
+                    BitConverter.ToUInt32(after, 12),
+                    "SIGHUP flags changed.");
+            }
+            else
+            {
+                Assert.AreEqual(
+                    BitConverter.ToInt32(before, 136),
+                    BitConverter.ToInt32(after, 136),
+                    "SIGHUP flags changed.");
+                Assert.AreEqual(
+                    BitConverter.ToInt64(before, 144),
+                    BitConverter.ToInt64(after, 144),
+                    "SIGHUP restorer changed.");
+            }
+        }
     }
 }
