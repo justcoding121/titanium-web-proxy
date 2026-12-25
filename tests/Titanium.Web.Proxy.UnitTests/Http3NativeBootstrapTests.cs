@@ -26,6 +26,20 @@ public class Http3NativeBootstrapTests
     }
 
     [TestMethod]
+    public void ResetInheritedSighupIgnore_DoesNotCallLibcOnWindows()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Windows has no SIGHUP and no libc.");
+        }
+
+        Assert.IsFalse(NativeLibrary.TryLoad("libc", out _), "this check needs a system without libc");
+
+        // Without the platform check this throws DllNotFoundException.
+        InheritedSighup.ResetIgnore();
+    }
+
+    [TestMethod]
     [DoNotParallelize]
     public void ResetInheritedSighupIgnore_ResetsIgnoredSighupToDefault_AndLeavesDefaultAlone()
     {
