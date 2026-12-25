@@ -219,6 +219,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // batch instead of staging an acknowledgement of their own, so the batch is acknowledged once.
     private bool _holdAcknowledgement;
 
+    // Set when an out-of-order or duplicate 1-RTT packet must be acknowledged regardless of the threshold. Cleared only
+    // when a packet carrying the acknowledgement is sealed.
+    private bool _applicationAckImmediate;
+
     private DateTimeOffset? _applicationAckDeadline;
 
     private DateTimeOffset _applicationLargestAt;
@@ -1001,6 +1005,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte[] plain = OpenPlain(packetLength);
         if (!TryOpen(kind, datagram[..packetLength], located.PacketNumberOffset, plain, out ulong packetNumber, out int plainLength))
         {
+            // The frame was decrypted but the replay window refused it: a duplicate or an old packet. An ack-eliciting
+            // one still gets an acknowledgement, without applying its frames a second time.
+            if (plainLength > 0 && _openError == 0 && kind == QuicPacketKind.OneRtt && HandshakeComplete && !IsClosed
+                && HasAckElicitingFrame(plain.AsSpan(0, plainLength), kind))
+            {
+                AcknowledgeEliciting(kind, inOrder: false, newLargest: false);
+            }
+
             return RejectUnopened(datagram, packetLength);
         }
 
@@ -1380,6 +1392,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         return ref _replayInitial;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool HasAckElicitingFrame(ReadOnlySpan<byte> plaintext, QuicPacketKind kind)
+    {
+        var reader = new QuicFrameReader(plaintext, kind);
+        Span<QuicAckRange> ranges = _frameRanges;
+        while (reader.TryNext(ranges, out QuicFrame frame))
+        {
+            if (frame.Kind is not (QuicFrameKind.Ack or QuicFrameKind.Padding or QuicFrameKind.ConnectionClose))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2795,6 +2823,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         Emit(output);
+        if (HandshakeComplete)
+        {
+            ArmIdle(_now);
+        }
+
         return !IsClosed;
     }
 
@@ -3004,7 +3037,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             bool eliciting = TakePayload(QuicPacketKind.OneRtt, held[i].Payload);
             if (eliciting && !IsClosed)
             {
-                StageAck(QuicPacketKind.OneRtt);
+                // The packet has already waited for the handshake, so it is acknowledged at once.
+                AcknowledgeEliciting(QuicPacketKind.OneRtt, inOrder: false, newLargest: true);
             }
         }
     }
@@ -3241,6 +3275,34 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Rewrites the local transport parameters before the server's first flight so <c>max_idle_timeout</c> is advertised
+    /// and enforced. The listener learns the value from the connection-options callback, which runs after <see cref="StartServer"/>.
+    /// Zero keeps the timeout disabled.
+    /// </summary>
+    internal void SetLocalIdleTimeout(ulong milliseconds)
+    {
+        _localIdleMs = milliseconds;
+        ArmIdle(_now);
+        if (_engine?.LocalTransportParameters is not byte[] current)
+        {
+            return;
+        }
+
+        if (!QuicTransportParametersCodec.TryRead(current, fromServer: !_client, retryReceived: false, out QuicTransportParameters parsed, out _))
+        {
+            return;
+        }
+
+        parsed.MaxIdleTimeout = milliseconds;
+        byte[] buffer = new byte[current.Length + 32];
+        int written = QuicTransportParametersCodec.Write(parsed, buffer);
+        if (written > 0)
+        {
+            _engine.LocalTransportParameters = buffer[..written];
+        }
+    }
+
     internal DatagramSendStatus TrySendDatagram(ReadOnlySpan<byte> payload, bool enforcePeerLimit = true)
     {
         if (IsClosed || _applicationSend is null || !HandshakeComplete)
@@ -3466,11 +3528,26 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        TimeSpan period = TimeSpan.FromMilliseconds(chosen);
+        // A peer may announce up to 2^62-1 ms. TimeSpan.FromMilliseconds throws above TimeSpan.MaxValue,
+        // and now + period can overflow DateTimeOffset. Clamp so neither a local nor a peer value throws.
+        double milliseconds = chosen;
+        double maxMilliseconds = TimeSpan.MaxValue.TotalMilliseconds;
+        if (milliseconds > maxMilliseconds)
+        {
+            milliseconds = maxMilliseconds;
+        }
+
+        TimeSpan period = TimeSpan.FromMilliseconds(milliseconds);
         TimeSpan floor = TimeSpan.FromTicks(_loss.CurrentProbeTimeout().Ticks * 3);
         if (period < floor)
         {
             period = floor;
+        }
+
+        TimeSpan room = DateTimeOffset.MaxValue - now;
+        if (period > room)
+        {
+            period = room;
         }
 
         _idleDeadline = now + period;
@@ -4076,15 +4153,26 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         if (kind != QuicPacketKind.OneRtt || !HandshakeComplete || !inOrder)
         {
-            if (AcknowledgeEveryFourthInOrderPacket && kind == QuicPacketKind.OneRtt && HandshakeComplete)
+            if (kind == QuicPacketKind.OneRtt && HandshakeComplete)
             {
-                // The acknowledgement still goes out at once. A gap resets the in-order run.
+                // Out-of-order and duplicate 1-RTT packets are acknowledged at once (RFC 9000 section 13.2.1).
+                // Count the packet so QueueApplicationAck queues the frame even below the threshold.
                 if (newLargest)
                 {
                     _applicationLargestAt = _now;
                 }
 
                 _applicationInOrderRun = 0;
+                _applicationUnacked++;
+                _applicationAckImmediate = true;
+                _applicationAckDeadline ??= _now + QuicLossRecovery.MaxAckDelay;
+                if (_holdAcknowledgement)
+                {
+                    return;
+                }
+
+                StageAck(kind);
+                return;
             }
 
             StageAck(kind);
@@ -4126,7 +4214,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _holdAcknowledgement = false;
-        if (_applicationUnacked >= AckThreshold() && !IsClosed)
+        if ((_applicationUnacked >= AckThreshold() || _applicationAckImmediate) && !IsClosed)
         {
             StageAck(QuicPacketKind.OneRtt);
         }
@@ -4151,6 +4239,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _applicationUnacked = 0;
             _applicationAckDeadline = null;
             _applicationAckQueued = false;
+            _applicationAckImmediate = false;
             _uploadSinceAck = 0;
         }
     }
@@ -4244,9 +4333,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        // The seal was refused so the acknowledgement stays due. A drain retries it after
-        // older staged data has been sent and the packet number is inside the replay window.
+        // The seal was refused so the acknowledgement stays due. A deadline makes the timer retry it,
+        // and a drain retries it after older staged data has moved the replay window.
         _applicationAckQueued = true;
+        _applicationAckDeadline ??= _now + QuicLossRecovery.MaxAckDelay;
     }
 
     private bool _applicationAckQueued;

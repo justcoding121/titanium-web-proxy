@@ -39,6 +39,11 @@
       "file": "tests/Titanium.Web.Proxy.Configuration.Tests/UdpListenerValidationTests.cs",
       "contains": "0.0.0.0",
       "reason": "Validator fixture. Nothing binds."
+    },
+    {
+      "file": "tests/Titanium.Quic.Tests/KqueueUdpPollerTests.cs",
+      "contains": "sender.SendTo",
+      "reason": "Runs only on macOS, which the kqueue socket needs; the sender exists to deliver one datagram to the test receiver."
     }
   ]
 }

@@ -3,6 +3,7 @@ using MaxMind.Db;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Cli.GeoIp;
 using Titanium.Cli.Tests.Geo;
+using Titanium.TestKit.Shared;
 
 namespace Titanium.Cli.GeoIp.Tests;
 
