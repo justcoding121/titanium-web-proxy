@@ -6,7 +6,8 @@ namespace Titanium.Web.Proxy.Exceptions;
 public enum ProxyTimeoutKind
 {
     /// <summary>
-    ///     TCP connect race against <see cref="ProxyServer.ConnectTimeOutSeconds" />.
+    ///     TCP connect race, TLS handshake, or upstream proxy CONNECT wait against
+    ///     <see cref="ProxyServer.ConnectTimeOutSeconds" />.
     /// </summary>
     Connect = 0,
 

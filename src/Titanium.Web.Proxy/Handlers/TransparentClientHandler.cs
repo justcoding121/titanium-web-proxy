@@ -46,6 +46,13 @@ public partial class ProxyServer
         var isHttps = false;
         Task<TcpServerConnection?>? prefetchConnectionTask = null;
         Task<Http2NegotiationResult>? deferredHttp2Negotiation = null;
+        Task? backgroundTasks = null;
+        void TrackBackground(Task? task)
+        {
+            if (task is null || task.IsCompletedSuccessfully) return;
+            backgroundTasks = backgroundTasks is null ? task : Task.WhenAll(backgroundTasks, task);
+        }
+
         HttpClientStream? clientStream = null;
         UpstreamHttpProtocol? transparentUpstreamProtocol = null;
 
@@ -398,7 +405,7 @@ public partial class ProxyServer
                                 var doomedPrefetch = prefetchConnectionTask;
                                 prefetchConnectionTask = null;
                                 if (doomedPrefetch != null)
-                                    _ = TcpConnectionFactory.Release(doomedPrefetch, true);
+                                    TrackBackground(TcpConnectionFactory.Release(doomedPrefetch, true));
                                 fallThroughOpaque = true;
                                 args.DecryptSsl = false;
                             }
@@ -527,7 +534,7 @@ public partial class ProxyServer
                         if (sslStream != null) await sslStream.DisposeAsync();
                         await TcpConnectionFactory.Release(prefetchConnectionTask, true);
                         prefetchConnectionTask = null;
-                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
                         deferredHttp2Negotiation = null;
 
                         var issuedCertName = certificate?.GetNameInfo(X509NameType.SimpleName, false);
@@ -551,6 +558,7 @@ public partial class ProxyServer
                         requiresHttp11Bridge = applied.RequiresHttp11Bridge;
                         requiresH2OriginBridge = applied.RequiresH2OriginBridge;
                         prefetchConnectionTask = applied.Prefetch;
+                        TrackBackground(applied.Background);
                         deferredHttp2Negotiation = null;
                     }
 
@@ -663,7 +671,7 @@ public partial class ProxyServer
                                     args.ForwardHttpsPort, http2ConnectHost, http2ConnectPort, originIsHttps);
                                 var connection = await AdoptRetainedConnectionAsync(prefetchConnectionTask,
                                     expectedCacheKey,
-                                    originIsHttps ? SslExtensions.Http2ProtocolAsList : null);
+                                    originIsHttps ? SslExtensions.Http2ProtocolAsList : null, sessionForCacheKey);
                                 prefetchConnectionTask = null;
 
                                 connection ??= (await TcpConnectionFactory.GetServerConnection(this, httpsHostName,
@@ -934,11 +942,18 @@ public partial class ProxyServer
         finally
         {
             if (!cancellationTokenSource.IsCancellationRequested) await cancellationTokenSource.CancelAsync();
-            ReturnSessionCancellation(cancellationTokenSource);
-            AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
-            await TcpConnectionFactory.Release(prefetchConnectionTask, true);
-            if (clientStream != null)
-                await clientStream.DisposeAsync();
+            try
+            {
+                TrackBackground(AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation));
+                await TcpConnectionFactory.Release(prefetchConnectionTask, true);
+                if (backgroundTasks != null) await backgroundTasks;
+                if (clientStream != null)
+                    await clientStream.DisposeAsync();
+            }
+            finally
+            {
+                ReturnSessionCancellation(cancellationTokenSource);
+            }
         }
     }
 
@@ -1034,7 +1049,7 @@ public partial class ProxyServer
         var expectedCacheKey = GetHttp2ConnectionCacheKey(negotiationSession, remoteHostName, remotePort,
             http2ConnectHost, http2ConnectPort, originIsHttps);
         var connection = await AdoptRetainedConnectionAsync(negotiation.RetainedConnectionTask, expectedCacheKey,
-            originIsHttps ? SslExtensions.Http2ProtocolAsList : null);
+            originIsHttps ? SslExtensions.Http2ProtocolAsList : null, negotiationSession);
 
         connection ??= (await TcpConnectionFactory.GetServerConnection(this, remoteHostName, remotePort,
             HttpHeader.Version20, originIsHttps,

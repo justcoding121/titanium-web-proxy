@@ -226,7 +226,7 @@ internal partial class TcpConnectionFactory
         TlsStream managed,
         SessionEventArgsBase? sessionArgs,
         ManagedClientHello hello,
-        CancellationToken cancellationToken)
+        ConnectHandshakeBudget budget)
     {
         string remoteHostName = hello.RemoteHostName;
         int remotePort = hello.RemotePort;
@@ -242,22 +242,24 @@ internal partial class TcpConnectionFactory
             EnabledSslProtocols = ClusterSslProtocols(sessionArgs, enabledSslProtocols),
             CertificateRevocationCheckMode = proxyServer.CheckCertificateRevocation,
             RemoteCertificateValidationCallback = (sender, certificate, chain, sslPolicyErrors) =>
-                proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors),
+                budget.RunCallback(() =>
+                    proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors)),
             LocalCertificateSelectionCallback = (sender, targetHost, localCertificates, remoteCertificate, acceptableIssuers) =>
-            {
-                X509Certificate? clientCertificate = proxyServer.SelectClientCertificate(
-                    sender, sessionArgs, targetHost, localCertificates, remoteCertificate, acceptableIssuers);
-                if (clientCertificate != null)
+                budget.RunCallback(() =>
                 {
-                    usedClientCertificate = true;
-                }
+                    X509Certificate? clientCertificate = proxyServer.SelectClientCertificate(
+                        sender, sessionArgs, targetHost, localCertificates, remoteCertificate, acceptableIssuers);
+                    if (clientCertificate != null)
+                    {
+                        usedClientCertificate = true;
+                    }
 
-                return clientCertificate!;
-            },
+                    return clientCertificate!;
+                }),
         };
 
         ProxyLog.OriginHandshakeStarting(proxyServer.Logger, remoteHostName, remotePort, applicationProtocols);
-        await managed.AuthenticateAsClientAsync(options, cancellationToken).ConfigureAwait(false);
+        await managed.AuthenticateAsClientAsync(options, budget.Token).ConfigureAwait(false);
         SslApplicationProtocol negotiated = managed.NegotiatedApplicationProtocol;
         ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort, negotiated);
         timing?.MarkTlsHandshakeCompleted();
