@@ -550,6 +550,41 @@ public sealed class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task IdleTurnDoesNotTimeoutEveryOwnedConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        var pairs = new Pair[8];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            pairs[i] = await Connect(listener);
+        }
+
+        try
+        {
+            ManagedQuicListener.OneThreadLoop loop = listener.LoopsForTest[0];
+            await Task.Delay(80);
+            int walks = loop.TimeoutWalkCountForTest;
+            int turns = loop.TurnCountForTest;
+            await Task.Delay(200);
+            int walkDelta = loop.TimeoutWalkCountForTest - walks;
+            int turnDelta = Math.Max(1, loop.TurnCountForTest - turns);
+            Assert.IsTrue(
+                walkDelta * 2 <= turnDelta * pairs.Length,
+                "an idle turn must not take every session gate, walks=" + walkDelta + " turns=" + turnDelta);
+        }
+        finally
+        {
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                await pairs[i].DisposeAsync();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task LoopRunsFlushWorkAndSurvivesAPostedFault()
     {
         RequireLinuxLoop();
