@@ -33,7 +33,6 @@ public sealed unsafe class OpenSslAesGcmTests
     public void Restore()
     {
         OpenSslAesGcmLibrary.ResetForTest();
-        SystemEntropy.OverrideForTest = null;
         FipsEnvironment.Reset();
         QuicManagedAesGcm.ResetForTest();
     }
@@ -302,7 +301,8 @@ public sealed unsafe class OpenSslAesGcmTests
         using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
         byte[] payload = [1, 2, 3, 4, 5, 6, 7, 8];
         byte[] packet = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
-        OpenSslAesGcm.FailNextSealForTest();
+        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
+        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
         Assert.AreEqual(0, QuicPackets.SealShort(packet, DestinationId, 3, payload, protector));
         CollectionAssert.AreEqual(new byte[packet.Length], packet);
         Assert.IsTrue(protector.SealFailed);
@@ -458,9 +458,10 @@ public sealed unsafe class OpenSslAesGcmTests
     public void ASealFailureDuringTheFirstFlightClosesTheConnection()
     {
         SkipUnlessOpenSsl();
-        OpenSslAesGcm.FailNextSealForTest();
         using var client = new QuicConnectionCore();
         client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
+        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
         byte[] buffer = new byte[16384];
         client.PollTransmit(Now, buffer, out _);
         Assert.IsTrue(client.IsClosed);
@@ -473,14 +474,14 @@ public sealed unsafe class OpenSslAesGcmTests
         SkipUnlessOpenSsl();
         using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16))!;
         Assert.IsNotNull(gcm);
-        long before = OpenSslAesGcm.SealCount;
+        int before = gcm.Seals;
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
         byte[] plain = [1, 2, 3, 4];
         var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsTrue(gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, [9]));
-        Assert.IsTrue(OpenSslAesGcm.SealCount > before);
+        Assert.AreEqual(before + 1, gcm.Seals);
     }
 
     [TestMethod]
@@ -540,7 +541,8 @@ public sealed unsafe class OpenSslAesGcmTests
         byte[] buffer = new byte[16384];
         int count = server.PollTransmit(Now, buffer, out PathInfo path);
         Assert.IsTrue(count > 0, "server NEW_CONNECTION_ID datagram");
-        OpenSslAesGcm.FailNextSealForTest();
+        OpenSslAesGcmLibrary.EncryptInit = &FailEncryptInit;
+        Assert.AreEqual((nint)(delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int>)&FailEncryptInit, (nint)OpenSslAesGcmLibrary.EncryptInit);
         client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
         Assert.IsTrue(client.IsClosed);
         Assert.AreEqual(0x01UL, client.CloseError);
@@ -733,7 +735,6 @@ public sealed unsafe class OpenSslAesGcmTests
     private static FirstFlight CaptureFlight(FlightMode mode, bool chrome = false)
     {
         OpenSslAesGcmLibrary.ResetForTest();
-        SystemEntropy.OverrideForTest = new CounterEntropy();
         if (mode == FlightMode.SwitchedOff)
         {
             OpenSslAesGcmLibrary.ForceOffForTest(true);
@@ -746,11 +747,11 @@ public sealed unsafe class OpenSslAesGcmTests
         using var client = new QuicConnectionCore();
         if (chrome)
         {
-            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: new ChromeFingerprintProfile(new CounterEntropy(), null), entropy: new CounterEntropy());
         }
         else
         {
-            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"], entropy: new CounterEntropy());
         }
 
         var datagrams = new List<byte>();
