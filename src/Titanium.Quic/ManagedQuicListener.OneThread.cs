@@ -162,6 +162,10 @@ public sealed partial class ManagedQuicListener
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
+        private readonly object _deadlineGate = new();
+        private long _cachedMin = long.MaxValue;
+        private Tracked? _minHolder;
+        private int _deadlineDirty = 1;
         private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
         private readonly TaskCompletionSource<bool> _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Thread? _thread;
@@ -214,6 +218,31 @@ public sealed partial class ManagedQuicListener
                 if (!_owned.Contains(tracked))
                 {
                     _owned.Add(tracked);
+                }
+            }
+
+            NoteDeadline(tracked, tracked.Session.NextTimeoutTicksFast());
+            if (!tracked.Connection.HandshakeCompleted)
+            {
+                NoteDeadline(tracked, tracked.Deadline.UtcTicks);
+            }
+        }
+
+        internal void NoteDeadline(Tracked tracked, long dueTicks)
+        {
+            lock (_deadlineGate)
+            {
+                if (dueTicks == 0 || (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin))
+                {
+                    _deadlineDirty = 1;
+                    return;
+                }
+
+                if (dueTicks < _cachedMin)
+                {
+                    _cachedMin = dueTicks;
+                    _minHolder = tracked;
+                    _deadlineDirty = 0;
                 }
             }
         }
@@ -553,34 +582,7 @@ public sealed partial class ManagedQuicListener
         private int TimeoutMs()
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
-            long earliest = long.MaxValue;
-            lock (_owned)
-            {
-                for (int i = 0; i < _owned.Count; i++)
-                {
-                    Tracked tracked = _owned[i];
-                    if (tracked.Removed || tracked.Session.IsDisposed)
-                    {
-                        continue;
-                    }
-
-                    long due = tracked.Session.NextTimeoutTicksFast();
-                    if (due != 0 && due < earliest)
-                    {
-                        earliest = due;
-                    }
-
-                    if (!tracked.Connection.HandshakeCompleted)
-                    {
-                        long deadline = tracked.Deadline.UtcTicks;
-                        if (deadline < earliest)
-                        {
-                            earliest = deadline;
-                        }
-                    }
-                }
-            }
-
+            long earliest = EarliestDeadline();
             if (earliest == long.MaxValue)
             {
                 return -1;
@@ -599,6 +601,56 @@ public sealed partial class ManagedQuicListener
             }
 
             return ms > int.MaxValue ? int.MaxValue : (int)ms;
+        }
+
+        private long EarliestDeadline()
+        {
+            lock (_deadlineGate)
+            {
+                if (_deadlineDirty == 0)
+                {
+                    return _cachedMin;
+                }
+            }
+
+            long earliest = long.MaxValue;
+            Tracked? holder = null;
+            lock (_owned)
+            {
+                for (int i = 0; i < _owned.Count; i++)
+                {
+                    Tracked tracked = _owned[i];
+                    if (tracked.Removed || tracked.Session.IsDisposed)
+                    {
+                        continue;
+                    }
+
+                    long due = tracked.Session.NextTimeoutTicksFast();
+                    if (due != 0 && due < earliest)
+                    {
+                        earliest = due;
+                        holder = tracked;
+                    }
+
+                    if (!tracked.Connection.HandshakeCompleted)
+                    {
+                        long deadline = tracked.Deadline.UtcTicks;
+                        if (deadline < earliest)
+                        {
+                            earliest = deadline;
+                            holder = tracked;
+                        }
+                    }
+                }
+            }
+
+            lock (_deadlineGate)
+            {
+                _cachedMin = earliest;
+                _minHolder = holder;
+                _deadlineDirty = 0;
+                return _cachedMin;
+            }
         }
 
         private void DrainWake()
@@ -922,6 +974,14 @@ public sealed partial class ManagedQuicListener
             lock (_owned)
             {
                 _owned.Remove(tracked);
+            }
+
+            lock (_deadlineGate)
+            {
+                if (ReferenceEquals(_minHolder, tracked))
+                {
+                    _deadlineDirty = 1;
+                }
             }
         }
     }

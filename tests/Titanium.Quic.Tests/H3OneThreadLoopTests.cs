@@ -185,6 +185,34 @@ public sealed class H3OneThreadLoopTests
     }
 
     [TestMethod]
+    [Timeout(30000)]
+    public async Task CachedDeadlineStillWakesWithSeveralOwnedConnections()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        await using Pair second = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        if (!ReferenceEquals(loop, ManagedQuicListener.LoopForTest(second.Server)))
+        {
+            Assert.Inconclusive("the two connections landed on different loops");
+        }
+
+        await Task.Delay(50);
+        int wakesBefore = loop.WakeCountForTest;
+        listener.ArmOwnedDeadlineForTest(second.Server, DateTime.UtcNow.AddMilliseconds(200).Ticks);
+        var until = DateTime.UtcNow.AddSeconds(2);
+        while (loop.WakeCountForTest <= wakesBefore && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(loop.WakeCountForTest > wakesBefore, "the cached minimum still woke for the earlier deadline");
+        Assert.IsTrue(loop.LastWaitTimeoutMsForTest <= 250, "the cached wait stayed bounded, last wait " + loop.LastWaitTimeoutMsForTest);
+    }
+
+    [TestMethod]
     [Timeout(60000)]
     public async Task HeavyConnectionDoesNotHoldALightNeighbour()
     {
