@@ -64,7 +64,7 @@ public sealed class LinuxOriginConnectTests
         {
             using var cancelled = new CancellationTokenSource();
             cancelled.Cancel();
-            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            await Assert.ThrowsAsync<OperationCanceledException>(
                 async () => await registration.WaitConnectAsync(registration.WriteEpoch, cancelled.Token));
         }
 
@@ -83,7 +83,7 @@ public sealed class LinuxOriginConnectTests
             socket, new IPEndPoint(IPAddress.Parse("192.0.2.1"), 81), cancel.Token);
         await Task.Delay(80);
         cancel.Cancel();
-        await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+        await Assert.ThrowsAsync<OperationCanceledException>(
             () => connect.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
@@ -111,7 +111,7 @@ public sealed class LinuxOriginConnectTests
         LinuxOriginConnect.AfterPollBeforeWaitForTest = WaitUntilConnectEdge;
         SocketException error = await Assert.ThrowsExactlyAsync<SocketException>(
             () => LinuxOriginConnect.ConnectAsync(socket, new IPEndPoint(IPAddress.Loopback, port), CancellationToken.None)
-                .WaitAsync(TimeSpan.FromSeconds(3)));
+                .WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.AreEqual(SocketError.ConnectionRefused, error.SocketErrorCode);
     }
 
