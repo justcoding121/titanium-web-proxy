@@ -132,6 +132,15 @@ public sealed partial class ManagedQuicListener
         }
     }
 
+    private void DumpLoopCountsNow()
+    {
+        OneThreadLoop[]? loops = _oneThreadLoops;
+        if (loops is not null)
+        {
+            DumpLoopCounts(loops);
+        }
+    }
+
     private static void DumpLoopCounts(OneThreadLoop[] loops)
     {
         string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
@@ -169,11 +178,12 @@ public sealed partial class ManagedQuicListener
             + " originCtl=" + originCtl.ToString(CultureInfo.InvariantCulture)
             + " eventfd=" + wakes.ToString(CultureInfo.InvariantCulture)
             + " recv=" + recv.ToString(CultureInfo.InvariantCulture)
+            + " send=" + LinuxUdp.SendCount.ToString(CultureInfo.InvariantCulture)
             + " posts=" + posts.ToString(CultureInfo.InvariantCulture)
             + " offThreadPosts=" + offThread.ToString(CultureInfo.InvariantCulture)
             + " tp=" + ThreadPool.CompletedWorkItemCount.ToString(CultureInfo.InvariantCulture)
             + Environment.NewLine;
-        File.AppendAllText(path, text);
+        File.WriteAllText(path, text);
     }
 
     private void BindOneThreadLoop(Tracked tracked)
@@ -786,6 +796,10 @@ public sealed partial class ManagedQuicListener
                     DisarmWritableIfIdle();
                     DrainPosts();
                     DrainCoalescedFlushes();
+                    if (_index == 0 && (_turns & 31) == 0)
+                    {
+                        _owner.DumpLoopCountsNow();
+                    }
                 }
             }
             finally
