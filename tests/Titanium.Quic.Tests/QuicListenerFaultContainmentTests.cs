@@ -9,7 +9,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Sources;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Titanium.Quic.Tests;
@@ -598,11 +597,135 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
+    public async Task AnOpenDisposedReceiveFaultIsCountedAndTheListenerKeepsAccepting()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var sink = new FaultSink();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var transport = new FaultingReceiveTransport(inner, 1, asynchronousFault: false);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        await client.PingAsync(cancel.Token);
+        Assert.IsTrue(server.HandshakeCompleted, "the open receive disposal stopped the listener");
+        Assert.AreEqual(1, sink.Count, "the open receive disposal was not reported once");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task APollerFaultEndsTheShardAndFailsAWaitingAccept()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var fault = new UdpTransportFaultException(
+            "The Darwin read poller retired this socket's read filter.",
+            new InvalidOperationException("injected poller fault"));
+        var transport = new FaultingReceiveTransport(inner, int.MaxValue, exception: fault);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ManagedQuicConnection> pending = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        transport.ReleaseFaults();
+        UdpTransportFaultException error = await Assert.ThrowsExactlyAsync<UdpTransportFaultException>(
+            async () => await pending.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token));
+        Assert.AreEqual(fault.Message, error.Message, "the waiting accept did not report the poller fault");
+        Assert.IsTrue(transport.ReceiveAsyncCalls <= 3, "the shard retried a poller fault: " + transport.ReceiveAsyncCalls + " calls");
+    }
+
+    [TestMethod]
+    public async Task ConnectionResetsDoNotStopTheListener()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var transport = new FaultingReceiveTransport(inner, 50, socketError: SocketError.ConnectionReset, asynchronousFault: false);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        await client.PingAsync(cancel.Token);
+        Assert.IsTrue(server.HandshakeCompleted, "the client did not connect after fifty connection resets");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task TenClosedClientsDoNotStopTheWindowsListener()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        int port = listener.LocalEndPoint.Port;
+        for (int i = 1; i <= 10; i++)
+        {
+            byte[] initial = ClientInitial(port, (byte)i);
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.SendTo(initial, listener.LocalEndPoint);
+        }
+
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
+        await client.PingAsync(cancel.Token);
+        Assert.IsTrue(server.HandshakeCompleted, "the listener did not accept after ten closed clients");
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
+    public async Task UnknownSocketErrorsDoNotSpinAndKeepTimersRunning()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
+        var transport = new FaultingReceiveTransport(inner, 0);
+        await using ManagedQuicListener listener = ListenOver(transport, certificate, handshakeTimeout: TimeSpan.FromMilliseconds(500));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> timedOut = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        int callsBeforeInitial = transport.ReceiveAsyncCalls;
+        using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        raw.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        raw.SendTo(ClientInitial(listener.LocalEndPoint.Port, 99), listener.LocalEndPoint);
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        while (transport.ReceiveAsyncCalls <= callsBeforeInitial && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.ReceiveAsyncCalls > callsBeforeInitial, "the initial datagram was not received");
+        transport.ArmFaults(int.MaxValue, SocketError.TimedOut, asynchronousFault: false);
+        int callsBeforeTrigger = transport.ReceiveAsyncCalls;
+        raw.SendTo(new byte[] { 0x40 }, listener.LocalEndPoint);
+        Task<ManagedQuicConnection> waiting = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        giveUp = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        while (transport.ReceiveAsyncCalls <= callsBeforeTrigger && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(transport.ReceiveAsyncCalls > callsBeforeTrigger, "the unknown socket error was not reached");
+        int callsStart = transport.ReceiveAsyncCalls;
+        await Task.Delay(TimeSpan.FromSeconds(2), cancel.Token);
+        int turns = transport.ReceiveAsyncCalls - callsStart;
+        Assert.IsTrue(turns <= 80, "unknown socket errors spun the shard: " + turns + " turns in 2 s");
+        Assert.IsFalse(waiting.IsCompleted, "the listener shard stopped accepting");
+        QuicException timeout = await Assert.ThrowsExactlyAsync<QuicException>(async () => await timedOut.WaitAsync(TimeSpan.FromSeconds(1), cancel.Token));
+        Assert.AreEqual(QuicError.ConnectionTimeout, timeout.QuicError, "the connection timer did not fire during the receive wait");
+    }
+
+    [TestMethod]
     public async Task AReceiveThatKeepsDisposingEndsTheShardAndFailsAWaitingAccept()
     {
         using X509Certificate2 certificate = Certificate();
         using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
-        var transport = new FaultingReceiveTransport(inner, int.MaxValue);
+        var transport = new FaultingReceiveTransport(inner, int.MaxValue, closed: true);
         using var sink = new FaultSink();
         await using ManagedQuicListener listener = ListenOver(transport, certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -619,16 +742,14 @@ public sealed class QuicListenerFaultContainmentTests
     public async Task AReceiveThatDisposesOnceThenWorksLetsAClientConnect()
     {
         using X509Certificate2 certificate = Certificate();
-        using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
-        var transport = new FaultingReceiveTransport(inner, 1, useSourceFault: true, callsBeforeFault: 1);
-        await using ManagedQuicListener listener = ListenOver(transport, certificate);
+        await using ManagedQuicListener listener = await Listen(certificate);
+        listener.NextProcessingExceptionForTest = new ObjectDisposedException("processing");
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        transport.ReleaseFaults();
         Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         await using ManagedQuicConnection client = await Connect(listener.LocalEndPoint, cancel.Token);
         await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(8), cancel.Token);
         await client.PingAsync(cancel.Token);
-        Assert.IsTrue(server.HandshakeCompleted, "the client did not connect after one failed receive");
+        Assert.IsTrue(server.HandshakeCompleted, "the client did not connect after one processing disposal");
         await client.CloseAsync(0, cancel.Token);
         await server.CloseAsync(0, cancel.Token);
     }
@@ -638,7 +759,7 @@ public sealed class QuicListenerFaultContainmentTests
     {
         using X509Certificate2 certificate = Certificate();
         using IUdpPacketTransport inner = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
-        var transport = new FaultingReceiveTransport(inner, int.MaxValue);
+        var transport = new FaultingReceiveTransport(inner, int.MaxValue, closed: true);
         ManagedQuicListener listener = ListenOver(transport, certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         Task<ManagedQuicConnection> first = listener.AcceptConnectionAsync(cancel.Token).AsTask();
@@ -738,14 +859,27 @@ public sealed class QuicListenerFaultContainmentTests
         }
     }
 
-    private static ManagedQuicListener ListenOver(IUdpPacketTransport transport, X509Certificate2 certificate) =>
+    private static ManagedQuicListener ListenOver(IUdpPacketTransport transport, X509Certificate2 certificate, TimeSpan? handshakeTimeout = null) =>
         ManagedQuicListener.CreateForTest(
             transport,
             (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
             {
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
             }),
-            TimeSpan.FromSeconds(5));
+            handshakeTimeout ?? TimeSpan.FromSeconds(5));
+
+    private static byte[] ClientInitial(int port, byte seed)
+    {
+        using var core = new QuicConnectionCore();
+        byte[] clientId = [seed, 1, 2, 3, 4, 5, 6, 7];
+        byte[] serverId = [seed, 8, 9, 10, 11, 12, 13, 14];
+        var path = new PathInfo(IPAddress.Loopback.GetAddressBytes(), 50000, IPAddress.Loopback.GetAddressBytes(), port);
+        core.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId));
+        byte[] buffer = new byte[16384];
+        int count = core.PollTransmit(DateTimeOffset.UtcNow, buffer, out _);
+        Assert.IsTrue(count > 0, "no client Initial was produced");
+        return buffer[..count];
+    }
 
     private sealed class FaultingReceiveTransport : IUdpPacketTransport
     {
@@ -753,20 +887,32 @@ public sealed class QuicListenerFaultContainmentTests
 
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private readonly bool _useSourceFault;
-
-        private readonly int _callsBeforeFault;
-
         private int _faultsRemaining;
 
         private int _receiveCalls;
 
-        internal FaultingReceiveTransport(IUdpPacketTransport inner, int faults, bool useSourceFault = false, int callsBeforeFault = 0)
+        private SocketError? _socketError;
+
+        private Exception? _exception;
+
+        private bool _asynchronousFault;
+
+        private readonly bool _closed;
+
+        internal FaultingReceiveTransport(
+            IUdpPacketTransport inner,
+            int faults,
+            SocketError? socketError = null,
+            bool asynchronousFault = true,
+            Exception? exception = null,
+            bool closed = false)
         {
             _inner = inner;
             _faultsRemaining = faults;
-            _useSourceFault = useSourceFault;
-            _callsBeforeFault = callsBeforeFault;
+            _socketError = socketError;
+            _asynchronousFault = asynchronousFault;
+            _exception = exception;
+            _closed = closed;
         }
 
         internal int ReceiveAsyncCalls => Volatile.Read(ref _receiveCalls);
@@ -777,11 +923,20 @@ public sealed class QuicListenerFaultContainmentTests
 
         public bool DatagramPending => _inner.DatagramPending;
 
+        public bool IsClosed => _closed || _inner.IsClosed;
+
         public int ReceiveBufferBytes => _inner.ReceiveBufferBytes;
 
         public int SendBufferBytes => _inner.SendBufferBytes;
 
         internal void ReleaseFaults() => _gate.TrySetResult();
+
+        internal void ArmFaults(int faults, SocketError socketError, bool asynchronousFault)
+        {
+            _socketError = socketError;
+            _asynchronousFault = asynchronousFault;
+            Interlocked.Exchange(ref _faultsRemaining, faults);
+        }
 
         public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken) =>
             _inner.SendAsync(datagram, destination, cancellationToken);
@@ -791,12 +946,18 @@ public sealed class QuicListenerFaultContainmentTests
 
         public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
-            int call = Interlocked.Increment(ref _receiveCalls);
-            if (call > _callsBeforeFault && Interlocked.Decrement(ref _faultsRemaining) >= 0)
+            Interlocked.Increment(ref _receiveCalls);
+            if (Interlocked.Decrement(ref _faultsRemaining) >= 0)
             {
-                return _useSourceFault
-                    ? new FaultedReceiveSource().Fault(new ObjectDisposedException("receive"))
-                    : FaultAsync();
+                Exception error = _exception ?? (_socketError is { } code
+                    ? new SocketException((int)code)
+                    : new ObjectDisposedException("receive"));
+                if (_asynchronousFault)
+                {
+                    return FaultAsync(error);
+                }
+
+                throw error;
             }
 
             return _inner.ReceiveAsync(buffer, cancellationToken);
@@ -812,38 +973,12 @@ public sealed class QuicListenerFaultContainmentTests
 
         public void Dispose() => _inner.Dispose();
 
-        private async ValueTask<UdpReceived> FaultAsync()
+        private async ValueTask<UdpReceived> FaultAsync(Exception error)
         {
             await _gate.Task.ConfigureAwait(false);
             await Task.Yield();
-            throw new ObjectDisposedException("receive");
+            throw error;
         }
-    }
-
-    private sealed class FaultedReceiveSource : IValueTaskSource<UdpReceived>
-    {
-        private ManualResetValueTaskSourceCore<UdpReceived> _core;
-
-        internal ValueTask<UdpReceived> Fault(Exception error)
-        {
-            _core.Reset();
-            short version = _core.Version;
-            _ = CompleteFaultAsync(this, error);
-            return new ValueTask<UdpReceived>(this, version);
-        }
-
-        private static async Task CompleteFaultAsync(FaultedReceiveSource source, Exception error)
-        {
-            await Task.Yield();
-            source._core.SetException(error);
-        }
-
-        public UdpReceived GetResult(short token) => _core.GetResult(token);
-
-        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
-
-        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            _core.OnCompleted(continuation, state, token, flags);
     }
 
     private static ValueTask<ManagedQuicListener> Listen(X509Certificate2 certificate) =>
