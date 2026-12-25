@@ -153,7 +153,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         int count = ShardCount();
         var shards = new List<UdpShard>(count);
-        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
         try
         {
             if (first is UdpSocketTransport socketTransport)
@@ -169,7 +169,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 IUdpPacketTransport next;
                 try
                 {
-                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
                 }
                 catch (SocketException)
                 {
@@ -225,6 +225,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. How many connections this listener still tracks.</summary>
     internal int ConnectionCountForTest => _connections.Count;
+
+    /// <summary>Test hook. The transport of the first UDP receive shard.</summary>
+    internal IUdpPacketTransport FirstShardTransportForTest => _shards[0].Transport;
 
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
