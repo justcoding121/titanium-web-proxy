@@ -16,5 +16,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)Titanium.TestKit\Shared\Wait.cs" Link="Shared\Wait.cs" />
     <!-- Loopback TCP+UDP port pair acquisition shared by port-sensitive tests. -->
     <Compile Include="$(MSBuildThisFileDirectory)Titanium.TestKit\Shared\LoopbackPortPair.cs" Link="Shared\LoopbackPortPair.cs" />
+    <!-- Retrying GeoIP test database download shared by GeoIP test hosts. -->
+    <Compile Include="$(MSBuildThisFileDirectory)Titanium.TestKit\Shared\GeoIpTestDatabaseDownloader.cs" Link="Shared\GeoIpTestDatabaseDownloader.cs" />
   </ItemGroup>
 </Project>

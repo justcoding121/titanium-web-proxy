@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.E2E.Tests.Harness;
+using Titanium.TestKit.Shared;
 
 namespace Titanium.E2E.Tests;
 
@@ -101,13 +102,12 @@ public class CliGeoE2ETests
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-            await using var stream = await client.GetStreamAsync(DatabaseUrl);
-            await using var file = File.Create(path);
-            await stream.CopyToAsync(file);
+            var bytes = await GeoIpTestDatabaseDownloader.DownloadAsync(client, DatabaseUrl);
+            await File.WriteAllBytesAsync(path, bytes);
             File.Copy(path, cached, overwrite: true);
             return new FileInfo(path).Length > 1000;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
         {
             return false;
         }

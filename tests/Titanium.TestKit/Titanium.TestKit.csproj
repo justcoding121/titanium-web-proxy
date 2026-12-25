@@ -13,6 +13,7 @@
     <Compile Remove="Shared\TwpStoreLeakGuard.cs" />
     <Compile Remove="Shared\Wait.cs" />
     <Compile Remove="Shared\LoopbackPortPair.cs" />
+    <Compile Remove="Shared\GeoIpTestDatabaseDownloader.cs" />
   </ItemGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
