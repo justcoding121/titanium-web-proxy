@@ -69,6 +69,48 @@ public sealed class LinuxOriginConnectTests
     }
 
     [TestMethod]
+    public async Task WaitingForManyUnreachableConnectsDoesNotDelayThePool()
+    {
+        RequireLinux();
+        LinuxOriginConnect.FailRegisterForTest = true;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var started = new CountdownEvent(64);
+        var target = new IPEndPoint(IPAddress.Parse("192.0.2.1"), 81);
+        Task[] connects = new Task[64];
+        for (int i = 0; i < connects.Length; i++)
+        {
+            connects[i] = Task.Run(async () =>
+            {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                started.Signal();
+                try
+                {
+                    await LinuxOriginConnect.ConnectAsync(socket, target, cts.Token);
+                    Assert.Fail("The unreachable address completed.");
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                finally
+                {
+                    socket.Dispose();
+                }
+            });
+        }
+
+        Assert.IsTrue(started.Wait(TimeSpan.FromSeconds(10)), "Not all connects started.");
+        await Task.Delay(20);
+        var clock = Stopwatch.StartNew();
+        Task probe = Task.Run(() => { });
+        await probe.WaitAsync(TimeSpan.FromSeconds(10));
+        TimeSpan delay = clock.Elapsed;
+        cts.Cancel();
+        await Task.WhenAll(connects).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsTrue(delay < TimeSpan.FromMilliseconds(250),
+            $"Another pool work item was delayed by {delay.TotalMilliseconds:F0} ms.");
+    }
+
+    [TestMethod]
     public async Task EngineStartFailureTakesTheOldConnectPath()
     {
         RequireLinux();

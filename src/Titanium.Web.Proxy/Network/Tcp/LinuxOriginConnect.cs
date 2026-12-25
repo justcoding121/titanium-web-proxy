@@ -117,15 +117,17 @@ internal static class LinuxOriginConnect
 
     private static async Task WaitWithoutEngineAsync(Socket socket, CancellationToken cancellationToken)
     {
+        int delayMs = 1;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (socket.Poll(50_000, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError))
+            if (socket.Poll(0, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError))
             {
                 return;
             }
 
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            delayMs = Math.Min(delayMs * 2, 10);
         }
     }
 
