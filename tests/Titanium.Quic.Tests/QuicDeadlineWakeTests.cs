@@ -146,6 +146,112 @@ public sealed class QuicDeadlineWakeTests
     }
 
     [TestMethod]
+    [Timeout(7000)]
+    public async Task ConcurrentPublishesWhileTheTimerFiresServeEveryDeadlinePromptly()
+    {
+        const int publishers = 8;
+        var gate = new object();
+        long[] deadlines = new long[publishers];
+        bool[] served = new bool[publishers];
+        Array.Fill(deadlines, long.MaxValue);
+        long latest = 0;
+        int servedCount = 0;
+
+        long Earliest()
+        {
+            lock (gate)
+            {
+                long earliest = long.MaxValue;
+                for (int i = 0; i < deadlines.Length; i++)
+                {
+                    if (deadlines[i] < earliest)
+                    {
+                        earliest = deadlines[i];
+                    }
+                }
+
+                return earliest;
+            }
+        }
+
+        using var wake = new QuicDeadlineWake(Earliest, now =>
+        {
+            lock (gate)
+            {
+                for (int i = 0; i < deadlines.Length; i++)
+                {
+                    long due = deadlines[i];
+                    if (due != long.MaxValue && due <= now.UtcTicks)
+                    {
+                        deadlines[i] = long.MaxValue;
+                        served[i] = true;
+                        servedCount++;
+                        long late = now.UtcTicks - due;
+                        if (late > latest)
+                        {
+                            latest = late;
+                        }
+                    }
+                }
+            }
+        });
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var tasks = new Task[publishers];
+        for (int i = 0; i < publishers; i++)
+        {
+            int slot = i;
+            tasks[i] = Task.Run(async () =>
+            {
+                var random = new Random(slot * 31 + 7);
+                while (!stop.IsCancellationRequested)
+                {
+                    long due = TimeProvider.System.GetUtcNow().UtcTicks + TimeSpan.FromMilliseconds(random.Next(10, 40)).Ticks;
+                    long earliestBefore;
+                    lock (gate)
+                    {
+                        earliestBefore = long.MaxValue;
+                        for (int j = 0; j < deadlines.Length; j++)
+                        {
+                            if (deadlines[j] < earliestBefore)
+                            {
+                                earliestBefore = deadlines[j];
+                            }
+                        }
+
+                        deadlines[slot] = due;
+                        served[slot] = false;
+                    }
+
+                    if (due < earliestBefore)
+                    {
+                        wake.Note(due);
+                    }
+
+                    while (!Volatile.Read(ref served[slot]))
+                    {
+                        timeout.Token.ThrowIfCancellationRequested();
+                        await Task.Delay(1, timeout.Token);
+                    }
+                }
+            });
+        }
+
+        try
+        {
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or TimeoutException)
+        {
+            Assert.Fail("a deadline was not served within the five second limit");
+        }
+
+        Assert.IsTrue(servedCount > 50, "the stress run served too few deadlines: " + servedCount);
+        Assert.IsTrue(latest <= TimeSpan.TicksPerMillisecond * 100, "a deadline was served " + TimeSpan.FromTicks(latest).TotalMilliseconds + " ms late");
+    }
+
+    [TestMethod]
     public async Task DisposeStopsAPendingFire()
     {
         long earliest = DateTimeOffset.UtcNow.AddMilliseconds(40).UtcTicks;
