@@ -72,6 +72,8 @@ internal sealed partial class Http2OriginConnection
                 RegisterDirect(streamId, pending);
                 sendFlow.RegisterStream(streamId);
                 opened = true;
+                if (faulted)
+                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
                 frameHeader.StreamId = streamId;
                 Http2Helper.EnqueueDirectRequest(originSettings, frameHeader, frameHeaderBuffer, streamId, headersEnd,
                     Writer, message, head, https, authorityFallback);
