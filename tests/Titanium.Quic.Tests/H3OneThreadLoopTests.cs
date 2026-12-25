@@ -877,7 +877,9 @@ public sealed class H3OneThreadLoopTests
 
         int faultTurn = firstSession.LastFlushTurnForTest;
         Assert.IsTrue(faultTurn > beforeFirst, "the loop took the staged flush");
-        Assert.AreEqual(faultTurn, secondSession.LastFlushTurnForTest, "both connections staged in the same turn");
+        // The faulting pass follows one turn later, so the second connection may already have flushed again.
+        int stagedTurn = secondSession.LastFlushTurnForTest;
+        Assert.IsTrue(stagedTurn == faultTurn || stagedTurn == faultTurn + 1, "both connections staged in the same turn, first=" + faultTurn + " second=" + stagedTurn);
         flushDeadline = DateTime.UtcNow.AddSeconds(5);
         while (secondSession.LastFlushTurnForTest == faultTurn && DateTime.UtcNow < flushDeadline)
         {
@@ -1298,6 +1300,41 @@ public sealed class H3OneThreadLoopTests
             Assert.IsTrue(
                 turns < 100,
                 "an idle loop must not spin on a removed deadline, loop=" + i + " turns=" + turns + " timeoutMs=" + loops[i].LastWaitTimeoutMsForTest);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task TheDeadlineWalkDoesNotWaitForASessionGate()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            lock (pair.Server.SessionForTest.GateForTest)
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(20));
+            }
+        })
+        { IsBackground = true };
+        holder.Start();
+        try
+        {
+            Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)), "the test holds the session gate");
+            Task<long> walk = Task.Run(loop.RecomputeDeadlineForTest);
+            Task first = await Task.WhenAny(walk, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.AreSame(walk, first, "the deadline walk waited for a session gate, which deadlocks with a session that publishes its deadline");
+        }
+        finally
+        {
+            release.Set();
+            holder.Join(TimeSpan.FromSeconds(5));
         }
     }
 

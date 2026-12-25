@@ -387,6 +387,9 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal bool FastClosed => Volatile.Read(ref _alive) == 0;
 
+    /// <summary>Test hook. The gate that every operation on this session takes.</summary>
+    internal object GateForTest => _gate;
+
     /// <summary>Describes the connection close state for test diagnostics.</summary>
     internal string CloseDiagnostics()
     {
