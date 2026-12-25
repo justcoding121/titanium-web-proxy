@@ -356,7 +356,8 @@ internal sealed class Http3Connection
             Http3QuicStream stream;
             try
             {
-                stream = await _connection.AcceptInboundStreamAsync(ct);
+                stream = await _connection.AcceptInboundStreamAsync(ct)
+                    .ConfigureAwait(!Titanium.Quic.H3OneThreadGate.IsEnabled);
             }
             catch (OperationCanceledException) { return; }
             catch (QuicException qex) when (qex.QuicError is QuicError.ConnectionAborted

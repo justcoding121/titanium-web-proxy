@@ -54,6 +54,7 @@ internal sealed class H3OneThreadHttpDriver
     private bool _bodyRented;
     private bool _closeOrigin;
     private int _settled;
+    private bool _counted;
     private ValueTaskAwaiter<int> _readAwaiter;
     private bool _waitingRead;
 
@@ -171,6 +172,70 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
+    private void WaitForRequestEnd()
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(16);
+        var read = _stream.ReadAsync(scratch.AsMemory(0, 16), _token);
+        if (read.IsCompletedSuccessfully)
+        {
+            FinishRequestEnd(read.GetAwaiter().GetResult(), scratch);
+            return;
+        }
+
+        _ = FinishRequestEndAsync(read, scratch);
+    }
+
+    private async Task FinishRequestEndAsync(ValueTask<int> read, byte[] scratch)
+    {
+        try
+        {
+            var count = await read.ConfigureAwait(false);
+            _loop.Post(() => FinishRequestEnd(count, scratch));
+        }
+        catch (Exception ex)
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+            _loop.Post(() => Fail(ex));
+        }
+    }
+
+    private void FinishRequestEnd(int count, byte[] scratch)
+    {
+        try
+        {
+            if (_settled != 0)
+            {
+                return;
+            }
+
+            if (count > 0)
+            {
+                _stream.Unread(scratch.AsSpan(0, count));
+                if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
+                {
+                    HandoffBeforeWrite(null);
+                    return;
+                }
+
+                var frame = CopyFrame(type, header, (int)length);
+                if (_headers != null)
+                {
+                    Http3RequestStream.ReturnHeaderList(_headers);
+                    _headers = null;
+                }
+
+                HandoffBeforeWrite(frame);
+                return;
+            }
+
+            AcceptHeaders();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
     private bool TryTakeHeadersFrame()
     {
         if (_filled < 2)
@@ -214,22 +279,39 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        var headersOnly = _stream.IsAtReadEnd && _filled == header + (int)length;
-        _headers = Http3RequestStream.RentHeaderList();
-        try
+        var headersFit = _filled == header + (int)length;
+        if (_headers == null)
         {
-            QpackDecoder.DecodeInto(_buf.AsMemory(header, (int)length), context: null, _headers, _connection.AuthorityCache, _token);
-        }
-        catch (Exception ex) when (ex is Http3ConnectionException or Http3StreamException)
-        {
-            Http3RequestStream.ReturnHeaderList(_headers);
-            _headers = null;
-            HandoffBeforeWrite(CopyFrame(type, header, (int)length));
-            return;
+            _headers = Http3RequestStream.RentHeaderList();
+            try
+            {
+                QpackDecoder.DecodeInto(_buf.AsMemory(header, (int)length), context: null, _headers, _connection.AuthorityCache, _token);
+            }
+            catch (Exception ex) when (ex is Http3ConnectionException or Http3StreamException)
+            {
+                Http3RequestStream.ReturnHeaderList(_headers);
+                _headers = null;
+                HandoffBeforeWrite(CopyFrame(type, header, (int)length));
+                return;
+            }
         }
 
         var (method, scheme, authority, path, protocol) = Http3RequestStream.ExtractPseudoHeaders(_headers);
         var hasBody = HasPositiveContentLength(_headers) || HasTransferEncoding(_headers);
+        if (headersFit
+            && !_stream.IsAtReadEnd
+            && method is "GET" or "HEAD"
+            && authority is not null
+            && path is not null
+            && protocol is null
+            && !hasBody
+            && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
+        {
+            WaitForRequestEnd();
+            return;
+        }
+
+        var headersOnly = _stream.IsAtReadEnd && headersFit;
         if (!headersOnly
             || method is not ("GET" or "HEAD")
             || authority is null
@@ -526,10 +608,26 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        // TryReadBuffered expects the status line already consumed, the same as the flat runner.
+        var statusTask = _origin.Stream.ReadResponseStatus(_token);
+        if (!statusTask.IsCompletedSuccessfully)
+        {
+            HandoffAfterHead();
+            return;
+        }
+
+        var parsedStatus = statusTask.Result;
+        if (parsedStatus == null)
+        {
+            Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin closed before a status line."));
+            return;
+        }
+
+        status = parsedStatus.Value.StatusCode;
         if (!H3H1QpackResponseReader.TryReadBuffered(_origin.Stream, status, qpackContext: null, out var parsed)
             || parsed is null)
         {
-            HandoffAfterHead();
+            Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin head could not be read on the loop."));
             return;
         }
 
@@ -587,6 +685,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
+        CountCompletion();
         _ = FinishWriteAsync(write);
     }
 
@@ -633,6 +732,10 @@ internal sealed class H3OneThreadHttpDriver
         UnwatchOrigin();
         var origin = _origin;
         _origin = null;
+        if (origin != null)
+        {
+            origin.TcpSocket.Blocking = true;
+        }
         var headers = _headers ?? Http3RequestStream.RentHeaderList();
         _headers = null;
         ReleaseBuffers();
@@ -646,6 +749,17 @@ internal sealed class H3OneThreadHttpDriver
         _connection.HandoffOriginRelay(_stream, origin, _method, _authority, _path, _isHttps, headers, _token);
     }
 
+    private void CountCompletion()
+    {
+        if (_counted)
+        {
+            return;
+        }
+
+        _counted = true;
+        Interlocked.Increment(ref LoopCompletions);
+    }
+
     private void Succeed()
     {
         if (Interlocked.Exchange(ref _settled, 1) != 0)
@@ -653,7 +767,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        Interlocked.Increment(ref LoopCompletions);
+        CountCompletion();
         UnwatchOrigin();
         ReleaseOrigin(close: _closeOrigin || (_origin?.Stream.IsClosed ?? true));
         ReleaseBuffers();
