@@ -51,6 +51,8 @@ internal static partial class LinuxEpollEngine
 
     internal static long ModifyCount => Interlocked.Read(ref _modifyCount);
 
+    internal static bool CanStart() => EnsureStarted();
+
     /// <summary>True when this process should arm epoll for a Linux socket.</summary>
     internal static bool EnabledFor(string? value)
     {

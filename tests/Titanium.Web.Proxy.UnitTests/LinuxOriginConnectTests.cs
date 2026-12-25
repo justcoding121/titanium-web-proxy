@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -65,6 +66,41 @@ public sealed class LinuxOriginConnectTests
         RequireLinux();
         await AssertConnectWithoutEpollRegistration(proxy =>
             proxy.LinuxTransport = LinuxTransportMode.NetworkStream);
+    }
+
+    [TestMethod]
+    public async Task EngineStartFailureTakesTheOldConnectPath()
+    {
+        RequireLinux();
+        (object? ready, object? startOk) = ForceEngineStartFailure();
+        try
+        {
+            Assert.IsFalse(LinuxOriginConnect.ShouldUse(false, LinuxTransportMode.Auto),
+                "The old connect path must be chosen when the epoll engine cannot start.");
+            await AssertConnectWithoutEpollRegistration(_ => { });
+        }
+        finally
+        {
+            RestoreEngineStart(ready, startOk);
+        }
+    }
+
+    private static (object? Ready, object? StartOk) ForceEngineStartFailure()
+    {
+        Type engine = typeof(LinuxEpollEngine);
+        FieldInfo ready = engine.GetField("_ready", BindingFlags.NonPublic | BindingFlags.Static)!;
+        FieldInfo startOk = engine.GetField("_startOk", BindingFlags.NonPublic | BindingFlags.Static)!;
+        (object? Ready, object? StartOk) saved = (ready.GetValue(null), startOk.GetValue(null));
+        ready.SetValue(null, 1);
+        startOk.SetValue(null, false);
+        return saved;
+    }
+
+    private static void RestoreEngineStart(object? ready, object? startOk)
+    {
+        Type engine = typeof(LinuxEpollEngine);
+        engine.GetField("_ready", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, ready);
+        engine.GetField("_startOk", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, startOk);
     }
 
     private static async Task AssertConnectWithoutEpollRegistration(Action<ProxyServer> configure)

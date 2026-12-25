@@ -22,13 +22,20 @@ internal static class LinuxOriginConnect
     internal static bool ShouldUse(bool socks, LinuxTransportMode mode) =>
         !socks && OperatingSystem.IsLinux()
         && mode != LinuxTransportMode.NetworkStream
-        && !LinuxEpollEngine.IsEnvDisabled();
+        && !LinuxEpollEngine.IsEnvDisabled()
+        && LinuxEpollEngine.CanStart();
 
     internal static async Task ConnectAsync(Socket socket, EndPoint remote, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(socket);
         ArgumentNullException.ThrowIfNull(remote);
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (!ShouldUse(false, LinuxTransportMode.Auto))
+        {
+            await socket.ConnectAsync(remote, cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         bool restoreBlocking = socket.Blocking;
         socket.Blocking = false;
