@@ -45,19 +45,21 @@ jobs:
           TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path artifacts/s1 | Out-Null
-          $suiteOut = 'artifacts/s1/suite.log'
-          $suite = Start-Process -FilePath 'dotnet' -ArgumentList @(
-            'test','tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj','--configuration','Release','--nologo','--no-build',
-            '--settings','tests/test.runsettings','--filter','TestCategory!=Slow&TestCategory!=Perf',
-            '--logger','trx;LogFileName=suite.trx','--results-directory','artifacts/s1/suite'
-          ) -PassThru -NoNewWindow -RedirectStandardOutput $suiteOut -RedirectStandardError 'artifacts/s1/suite.err'
+          New-Item -ItemType Directory -Force -Path artifacts/s1/suite | Out-Null
+          $suite = Start-Job -ScriptBlock {
+            Set-Location $using:PWD
+            $env:TITANIUM_SKIP_ROOT_STORE_UI = '1'
+            $env:TITANIUM_NO_ELEVATE = '1'
+            $env:TITANIUM_IO_URING = $using:env:TITANIUM_IO_URING
+            dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo --no-build --settings tests/s1.runsettings --filter "TestCategory!=Slow&TestCategory!=Perf" --logger "trx;LogFileName=suite.trx" --results-directory artifacts/s1/suite
+            exit $LASTEXITCODE
+          }
           $fails = 0
           $filter = 'FullyQualifiedName~ATimeoutFaultClosesThatConnectionAndLeavesTheOtherTimerRunning|FullyQualifiedName~AFireRearmsWhenTheEarliestDeadlineIsStillAhead'
           for ($i = 1; $i -le 200; $i++) {
             $trxDir = "artifacts/s1/run-$i"
             New-Item -ItemType Directory -Force -Path $trxDir | Out-Null
-            dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo --no-build --settings tests/test.runsettings --filter $filter --logger "trx;LogFileName=quic.trx" --logger "console;verbosity=minimal" --results-directory $trxDir
+            dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --nologo --no-build --settings tests/s1.runsettings --filter $filter --logger "trx;LogFileName=quic.trx" --logger "console;verbosity=minimal" --results-directory $trxDir
             $code = $LASTEXITCODE
             $trx = Join-Path $trxDir 'quic.trx'
             if (Test-Path $trx) {
@@ -79,23 +81,28 @@ jobs:
               break
             }
           }
-          if (-not $suite.HasExited) { Wait-Process -Id $suite.Id }
-          $suiteCode = $suite.ExitCode
-          Write-Host "suite_exit=$suiteCode"
+          Wait-Job $suite | Out-Null
+          $suiteOut = Receive-Job $suite
+          $suiteOut | ForEach-Object { Write-Host $_ }
+          $suiteCode = if ($suite.State -eq 'Completed') { 0 } else { 1 }
+          if ($suite.ChildJobs[0].JobStateInfo.Reason) { $suiteCode = 1 }
+          Write-Host "suite_state=$($suite.State)"
           if (Test-Path artifacts/s1/suite/suite.trx) {
             [xml]$suiteDoc = Get-Content -Raw artifacts/s1/suite/suite.trx
             $suiteResults = @($suiteDoc.TestRun.Results.UnitTestResult)
             $suiteFailed = @($suiteResults | Where-Object { $_.outcome -ne 'Passed' -and $_.outcome -ne 'NotExecuted' })
-            Write-Host ("suite passed={0} failed={1} skipped={2}" -f @($suiteResults | Where-Object { $_.outcome -eq 'Passed' }).Count, $suiteFailed.Count, @($suiteResults | Where-Object { $_.outcome -eq 'NotExecuted' }).Count)
+            $suitePassed = @($suiteResults | Where-Object { $_.outcome -eq 'Passed' }).Count
+            $suiteSkipped = @($suiteResults | Where-Object { $_.outcome -eq 'NotExecuted' }).Count
+            Write-Host ("suite passed={0} failed={1} skipped={2}" -f $suitePassed, $suiteFailed.Count, $suiteSkipped)
             foreach ($f in $suiteFailed) {
               Write-Host ("SUITE_FAIL test={0} outcome={1}" -f $f.testName, $f.outcome)
               if ($f.Output.ErrorInfo.Message) { Write-Host ("MESSAGE {0}" -f $f.Output.ErrorInfo.Message) }
             }
-            if ($suiteFailed.Count -gt 0) { $fails += $suiteFailed.Count }
+            if ($suiteFailed.Count -gt 0 -or $suitePassed -lt 700) { $fails++ }
           }
-          elseif ($suiteCode -ne 0) {
+          else {
             $fails++
-            Write-Host "FAIL suite exit=$suiteCode"
+            Write-Host "FAIL suite missing trx state=$($suite.State)"
           }
           Write-Host "failures=$fails"
           if ($fails -ne 0) { exit 1 }
