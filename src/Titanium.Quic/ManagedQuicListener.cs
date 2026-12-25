@@ -1505,6 +1505,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 }
 
                 WakeOneThreadLoop(tracked);
+                if (tracked.Loop is OneThreadLoop cleared)
+                {
+                    cleared.NoteDeadline(tracked, 0);
+                }
+
                 return;
             }
 
@@ -1514,12 +1519,21 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 _minHolder = tracked;
                 _deadlineDirty = false;
                 WakeOneThreadLoop(tracked);
+                if (tracked.Loop is OneThreadLoop earlier)
+                {
+                    earlier.NoteDeadline(tracked, dueTicks);
+                }
+
                 return;
             }
 
             // A loop already inside epoll_wait computed its timeout from the previous deadline. An earlier
             // deadline published by another thread has to wake that wait, or the timer never runs.
             WakeOneThreadLoop(tracked);
+            if (tracked.Loop is OneThreadLoop loop)
+            {
+                loop.NoteDeadline(tracked, dueTicks);
+            }
 
             if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
             {
