@@ -131,6 +131,7 @@ public sealed partial class ManagedQuicListener
         private long _sendsAtTurn;
         private long _sendsInTurns;
         private long _turnsWithSend;
+        private int _wakePending;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -272,20 +273,38 @@ public sealed partial class ManagedQuicListener
             }
 
             _posts.Enqueue(work);
+            if (H3OneThreadGate.StickyEnabled
+                && H3OneThreadGate.OnLoop
+                && ReferenceEquals(H3OneThreadGate.CurrentLoop, this))
+            {
+                return;
+            }
+
             Wake();
+        }
+
+        internal bool IsRegistered(int fd) => _fds.ContainsKey(fd);
+
+        internal void SetHandler(int fd, Action<uint> handler)
+        {
+            if (_fds.TryGetValue(fd, out FdReg? reg))
+            {
+                reg.Handler = handler;
+            }
         }
 
         internal void Register(int fd, Action<uint> handler)
         {
             int gen = ++_generation;
             _fds[fd] = new FdReg(gen, handler);
+            uint ev = OriginEvents(read: true, write: false);
             if (_epoll >= 0)
             {
-                int added = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
+                int added = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlAdd, fd, ev, Pack(fd, gen));
                 if (added != 0)
                 {
                     Interlocked.Increment(ref _ctlMod);
-                    _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, LinuxEpollNative.EpollIn, Pack(fd, gen));
+                    _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, ev, Pack(fd, gen));
                 }
                 else
                 {
@@ -293,8 +312,11 @@ public sealed partial class ManagedQuicListener
                 }
             }
 
-            Interlocked.Increment(ref _regWake);
-            Wake();
+            if (!H3OneThreadGate.StickyEnabled)
+            {
+                Interlocked.Increment(ref _regWake);
+                Wake();
+            }
         }
 
         internal void Modify(int fd, bool read, bool write)
@@ -304,6 +326,13 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            uint ev = OriginEvents(read, write);
+            Interlocked.Increment(ref _ctlMod);
+            _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, ev, Pack(fd, reg.Generation));
+        }
+
+        private static uint OriginEvents(bool read, bool write)
+        {
             uint ev = 0;
             if (read)
             {
@@ -315,8 +344,12 @@ public sealed partial class ManagedQuicListener
                 ev |= (uint)LinuxEpollNative.EpollOut;
             }
 
-            Interlocked.Increment(ref _ctlMod);
-            _ = LinuxEpollNative.Control(_epoll, LinuxEpollNative.EpollCtlMod, fd, ev, Pack(fd, reg.Generation));
+            if (H3OneThreadGate.StickyEnabled)
+            {
+                ev |= LinuxEpollNative.EpollEt | (uint)LinuxEpollNative.EpollRdHup;
+            }
+
+            return ev;
         }
 
         internal void Unregister(int fd)
@@ -401,6 +434,12 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
+            if (H3OneThreadGate.StickyEnabled
+                && Interlocked.Exchange(ref _wakePending, 1) != 0)
+            {
+                return;
+            }
+
             ulong one = 1;
             Interlocked.Increment(ref _wakeWrites);
             _ = LinuxEpollNative.Write(_wake, (byte*)&one, 8);
@@ -428,7 +467,17 @@ public sealed partial class ManagedQuicListener
 
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
+                    if (H3OneThreadGate.StickyEnabled)
+                    {
+                        DrainPosts();
+                    }
+
                     int timeout = TimeoutMs();
+                    if (H3OneThreadGate.StickyEnabled && !_posts.IsEmpty)
+                    {
+                        timeout = 0;
+                    }
+
                     long waitStart = Stopwatch.GetTimestamp();
                     int count;
                     fixed (byte* pointer = _events)
@@ -447,6 +496,11 @@ public sealed partial class ManagedQuicListener
                     try
                     {
                         DrainWake();
+                        if (H3OneThreadGate.StickyEnabled)
+                        {
+                            Volatile.Write(ref _wakePending, 0);
+                        }
+
                         DrainPosts();
                         bool udpReady = count == 0;
                         for (int i = 0; i < count; i++)
@@ -481,6 +535,11 @@ public sealed partial class ManagedQuicListener
                         }
 
                         RunTimeouts();
+                        if (H3OneThreadGate.StickyEnabled)
+                        {
+                            DrainPosts();
+                        }
+
                         MaybeDump();
                     }
                     catch (Exception ex)
@@ -600,7 +659,9 @@ public sealed partial class ManagedQuicListener
             }
 
             ulong value = 0;
-            _ = LinuxEpollNative.Read(_wake, (byte*)&value, 8);
+            while (LinuxEpollNative.Read(_wake, (byte*)&value, 8) == 8)
+            {
+            }
         }
 
         private void DrainPosts()
@@ -860,7 +921,7 @@ public sealed partial class ManagedQuicListener
 
             internal int Generation { get; }
 
-            internal Action<uint> Handler { get; }
+            internal Action<uint> Handler { get; set; }
         }
     }
 }

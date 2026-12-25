@@ -92,6 +92,8 @@ internal static class H3OneThreadHttp3
     {
         internal readonly Stack<TcpServerConnection> Idle = new();
 
+        internal readonly Dictionary<int, TcpServerConnection> IdleByFd = new();
+
         internal readonly Stack<byte[]> OriginBufs = new();
 
         internal readonly Stack<byte[]> HeaderBufs = new();
@@ -266,7 +268,8 @@ internal static class H3OneThreadHttp3
                 }
             }
 
-            _loop.SetHttpStats(open, state.Idle.Count, listed, zombies);
+            int idle = H3OneThreadGate.StickyEnabled ? state.IdleByFd.Count : state.Idle.Count;
+            _loop.SetHttpStats(open, idle, listed, zombies);
         }
 
         internal ProxyEndPoint EndPoint => _endPoint;
@@ -418,6 +421,7 @@ internal static class H3OneThreadHttp3
         private int _qpackLen;
         private bool _qpackRented;
         private bool _readArmed;
+        private bool _originWriteArmed;
         private readonly Action _onWriteDone;
         private readonly Action _onReadDone;
 
@@ -506,6 +510,13 @@ internal static class H3OneThreadHttp3
                 return;
             }
 
+            if (_pauseOrigin
+                && (events & (uint)(LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup)) == 0
+                && (events & (uint)LinuxEpollNative.EpollOut) == 0)
+            {
+                return;
+            }
+
             if (Pump())
             {
                 _conn.Drop(this);
@@ -589,7 +600,38 @@ internal static class H3OneThreadHttp3
         private void BeginOrigin()
         {
             LoopState state = _conn.LoopState;
-            if (state.Idle.Count > 0)
+            if (H3OneThreadGate.StickyEnabled)
+            {
+                while (state.IdleByFd.Count > 0)
+                {
+                    int idleFd = -1;
+                    TcpServerConnection? idle = null;
+                    foreach (KeyValuePair<int, TcpServerConnection> pair in state.IdleByFd)
+                    {
+                        idleFd = pair.Key;
+                        idle = pair.Value;
+                        break;
+                    }
+
+                    if (idle is null)
+                    {
+                        break;
+                    }
+
+                    state.IdleByFd.Remove(idleFd);
+                    _conn.Loop.NoteOrigin(-1);
+                    if (!OriginStillOpen(idleFd, idle))
+                    {
+                        _conn.Loop.Unregister(idleFd);
+                        Http3OriginBridge.ReleaseFlatOrigin(_conn.Server, idle, close: true);
+                        continue;
+                    }
+
+                    Attach(idle);
+                    return;
+                }
+            }
+            else if (state.Idle.Count > 0)
             {
                 Attach(state.Idle.Pop());
                 _conn.Loop.NoteOrigin(-1);
@@ -630,7 +672,7 @@ internal static class H3OneThreadHttp3
                 {
                     if (captured is not null)
                     {
-                        RecycleOrClose(captured, keepAlive: !captured.IsClosed);
+                        RecycleOrClose(captured, keepAlive: !captured.IsClosed, registerIfNeeded: true);
                     }
 
                     return;
@@ -656,8 +698,16 @@ internal static class H3OneThreadHttp3
             _origin = origin;
             origin.TcpSocket.Blocking = false;
             _fd = (int)origin.TcpSocket.Handle;
-            _conn.Loop.NoteCtlAttach();
-            _conn.Loop.Register(_fd, OnOriginReady);
+            if (H3OneThreadGate.StickyEnabled && _conn.Loop.IsRegistered(_fd))
+            {
+                _conn.Loop.SetHandler(_fd, OnOriginReady);
+            }
+            else
+            {
+                _conn.Loop.NoteCtlAttach();
+                _conn.Loop.Register(_fd, OnOriginReady);
+            }
+
             _conn.Loop.NoteOrigin(1);
             _originBuf = _conn.LoopState.RentOrigin();
             _originFilled = 0;
@@ -689,7 +739,8 @@ internal static class H3OneThreadHttp3
             {
                 _originReqSent += sent;
                 _conn.Loop.NoteCtlWriteBlock();
-                _conn.Loop.Modify(_fd, read: false, write: true);
+                _originWriteArmed = true;
+                _conn.Loop.Modify(_fd, read: !H3OneThreadGate.StickyEnabled, write: true);
                 return false;
             }
 
@@ -697,8 +748,13 @@ internal static class H3OneThreadHttp3
             ArrayPool<byte>.Shared.Return(_originReq);
             _originReq = null;
             _wroteRequest = true;
-            _conn.Loop.NoteCtlWriteDone();
-            _conn.Loop.Modify(_fd, read: true, write: false);
+            if (!H3OneThreadGate.StickyEnabled || _originWriteArmed)
+            {
+                _conn.Loop.NoteCtlWriteDone();
+                _conn.Loop.Modify(_fd, read: true, write: false);
+                _originWriteArmed = false;
+            }
+
             _conn.Loop.NoteSend();
             return true;
         }
@@ -942,7 +998,7 @@ internal static class H3OneThreadHttp3
             _writeBuf = rented;
             _writeLast = last;
             _pauseOrigin = true;
-            if (_fd >= 0)
+            if (_fd >= 0 && !H3OneThreadGate.StickyEnabled)
             {
                 _conn.Loop.NoteCtlPauseWrite();
                 _conn.Loop.Modify(_fd, read: false, write: false);
@@ -999,7 +1055,7 @@ internal static class H3OneThreadHttp3
             {
                 _flushPending = false;
                 _pauseOrigin = false;
-                if (_fd >= 0)
+                if (_fd >= 0 && !H3OneThreadGate.StickyEnabled)
                 {
                     _conn.Loop.NoteCtlResumeWrite();
                     _conn.Loop.Modify(_fd, read: true, write: false);
@@ -1033,7 +1089,7 @@ internal static class H3OneThreadHttp3
                 _flushPending = true;
                 _write = flush;
                 _pauseOrigin = true;
-                if (_fd >= 0)
+                if (_fd >= 0 && !H3OneThreadGate.StickyEnabled)
                 {
                     _conn.Loop.NoteCtlPauseFlush();
                     _conn.Loop.Modify(_fd, read: false, write: false);
@@ -1045,7 +1101,7 @@ internal static class H3OneThreadHttp3
 
             flush.GetAwaiter().GetResult();
             _pauseOrigin = false;
-            if (_fd >= 0)
+            if (_fd >= 0 && !H3OneThreadGate.StickyEnabled)
             {
                 _conn.Loop.NoteCtlResumeFlush();
                 _conn.Loop.Modify(_fd, read: true, write: false);
@@ -1167,25 +1223,74 @@ internal static class H3OneThreadHttp3
 
         private void ReleaseOrigin(bool keepAlive)
         {
-            if (_fd >= 0)
+            TcpServerConnection? origin = _origin;
+            int fd = _fd;
+            _origin = null;
+            _fd = -1;
+            if (origin is null)
             {
-                _conn.Loop.NoteCtlRelease();
-                _conn.Loop.Unregister(_fd);
-                _conn.Loop.NoteOrigin(-1);
-                _fd = -1;
-            }
+                if (fd >= 0)
+                {
+                    _conn.Loop.NoteCtlRelease();
+                    _conn.Loop.Unregister(fd);
+                    _conn.Loop.NoteOrigin(-1);
+                }
 
-            if (_origin is null)
-            {
                 return;
             }
 
-            RecycleOrClose(_origin, keepAlive);
-            _origin = null;
+            if (H3OneThreadGate.StickyEnabled
+                && keepAlive
+                && fd >= 0
+                && OriginStillOpen(fd, origin)
+                && _conn.LoopState.IdleByFd.Count < 128)
+            {
+                _conn.Loop.SetHandler(fd, events => OnIdleOrigin(_conn, origin, fd, events));
+                _conn.LoopState.IdleByFd[fd] = origin;
+                return;
+            }
+
+            if (fd >= 0)
+            {
+                _conn.Loop.NoteCtlRelease();
+                _conn.Loop.Unregister(fd);
+                _conn.Loop.NoteOrigin(-1);
+            }
+
+            RecycleOrClose(origin, keepAlive: false);
         }
 
-        private void RecycleOrClose(TcpServerConnection origin, bool keepAlive)
+        private void RecycleOrClose(TcpServerConnection origin, bool keepAlive, bool registerIfNeeded = false)
         {
+            if (H3OneThreadGate.StickyEnabled)
+            {
+                int fd = (int)origin.TcpSocket.Handle;
+                if (keepAlive && OriginStillOpen(fd, origin) && _conn.LoopState.IdleByFd.Count < 128)
+                {
+                    origin.TcpSocket.Blocking = false;
+                    if (registerIfNeeded || !_conn.Loop.IsRegistered(fd))
+                    {
+                        _conn.Loop.Register(fd, events => OnIdleOrigin(_conn, origin, fd, events));
+                    }
+                    else
+                    {
+                        _conn.Loop.SetHandler(fd, events => OnIdleOrigin(_conn, origin, fd, events));
+                    }
+
+                    _conn.LoopState.IdleByFd[fd] = origin;
+                    _conn.Loop.NoteOrigin(1);
+                    return;
+                }
+
+                if (_conn.Loop.IsRegistered(fd))
+                {
+                    _conn.Loop.Unregister(fd);
+                }
+
+                Http3OriginBridge.ReleaseFlatOrigin(_conn.Server, origin, close: true);
+                return;
+            }
+
             if (keepAlive && !origin.IsClosed && _conn.LoopState.Idle.Count < 128)
             {
                 _conn.LoopState.Idle.Push(origin);
@@ -1195,6 +1300,49 @@ internal static class H3OneThreadHttp3
             {
                 Http3OriginBridge.ReleaseFlatOrigin(_conn.Server, origin, close: true);
             }
+        }
+
+        private static void OnIdleOrigin(Conn conn, TcpServerConnection origin, int fd, uint events)
+        {
+            conn.Loop.AssertOnLoop();
+            if (!conn.LoopState.IdleByFd.ContainsKey(fd))
+            {
+                return;
+            }
+
+            if (OriginStillOpen(fd, origin)
+                && (events & (uint)(LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup)) == 0)
+            {
+                return;
+            }
+
+            conn.LoopState.IdleByFd.Remove(fd);
+            conn.Loop.Unregister(fd);
+            conn.Loop.NoteOrigin(-1);
+            Http3OriginBridge.ReleaseFlatOrigin(conn.Server, origin, close: true);
+        }
+
+        private static unsafe bool OriginStillOpen(int fd, TcpServerConnection origin)
+        {
+            if (origin.IsClosed || fd < 0)
+            {
+                return false;
+            }
+
+            byte b = 0;
+            nint n = LinuxEpollNative.Recv(fd, &b, 1, LinuxEpollNative.MsgPeek | LinuxEpollNative.MsgDontWait);
+            if (n > 0)
+            {
+                return false;
+            }
+
+            if (n == 0)
+            {
+                return false;
+            }
+
+            int err = Marshal.GetLastPInvokeError();
+            return err is LinuxEpollNative.EAgain or LinuxEpollNative.EIntr;
         }
     }
 

@@ -32,6 +32,8 @@ internal static unsafe partial class LinuxEpollNative // NOSONAR S6640 -- kernel
 
     internal const int EfdCloExec = 0x80000;
 
+    internal const int MsgPeek = 0x02;
+
     internal const int MsgDontWait = 0x40;
 
     internal const int MsgNoSignal = 0x4000;

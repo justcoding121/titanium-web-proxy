@@ -12,6 +12,8 @@ internal static class H3OneThreadGate
 
     internal const string PlaceVariable = "TITANIUM_H3_ONE_THREAD_PLACE";
 
+    internal const string StickyVariable = "TITANIUM_H3_ONE_THREAD_STICKY";
+
     internal static readonly bool Enabled =
         OperatingSystem.IsLinux()
         && string.Equals(Environment.GetEnvironmentVariable(EnableVariable), "1", StringComparison.Ordinal);
@@ -19,6 +21,10 @@ internal static class H3OneThreadGate
     internal static readonly bool PlaceEnabled =
         Enabled
         && string.Equals(Environment.GetEnvironmentVariable(PlaceVariable), "1", StringComparison.Ordinal);
+
+    internal static readonly bool StickyEnabled =
+        Enabled
+        && string.Equals(Environment.GetEnvironmentVariable(StickyVariable), "1", StringComparison.Ordinal);
 
     internal static readonly int LoopCount = Enabled ? ResolveLoopCount() : 0;
 
