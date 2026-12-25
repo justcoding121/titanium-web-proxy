@@ -8,6 +8,7 @@
     <AssemblyOriginatorKeyFile>StrongNameKey.snk</AssemblyOriginatorKeyFile>
     <ManagedStackTestHost>true</ManagedStackTestHost>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Titanium.Quic.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>

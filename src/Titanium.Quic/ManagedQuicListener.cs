@@ -153,7 +153,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         int count = ShardCount();
         var shards = new List<UdpShard>(count);
-        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
         try
         {
             if (first is UdpSocketTransport socketTransport)
@@ -169,7 +169,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 IUdpPacketTransport next;
                 try
                 {
-                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes);
+                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
                 }
                 catch (SocketException)
                 {
@@ -222,6 +222,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
     internal static int ShardCountForTest => ShardCount();
+
+    /// <summary>Test hook. How many connections this listener still tracks.</summary>
+    internal int ConnectionCountForTest => _connections.Count;
+
+    /// <summary>Test hook. The transport of the first UDP receive shard.</summary>
+    internal IUdpPacketTransport FirstShardTransportForTest => _shards[0].Transport;
 
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
@@ -1040,16 +1046,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending, uploadFlowActive, sendRoomOpened))
         {
             DeliverPending(queue);
+            queue.Session.FlushPeerAccept(resumeInline: true);
             return;
         }
 
         if (FlushDrain(queue, batch, taken))
         {
+            queue.Session.FlushPeerAccept(resumeInline: true);
             leave = true;
             return;
         }
 
         DeliverPending(queue);
+        queue.Session.FlushPeerAccept(resumeInline: true);
     }
 
     private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
@@ -1257,7 +1266,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         tracked.Session.ReleaseAcknowledgement();
         tracked.Session.RequestFlush();
-        tracked.Session.NotifyStreams();
+        tracked.Session.NotifyStreams(resumeInline: false);
+        // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
+        // work never starts on that shared thread.
+        tracked.Session.FlushPeerAccept(resumeInline: false);
         if (Expire(tracked))
         {
             tracked.Session.RequestFlush();
@@ -1324,6 +1336,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.SetLocalMaxDatagramFrameSize((ulong)chosen.MaxDatagramFrameSize);
             }
 
+            if (!QuicIdleTimeout.TryMilliseconds(chosen.IdleTimeout, out ulong idleMs))
+            {
+                throw new ArgumentOutOfRangeException(nameof(tracked), "The idle timeout is negative.");
+            }
+
+            if (idleMs != 0)
+            {
+                tracked.Session.SetLocalIdleTimeout(idleMs);
+            }
+
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {
                 Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));
@@ -1371,8 +1393,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     if (notify)
                     {
-                        tracked.Session.NotifyStreams();
+                        tracked.Session.NotifyStreams(resumeInline: false);
                     }
+
+                    tracked.Session.FlushPeerAccept(resumeInline: false);
+                }
+
+                // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
+                // datagram arrives to retire the map entry. Drop it on the tick that closed it.
+                if (tracked.Session.IdleTimedOut)
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
                 }
 
                 if (Expire(tracked))
@@ -1524,7 +1556,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         try
         {
-            tracked.Session.NotifyStreams();
+            tracked.Session.NotifyStreams(resumeInline: false);
         }
         catch (Exception notifyError) when (ShouldCloseFault(notifyError))
         {
@@ -1906,6 +1938,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
     }
+
+    internal Task TimeoutTickForTest(DateTimeOffset now) => OnTimeoutAsync(now);
 
     internal object AddConnectionForTest(byte[] id, QuicConnectionSession session)
     {

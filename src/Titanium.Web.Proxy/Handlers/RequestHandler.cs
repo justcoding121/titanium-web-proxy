@@ -594,12 +594,30 @@ public partial class ProxyServer
                                 }
                             }
 
-                            // If prefetch task is available.
+                            // A speculative TCP prefetch (HTTP/2 probe or CONNECT-time connection) must not fail or
+                            // delay a request routed over HTTP/3. Give it up now: Release observes a failure and
+                            // pools a usable connection, and a later TCP request never sees this old outcome.
+                            if (connection == null && prefetchTask != null
+                                && ResolveRequestHttp3Route(args, allowDnsProbe: false).UseH3)
+                            {
+                                _ = TcpConnectionFactory.Release(prefetchTask, false);
+                                prefetchTask = null;
+                            }
+
+                            // If prefetch task is available
                             if (connection == null && prefetchTask != null)
                             {
                                 try
                                 {
                                     connection = await prefetchTask;
+                                }
+                                catch (ProxyTimeoutException timeoutEx) when (
+                                    ConnectHandshakeBudget.ShouldRetryConnectWithRequestLimit(this, args,
+                                        timeoutEx))
+                                {
+                                    ProxyDiagnostics.ReportCaught(logger,
+                                        "RequestHandler prefetch connect timed out under a shorter limit; " +
+                                        "retrying with the request connect limit", timeoutEx);
                                 }
                                 catch (SocketException e)
                                 {
@@ -866,26 +884,7 @@ public partial class ProxyServer
         // Skip when HTTP/3 is off so plain H1 reverse does not pay ResolveHttp3Origin every GET.
         if (EnableHttp3 && !args.HttpClient.Request.UpgradeToWebSocket)
         {
-            string reqHost;
-            int reqPort;
-            if (args.ProxyEndPoint is TransparentBaseProxyEndPoint
-                {
-                    ForwardHost: { Length: > 0 } forwardHost,
-                    ForwardPort: { } forwardPort
-                })
-            {
-                reqHost = forwardHost;
-                reqPort = forwardPort;
-            }
-            else
-            {
-                (reqHost, reqPort) = args.HttpClient.Request.GetOriginHostPort(443);
-            }
-
-            var h3Route = ResolveHttp3Origin(
-                reqHost, reqPort,
-                args.UpstreamHttpProtocol,
-                allowDnsProbe: true);
+            var h3Route = ResolveRequestHttp3Route(args, allowDnsProbe: true);
 
             if (h3Route.UseH3)
             {
@@ -1209,6 +1208,30 @@ public partial class ProxyServer
             await TcpConnectionFactory.Release(connection, true);
             throw;
         }
+    }
+
+    private Http3.Http3OriginRoute ResolveRequestHttp3Route(SessionEventArgs args, bool allowDnsProbe)
+    {
+        if (!EnableHttp3 || args.HttpClient.Request.UpgradeToWebSocket)
+            return Http3.Http3OriginRoute.None;
+
+        string reqHost;
+        int reqPort;
+        if (args.ProxyEndPoint is TransparentBaseProxyEndPoint
+            {
+                ForwardHost: { Length: > 0 } forwardHost,
+                ForwardPort: { } forwardPort
+            })
+        {
+            reqHost = forwardHost;
+            reqPort = forwardPort;
+        }
+        else
+        {
+            (reqHost, reqPort) = args.HttpClient.Request.GetOriginHostPort(443);
+        }
+
+        return ResolveHttp3Origin(reqHost, reqPort, args.UpstreamHttpProtocol, allowDnsProbe);
     }
 
     private async Task HandleHttpSessionRequest(SessionEventArgs args) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.

@@ -164,22 +164,24 @@ public class Commit9GCoverageTests
         }
 
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        await using var live = await H2Peer.Start(H2Peer.Mode.KeepOpen);
+        using var liveOrigin = await live.ConnectAsync();
         var register = typeof(Http2OriginConnection).GetMethod("RegisterDirect", flags)!;
         var extra = DirectH1PendingStream.Rent();
         extra.Prepare(true);
-        register.Invoke(origin, [7, extra]);
+        register.Invoke(liveOrigin, [7, extra]);
         var duplicate = DirectH1PendingStream.Rent();
-        var thrown = Assert.ThrowsExactly<TargetInvocationException>(() => register.Invoke(origin, [7, duplicate]));
+        var thrown = Assert.ThrowsExactly<TargetInvocationException>(() => register.Invoke(liveOrigin, [7, duplicate]));
         Assert.IsInstanceOfType<InvalidOperationException>(thrown.InnerException);
         duplicate.Return();
         var failStream = typeof(Http2OriginConnection).GetMethod("FailStream", flags)!;
-        failStream.Invoke(origin, [7, new IOException("rst")]);
+        failStream.Invoke(liveOrigin, [7, new IOException("rst")]);
         var tryGet = typeof(Http2OriginConnection).GetMethod("TryGetDirect", flags)!;
         var args = new object?[] { int.MaxValue, null };
-        Assert.IsFalse((bool)tryGet.Invoke(origin, args)!);
+        Assert.IsFalse((bool)tryGet.Invoke(liveOrigin, args)!);
         var unregister = typeof(Http2OriginConnection).GetMethod("TryUnregisterDirect", flags)!;
         var missing = new object?[] { int.MaxValue, null };
-        Assert.IsFalse((bool)unregister.Invoke(origin, missing)!);
+        Assert.IsFalse((bool)unregister.Invoke(liveOrigin, missing)!);
 
         await using var windowed = await H2Peer.Start(H2Peer.Mode.TinyWindow);
         using var windowOrigin = await windowed.ConnectAsync();
@@ -524,7 +526,7 @@ public class Commit9GCoverageTests
 
     private sealed class H2Peer : IAsyncDisposable
     {
-        internal enum Mode { Ok, GoAwayAfterHeaders, GoAwayNow, GoAwayWhileBlocked, BadHeaders, TinyWindow }
+        internal enum Mode { Ok, GoAwayAfterHeaders, GoAwayNow, GoAwayWhileBlocked, BadHeaders, TinyWindow, KeepOpen }
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly ConcurrentQueue<Mode> _modes = new();
@@ -614,6 +616,16 @@ public class Commit9GCoverageTests
                 {
                     await Task.Delay(200);
                     await WriteFrame(stream, 7, 0, 0, new byte[8]);
+                }
+
+                if (mode == Mode.KeepOpen)
+                {
+                    var sink = new byte[1024];
+                    while (await stream.ReadAsync(sink, _cts.Token) > 0)
+                    {
+                    }
+
+                    return;
                 }
 
                 var buffer = new byte[64 * 1024];
