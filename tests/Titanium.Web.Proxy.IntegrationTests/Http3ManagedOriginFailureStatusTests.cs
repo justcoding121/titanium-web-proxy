@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -18,6 +19,7 @@ using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Exceptions;
+using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
@@ -447,6 +449,85 @@ public class Http3ManagedOriginFailureStatusTests
         Assert.AreEqual(2, hits);
     }
 
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60_000)]
+    public async Task HeadRequest_OriginRefused_Returns502WithoutBody(bool interception)
+    {
+        var dead = RefusedPort();
+        Action<ProxyServer>? configure = interception ? proxy => proxy.EnableHttpInterception = true : null;
+        await using var started = await StartManagedReverseProxyAsync(dead, dead, configure: configure);
+        await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
+
+        var response = await client.SendHeadAsync($"127.0.0.1:{dead}", "/dead");
+
+        Assert.AreEqual(502, response.StatusCode, $"status={response.StatusCode}");
+        Assert.AreEqual(string.Empty, response.TextBody);
+        Assert.AreEqual(0, response.DataFrameCount, "a HEAD response must not carry a DATA frame");
+        Assert.IsTrue(response.EndedCleanly);
+        Assert.IsFalse(response.Aborted);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task UploadStillRunning_OriginRefused_Returns502AndStopsTheUpload()
+    {
+        var dead = RefusedPort();
+        using var origin = Http2RawOriginServer.CreateCleartext();
+        origin.HandleConnection(async connection =>
+        {
+            await connection.SendInitialSettingsAsync();
+            var (streamId, _, _) = await connection.ReadRequestAsync();
+            var headers = connection.EncodeHeaders(
+                new[] { (":status", "200") }, Array.Empty<(string, string)>());
+            await connection.WriteHeaderBlockAsync(streamId, headers, endStream: false);
+            await connection.WriteFrameAsync(
+                Http2FrameType.Data, streamId, Http2FrameFlag.EndStream, "live-ok"u8.ToArray());
+        });
+        await using var started = await StartManagedReverseProxyAsync(
+            dead, dead, upstreamProtocol: UpstreamHttpProtocol.Http2);
+        await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
+
+        var upload = await client.SendUnfinishedUploadAsync($"127.0.0.1:{dead}", "/upload", 1048576, 1000);
+
+        Assert.AreEqual(502, upload.Response.StatusCode, upload.Response.TextBody);
+        StringAssert.Contains(upload.Response.TextBody, "Bad Gateway");
+        Assert.IsTrue(upload.Response.EndedCleanly, "the 502 response must end cleanly");
+        Assert.IsFalse(upload.Response.Aborted);
+
+        Assert.IsInstanceOfType<QuicException>(
+            upload.NextWriteError,
+            $"write failure type={upload.NextWriteError?.GetType().FullName ?? "null"}");
+        var writeFailure = (QuicException)upload.NextWriteError!;
+        Assert.AreEqual(QuicError.OperationAborted, writeFailure.QuicError,
+            $"app={writeFailure.ApplicationErrorCode} msg={writeFailure.Message}");
+        Assert.AreEqual((long)Http3ErrorCode.NoError, writeFailure.ApplicationErrorCode,
+            "the proxy must stop the upload with H3_NO_ERROR");
+
+        await started.Manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c1",
+                Destinations =
+                [
+                    new DestinationConfig
+                    {
+                        Id = "c1-d0",
+                        Address = "127.0.0.1",
+                        Port = origin.Port,
+                        UseHttps = false,
+                    },
+                ],
+            },
+        ]);
+
+        var second = await client.SendAsync($"127.0.0.1:{origin.Port}", "/live");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("live-ok", second.TextBody);
+    }
+
     [TestMethod]
     public void OriginFailureResponses_Capacity_MapsTo503WithRetryAfter()
     {
@@ -666,7 +747,7 @@ public class Http3ManagedOriginFailureStatusTests
     {
         internal ManagedH3Response(
             int statusCode, string body, bool aborted, bool endedCleanly,
-            int headerBlockCount, IReadOnlyList<int> headerStatuses)
+            int headerBlockCount, IReadOnlyList<int> headerStatuses, int dataFrameCount)
         {
             StatusCode = statusCode;
             TextBody = body;
@@ -674,6 +755,7 @@ public class Http3ManagedOriginFailureStatusTests
             EndedCleanly = endedCleanly;
             HeaderBlockCount = headerBlockCount;
             HeaderStatuses = headerStatuses;
+            DataFrameCount = dataFrameCount;
         }
 
         internal int StatusCode { get; }
@@ -682,6 +764,13 @@ public class Http3ManagedOriginFailureStatusTests
         internal bool EndedCleanly { get; }
         internal int HeaderBlockCount { get; }
         internal IReadOnlyList<int> HeaderStatuses { get; }
+        internal int DataFrameCount { get; }
+    }
+
+    private sealed class ManagedH3UploadResult(ManagedH3Response response, Exception? nextWriteError)
+    {
+        internal ManagedH3Response Response { get; } = response;
+        internal Exception? NextWriteError { get; } = nextWriteError;
     }
 
     private sealed class ManagedH3Client : IAsyncDisposable
@@ -723,16 +812,77 @@ public class Http3ManagedOriginFailureStatusTests
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
             var token = linked.Token;
             await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
-            var headers = new List<(string Name, string Value)>
-            {
-                (":method", "GET"),
-                (":scheme", "https"),
-                (":authority", authority),
-                (":path", path),
-            };
-            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
+            await WriteRequestHeadersAsync(stream, "GET", authority, path, token);
             stream.CompleteWrites();
+            return await ReadResponseAsync(stream, token);
+        }
 
+        internal async Task<ManagedH3Response> SendHeadAsync(
+            string authority, string path, CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
+            var token = linked.Token;
+            await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+            await WriteRequestHeadersAsync(stream, "HEAD", authority, path, token);
+            stream.CompleteWrites();
+            return await ReadResponseAsync(stream, token);
+        }
+
+        internal async Task<ManagedH3UploadResult> SendUnfinishedUploadAsync(
+            string authority, string path, int contentLength, int payloadBytes,
+            CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
+            var token = linked.Token;
+            await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+            var headers = BuildRequestHeaders("POST", authority, path);
+            headers.Add(("content-length", contentLength.ToString(CultureInfo.InvariantCulture)));
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Data, new byte[payloadBytes], token);
+
+            var writerTask = Task.Run(async () =>
+            {
+                var writeDeadline = Environment.TickCount64 + 5_000;
+                while (Environment.TickCount64 < writeDeadline)
+                {
+                    await Task.Yield();
+                    try
+                    {
+                        await stream.WriteAsync(new byte[] { 0x21 }, token);
+                    }
+                    catch (Exception ex)
+                    {
+                        return ex;
+                    }
+                }
+
+                return (Exception?)null;
+            }, token);
+
+            var nextWriteError = await writerTask;
+            var response = await ReadResponseAsync(stream, token);
+
+            return new ManagedH3UploadResult(response, nextWriteError);
+        }
+
+        private static List<(string Name, string Value)> BuildRequestHeaders(
+            string method, string authority, string path) =>
+        [
+            (":method", method),
+            (":scheme", "https"),
+            (":authority", authority),
+            (":path", path),
+        ];
+
+        private static async Task WriteRequestHeadersAsync(
+            ManagedQuicStream stream, string method, string authority, string path, CancellationToken token)
+        {
+            var headers = BuildRequestHeaders(method, authority, path);
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
+        }
+
+        private static async Task<ManagedH3Response> ReadResponseAsync(ManagedQuicStream stream, CancellationToken token)
+        {
             var headerStatuses = new List<int>();
             var headerBlockCount = 0;
             var status = 0;
@@ -770,6 +920,7 @@ public class Http3ManagedOriginFailureStatusTests
             var body = new List<byte>();
             var aborted = false;
             var endedCleanly = false;
+            var dataFrameCount = 0;
             try
             {
                 while (true)
@@ -784,7 +935,10 @@ public class Http3ManagedOriginFailureStatusTests
                     try
                     {
                         if (frame.Type == Http3FrameType.Data)
+                        {
+                            dataFrameCount++;
                             body.AddRange(frame.Payload.ToArray());
+                        }
                         else if (frame.Type == Http3FrameType.Headers)
                         {
                             headerBlockCount++;
@@ -804,7 +958,7 @@ public class Http3ManagedOriginFailureStatusTests
 
             return new ManagedH3Response(
                 status, Encoding.UTF8.GetString(body.ToArray()), aborted, endedCleanly,
-                headerBlockCount, headerStatuses);
+                headerBlockCount, headerStatuses, dataFrameCount);
         }
 
         private async Task WriteControlAsync()
