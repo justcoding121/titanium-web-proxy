@@ -213,13 +213,14 @@ public sealed class QuicListenerPathTests
 
         long delivered = 0;
         using var stop = new CancellationTokenSource();
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, stop.Token);
         Task drain = Task.Run(async () =>
         {
             ManagedQuicStream inbound = await busyServer.AcceptInboundStreamAsync(cancel.Token);
             var buffer = new byte[64 * 1024];
             while (!stop.IsCancellationRequested)
             {
-                int read = await inbound.ReadAsync(buffer, cancel.Token);
+                int read = await inbound.ReadAsync(buffer, work.Token);
                 if (read == 0)
                 {
                     return;
@@ -234,7 +235,7 @@ public sealed class QuicListenerPathTests
             var chunk = new byte[8 * 1024];
             while (!stop.IsCancellationRequested)
             {
-                await outbound.WriteAsync(chunk, cancel.Token);
+                await outbound.WriteAsync(chunk, work.Token);
                 await Task.Yield();
             }
         }, cancel.Token);
@@ -277,11 +278,12 @@ public sealed class QuicListenerPathTests
         await using ManagedQuicConnection quietServer = await acceptQuiet;
 
         using var stop = new CancellationTokenSource();
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, stop.Token);
         Task drain = Task.Run(async () =>
         {
             ManagedQuicStream inbound = await busyServer.AcceptInboundStreamAsync(cancel.Token);
             var buffer = new byte[64 * 1024];
-            while (!stop.IsCancellationRequested && await inbound.ReadAsync(buffer, cancel.Token) > 0)
+            while (!stop.IsCancellationRequested && await inbound.ReadAsync(buffer, work.Token) > 0)
             {
             }
         }, cancel.Token);
@@ -291,7 +293,7 @@ public sealed class QuicListenerPathTests
             var chunk = new byte[8 * 1024];
             while (!stop.IsCancellationRequested)
             {
-                await busyStream.WriteAsync(chunk, cancel.Token);
+                await busyStream.WriteAsync(chunk, work.Token);
                 await Task.Yield();
             }
         }, cancel.Token);

@@ -117,8 +117,8 @@ public class RunCommandFailurePathBehaviorTests
         CertificateBootstrap.IssueOverride = static (_, _, _) =>
             throw new InvalidOperationException("directory unreachable (test)");
         CertificateBootstrap.DelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
-        var stdoutBuffer = new StringWriter();
-        var stderrBuffer = new StringWriter();
+        var stdoutBuffer = new LockedStringWriter();
+        var stderrBuffer = new LockedStringWriter();
         var stdout = TextWriter.Synchronized(stdoutBuffer);
         var stderr = TextWriter.Synchronized(stderrBuffer);
         var previousOut = Console.Out;

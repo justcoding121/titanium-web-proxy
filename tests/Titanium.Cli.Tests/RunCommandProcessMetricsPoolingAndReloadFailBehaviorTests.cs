@@ -119,7 +119,7 @@ public class RunCommandProcessMetricsPoolingAndReloadFailBehaviorTests
                 maxConcurrentStreamsPerConnection: 50
             """);
 
-        var stdout = new StringWriter();
+        var stdout = new LockedStringWriter();
         var previousOut = Console.Out;
         using var cts = new CancellationTokenSource();
         try
@@ -180,8 +180,8 @@ public class RunCommandProcessMetricsPoolingAndReloadFailBehaviorTests
               localZone: "good"
             """);
 
-        var stdout = new StringWriter();
-        var stderr = new StringWriter();
+        var stdout = new LockedStringWriter();
+        var stderr = new LockedStringWriter();
         var previousOut = Console.Out;
         var previousErr = Console.Error;
         using var cts = new CancellationTokenSource();

@@ -150,6 +150,53 @@ public sealed class ManagedQuicStream : Stream
 
     private int _writeRegistered;
 
+    private SendPause? _sendPause;
+
+    private ReadOnlyMemory<byte> _pausedWrite;
+
+    private int _pausedFin;
+
+    private int _sendPaused;
+
+    private CancellationToken _pausedToken;
+
+    private byte[]? _pausedOwnedBuffer;
+
+    private int _pausedOwnedOffset;
+
+    private Action<byte[]>? _pausedReturner;
+
+    private CancellationTokenRegistration _pauseRegistration;
+
+    private int _pauseRegistered;
+
+    private int _pauseGeneration;
+
+    private int _finAfterPause;
+
+    private TaskCompletionSource? _finWait;
+
+    private CancellationTokenRegistration _finRegistration;
+
+    private int _finRegistered;
+
+    /// <summary>Test hook. Runs after a write decides to park and before the paused flag is published.</summary>
+    internal Action? BeforeParkSendPauseForTest;
+
+    /// <summary>Test hook. Runs after a resume disarms the pause and before the queued write is retried.</summary>
+    internal Action? AfterDisarmSendPauseForTest;
+
+    /// <summary>Test hook. Sends the next coalesced writes through <see cref="WriteDirect"/>.</summary>
+    internal bool ForceWriteDirectForTest;
+
+    /// <summary>Test hook. The generation of the current or most recent send-pause wait.</summary>
+    internal int PauseGenerationForTest => PauseGeneration;
+
+    internal int PauseGeneration => Volatile.Read(ref _pauseGeneration);
+
+    /// <summary>Test hook. Invokes the pause-cancel path for <paramref name="generation"/>.</summary>
+    internal void FirePauseCancelForTest(int generation) => CancelSendPause(generation);
+
     internal ManagedQuicStream(QuicConnectionSession session, long id, QuicStreamType type)
     {
         _session = session;
@@ -182,10 +229,27 @@ public sealed class ManagedQuicStream : Stream
         return _session.IsStreamReadClosed((ulong)Id, _offset);
     }
 
+    /// <summary>Throws when this stream no longer accepts send bytes. Called with the connection gate held.</summary>
+    internal void ThrowIfSendClosed()
+    {
+        if (_writesCompleted
+            || Volatile.Read(ref _writeAborted) != 0
+            || Volatile.Read(ref _disposed)
+            || Volatile.Read(ref _sendClosed) != 0)
+        {
+            throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
+        }
+    }
+
     /// <summary>True when a completed client bidirectional shell can return to the connection pool.</summary>
     internal bool TryScrubForPool()
     {
         if (_parked is not null || _parkedMore is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0 || _sendPause is { IsBusy: true } || Volatile.Read(ref _finAfterPause) != 0 || _finWait is not null)
         {
             return false;
         }
@@ -208,6 +272,8 @@ public sealed class ManagedQuicStream : Stream
     internal void Rebind(long id, QuicStreamType type)
     {
         ReleaseReadAhead();
+        ClearPauseRegistration();
+        ClearFinRegistration();
         _stageLen = 0;
         _stageFin = 0;
         Volatile.Write(ref _stageGate, 0);
@@ -216,6 +282,17 @@ public sealed class ManagedQuicStream : Stream
         _largeReturnBuffer = null;
         _largeReturner = null;
         Volatile.Write(ref _largeState, 0);
+        Volatile.Write(ref _sendPaused, 0);
+        _sendPause = null;
+        _pausedWrite = default;
+        _pausedFin = 0;
+        _pausedToken = default;
+        _pausedOwnedBuffer = null;
+        _pausedOwnedOffset = 0;
+        _pausedReturner = null;
+        _finAfterPause = 0;
+        _finWait = null;
+        Interlocked.Increment(ref _pauseGeneration);
         Id = id;
         Type = type;
         _generation = 0;
@@ -336,7 +413,7 @@ public sealed class ManagedQuicStream : Stream
             throw StreamAbortedException(peerStop);
         }
 
-        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
         {
             if (!completeWrites)
             {
@@ -345,6 +422,11 @@ public sealed class ManagedQuicStream : Stream
 
             // A completion after the send side already ended has nothing left to do, which is what CompleteWritesAsync does.
             return default;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
         }
 
         if (buffer.IsEmpty && !completeWrites)
@@ -364,12 +446,20 @@ public sealed class ManagedQuicStream : Stream
 #endif
         // Queue and start the send under one gate. The written counters move inside that call, after the bytes are accepted
         // and before the flush runs, so a flush that throws still leaves the send side finished.
-        _session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
+        // A stream that already holds too many unsent bytes parks here. The check sits inside the same gate the send
+        // already takes, so the fast path pays no extra lock, allocation, or thread hop.
+        ValueTask pending = SendDirectOrPark(buffer, completeWrites, cancellationToken);
+        if (pending.IsCompletedSuccessfully)
+        {
+            pending.GetAwaiter().GetResult();
 #if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
-        QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
+            QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
+            QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
 #endif
-        return default;
+            return default;
+        }
+
+        return pending;
     }
 
     /// <summary>
@@ -393,7 +483,7 @@ public sealed class ManagedQuicStream : Stream
             throw StreamAbortedException(peerStop);
         }
 
-        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
         {
             returnBuffer(buffer);
             if (!completeWrites)
@@ -402,6 +492,12 @@ public sealed class ManagedQuicStream : Stream
             }
 
             return default;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            returnBuffer(buffer);
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
         }
 
         if (length <= 0 && !completeWrites)
@@ -414,11 +510,10 @@ public sealed class ManagedQuicStream : Stream
         // pack every stream that arrives before the turn runs. One request, or a server response, still sends below.
         if (_session.CoalesceWrites && _session.ActiveBidirectionalStreams > 1)
         {
-            return WriteCoalesced(buffer.AsMemory(offset, length), completeWrites, cancellationToken, buffer, returnBuffer);
+            return WriteCoalesced(buffer.AsMemory(offset, length), completeWrites, cancellationToken, buffer, returnBuffer, offset);
         }
 
-        _session.SendAndScheduleFlushOwned((ulong)Id, buffer, offset, length, completeWrites, returnBuffer, ref _writesCompleted, ref _written);
-        return default;
+        return SendDirectOrPark(buffer.AsMemory(offset, length), completeWrites, cancellationToken, buffer, returnBuffer, offset);
     }
 
     /// <summary>Sends bytes already accepted into the connection buffer. A coalesced write stays queued until this runs.</summary>
@@ -439,6 +534,11 @@ public sealed class ManagedQuicStream : Stream
             return default;
         }
 
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            return ParkFinAfterPause(cancellationToken);
+        }
+
         _writesCompleted = true;
         if (TryCoalesceFin())
         {
@@ -455,6 +555,12 @@ public sealed class ManagedQuicStream : Stream
     {
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
         {
+            return;
+        }
+
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            Volatile.Write(ref _finAfterPause, 1);
             return;
         }
 
@@ -488,6 +594,9 @@ public sealed class ManagedQuicStream : Stream
         if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both)
         {
             AbortWrite(errorCode);
+
+            // After the abort flag is set, so a resume that is running now sees it if it parks again.
+            FailSendPause(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
         }
 
         _session.ScheduleFlush();
@@ -562,12 +671,23 @@ public sealed class ManagedQuicStream : Stream
     {
         if (disposing && !_disposed)
         {
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
+            bool droppedPaused = Volatile.Read(ref _sendPaused) != 0;
+            if (droppedPaused)
+            {
+                Volatile.Write(ref _writeAborted, 1);
+            }
+
             // FailPending only signals a large write that is still parked. Building the exception
             // when nothing is parked allocated a QuicException on every completed request dispose.
             if (Volatile.Read(ref _largeState) != 0)
             {
                 FailPending(StreamAbortedException(_abortError));
+            }
+
+            if (droppedPaused)
+            {
+                FailSendPause(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             }
 
             ReleaseReadAhead();
@@ -622,6 +742,18 @@ public sealed class ManagedQuicStream : Stream
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Notify(ref List<ReadOp>? deferredInline, bool resumeInline = true)
     {
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+            {
+                FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
+            }
+            else if (Volatile.Read(ref _connClosed) != 0 || _session.IsClosed)
+            {
+                FailSendPause(new QuicException(QuicError.ConnectionAborted, null, "The connection closed."));
+            }
+        }
+
         ReadOp? first;
         List<ReadOp>? more;
         lock (_readGate)
@@ -1314,8 +1446,23 @@ public sealed class ManagedQuicStream : Stream
         while (Interlocked.CompareExchange(ref _knownReceiveLimit, limit, seen) != seen);
     }
 
-    private ValueTask WriteCoalesced(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null)
+    private ValueTask WriteCoalesced(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null, int ownedOffset = 0)
     {
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+        }
+
+        if (_session.WriteShouldPause((ulong)Id, resume: false))
+        {
+            return ParkSendPause(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
+        }
+
         if (buffer.Length <= SmallWriteBytes && TryStageSmall(buffer.Span, completeWrites))
         {
             // TryStageSmall copied the bytes into the stream's stage buffer, so the owned buffer is free to return now.
@@ -1335,7 +1482,23 @@ public sealed class ManagedQuicStream : Stream
             return default;
         }
 
-        if (TryArmLarge(buffer, completeWrites, cancellationToken, out ValueTask pending, ownedBuffer, returner))
+        ValueTask pending = default;
+        bool armed;
+        try
+        {
+            armed = !ForceWriteDirectForTest && TryArmLarge(buffer, completeWrites, cancellationToken, out pending, ownedBuffer, returner);
+        }
+        catch
+        {
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
+            throw;
+        }
+
+        if (armed)
         {
             _written += (ulong)buffer.Length;
             if (completeWrites)
@@ -1349,18 +1512,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         // The one large slot is already owned. Deliver this write on the direct path so the bytes are not dropped.
-        // WriteDirect copies the bytes into the connection send buffer synchronously, so the owned buffer is free now.
-        try
-        {
-            return WriteDirect(buffer, completeWrites);
-        }
-        finally
-        {
-            if (ownedBuffer is not null)
-            {
-                returner!(ownedBuffer);
-            }
-        }
+        return WriteDirect(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
     }
 
     private bool TryCoalesceFin()
@@ -1375,25 +1527,37 @@ public sealed class ManagedQuicStream : Stream
         return true;
     }
 
-    private ValueTask WriteDirect(ReadOnlyMemory<byte> buffer, bool completeWrites)
+    private ValueTask WriteDirect(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null, int ownedOffset = 0) =>
+        SendDirectOrPark(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
+
+    private ValueTask SendDirectOrPark(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null, int ownedOffset = 0)
     {
-        if (completeWrites)
+        if (Volatile.Read(ref _sendPaused) != 0)
         {
-            _session.Send((ulong)Id, buffer.Span, completeWrites: true);
-        }
-        else
-        {
-            _session.Send((ulong)Id, buffer.Span);
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
         }
 
-        _written += (ulong)buffer.Length;
-        if (completeWrites)
+        if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
         {
-            _writesCompleted = true;
+            return ParkSendPause(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
         }
 
-        _session.ScheduleFlush();
         return default;
+    }
+
+    private bool TrySendWrite(ReadOnlyMemory<byte> buffer, bool completeWrites, byte[]? ownedBuffer, Action<byte[]>? returner, int ownedOffset)
+    {
+        if (ownedBuffer is not null)
+        {
+            return _session.SendAndScheduleFlushOwned(this, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
+        }
+
+        return _session.SendAndScheduleFlush(this, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
     }
 
     private bool TryStageSmall(ReadOnlySpan<byte> data, bool fin)
@@ -1453,6 +1617,11 @@ public sealed class ManagedQuicStream : Stream
 
     private bool TryArmLarge(ReadOnlyMemory<byte> data, bool fin, CancellationToken cancellationToken, out ValueTask pending, byte[]? ownedBuffer = null, Action<byte[]>? returner = null)
     {
+        if (Volatile.Read(ref _sendPaused) != 0)
+        {
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+        }
+
         _writeWait ??= new WriteWait(this);
         if (!_writeWait.TryBegin(out pending))
         {
@@ -1681,6 +1850,377 @@ public sealed class ManagedQuicStream : Stream
             {
                 _core.Reset();
                 _owner.ClearWriteRegistration();
+                Volatile.Write(ref _busy, 0);
+            }
+        }
+
+        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+
+    private ValueTask ParkSendPause(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken, byte[]? ownedBuffer = null, Action<byte[]>? returner = null, int ownedOffset = 0)
+    {
+        _sendPause ??= new SendPause(this);
+        if (!_sendPause.TryBegin(out ValueTask pending))
+        {
+            if (ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
+            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+        }
+
+        _pausedWrite = buffer;
+        _pausedFin = completeWrites ? 1 : 0;
+        _pausedToken = cancellationToken;
+        _pausedOwnedBuffer = ownedBuffer;
+        _pausedOwnedOffset = ownedOffset;
+        _pausedReturner = ownedBuffer is not null ? returner : null;
+        Volatile.Write(ref _sendPaused, 1);
+        Interlocked.Increment(ref _pauseGeneration);
+        BeforeParkSendPauseForTest?.Invoke();
+        RegisterPauseCancel();
+        ArmAndRecheckSendPause();
+        return pending;
+    }
+
+    private void ReturnPausedBuffer()
+    {
+        byte[]? buffer = Interlocked.Exchange(ref _pausedOwnedBuffer, null);
+        _pausedOwnedOffset = 0;
+        if (buffer is null)
+        {
+            return;
+        }
+
+        Action<byte[]>? returner = Interlocked.Exchange(ref _pausedReturner, null);
+        returner?.Invoke(buffer);
+    }
+
+    private void RegisterPauseCancel()
+    {
+        if (!_pausedToken.CanBeCanceled || Interlocked.CompareExchange(ref _pauseRegistered, 1, 0) != 0)
+        {
+            return;
+        }
+
+        int generation = Volatile.Read(ref _pauseGeneration);
+        CancellationTokenRegistration registration = _pausedToken.UnsafeRegister(
+            static state =>
+            {
+                var wait = ((ManagedQuicStream Stream, int Generation))state!;
+                wait.Stream.CancelSendPause(wait.Generation);
+            },
+            (this, generation));
+        if (Volatile.Read(ref _pauseGeneration) != generation || Volatile.Read(ref _sendPaused) != 1)
+        {
+            registration.Dispose();
+            Interlocked.Exchange(ref _pauseRegistered, 0);
+            return;
+        }
+
+        _pauseRegistration = registration;
+        if (_pausedToken.IsCancellationRequested)
+        {
+            CancelSendPause(generation);
+        }
+    }
+
+    private void ArmAndRecheckSendPause()
+    {
+        _session.ArmSendPause(this);
+        RecheckSendPause();
+    }
+
+    private void RecheckSendPause()
+    {
+        if (Volatile.Read(ref _sendPaused) != 1)
+        {
+            return;
+        }
+
+        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        {
+            FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
+            return;
+        }
+
+        if (_session.IsClosed || Volatile.Read(ref _connClosed) != 0 || Volatile.Read(ref _writeAborted) != 0
+            || Volatile.Read(ref _disposed))
+        {
+            FailSendPause(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            return;
+        }
+
+        if (_pausedToken.IsCancellationRequested)
+        {
+            CancelSendPause(Volatile.Read(ref _pauseGeneration));
+            return;
+        }
+
+        if (!_session.HoldSendResumeForTest && !_session.WriteShouldPause((ulong)Id, resume: true))
+        {
+            TryResumeSendPause();
+        }
+    }
+
+    internal void TryResumeSendPause() => TryResumeSendPause(Volatile.Read(ref _pauseGeneration));
+
+    internal void TryResumeSendPause(int generation)
+    {
+        if (generation != Volatile.Read(ref _pauseGeneration) || Volatile.Read(ref _sendPaused) != 1)
+        {
+            return;
+        }
+
+        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        {
+            FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
+            return;
+        }
+
+        if (_session.HoldSendResumeForTest || _session.WriteShouldPause((ulong)Id, resume: true))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _sendPaused, 2, 1) != 1)
+        {
+            return;
+        }
+
+        ReadOnlyMemory<byte> buffer = _pausedWrite;
+        bool completeWrites = _pausedFin != 0;
+        byte[]? ownedBuffer = Interlocked.Exchange(ref _pausedOwnedBuffer, null);
+        int ownedOffset = _pausedOwnedOffset;
+        Action<byte[]>? returner = ownedBuffer is not null ? Interlocked.Exchange(ref _pausedReturner, null) : null;
+        _pausedWrite = default;
+        _pausedFin = 0;
+        _pausedOwnedOffset = 0;
+        ClearPauseRegistration();
+        _session.DisarmSendPause(this);
+        bool handedToSend = false;
+        try
+        {
+            AfterDisarmSendPauseForTest?.Invoke();
+            _pausedToken.ThrowIfCancellationRequested();
+            handedToSend = true;
+            if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
+            {
+                _pausedWrite = buffer;
+                _pausedFin = completeWrites ? 1 : 0;
+                _pausedOwnedBuffer = ownedBuffer;
+                _pausedOwnedOffset = ownedOffset;
+                _pausedReturner = returner;
+                Volatile.Write(ref _sendPaused, 1);
+                Interlocked.Increment(ref _pauseGeneration);
+                RegisterPauseCancel();
+                ArmAndRecheckSendPause();
+                return;
+            }
+
+            ownedBuffer = null;
+            Volatile.Write(ref _sendPaused, 0);
+            _sendPause?.Succeed();
+            FinishAfterPause();
+        }
+        catch (Exception error)
+        {
+            if (!handedToSend && ownedBuffer is not null)
+            {
+                returner!(ownedBuffer);
+            }
+
+            Volatile.Write(ref _sendPaused, 0);
+            _sendPause?.Fail(error);
+            FailFinWait(error);
+        }
+    }
+
+    internal void FailSendPause(Exception error) => FailSendPause(error, Volatile.Read(ref _pauseGeneration));
+
+    internal void FailSendPause(Exception error, int generation)
+    {
+        if (generation != Volatile.Read(ref _pauseGeneration))
+        {
+            return;
+        }
+
+        // State 2 is a resume that is copying the caller's buffer. It owns the wait: ending the wait here would hand
+        // the buffer back during the copy. If that resume parks again, RecheckSendPause sees the reason for this call.
+        if (Interlocked.CompareExchange(ref _sendPaused, 3, 1) != 1)
+        {
+            return;
+        }
+
+        _pausedWrite = default;
+        _pausedFin = 0;
+        ReturnPausedBuffer();
+        ClearPauseRegistration();
+        _session.DisarmSendPause(this);
+        Volatile.Write(ref _sendPaused, 0);
+        _sendPause?.Fail(error);
+        FailFinWait(error);
+    }
+
+    private ValueTask ParkFinAfterPause(CancellationToken cancellationToken)
+    {
+        Volatile.Write(ref _finAfterPause, 1);
+        TaskCompletionSource? wait = _finWait;
+        if (wait is null || wait.Task.IsCompleted)
+        {
+            wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _finWait = wait;
+        }
+
+        if (cancellationToken.CanBeCanceled)
+        {
+            _finRegistration = cancellationToken.UnsafeRegister(static state => ((ManagedQuicStream)state!).CancelFinWait(), this);
+            _finRegistered = 1;
+        }
+
+        if (Volatile.Read(ref _sendPaused) == 0)
+        {
+            FinishAfterPause();
+        }
+
+        return new ValueTask(wait.Task);
+    }
+
+    private void FinishAfterPause()
+    {
+        if (Interlocked.Exchange(ref _finAfterPause, 0) == 0)
+        {
+            return;
+        }
+
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            CompleteFinWait();
+            return;
+        }
+
+        _writesCompleted = true;
+        if (!TryCoalesceFin())
+        {
+            _session.Finish((ulong)Id);
+            _session.ScheduleFlush();
+        }
+
+        CompleteFinWait();
+    }
+
+    private void CancelFinWait() => FailFinWait(new OperationCanceledException());
+
+    private void CompleteFinWait()
+    {
+        ClearFinRegistration();
+        TaskCompletionSource? wait = _finWait;
+        _finWait = null;
+        wait?.TrySetResult();
+    }
+
+    private void FailFinWait(Exception error)
+    {
+        if (Interlocked.Exchange(ref _finAfterPause, 0) == 0 && _finWait is null)
+        {
+            return;
+        }
+
+        ClearFinRegistration();
+        TaskCompletionSource? wait = _finWait;
+        _finWait = null;
+        wait?.TrySetException(error);
+    }
+
+    private void ClearFinRegistration()
+    {
+        if (Interlocked.Exchange(ref _finRegistered, 0) == 1)
+        {
+            _finRegistration.Dispose();
+        }
+    }
+
+    private void CancelSendPause(int generation)
+    {
+        if (generation != Volatile.Read(ref _pauseGeneration))
+        {
+            return;
+        }
+
+        FailSendPause(new OperationCanceledException(_pausedToken));
+    }
+
+    private void ClearPauseRegistration()
+    {
+        if (Interlocked.Exchange(ref _pauseRegistered, 0) == 1)
+        {
+            _pauseRegistration.Dispose();
+        }
+    }
+
+    /// <summary>Test hook. Bytes queued on this stream that have not been handed to a STREAM frame.</summary>
+    internal int UnsentSendBytes => _session.StreamUnsentForTest((ulong)Id);
+
+    internal void SetSendOffsetsForTest(long framed, long end) => _session.SetSendOffsetsForTest((ulong)Id, framed, end);
+
+    internal void SetUnsentForTest(long unsent) => _session.SetUnsentForTest((ulong)Id, unsent);
+
+    /// <summary>Test hook. True while a write is parked for send room.</summary>
+    internal bool SendPaused => Volatile.Read(ref _sendPaused) != 0;
+
+    /// <summary>Test hook. Unsent bytes queued on every stream of this connection.</summary>
+    internal int ConnectionUnsentSendBytes => _session.ConnectionUnsentForTest;
+
+    private sealed class SendPause : IValueTaskSource
+    {
+        private readonly ManagedQuicStream _owner;
+
+        private ManualResetValueTaskSourceCore<bool> _core;
+
+        private int _busy;
+
+        internal SendPause(ManagedQuicStream owner) => _owner = owner;
+
+        internal bool IsBusy => Volatile.Read(ref _busy) != 0;
+
+        internal bool TryBegin(out ValueTask pending)
+        {
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+            {
+                pending = default;
+                return false;
+            }
+
+            pending = new ValueTask(this, _core.Version);
+            return true;
+        }
+
+        internal void Succeed()
+        {
+            _core.RunContinuationsAsynchronously = true;
+            _core.SetResult(true);
+        }
+
+        internal void Fail(Exception error)
+        {
+            _core.RunContinuationsAsynchronously = true;
+            _core.SetException(error);
+        }
+
+        void IValueTaskSource.GetResult(short token)
+        {
+            try
+            {
+                _core.GetResult(token);
+            }
+            finally
+            {
+                _core.Reset();
+                _owner.ClearPauseRegistration();
                 Volatile.Write(ref _busy, 0);
             }
         }
