@@ -2,6 +2,8 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -36,6 +38,31 @@ internal sealed class H3OneThreadHttpDriver
     internal static int OriginCtlCountForTest => LoopForTest?.OriginCtlCountForTest ?? -1;
 
     internal static int OriginWakeCountForTest => LoopForTest?.WakeCountForTest ?? -1;
+
+    internal static int LoopEpollWaitCountForTest => LoopForTest?.EpollWaitCountForTest ?? -1;
+
+    internal static int LoopRecvCountForTest => LoopForTest?.RecvCountForTest ?? -1;
+
+    static H3OneThreadHttpDriver()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => DumpHttpCounts();
+    }
+
+    internal static void DumpHttpCounts()
+    {
+        string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        File.AppendAllText(
+            path,
+            "loop=" + LoopCompletions.ToString(CultureInfo.InvariantCulture)
+            + " beforeWrite=" + HandoffsBeforeWrite.ToString(CultureInfo.InvariantCulture)
+            + " afterHead=" + HandoffsAfterHead.ToString(CultureInfo.InvariantCulture)
+            + Environment.NewLine);
+    }
 
     private readonly Http3Connection _connection;
     private readonly Http3QuicStream _stream;
