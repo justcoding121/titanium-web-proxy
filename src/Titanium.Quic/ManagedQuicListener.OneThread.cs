@@ -184,6 +184,8 @@ public sealed partial class ManagedQuicListener
         private long _lastWaitTimeoutMs = -1;
         private int _wakeCount;
         private int _loopThreadId;
+        private int _turns;
+        private int _udpOutArmed;
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -199,6 +201,8 @@ public sealed partial class ManagedQuicListener
         internal long LastWaitTimeoutMsForTest => Volatile.Read(ref _lastWaitTimeoutMs);
 
         internal int WakeCountForTest => Volatile.Read(ref _wakeCount);
+
+        internal int TurnCountForTest => Volatile.Read(ref _turns);
 
         internal int PostedCountForTest => Volatile.Read(ref _posted);
 
@@ -543,6 +547,7 @@ public sealed partial class ManagedQuicListener
             {
                 while (Volatile.Read(ref _stop) == 0 && !_owner._stop.IsCancellationRequested)
                 {
+                    Interlocked.Increment(ref _turns);
                     int timeout = TimeoutMs();
                     Volatile.Write(ref _lastWaitTimeoutMs, timeout);
                     int count;
@@ -611,6 +616,7 @@ public sealed partial class ManagedQuicListener
 
                     RunTimeouts();
                     FlushPendingSends();
+                    DisarmWritableIfIdle();
                 }
             }
             finally
@@ -896,6 +902,8 @@ public sealed partial class ManagedQuicListener
             {
                 // The session records the failure. The loop stays up.
             }
+
+            DisarmWritableIfIdle();
         }
 
         private void ArmWritable()
@@ -911,6 +919,34 @@ public sealed partial class ManagedQuicListener
                 _udp,
                 (uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollOut),
                 0);
+            Volatile.Write(ref _udpOutArmed, 1);
+        }
+
+        private void DisarmWritableIfIdle()
+        {
+            if (Volatile.Read(ref _udpOutArmed) == 0 || _epoll < 0 || _udp < 0)
+            {
+                return;
+            }
+
+            lock (_owned)
+            {
+                for (int i = 0; i < _owned.Count; i++)
+                {
+                    if (_owned[i].Session.HasPendingTransmitForTest)
+                    {
+                        return;
+                    }
+                }
+            }
+
+            _ = LinuxEpollNative.Control(
+                _epoll,
+                EpollCtlMod,
+                _udp,
+                (uint)LinuxEpollNative.EpollIn,
+                0);
+            Volatile.Write(ref _udpOutArmed, 0);
         }
 
         private void FlushPendingSends()
