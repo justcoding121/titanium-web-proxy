@@ -519,12 +519,7 @@ internal sealed class H3OneThreadHttpDriver
             var sent = 0;
             while (sent < segment.Count)
             {
-                int n;
-                try
-                {
-                    n = origin.TcpSocket.Send(segment.AsSpan(sent, segment.Count - sent), SocketFlags.None);
-                }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
+                if (!TrySend(origin.TcpSocket, segment.AsSpan(sent, segment.Count - sent), out var n))
                 {
                     break;
                 }
@@ -570,12 +565,7 @@ internal sealed class H3OneThreadHttpDriver
             var sent = 0;
             while (sent < _pendingWrite.Length)
             {
-                int n;
-                try
-                {
-                    n = _origin.TcpSocket.Send(_pendingWrite.AsSpan(sent), SocketFlags.None);
-                }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
+                if (!TrySend(_origin.TcpSocket, _pendingWrite.AsSpan(sent), out var n))
                 {
                     break;
                 }
@@ -670,6 +660,24 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
+    // An empty or full socket buffer is the normal end of a pass on this loop. The overloads that return the error keep it
+    // from becoming an exception on every request.
+    private static bool TrySend(Socket socket, ReadOnlySpan<byte> data, out int sent)
+    {
+        sent = socket.Send(data, SocketFlags.None, out var error);
+        if (error is SocketError.WouldBlock or SocketError.IOPending)
+        {
+            return false;
+        }
+
+        if (error != SocketError.Success)
+        {
+            throw new SocketException((int)error);
+        }
+
+        return true;
+    }
+
     private void FillOrigin()
     {
         var stream = _origin!.Stream;
@@ -680,22 +688,13 @@ internal sealed class H3OneThreadHttpDriver
                 return;
             }
 
-            int read;
-            try
+            var read = _origin.TcpSocket.Receive(window.Span, SocketFlags.None, out var error);
+            if (error is SocketError.WouldBlock or SocketError.IOPending)
             {
-                read = _origin.TcpSocket.Receive(window.Span, SocketFlags.None);
-            }
-            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending)
-            {
-                return;
-            }
-            catch (SocketException)
-            {
-                stream.MarkTransportClosed();
                 return;
             }
 
-            if (read == 0)
+            if (error != SocketError.Success || read == 0)
             {
                 stream.MarkTransportClosed();
                 return;
