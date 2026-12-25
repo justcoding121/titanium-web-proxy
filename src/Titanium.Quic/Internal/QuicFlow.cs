@@ -2380,31 +2380,42 @@ internal sealed class QuicSendBuffer
 
     /// <summary>
     /// Marks the block that holds <paramref name="offset"/> as referenced by a span list, so <see cref="Collect"/> keeps it
-    /// pooled until <see cref="Release"/> is called. A span never crosses a block boundary, so one block is enough;
-    /// <paramref name="length"/> is the span's length within that block.
+    /// pooled until <see cref="Release(Block)"/> is called. A span never crosses a block boundary, so one block is enough;
+    /// <paramref name="length"/> is the span's length within that block. The returned block is the owner the span keeps
+    /// so releasing needs no search.
     /// </summary>
-    internal void Retain(long offset, int length)
+    internal Block Retain(long offset, int length)
     {
         int index = BlockOf(offset);
         Block block = _blocks[index];
         block.Refs++;
-        _blocks[index] = block;
+        return block;
     }
 
-    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
-    internal void Release(long offset, int length)
+    /// <summary>
+    /// Finds the block that holds <paramref name="offset"/>, marks it referenced, and returns both the view into it and
+    /// the owner for later release. One search serves the span construction and the reference.
+    /// </summary>
+    internal (byte[] Array, int Offset, Block Block) RetainPayload(long offset, int length)
     {
         int index = BlockOf(offset);
         Block block = _blocks[index];
+        block.Refs++;
+        return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
+    }
+
+    /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
+    internal void Release(long offset, int length) => Release(_blocks[BlockOf(offset)]);
+
+    /// <summary>Drops one span-list reference from the block its span retained, with no search.</summary>
+    internal void Release(Block block)
+    {
         block.Refs--;
         if (block.Discarded && block.Refs == 0)
         {
             ReturnBlock(block.Data, block.Returner);
-            _blocks.RemoveAt(index);
-            return;
+            _blocks.Remove(block);
         }
-
-        _blocks[index] = block;
     }
 
     /// <summary>True when any block is still referenced by an in-flight span list.</summary>
@@ -2534,7 +2545,7 @@ internal sealed class QuicSendBuffer
         return lo;
     }
 
-    private struct Block
+    internal sealed class Block
     {
         internal Block(byte[] data, long start, int capacity, int dataOffset = 0, Action<byte[]>? returner = null)
         {
@@ -2559,7 +2570,7 @@ internal sealed class QuicSendBuffer
         /// <summary>Span lists that still reference this block. <see cref="QuicSendBuffer.Collect"/> keeps it until zero.</summary>
         internal int Refs;
 
-        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release"/> returns it when the last reference drops.</summary>
+        /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release(Block)"/> returns it when the last reference drops.</summary>
         internal bool Discarded;
 
         /// <summary>Index in <see cref="Data"/> where the block's first byte lives. Non-zero for an adopted buffer whose payload starts after a frame header.</summary>
