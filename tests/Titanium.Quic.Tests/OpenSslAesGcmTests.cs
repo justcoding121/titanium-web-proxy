@@ -69,7 +69,7 @@ public sealed unsafe class OpenSslAesGcmTests
             byte[] plaintext = Convert.FromHexString(plain);
             byte[] ciphertext = new byte[plaintext.Length];
             byte[] actualTag = new byte[16];
-            var span = new QuicPlaintextSpan(plaintext.Length == 0 ? [0] : plaintext, 0, plaintext.Length, null, 0);
+            var span = new QuicPlaintextSpan(plaintext.Length == 0 ? [0] : plaintext, 0, plaintext.Length, null, 0, null);
             Assert.IsTrue(gcm.TryEncryptSpans(Convert.FromHexString(iv), MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, actualTag, Convert.FromHexString(aad)));
             Assert.AreEqual(cipher, Convert.ToHexString(ciphertext).ToLowerInvariant());
             Assert.AreEqual(tag, Convert.ToHexString(actualTag).ToLowerInvariant());
@@ -332,7 +332,7 @@ public sealed unsafe class OpenSslAesGcmTests
                 hold.Wait();
                 byte[] ciphertext = new byte[plain.Length];
                 byte[] tag = new byte[16];
-                var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+                var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
                 gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, header);
             }
             catch (Exception ex)
@@ -354,7 +354,7 @@ public sealed unsafe class OpenSslAesGcmTests
             go.Wait();
             byte[] ciphertext = new byte[plain.Length];
             byte[] tag = new byte[16];
-            var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+            var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
             for (int i = 0; i < 2000; i++)
             {
                 if (!raced.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, header))
@@ -423,7 +423,7 @@ public sealed unsafe class OpenSslAesGcmTests
         SkipUnlessOpenSsl();
         using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(RandomNumberGenerator.GetBytes(16))!;
         byte[] plain = [1, 2, 3, 4];
-        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsFalse(gcm.TryEncryptSpans(new byte[11], MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, []));
@@ -445,8 +445,8 @@ public sealed unsafe class OpenSslAesGcmTests
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
         byte[] plain = [9, 8, 7];
         var spans = new QuicPlaintextSpan[2];
-        spans[0] = new QuicPlaintextSpan([0], 0, 0, null, 0);
-        spans[1] = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        spans[0] = new QuicPlaintextSpan([0], 0, 0, null, 0, null);
+        spans[1] = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsTrue(gcm.TryEncryptSpans(nonce, spans, ciphertext, tag, [1, 2, 3]));
@@ -478,7 +478,7 @@ public sealed unsafe class OpenSslAesGcmTests
         int before = gcm.Seals;
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
         byte[] plain = [1, 2, 3, 4];
-        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsTrue(gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, [9]));
@@ -753,7 +753,7 @@ public sealed unsafe class OpenSslAesGcmTests
     {
         if (payload.Length == 0 || spanCount <= 1)
         {
-            return [new QuicPlaintextSpan(payload.Length == 0 ? [0] : payload, 0, payload.Length, null, 0)];
+            return [new QuicPlaintextSpan(payload.Length == 0 ? [0] : payload, 0, payload.Length, null, 0, null)];
         }
 
         int count = Math.Min(spanCount, payload.Length);
@@ -763,7 +763,7 @@ public sealed unsafe class OpenSslAesGcmTests
         {
             int remaining = payload.Length - offset;
             int take = i == count - 1 ? remaining : Math.Max(1, remaining / (count - i));
-            spans[i] = new QuicPlaintextSpan(payload, offset, take, null, 0);
+            spans[i] = new QuicPlaintextSpan(payload, offset, take, null, 0, null);
             offset += take;
         }
 
@@ -801,8 +801,8 @@ public sealed unsafe class OpenSslAesGcmTests
 
         int mid = payload.Length / 2;
         var spans = new QuicPlaintextSpan[2];
-        spans[0] = new QuicPlaintextSpan(payload, 0, mid, null, 0);
-        spans[1] = new QuicPlaintextSpan(payload, mid, payload.Length - mid, null, 0);
+        spans[0] = new QuicPlaintextSpan(payload, 0, mid, null, 0, null);
+        spans[1] = new QuicPlaintextSpan(payload, mid, payload.Length - mid, null, 0, null);
         Assert.AreEqual(packet.Length, protector.Seal(packet, headerLength, 9, spans));
         return packet;
     }
@@ -1025,7 +1025,7 @@ public sealed unsafe class OpenSslAesGcmTests
         breakNative(gcm);
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
         byte[] plain = [4, 5, 6, 7];
-        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0);
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsFalse(gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, [1, 2, 3]));
