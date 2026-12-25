@@ -47,9 +47,8 @@ public partial class ProxyServer
     ///     probe (cache hit) is applied immediately and an in-flight cold probe is applied after TLS.
     /// </param>
     /// <param name="cancellationToken">
-    ///     Cancellation for the mandatory cold-cache discovery connection only; the optional cache-hit
-    ///     prefetch intentionally never observes cancellation so a client disconnecting mid-handshake
-    ///     cannot leave a half-started connect racing a torn-down session.
+    ///     Cancellation for the discovery connection and the optional cache-hit prefetch, so a client
+    ///     disconnecting mid-handshake cancels the origin handshake instead of leaving it running.
     /// </param>
     private async Task<Http2NegotiationResult> NegotiateHttp2Async(SessionEventArgsBase sessionArgs,
         string remoteHostName, int remotePort, string? connectHost, int? connectPort, bool enablePrefetch,
@@ -121,12 +120,11 @@ public partial class ProxyServer
             retained = Task.FromResult<TcpServerConnection?>(adoptedColdProbe);
         else if (enablePrefetch && !learnableOriginTlsFailure)
             // Cache hit or coalesce waiter: correctly keyed prefetch started while the client TLS
-            // handshake is still in progress becomes the session connection.
-            // Don't pass cancellationToken here - it could leave a floating server connection if the
-            // client disconnects before this completes.
+            // handshake is still in progress becomes the session connection. It observes the
+            // connection's token so it ends when the client goes away.
             retained = TcpConnectionFactory.GetServerConnection(this, remoteHostName, remotePort,
                 HttpHeader.Version20, true, cachedSupport ? SslExtensions.Http2ProtocolAsList : null, true,
-                sessionArgs, upStreamEndPoint, externalProxy, false, true, CancellationToken.None,
+                sessionArgs, upStreamEndPoint, externalProxy, false, true, cancellationToken,
                 connectHost, connectPort);
         else if (adoptedColdProbe != null)
             await TcpConnectionFactory.Release(adoptedColdProbe, true).ConfigureAwait(false);

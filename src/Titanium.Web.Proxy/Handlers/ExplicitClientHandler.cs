@@ -367,7 +367,7 @@ public partial class ProxyServer
                                     && !requiresHttp11Bridge && !requiresH3Bridge && deferredHttp2Negotiation == null)
                                     prefetchConnectionTask = TcpConnectionFactory.GetServerConnection(this, connectArgs,
                                         true, http2Supported ? SslExtensions.Http2ProtocolAsList : null, false, true,
-                                        CancellationToken.None);
+                                        cancellationToken);
 
                                 var managedOptions = new SslServerAuthenticationOptions
                                 {
@@ -420,7 +420,7 @@ public partial class ProxyServer
                             && !requiresHttp11Bridge && !requiresH3Bridge && deferredHttp2Negotiation == null)
                             prefetchConnectionTask = TcpConnectionFactory.GetServerConnection(this, connectArgs,
                                 true, http2Supported ? SslExtensions.Http2ProtocolAsList : null, false, true,
-                                CancellationToken.None);
+                                cancellationToken);
 
                         var options = new SslServerAuthenticationOptions();
                         // Offer h2 whenever capability negotiation / H3 bridging decided the client

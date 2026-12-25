@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.WebTransport;
 
@@ -15,7 +16,8 @@ namespace Titanium.Web.Proxy.WebTransport;
 internal static class WebTransportOrigin
 {
     public static async Task<WebTransportOriginSession?> OpenHttp11Async(
-        string host, int port, bool https, string path, CancellationToken cancellationToken, bool useManagedTls = false, TlsStreamOptions? tlsOptions = null)
+        string host, int port, bool https, string path, CancellationToken cancellationToken, bool useManagedTls = false, TlsStreamOptions? tlsOptions = null,
+        int connectTimeoutSeconds = 20)
     {
         if (HttpHeaderHasDelimiter(path) || HttpHeaderHasDelimiter(host))
         {
@@ -29,26 +31,44 @@ internal static class WebTransportOrigin
             Stream stream = tcp.GetStream();
             if (https)
             {
+                var handshakeTimeout = TimeSpan.FromSeconds(connectTimeoutSeconds);
+                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
                 if (useManagedTls)
                 {
                     var managed = new TlsStream(stream, leaveInnerStreamOpen: false, tlsOptions);
-                    await managed.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                    {
-                        TargetHost = host,
-                        EnabledSslProtocols = SslProtocols.None,
-                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                    }, cancellationToken).ConfigureAwait(false);
+                    await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                        managed.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                        {
+                            TargetHost = host,
+                            EnabledSslProtocols = SslProtocols.None,
+                            CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                        }, handshakeBudget.Token),
+                        handshakeBudget,
+                        () =>
+                        {
+                            try { managed.Dispose(); } catch { }
+                            try { tcp.Dispose(); } catch { }
+                        },
+                        host, port, handshakeTimeout, $"{connectTimeoutSeconds}s").ConfigureAwait(false);
                     stream = managed;
                 }
                 else
                 {
                 var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                {
-                    TargetHost = host,
-                    EnabledSslProtocols = SslProtocols.None,
-                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                }, cancellationToken).ConfigureAwait(false);
+                await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                    ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = host,
+                        EnabledSslProtocols = SslProtocols.None,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    }, handshakeBudget.Token),
+                    handshakeBudget,
+                    () =>
+                    {
+                        try { ssl.Dispose(); } catch { }
+                        try { tcp.Dispose(); } catch { }
+                    },
+                    host, port, handshakeTimeout, $"{connectTimeoutSeconds}s").ConfigureAwait(false);
                 stream = ssl;
                 }
             }

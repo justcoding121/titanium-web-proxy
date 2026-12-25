@@ -1615,12 +1615,18 @@ internal partial class TcpConnectionFactory : IDisposable
 
                     upstreamProxyWinAuthenticated = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
                         chainedHop, $"{connectHostName}:{connectPortNumber}", isHttps, httpVersion,
-                        cancellationToken);
+                        sessionArgs, cancellationToken);
                 }
                 else
                 {
-                    await SocksUpstreamClient.ConnectAsync(stream, chainedHop, connectHostName, connectPortNumber,
-                        cancellationToken);
+                    using var socksBudget = new ConnectHandshakeBudget(cancellationToken,
+                        TimeSpan.FromMilliseconds(connectTimeoutMs));
+                    _ = await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                        SocksUpstreamClient.ConnectAsync(stream, chainedHop, connectHostName, connectPortNumber,
+                            socksBudget.Token),
+                        socksBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
+                        chainedHop.HostName, chainedHop.Port, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                        effectiveTimeoutSecs);
                 }
 
                 timing?.MarkUpstreamProxyConnected();
@@ -1643,7 +1649,7 @@ internal partial class TcpConnectionFactory : IDisposable
                     var nextHop = externalProxy.NextHop;
                     var nextAuthority = $"{nextHop.HostName}:{nextHop.Port}";
                     var hop1WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, externalProxy,
-                        nextAuthority, isHttps, httpVersion, cancellationToken);
+                        nextAuthority, isHttps, httpVersion, sessionArgs, cancellationToken);
                     upstreamProxyWinAuthenticated = hop1WinAuth;
 
                     if (IsHttpUpstreamHop(nextHop.ProxyType))
@@ -1658,22 +1664,28 @@ internal partial class TcpConnectionFactory : IDisposable
 
                         var originAuthority = $"{connectHostName}:{connectPortNumber}";
                         var hop2WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, nextHop,
-                            originAuthority, isHttps, httpVersion, cancellationToken);
+                            originAuthority, isHttps, httpVersion, sessionArgs, cancellationToken);
                         upstreamProxyWinAuthenticated = hop1WinAuth || hop2WinAuth;
                     }
                     else
                     {
                         // The tunnel to the second hop is now open; RFC 1928 runs inside it, and the stream
                         // it returns carries origin bytes exactly like a single SOCKS hop would.
-                        await SocksUpstreamClient.ConnectAsync(stream, nextHop, connectHostName, connectPortNumber,
-                            cancellationToken);
+                        using var socksBudget = new ConnectHandshakeBudget(cancellationToken,
+                            TimeSpan.FromMilliseconds(connectTimeoutMs));
+                        _ = await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                            SocksUpstreamClient.ConnectAsync(stream, nextHop, connectHostName, connectPortNumber,
+                                socksBudget.Token),
+                            socksBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
+                            nextHop.HostName, nextHop.Port, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                            effectiveTimeoutSecs);
                     }
                 }
                 else
                 {
                     var authority = $"{connectHostName}:{connectPortNumber}";
                     upstreamProxyWinAuthenticated = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
-                        externalProxy, authority, isHttps, httpVersion, cancellationToken);
+                        externalProxy, authority, isHttps, httpVersion, sessionArgs, cancellationToken);
                 }
 
                 timing?.MarkUpstreamProxyConnected();
@@ -1688,11 +1700,12 @@ internal partial class TcpConnectionFactory : IDisposable
                     {
                         try
                         {
+                            using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken,
+                                TimeSpan.FromMilliseconds(connectTimeoutMs));
                             var managed = proxyServer.CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
                             stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
-                            (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
-                                proxyServer, managed, sessionArgs,
-                                new ManagedClientHello
+                            var managedAuthTask = AuthenticateManagedClientAsync(
+                                proxyServer, managed, sessionArgs, new ManagedClientHello
                                 {
                                     RemoteHostName = remoteHostName,
                                     RemotePort = remotePort,
@@ -1700,7 +1713,12 @@ internal partial class TcpConnectionFactory : IDisposable
                                     EnabledSslProtocols = enabledSslProtocols,
                                     Timing = timing,
                                 },
-                                cancellationToken);
+                                handshakeBudget);
+                            (negotiatedApplicationProtocol, bool usedManagedCertificate) =
+                                await ConnectHandshakeBudget.AwaitHandshakeAsync(managedAuthTask, handshakeBudget,
+                                    () => CloseHandshakeTransport(tcpServerSocket, stream),
+                                    remoteHostName, remotePort, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                                    effectiveTimeoutSecs);
                             usedClientCertificate |= usedManagedCertificate;
                         }
                         catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1716,17 +1734,21 @@ internal partial class TcpConnectionFactory : IDisposable
                     }
                     else
                     {
+                    using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken,
+                        TimeSpan.FromMilliseconds(connectTimeoutMs));
                     var sslStream = new SslStream(stream, leaveInnerStreamOpen: false,
                         (sender, certificate, chain, sslPolicyErrors) =>
-                            proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
-                                sslPolicyErrors),
+                            handshakeBudget.RunCallback(() =>
+                                proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
+                                    sslPolicyErrors)),
                         (sender, targetHost, localCertificates, remoteCertificate, acceptableIssuers) =>
-                        {
-                            var clientCertificate = proxyServer.SelectClientCertificate(sender, sessionArgs,
-                                targetHost, localCertificates, remoteCertificate, acceptableIssuers);
-                            if (clientCertificate != null) usedClientCertificate = true;
-                            return clientCertificate!;
-                        });
+                            handshakeBudget.RunCallback(() =>
+                            {
+                                var clientCertificate = proxyServer.SelectClientCertificate(sender, sessionArgs,
+                                    targetHost, localCertificates, remoteCertificate, acceptableIssuers);
+                                if (clientCertificate != null) usedClientCertificate = true;
+                                return clientCertificate!;
+                            }));
                     stream = new HttpServerStream(proxyServer, sslStream, proxyServer.BufferPool, cancellationToken);
 
                     var options = new SslClientAuthenticationOptions
@@ -1740,7 +1762,11 @@ internal partial class TcpConnectionFactory : IDisposable
 
                     ProxyLog.OriginHandshakeStarting(proxyServer.Logger, remoteHostName, remotePort,
                         applicationProtocols);
-                    await sslStream.AuthenticateAsClientAsync(options, cancellationToken);
+                    await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                        sslStream.AuthenticateAsClientAsync(options, handshakeBudget.Token),
+                        handshakeBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
+                        remoteHostName, remotePort, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                        effectiveTimeoutSecs);
                     negotiatedApplicationProtocol = sslStream.NegotiatedApplicationProtocol;
                     ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                         negotiatedApplicationProtocol);
@@ -1760,9 +1786,11 @@ internal partial class TcpConnectionFactory : IDisposable
                 {
                     try
                     {
+                        using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken,
+                            TimeSpan.FromMilliseconds(connectTimeoutMs));
                         var managed = proxyServer.CreateManagedTlsStream(originTransport, leaveInnerStreamOpen: false);
                         stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
-                        (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
+                        var managedAuthTask = AuthenticateManagedClientAsync(
                             proxyServer, managed, sessionArgs,
                             new ManagedClientHello
                             {
@@ -1772,7 +1800,12 @@ internal partial class TcpConnectionFactory : IDisposable
                                 EnabledSslProtocols = enabledSslProtocols,
                                 Timing = timing,
                             },
-                            cancellationToken);
+                            handshakeBudget);
+                        (negotiatedApplicationProtocol, bool usedManagedCertificate) =
+                            await ConnectHandshakeBudget.AwaitHandshakeAsync(managedAuthTask, handshakeBudget,
+                                () => CloseHandshakeTransport(tcpServerSocket, stream),
+                                remoteHostName, remotePort, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                                effectiveTimeoutSecs);
                         usedClientCertificate |= usedManagedCertificate;
                     }
                     catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1788,17 +1821,21 @@ internal partial class TcpConnectionFactory : IDisposable
                 }
                 else
                 {
+                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken,
+                    TimeSpan.FromMilliseconds(connectTimeoutMs));
                 var sslStream = new SslStream(originTransport, leaveInnerStreamOpen: false,
                     (sender, certificate, chain, sslPolicyErrors) =>
-                        proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
-                            sslPolicyErrors),
+                        handshakeBudget.RunCallback(() =>
+                            proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
+                                sslPolicyErrors)),
                     (sender, targetHost, localCertificates, remoteCertificate, acceptableIssuers) =>
-                    {
-                        var clientCertificate = proxyServer.SelectClientCertificate(sender, sessionArgs, targetHost,
-                            localCertificates, remoteCertificate, acceptableIssuers);
-                        if (clientCertificate != null) usedClientCertificate = true;
-                        return clientCertificate!;
-                    });
+                        handshakeBudget.RunCallback(() =>
+                        {
+                            var clientCertificate = proxyServer.SelectClientCertificate(sender, sessionArgs, targetHost,
+                                localCertificates, remoteCertificate, acceptableIssuers);
+                            if (clientCertificate != null) usedClientCertificate = true;
+                            return clientCertificate!;
+                        }));
                 stream = new HttpServerStream(proxyServer, sslStream, proxyServer.BufferPool, cancellationToken);
 
                 var options = new SslClientAuthenticationOptions
@@ -1811,7 +1848,11 @@ internal partial class TcpConnectionFactory : IDisposable
                 };
 
                 ProxyLog.OriginHandshakeStarting(proxyServer.Logger, remoteHostName, remotePort, applicationProtocols);
-                await sslStream.AuthenticateAsClientAsync(options, cancellationToken);
+                await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                    sslStream.AuthenticateAsClientAsync(options, handshakeBudget.Token),
+                    handshakeBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
+                    remoteHostName, remotePort, TimeSpan.FromMilliseconds(connectTimeoutMs),
+                    effectiveTimeoutSecs);
                 negotiatedApplicationProtocol = sslStream.NegotiatedApplicationProtocol;
                 ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                     negotiatedApplicationProtocol);
@@ -2029,9 +2070,13 @@ internal partial class TcpConnectionFactory : IDisposable
     private static async Task<Stream> EstablishUpstreamProxyTlsAsync(ProxyServer proxyServer, Stream networkStream,
         IExternalProxy proxy, SessionEventArgsBase? sessionArgs, CancellationToken cancellationToken)
     {
+        var (configuredTimeout, effectiveTimeoutSecs) =
+            ConnectHandshakeBudget.ResolveTimeout(proxyServer, sessionArgs);
+        using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, configuredTimeout);
         var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false,
             (sender, certificate, chain, sslPolicyErrors) =>
-                proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors));
+                handshakeBudget.RunCallback(() =>
+                    proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors)));
 
         var options = new SslClientAuthenticationOptions
         {
@@ -2044,7 +2089,15 @@ internal partial class TcpConnectionFactory : IDisposable
 
         try
         {
-            await sslStream.AuthenticateAsClientAsync(options, cancellationToken);
+            await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                sslStream.AuthenticateAsClientAsync(options, handshakeBudget.Token),
+                handshakeBudget,
+                () =>
+                {
+                    try { sslStream.Dispose(); } catch { }
+                    try { networkStream.Dispose(); } catch { }
+                },
+                proxy.HostName, proxy.Port, configuredTimeout, effectiveTimeoutSecs);
             return sslStream;
         }
         catch
@@ -2061,6 +2114,24 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     private static async Task<bool> EstablishHttpUpstreamConnectAsync(ProxyServer proxyServer, HttpServerStream stream,
         IExternalProxy proxy, string authority, bool isHttps, Version httpVersion,
+        SessionEventArgsBase? sessionArgs, CancellationToken cancellationToken)
+    {
+        var (configuredTimeout, effectiveTimeoutSecs) =
+            ConnectHandshakeBudget.ResolveTimeout(proxyServer, sessionArgs);
+        using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, configuredTimeout);
+        return await ConnectHandshakeBudget.AwaitHandshakeAsync(
+            ExchangeHttpUpstreamConnectAsync(proxyServer, stream, proxy, authority, isHttps, httpVersion,
+                handshakeBudget.Token),
+            handshakeBudget,
+            () =>
+            {
+                try { stream.Dispose(); } catch { }
+            },
+            proxy.HostName, proxy.Port, configuredTimeout, effectiveTimeoutSecs);
+    }
+
+    private static async Task<bool> ExchangeHttpUpstreamConnectAsync(ProxyServer proxyServer,
+        HttpServerStream stream, IExternalProxy proxy, string authority, bool isHttps, Version httpVersion,
         CancellationToken cancellationToken)
     {
         var authorityBytes = authority.GetByteString();
@@ -2771,6 +2842,18 @@ internal partial class TcpConnectionFactory : IDisposable
             }
 
             _slots[_count++] = connection;
+        }
+    }
+
+    private static void CloseHandshakeTransport(Socket? socket, IDisposable? stream)
+    {
+        try
+        {
+            socket?.Close();
+        }
+        finally
+        {
+            stream?.Dispose();
         }
     }
 

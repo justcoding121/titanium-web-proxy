@@ -450,10 +450,13 @@ public partial class ProxyServer
             }
 
             RejectUpstreamFingerprint(cluster.HttpClient);
+            var handshakeTimeout = TimeSpan.FromSeconds(Math.Max(1, ConnectTimeOutSeconds));
+            var effectiveTimeoutSecs = $"{Math.Max(1, ConnectTimeOutSeconds)}s";
             if (UseManagedTlsStack)
             {
                 var managedMaterial = UpstreamTlsMaterial.For(cluster.HttpClient);
                 managedMaterial?.ThrowIfFaulted();
+                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
                 var managed = CreateManagedTlsStream(transport, leaveInnerStreamOpen: false);
                 var managedHost = managedMaterial?.ServerName ?? host;
                 var managedAuth = new SslClientAuthenticationOptions
@@ -470,13 +473,23 @@ public partial class ProxyServer
                     managedAuth.ClientCertificates = new X509CertificateCollection { managedCert };
                 }
 
-                await managed.AuthenticateAsClientAsync(managedAuth, cancellationToken).ConfigureAwait(false);
+                await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                    managed.AuthenticateAsClientAsync(managedAuth, handshakeBudget.Token),
+                    handshakeBudget,
+                    () =>
+                    {
+                        try { managed.Dispose(); } catch { }
+                        try { transport.Dispose(); } catch { }
+                        try { socket.Dispose(); } catch { }
+                    },
+                    host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
                 transport = null;
                 return managed;
             }
 
             var material = UpstreamTlsMaterial.For(cluster.HttpClient);
             material?.ThrowIfFaulted();
+            using var platformHandshakeBudget = new ConnectHandshakeBudget(cancellationToken, handshakeTimeout);
             var ssl = new SslStream(transport, leaveInnerStreamOpen: false,
                 (_, certificate, chain, errors) => ValidateUpstreamCertificate(material, certificate, chain, errors),
                 (_, _, _, _, _) => material?.ClientCertificate!);
@@ -492,7 +505,16 @@ public partial class ProxyServer
                 auth.ClientCertificates = new X509CertificateCollection { clientCert };
             }
 
-            await ssl.AuthenticateAsClientAsync(auth, cancellationToken).ConfigureAwait(false);
+            await ConnectHandshakeBudget.AwaitHandshakeAsync(
+                ssl.AuthenticateAsClientAsync(auth, platformHandshakeBudget.Token),
+                platformHandshakeBudget,
+                () =>
+                {
+                    try { ssl.Dispose(); } catch { }
+                    try { transport.Dispose(); } catch { }
+                    try { socket.Dispose(); } catch { }
+                },
+                host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
             transport = null;
             return ssl;
         }

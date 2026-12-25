@@ -6,7 +6,9 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Net.Quic;
+using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -33,7 +35,8 @@ public class Http3BridgeTests
     {
         RequireQuic();
 
-        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start();
+        var origin = reservedOrigin.Origin;
         origin.HandleRequest(req =>
         {
             Assert.AreEqual("GET", req.Method);
@@ -93,7 +96,8 @@ public class Http3BridgeTests
         var payload = Encoding.UTF8.GetBytes("bridge-post-body");
         byte[]? seen = null;
 
-        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start();
+        var origin = reservedOrigin.Origin;
         origin.HandleRequest(req =>
         {
             seen = req.Body;
@@ -325,7 +329,8 @@ public class Http3BridgeTests
     {
         RequireQuic();
 
-        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start();
+        var origin = reservedOrigin.Origin;
         origin.HandleRequest(_ => Task.FromResult(new QuicHttp3Response(200, "h2-to-h3")));
 
         using var testSuite = new TestSuite();
@@ -360,7 +365,8 @@ public class Http3BridgeTests
     {
         RequireQuic();
 
-        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start();
+        var origin = reservedOrigin.Origin;
         origin.HandleRequest(_ => Task.FromResult(new QuicHttp3Response(200, "h2-cold-h3")));
 
         using var testSuite = new TestSuite();
@@ -397,7 +403,8 @@ public class Http3BridgeTests
         // still apply client stream WINDOW_UPDATE (and reserve credit outside the write lock) or
         // HttpClient stalls once the initial window is exhausted.
         var expectedBody = new string('z', 200_000);
-        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        await using var reservedOrigin = QuicOriginWithTcpReservation.Start();
+        var origin = reservedOrigin.Origin;
         origin.HandleRequest(_ => Task.FromResult(new QuicHttp3Response(200, expectedBody)));
 
         using var testSuite = new TestSuite();
@@ -471,10 +478,9 @@ public class Http3BridgeTests
     {
         RequireQuic();
 
-        // Bind then close so the port is almost certainly closed when the proxy dials QUIC.
-        int closedPort;
-        await using (var ephemeral = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate))
-            closedPort = ephemeral.Port;
+        // Reserve both protocols on the loopback pair so no foreign program can answer.
+        using var closed = new ReservedClosedOriginPort();
+        var closedPort = closed.Port;
 
         using var testSuite = new TestSuite();
         var proxy = testSuite.GetProxy();
@@ -491,6 +497,178 @@ public class Http3BridgeTests
         using var client = testSuite.GetClient(proxy);
         var response = await client.GetAsync($"https://localhost:{closedPort}/gone");
         Assert.AreEqual(HttpStatusCode.BadGateway, response.StatusCode);
+    }
+
+    private sealed class QuicOriginWithTcpReservation : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource cts = new();
+        private readonly TcpListener[] tcpListeners;
+
+        private QuicOriginWithTcpReservation(QuicHttp3OriginServer origin, TcpListener[] tcpListeners)
+        {
+            Origin = origin;
+            this.tcpListeners = tcpListeners;
+            foreach (var listener in tcpListeners)
+                _ = Task.Run(() => RefuseConnectionsAsync(listener));
+        }
+
+        internal QuicHttp3OriginServer Origin { get; }
+
+        internal static QuicOriginWithTcpReservation Start()
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                TcpListener? v6 = null;
+                TcpListener? v4 = null;
+                QuicHttp3OriginServer? origin = null;
+                try
+                {
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    v6.Start();
+                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
+                    v4 = new TcpListener(IPAddress.Loopback, port);
+                    v4.Start();
+                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
+                    return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 });
+                }
+                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+                {
+                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    v6?.Stop();
+                    v4?.Stop();
+                }
+                catch
+                {
+                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    v6?.Stop();
+                    v4?.Stop();
+                    throw;
+                }
+            }
+        }
+
+        private async Task RefuseConnectionsAsync(TcpListener listener)
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    client.Client.LingerState = new LingerOption(true, 0);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            cts.Cancel();
+            foreach (var listener in tcpListeners)
+                listener.Stop();
+            cts.Dispose();
+            return Origin.DisposeAsync();
+        }
+    }
+
+    private sealed class ReservedClosedOriginPort : IDisposable
+    {
+        private readonly TcpListener[] tcpListeners;
+        private readonly Socket[] udpSockets;
+        private readonly CancellationTokenSource cts = new();
+
+        internal ReservedClosedOriginPort()
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                TcpListener? v6 = null;
+                TcpListener? v4 = null;
+                Socket? udp6 = null;
+                Socket? udp4 = null;
+                try
+                {
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    v6.Start();
+                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
+                    v4 = new TcpListener(IPAddress.Loopback, port);
+                    v4.Start();
+                    udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+                    udp6.Bind(new IPEndPoint(IPAddress.IPv6Loopback, port));
+                    udp4 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                    udp4.Bind(new IPEndPoint(IPAddress.Loopback, port));
+
+                    tcpListeners = new[] { v6, v4 };
+                    udpSockets = new[] { udp6, udp4 };
+                    Port = port;
+                    foreach (var listener in tcpListeners)
+                        _ = Task.Run(() => RefuseConnectionsAsync(listener));
+                    foreach (var socket in udpSockets)
+                        _ = Task.Run(() => DrainDatagramsAsync(socket));
+                    return;
+                }
+                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+                {
+                    udp4?.Dispose();
+                    udp6?.Dispose();
+                    v4?.Stop();
+                    v6?.Stop();
+                }
+                catch
+                {
+                    udp4?.Dispose();
+                    udp6?.Dispose();
+                    v4?.Stop();
+                    v6?.Stop();
+                    throw;
+                }
+            }
+        }
+
+        internal int Port { get; }
+
+        private async Task RefuseConnectionsAsync(TcpListener listener)
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    client.Client.LingerState = new LingerOption(true, 0);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
+        }
+
+        private async Task DrainDatagramsAsync(Socket socket)
+        {
+            var buffer = new byte[2048];
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    await socket.ReceiveAsync(buffer, SocketFlags.None, cts.Token);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            cts.Cancel();
+            foreach (var listener in tcpListeners)
+                listener.Stop();
+            foreach (var socket in udpSockets)
+                socket.Dispose();
+            cts.Dispose();
+        }
     }
 
     [TestMethod]
