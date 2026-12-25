@@ -3,6 +3,9 @@ name: spike-repeats
 # Throwaway spike: repeat the branch-only proxy tests on both sides and the QUIC peer-connect test 200 times. Never merge this branch.
 
 on:
+  push:
+    branches:
+      - spike/nopool-timer-repeats
   workflow_dispatch:
 
 permissions:
