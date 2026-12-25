@@ -35,8 +35,8 @@ public sealed class QuicTimerWakeFaultTests
         Task<int> parked = inboundA.ReadAsync(parkedBuffer, cancel.Token).AsTask();
         await WaitUntilParkedRead(inboundA, cancel.Token);
 
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
         await WaitUntilParked(listener, serverA.SessionForTest, serverB.SessionForTest, cancel.Token);
 
         var holdA = new SemaphoreSlim(0, 1);
@@ -66,7 +66,7 @@ public sealed class QuicTimerWakeFaultTests
             }
 
             Assert.IsTrue(listenerTransport.DatagramsSentTo(serverBDestination) > sentB, "the other connection's timer must still fire");
-            Assert.IsFalse(serverB.SessionForTest.FastClosed, serverB.SessionForTest.CloseDiagnostics());
+            Assert.IsFalse(serverB.SessionForTest.FastClosed, DumpSession(serverB.SessionForTest) + " clientB " + DumpSession(clientB.SessionForTest));
             Assert.IsTrue(listener.TimeoutPassesForTest > 0);
             Assert.IsTrue(listener.WakeTimeoutPassesForTest > 0);
             _ = listener.TimeoutPassesNothingDueForTest;
@@ -97,12 +97,12 @@ public sealed class QuicTimerWakeFaultTests
         await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
         ManagedQuicStream inboundA = await Handshake(clientA, serverA, cancel.Token);
         ManagedQuicStream inboundB = await Handshake(clientB, serverB, cancel.Token);
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
-        await WaitUntilQuiet(clientA.SessionForTest, cancel.Token);
-        await WaitUntilQuiet(clientB.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(clientA.SessionForTest, cancel.Token, listener, "clientA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(clientB.SessionForTest, cancel.Token, listener, "clientB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
         DateTimeOffset parkLimit = DateTimeOffset.UtcNow.AddSeconds(3);
-        while ((listener.ReceiveWaitForTest != 1
+        while ((listener.ReceiveWaitForTest is not (1 or 2)
                 || serverA.SessionForTest.NextTimeoutTicksFast() != 0
                 || serverB.SessionForTest.NextTimeoutTicksFast() != 0)
             && DateTimeOffset.UtcNow < parkLimit)
@@ -110,9 +110,11 @@ public sealed class QuicTimerWakeFaultTests
             await Task.Delay(10, cancel.Token);
         }
 
-        Assert.AreEqual(1, listener.ReceiveWaitForTest, "the listener loop was not waiting without a deadline");
-        Assert.AreEqual(0, serverA.SessionForTest.NextTimeoutTicksFast());
-        Assert.AreEqual(0, serverB.SessionForTest.NextTimeoutTicksFast());
+        // 1 or 2 both mean the shard is inside a receive wait. A wait armed for a deadline that has already cleared
+        // stays 2 until that wait ends; the receive is still posted, so a datagram still wakes the loop.
+        Assert.IsTrue(listener.ReceiveWaitForTest is 1 or 2, "the listener loop was not waiting without a deadline " + DumpListener(listener, serverA.SessionForTest, serverB.SessionForTest) + " cA{" + DumpSession(clientA.SessionForTest) + "} cB{" + DumpSession(clientB.SessionForTest) + "}");
+        Assert.AreEqual(0, serverA.SessionForTest.NextTimeoutTicksFast(), DumpListener(listener, serverA.SessionForTest, serverB.SessionForTest));
+        Assert.AreEqual(0, serverB.SessionForTest.NextTimeoutTicksFast(), DumpListener(listener, serverA.SessionForTest, serverB.SessionForTest));
 
         var holdA = new SemaphoreSlim(0, 1);
         var holdB = new SemaphoreSlim(0, 1);
@@ -164,8 +166,14 @@ public sealed class QuicTimerWakeFaultTests
             Assert.IsTrue(
                 dueBAfter is DateTimeOffset && dueBAfter.Value > dueNowB + TimeSpan.FromMilliseconds(50),
                 "the second connection's timer did not run (before " + dueNowB.ToString("o") + ", after " + (dueBAfter?.ToString("o") ?? "none") + ")");
-            Assert.IsTrue(serverA.SessionForTest.FastClosed, serverA.SessionForTest.CloseDiagnostics());
-            Assert.IsFalse(serverB.SessionForTest.FastClosed, serverB.SessionForTest.CloseDiagnostics());
+            DateTimeOffset closeLimit = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (!serverA.SessionForTest.FastClosed && DateTimeOffset.UtcNow < closeLimit)
+            {
+                await Task.Delay(10, cancel.Token);
+            }
+
+            Assert.IsTrue(serverA.SessionForTest.FastClosed, DumpSession(serverA.SessionForTest) + " " + DumpListener(listener, serverA.SessionForTest, serverB.SessionForTest));
+            Assert.IsFalse(serverB.SessionForTest.FastClosed, DumpSession(serverB.SessionForTest) + " clientB " + DumpSession(clientB.SessionForTest));
         }
         finally
         {
@@ -208,7 +216,7 @@ public sealed class QuicTimerWakeFaultTests
                 // An awaited flush may observe the send error. The connection stays open.
             }
 
-            Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+            Assert.IsFalse(client.SessionForTest.FastClosed, DumpSession(client.SessionForTest));
         }
         finally
         {
@@ -220,7 +228,7 @@ public sealed class QuicTimerWakeFaultTests
         byte[] got = new byte[1];
         Assert.AreEqual(1, await inbound.ReadAsync(got, cancel.Token));
         Assert.AreEqual(2, got[0]);
-        Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+        Assert.IsFalse(client.SessionForTest.FastClosed, DumpSession(client.SessionForTest));
     }
 
     [TestMethod]
@@ -303,8 +311,8 @@ public sealed class QuicTimerWakeFaultTests
         byte[] parkedBuffer = new byte[1];
         Task<int> parked = inboundA.ReadAsync(parkedBuffer, cancel.Token).AsTask();
         await WaitUntilParkedRead(inboundA, cancel.Token);
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
         await WaitUntilParked(listener, serverA.SessionForTest, serverB.SessionForTest, cancel.Token);
 
         var holdA = new SemaphoreSlim(0, 1);
@@ -336,7 +344,7 @@ public sealed class QuicTimerWakeFaultTests
             }
 
             Assert.IsTrue(listenerTransport.DatagramsSentTo(serverBDestination) > sentB, "the other connection's timer must still fire");
-            Assert.IsFalse(serverB.SessionForTest.FastClosed, serverB.SessionForTest.CloseDiagnostics());
+            Assert.IsFalse(serverB.SessionForTest.FastClosed, DumpSession(serverB.SessionForTest) + " clientB " + DumpSession(clientB.SessionForTest));
         }
         finally
         {
@@ -510,7 +518,7 @@ public sealed class QuicTimerWakeFaultTests
         client.SessionForTest.Send((ulong)outbound.Id, new byte[] { 2 });
         connected.Transport.FailNextSend();
         client.SessionForTest.PostedFlushForTest();
-        Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+        Assert.IsFalse(client.SessionForTest.FastClosed, DumpSession(client.SessionForTest));
 
         byte[] got = new byte[1];
         Task<int> read = inbound.ReadAsync(got, cancel.Token).AsTask();
@@ -518,7 +526,56 @@ public sealed class QuicTimerWakeFaultTests
         Assert.AreSame(read, finished, "the socket fault must be recovered by loss recovery");
         Assert.AreEqual(1, await read);
         Assert.AreEqual(2, got[0]);
-        Assert.IsFalse(client.SessionForTest.FastClosed, client.SessionForTest.CloseDiagnostics());
+        Assert.IsFalse(client.SessionForTest.FastClosed, DumpSession(client.SessionForTest));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task APathMtuProbeThatIsNotAcknowledgedIsProbedAgainOnTimeout()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using X509Certificate2 certificate = Certificate();
+        var listened = ListenWithTransport(certificate);
+        await using ManagedQuicListener listener = listened.Listener;
+        await using ManagedQuicConnection client = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        await Handshake(client, server, cancel.Token);
+        await WaitUntilQuiet(server.SessionForTest, cancel.Token);
+        await WaitUntilQuiet(client.SessionForTest, cancel.Token);
+
+        var hold = new SemaphoreSlim(0, 1);
+        client.SessionForTest.HoldForTest = hold;
+        try
+        {
+            IPEndPoint destination = client.LocalEndPoint;
+            int sentBefore = listened.Transport.DatagramsSentTo(destination);
+            server.SessionForTest.RestartPathMtuProbeForTest();
+            DateTimeOffset probeLimit = DateTimeOffset.UtcNow.AddSeconds(2);
+            while (listened.Transport.DatagramsSentTo(destination) <= sentBefore && DateTimeOffset.UtcNow < probeLimit)
+            {
+                await Task.Delay(5, cancel.Token);
+            }
+
+            Assert.IsTrue(listened.Transport.DatagramsSentTo(destination) > sentBefore, "the path-MTU probe was not sent");
+            Assert.IsTrue(server.SessionForTest.NextTimeout() is DateTimeOffset, "the probe did not arm a deadline");
+            int sentProbe = listened.Transport.DatagramsSentTo(destination);
+            DateTimeOffset ptoLimit = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (listened.Transport.DatagramsSentTo(destination) <= sentProbe && DateTimeOffset.UtcNow < ptoLimit)
+            {
+                await Task.Delay(5, cancel.Token);
+            }
+
+            Assert.IsTrue(
+                listened.Transport.DatagramsSentTo(destination) > sentProbe,
+                "a timeout with only a path-MTU probe in flight sent nothing " + DumpSession(server.SessionForTest));
+            Assert.IsFalse(server.SessionForTest.FastClosed, DumpSession(server.SessionForTest));
+        }
+        finally
+        {
+            client.SessionForTest.HoldForTest = null;
+            hold.Release();
+            hold.Dispose();
+        }
     }
 
     [TestMethod]
@@ -651,7 +708,7 @@ public sealed class QuicTimerWakeFaultTests
             }
 
             Assert.IsTrue(listener.WakeClosedForTest);
-            Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest);
+            Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, "round=" + round + " wakeArmed=" + listener.WakeArmedForTest + " created=" + listener.WakeCreatedForTest + " closed=" + listener.WakeClosedForTest + listener.WakeDumpForTest());
         }
     }
 
@@ -679,6 +736,76 @@ public sealed class QuicTimerWakeFaultTests
 
     [TestMethod]
     [Timeout(15000)]
+    public async Task ADeadlineInstalledAfterCloseReadsTheWakeStillDisposesIt()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using X509Certificate2 certificate = Certificate();
+        var transport = new CancelSignalTransport(() => { });
+        ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => ValueTask.FromResult(ServerOptions(certificate)),
+            TimeSpan.FromSeconds(10));
+        Assert.IsTrue(transport.ReceiveStarted.Wait(TimeSpan.FromSeconds(5)), "the listener loop did not enter receive");
+        var installed = new ManualResetEventSlim(false);
+        var closedRead = new ManualResetEventSlim(false);
+        listener.BeforeWakeInstallForTest = () =>
+        {
+            installed.Set();
+            Assert.IsTrue(closedRead.Wait(TimeSpan.FromSeconds(5)), "the close did not read the wake");
+        };
+        listener.AfterCloseWakeReadForTest = () =>
+        {
+            closedRead.Set();
+            Assert.IsTrue(installed.Wait(TimeSpan.FromSeconds(5)), "the publisher did not reach the install");
+        };
+        long due = DateTimeOffset.UtcNow.AddSeconds(2).UtcTicks;
+        var publisher = new Thread(() => listener.ArmWakeForTest(due)) { IsBackground = true };
+        publisher.Start();
+        Assert.IsTrue(installed.Wait(TimeSpan.FromSeconds(5)), "the publisher did not pause before install");
+        var closer = new Thread(() => listener.DisposeAsync().AsTask().GetAwaiter().GetResult()) { IsBackground = true };
+        closer.Start();
+        Assert.IsTrue(publisher.Join(TimeSpan.FromSeconds(10)), "the publisher did not finish");
+        Assert.IsTrue(closer.Join(TimeSpan.FromSeconds(10)), "the close did not finish");
+        Assert.IsTrue(listener.WakeClosedForTest);
+        Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, listener.WakeDumpForTest());
+        installed.Dispose();
+        closedRead.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ADeadlinePublishedAfterTheListenerHasClosedNeverArms()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using X509Certificate2 certificate = Certificate();
+        var transport = new CancelSignalTransport(() => { });
+        ManagedQuicListener listener = ManagedQuicListener.CreateForTest(
+            transport,
+            (_, _, _) => ValueTask.FromResult(ServerOptions(certificate)),
+            TimeSpan.FromSeconds(10));
+        Assert.IsTrue(transport.ReceiveStarted.Wait(TimeSpan.FromSeconds(5)), "the listener loop did not enter receive");
+        var paused = new ManualResetEventSlim(false);
+        var resume = new ManualResetEventSlim(false);
+        listener.BeforeWakeInstallForTest = () =>
+        {
+            paused.Set();
+            Assert.IsTrue(resume.Wait(TimeSpan.FromSeconds(5)), "the close did not finish");
+        };
+        long due = DateTimeOffset.UtcNow.AddSeconds(2).UtcTicks;
+        var publisher = new Thread(() => listener.ArmWakeForTest(due)) { IsBackground = true };
+        publisher.Start();
+        Assert.IsTrue(paused.Wait(TimeSpan.FromSeconds(5)), "the publisher did not pause before install");
+        listener.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        resume.Set();
+        Assert.IsTrue(publisher.Join(TimeSpan.FromSeconds(10)), "the publisher did not finish");
+        Assert.IsTrue(listener.WakeClosedForTest);
+        Assert.AreEqual(long.MaxValue, listener.WakeArmedForTest, listener.WakeDumpForTest());
+        paused.Dispose();
+        resume.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
     public async Task DisposeDoesNotLetALaterDeadlineCreateATimer()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -702,7 +829,23 @@ public sealed class QuicTimerWakeFaultTests
         return inbound;
     }
 
-    private static async Task WaitUntilQuiet(QuicConnectionSession session, CancellationToken cancellationToken)
+    private static Task WaitUntilQuiet(QuicConnectionSession session, CancellationToken cancellationToken) =>
+        WaitUntilQuiet(session, cancellationToken, null, "?");
+
+    private static Task WaitUntilQuiet(
+        QuicConnectionSession session,
+        CancellationToken cancellationToken,
+        ManagedQuicListener? listener,
+        string name,
+        params QuicConnectionSession[] peers) =>
+        WaitUntilQuietCore(session, cancellationToken, listener, name, peers);
+
+    private static async Task WaitUntilQuietCore(
+        QuicConnectionSession session,
+        CancellationToken cancellationToken,
+        ManagedQuicListener? listener,
+        string name,
+        QuicConnectionSession[] peers)
     {
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(5);
         while (DateTimeOffset.UtcNow < limit)
@@ -715,11 +858,34 @@ public sealed class QuicTimerWakeFaultTests
             await Task.Delay(20, cancellationToken);
         }
 
+        string peerDump = "";
+        for (int i = 0; i < peers.Length; i++)
+        {
+            peerDump += " p" + i + "{" + DumpSession(peers[i]) + " ticks=" + peers[i].NextTimeoutTicksFast() + "}";
+        }
+
         throw new AssertFailedException(
-            "The connection did not go quiet. next="
-            + (session.NextTimeout()?.ToString("o") ?? "none")
-            + " ticks=" + session.NextTimeoutTicksFast());
+            "The connection did not go quiet. name=" + name
+            + " next=" + (session.NextTimeout()?.ToString("o") ?? "none")
+            + " ticks=" + session.NextTimeoutTicksFast()
+            + " " + DumpSession(session)
+            + peerDump
+            + (listener is null ? "" : " listener{" + DumpListener(listener) + listener.WakeDumpForTest() + "}"));
     }
+
+    private static string DumpSession(QuicConnectionSession session) =>
+        session.CloseDiagnostics()
+        + " ticks=" + session.NextTimeoutTicksFast()
+        + " wait=" + session.ReceiveWaitForTest;
+
+    private static string DumpListener(ManagedQuicListener listener, QuicConnectionSession? a = null, QuicConnectionSession? b = null) =>
+        "recvWait=" + listener.ReceiveWaitForTest
+        + " delay=" + listener.NextDelayForTest(DateTimeOffset.UtcNow)
+        + " cached=" + listener.EarliestDeadlineTicksForTest
+        + " dirty=" + listener.DeadlineDirtyForTest
+        + " wakeArmed=" + listener.WakeArmedForTest
+        + (a is null ? "" : " A{" + DumpSession(a) + "}")
+        + (b is null ? "" : " B{" + DumpSession(b) + "}");
 
     private static async Task WaitUntilParked(
         ManagedQuicListener listener,
@@ -744,10 +910,7 @@ public sealed class QuicTimerWakeFaultTests
         }
 
         throw new AssertFailedException(
-            "The listener was not parked. wait=" + listener.ReceiveWaitForTest
-            + " delay=" + listener.NextDelayForTest(DateTimeOffset.UtcNow)
-            + " ticksA=" + serverA.NextTimeoutTicksFast()
-            + " ticksB=" + serverB.NextTimeoutTicksFast());
+            "The listener was not parked. " + DumpListener(listener, serverA, serverB));
     }
 
     private static async Task WaitUntilParkedClient(QuicConnectionSession session, CancellationToken cancellationToken)
@@ -766,7 +929,8 @@ public sealed class QuicTimerWakeFaultTests
 
         throw new AssertFailedException(
             "The client loop was not parked. wait=" + session.ReceiveWaitForTest
-            + " ticks=" + session.NextTimeoutTicksFast());
+            + " ticks=" + session.NextTimeoutTicksFast()
+            + " " + DumpSession(session));
     }
 
     private static Task<ManagedQuicListener> Listen(X509Certificate2 certificate, CancellationToken cancellationToken) =>

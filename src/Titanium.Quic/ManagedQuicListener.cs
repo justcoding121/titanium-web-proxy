@@ -796,6 +796,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private static void CloseShardWake(UdpShard shard)
     {
         Volatile.Write(ref shard.WakeClosed, 1);
+        QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
+        shard.AfterCloseWakeReadForTest?.Invoke();
+        wake?.Dispose();
+        // A publisher that installed after the read above still owns a live timer unless this second pass disposes it.
         Volatile.Read(ref shard.Wake)?.Dispose();
     }
 
@@ -1969,6 +1973,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (Volatile.Read(ref shard.WakeClosed) == 0)
             {
                 EnsureWake(shard).Note(dueTicks);
+                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref shard.Wake)?.Dispose();
+                }
             }
         }
     }
@@ -1978,6 +1986,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
         if (wake is not null)
         {
+            if (Volatile.Read(ref shard.WakeClosed) != 0)
+            {
+                wake.Dispose();
+                return ClosedWake;
+            }
+
             return wake;
         }
 
@@ -1986,6 +2000,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ClosedWake;
         }
 
+        BeforeWakeInstallForTest?.Invoke();
         var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
         QuicDeadlineWake? winner = Interlocked.CompareExchange(ref shard.Wake, created, null);
         if (winner is null)
@@ -1993,6 +2008,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (Volatile.Read(ref shard.WakeClosed) != 0)
             {
                 created.Dispose();
+                return ClosedWake;
             }
 
             return created;
@@ -2709,7 +2725,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             long earliest = long.MaxValue;
             for (int i = 0; i < _shards.Length; i++)
             {
-                long armed = Volatile.Read(ref _shards[i].Wake)?.ArmedForTicks ?? long.MaxValue;
+                QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+                long armed = wake?.ArmedForTicks ?? long.MaxValue;
                 if (armed < earliest)
                 {
                     earliest = armed;
@@ -2718,6 +2735,29 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             return earliest;
         }
+    }
+
+    internal string WakeDumpForTest()
+    {
+        var parts = new System.Text.StringBuilder();
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+            parts.Append(" shard").Append(i)
+                .Append(" closed=").Append(Volatile.Read(ref _shards[i].WakeClosed))
+                .Append(" wake=").Append(wake is null ? "null" : wake.GetHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(" armed=").Append(wake?.ArmedForTicks ?? long.MaxValue);
+        }
+
+        return parts.ToString();
+    }
+
+    internal Action? BeforeWakeInstallForTest;
+
+    internal Action? AfterCloseWakeReadForTest
+    {
+        get => _shards[0].AfterCloseWakeReadForTest;
+        set => _shards[0].AfterCloseWakeReadForTest = value;
     }
 
     internal void ArmWakeForTest(long dueTicks)
@@ -2733,6 +2773,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (Volatile.Read(ref shard.WakeClosed) == 0)
             {
                 EnsureWake(shard).Note(dueTicks);
+                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref shard.Wake)?.Dispose();
+                }
             }
         }
     }
@@ -2790,6 +2834,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal int Died;
 
         internal int TransportDisposed;
+
+        internal Action? AfterCloseWakeReadForTest;
     }
 
     private sealed class Tracked

@@ -3170,6 +3170,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// <summary>True when the path-MTU search has no size left to try.</summary>
     internal bool PathMtuSearchFinished => _mtu.Finished;
 
+    /// <summary>Test hook. Restarts the path-MTU search and stages one probe.</summary>
+    internal bool RestartPathMtuProbeForTest()
+    {
+        _mtu.RestartForTest();
+        return SendPathMtuProbe();
+    }
+
     internal bool SendPathMtuProbe(bool confirm = false)
     {
         if (IsClosed || _applicationSend is null)

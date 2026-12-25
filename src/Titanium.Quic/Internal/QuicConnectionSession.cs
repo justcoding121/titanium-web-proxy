@@ -193,6 +193,19 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>Test hook. Stages a path-MTU probe and posts the flush that sends it.</summary>
+    internal void RestartPathMtuProbeForTest()
+    {
+        lock (_gate)
+        {
+            _core.ReportTunnelMaximum(1476);
+            _ = _core.RestartPathMtuProbeForTest();
+            PublishNextTimeoutLocked();
+        }
+
+        RequestFlush();
+    }
+
     internal bool AcknowledgesEveryFourthInOrderPacket
     {
         get
@@ -256,10 +269,12 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            Exception? fault = Volatile.Read(ref _lastFault);
             return "closed=" + _core.IsClosed
                 + " error=0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture)
                 + " statelessReset=" + _core.ClosedByStatelessReset
-                + " detail=" + _core.HandshakeCloseDetail();
+                + " detail=" + _core.HandshakeCloseDetail()
+                + " fault=" + (fault is null ? "none" : fault.GetType().Name + ":" + fault.Message);
         }
     }
 
@@ -286,6 +301,8 @@ internal sealed class QuicConnectionSession : IDisposable
     // 1 while a receive-loop flush is waiting for a pool thread. The receive thread must not send:
     // a full socket buffer blocks until the peer's acknowledgement is read, and only this loop can read it.
     private int _flushPosted;
+
+    private Exception? _lastFault;
 
     // Test hook: counts the pool items RequestFlush actually queued.
     private int _flushPosts;
@@ -1180,6 +1197,12 @@ internal sealed class QuicConnectionSession : IDisposable
         QuicDeadlineWake? wake = Volatile.Read(ref _wake);
         if (wake is not null)
         {
+            if (Volatile.Read(ref _disposedFlag) != 0)
+            {
+                wake.Dispose();
+                return ClosedWake;
+            }
+
             return wake;
         }
 
@@ -1195,6 +1218,7 @@ internal sealed class QuicConnectionSession : IDisposable
             if (Volatile.Read(ref _disposedFlag) != 0)
             {
                 created.Dispose();
+                return ClosedWake;
             }
 
             return created;
@@ -4212,6 +4236,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
 
         Volatile.Read(ref _wake)?.Dispose();
+        Volatile.Read(ref _wake)?.Dispose();
         _peerStickyReg.Dispose();
         _stop.Cancel();
         _peerStopRegistration.Dispose();
@@ -4250,6 +4275,8 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             return;
         }
+
+        Volatile.Write(ref _lastFault, exception);
 
         try
         {

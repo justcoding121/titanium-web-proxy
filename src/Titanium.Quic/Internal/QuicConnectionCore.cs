@@ -401,9 +401,11 @@ internal sealed partial class QuicConnectionCore
             // them and never extends the window.
             if (_loss.PtoCount == probes || !StageCongestionProbe())
             {
-                if (_loss.DatagramProbePending && _loss.Pending.Count == 0)
+                if (_loss.Pending.Count == 0 && (_loss.DatagramProbePending || PathMtuProbeInFlight))
                 {
                     // RFC 9221 section 5: a lost DATAGRAM is not retransmitted. The probe is a new PING.
+                    // A path-MTU probe is likewise left in flight and skipped by loss recovery's oldest-packet
+                    // scan, so a timeout with only that probe outstanding must still send an ack-eliciting PING.
                     SendKeepAlive();
                 }
                 else
@@ -606,6 +608,7 @@ internal sealed partial class QuicConnectionCore
 
     /// <summary>Test hook. When the pacing bucket will admit the next withheld packet, or null when nothing is held back.</summary>
     internal DateTimeOffset? PacerNextSendForTest => _pacer.NextSend;
+
     /// <summary>Moves the clock forward for work the application starts between datagrams, so an acknowledgement it carries reports the time it waited.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void ObserveTime(DateTimeOffset now)
