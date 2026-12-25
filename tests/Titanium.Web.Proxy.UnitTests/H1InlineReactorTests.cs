@@ -578,6 +578,8 @@ public class H1InlineReactorTests
             await WriteAsync(ssl,
                 "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial");
             await ssl.FlushAsync();
+            Assert.IsTrue(await WaitFor(() => origin.HeadCount, 1),
+                "the request head reached the origin before the reset");
             tcp.Client.LingerState = new LingerOption(true, 0);
             tcp.Client.Close();
             await ssl.DisposeAsync();
@@ -5776,6 +5778,7 @@ public class H1InlineReactorTests
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         private int _requestCount;
+        private int _headCount;
         private int _postCount;
         private int _finTaken;
 
@@ -5792,6 +5795,8 @@ public class H1InlineReactorTests
         public int Port { get; }
 
         public int RequestCount => Volatile.Read(ref _requestCount);
+
+        public int HeadCount => Volatile.Read(ref _headCount);
 
         public int PostCount => Volatile.Read(ref _postCount);
 
@@ -6329,6 +6334,7 @@ public class H1InlineReactorTests
             var bytes = data.ToArray();
             var headEnd = FindHeadEnd(data);
             var head = Encoding.ASCII.GetString(bytes, 0, headEnd);
+            Interlocked.Increment(ref _headCount);
             var prelude = bytes.Length - (headEnd + 4);
 
             // An early-reject origin answers from the head alone, without draining the announced body, so the relay
