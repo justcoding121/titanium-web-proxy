@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   proxy-suites:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -70,3 +71,45 @@ jobs:
             echo
             echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  tls-prefetch-repro:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [0, 1, 2, 3, 4]
+    env:
+      TITANIUM_ALLOW_WILDCARD_BIND_TESTS: 1
+      TITANIUM_SKIP_ROOT_STORE_UI: 1
+      TITANIUM_NO_ELEVATE: 1
+      TITANIUM_REQUIRE_QUIC: "1"
+      TWP_MANAGED_TLS: "1"
+      REPRO_LOG: ${{ github.workspace }}\tls-prefetch-repro.log
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Build integration tests
+        run: |
+          dotnet restore tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
+          dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --no-restore --warnaserror
+      - name: Run TLS prefetch collision loop
+        shell: pwsh
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj `
+            --configuration Release --no-build --no-restore `
+            --settings tests/integration-shard.runsettings `
+            --filter "FullyQualifiedName~TlsPrefetchCollisionReproTests." `
+            --logger "console;verbosity=normal"
+          $code = $LASTEXITCODE
+          if (Test-Path $env:REPRO_LOG) { Get-Content $env:REPRO_LOG }
+          exit $code
