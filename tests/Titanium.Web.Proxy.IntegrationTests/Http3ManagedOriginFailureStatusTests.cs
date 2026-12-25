@@ -236,6 +236,7 @@ public class Http3ManagedOriginFailureStatusTests
     [Timeout(60_000)]
     public async Task OriginDropsAfterResponseHeaders_StillAbortsStream()
     {
+        var headersRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -262,8 +263,12 @@ public class Http3ManagedOriginFailureStatusTests
                     }
 
                     var partial = Encoding.ASCII.GetBytes(
-                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\n");
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
                     await stream.WriteAsync(partial);
+                    await stream.FlushAsync();
+                    await headersRead.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+                    var invalidChunk = Encoding.ASCII.GetBytes("zz\r\n");
+                    await stream.WriteAsync(invalidChunk);
                     await stream.FlushAsync();
                 });
             }
@@ -273,7 +278,8 @@ public class Http3ManagedOriginFailureStatusTests
         {
             await using var started = await StartManagedReverseProxyAsync(port, port);
             await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
-            var response = await client.SendAsync($"127.0.0.1:{port}", "/partial");
+            var response = await client.SendAsync(
+                $"127.0.0.1:{port}", "/partial", onResponseHeaders: () => headersRead.TrySetResult());
 
             Assert.AreEqual(200, response.StatusCode, response.TextBody);
             Assert.IsTrue(response.Aborted, "a failed origin body must abort the H3 stream");
@@ -807,14 +813,15 @@ public class Http3ManagedOriginFailureStatusTests
         }
 
         internal async Task<ManagedH3Response> SendAsync(
-            string authority, string path, CancellationToken cancellationToken = default)
+            string authority, string path, CancellationToken cancellationToken = default,
+            Action? onResponseHeaders = null)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
             var token = linked.Token;
             await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
             await WriteRequestHeadersAsync(stream, "GET", authority, path, token);
             stream.CompleteWrites();
-            return await ReadResponseAsync(stream, token);
+            return await ReadResponseAsync(stream, token, onResponseHeaders);
         }
 
         internal async Task<ManagedH3Response> SendHeadAsync(
@@ -881,7 +888,8 @@ public class Http3ManagedOriginFailureStatusTests
             await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
         }
 
-        private static async Task<ManagedH3Response> ReadResponseAsync(ManagedQuicStream stream, CancellationToken token)
+        private static async Task<ManagedH3Response> ReadResponseAsync(
+            ManagedQuicStream stream, CancellationToken token, Action? onResponseHeaders = null)
         {
             var headerStatuses = new List<int>();
             var headerBlockCount = 0;
@@ -914,6 +922,7 @@ public class Http3ManagedOriginFailureStatusTests
                 if (decodedStatus is >= 100 and < 200)
                     continue;
                 status = decodedStatus;
+                onResponseHeaders?.Invoke();
                 break;
             }
 
