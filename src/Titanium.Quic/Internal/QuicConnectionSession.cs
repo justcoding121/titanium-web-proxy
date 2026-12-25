@@ -1691,7 +1691,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     byte[] taken = owned;
                     owned = null;
-                    queued = _core.SendStreamOwned(streamId, taken, ownedLength);
+                    queued = _core.SendStreamOwned(streamId, taken, 0, ownedLength);
                 }
 
                 if (queued != (ownedLength > 0 ? ownedLength : data.Length) && !_core.StreamSendBlocked)
@@ -1747,7 +1747,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     byte[] taken = owned;
                     owned = null;
-                    queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
+                    queued = _core.SendStreamOwned(streamId, taken, 0, ownedLength, completeWrites);
                 }
 
                 if (queued != data.Length && !_core.StreamSendBlocked)
@@ -1776,20 +1776,38 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool SendAndScheduleFlush(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
     {
-        ExclusiveFlush flush = default;
-        WriteSignal[]? writeSignals = null;
         byte[]? owned = null;
         int ownedLength = 0;
-        if (data.Length >= LargeResponseWriteBytes)
-        {
-            Volatile.Write(ref _preferReceiveReactor, 1);
-        }
-
         if (data.Length >= CopyOutsideLockBytes)
         {
             owned = _core.Buffers.RentStream(data.Length);
             data.CopyTo(owned);
             ownedLength = data.Length;
+        }
+
+        return SendAndScheduleFlushCore(streamId, data, owned, 0, ownedLength, completeWrites, null, ref writesCompleted, ref written);
+    }
+
+    /// <summary>
+    /// Queues a write whose buffer was filled outside the connection gate and hands that buffer to the stream instead of
+    /// copying it. The stream returns the buffer to <paramref name="returnBuffer"/> once the bytes are acknowledged.
+    /// Returns false when the write must park; ownership of <paramref name="buffer"/> then stays with the caller.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool SendAndScheduleFlushOwned(ulong streamId, byte[] buffer, int offset, int length, bool completeWrites, Action<byte[]> returnBuffer, ref bool writesCompleted, ref ulong written)
+    {
+        return SendAndScheduleFlushCore(streamId, default, buffer, offset, length, completeWrites, returnBuffer, ref writesCompleted, ref written);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool SendAndScheduleFlushCore(ulong streamId, ReadOnlySpan<byte> data, byte[]? owned, int ownedOffset, int ownedLength, bool completeWrites, Action<byte[]>? returnBuffer, ref bool writesCompleted, ref ulong written)
+    {
+        ExclusiveFlush flush = default;
+        WriteSignal[]? writeSignals = null;
+        int length = owned is not null ? ownedLength : data.Length;
+        if (length >= LargeResponseWriteBytes)
+        {
+            Volatile.Write(ref _preferReceiveReactor, 1);
         }
 
         try
@@ -1811,11 +1829,21 @@ internal sealed class QuicConnectionSession : IDisposable
                         if (Volatile.Read(ref _forcePauseOnce))
                         {
                             Volatile.Write(ref _forcePauseOnce, false);
+                            if (returnBuffer is not null)
+                            {
+                                owned = null;
+                            }
+
                             return false;
                         }
 
                         if (_core.ShouldPauseWrite(streamId, resume: false))
                         {
+                            if (returnBuffer is not null)
+                            {
+                                owned = null;
+                            }
+
                             return false;
                         }
 
@@ -1829,16 +1857,16 @@ internal sealed class QuicConnectionSession : IDisposable
                         {
                             byte[] taken = owned;
                             owned = null;
-                            queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
+                            queued = _core.SendStreamOwned(streamId, taken, ownedOffset, ownedLength, completeWrites, returnBuffer);
                         }
 
-                        if (queued != data.Length && !_core.StreamSendBlocked)
+                        if (queued != length && !_core.StreamSendBlocked)
                         {
                             throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
                         }
 
                         PublishNextTimeoutLocked();
-                        written += (ulong)data.Length;
+                        written += (ulong)length;
                         if (completeWrites)
                         {
                             writesCompleted = true;
@@ -1872,7 +1900,14 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (owned is not null)
             {
-                _core.Buffers.ReturnStream(owned);
+                if (returnBuffer is not null)
+                {
+                    returnBuffer(owned);
+                }
+                else
+                {
+                    _core.Buffers.ReturnStream(owned);
+                }
             }
         }
 

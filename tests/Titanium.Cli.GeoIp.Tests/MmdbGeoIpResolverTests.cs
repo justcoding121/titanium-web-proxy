@@ -353,19 +353,105 @@ public class MmdbGeoIpResolverTests
         try { File.Delete(path); } catch (IOException) { }
     }
 
-    private static async Task<string> EnsureTestDatabaseAsync()
+    private static readonly object DatabaseTaskLock = new();
+    private static Task<string>? databaseTask;
+
+    private static Task<string> EnsureTestDatabaseAsync()
+    {
+        lock (DatabaseTaskLock)
+        {
+            return databaseTask ??= EnsureTestDatabaseCoreAsync();
+        }
+    }
+
+    private static async Task<string> EnsureTestDatabaseCoreAsync()
     {
         var path = Path.Combine(Path.GetTempPath(), "twp-geolite2-country-test.mmdb");
         if (!File.Exists(path) || new FileInfo(path).Length < 1000)
         {
-            using var client = new HttpClient();
-            await using var stream = await client.GetStreamAsync(TestDatabaseUrl);
-            await using var file = File.Create(path);
-            await stream.CopyToAsync(file);
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var bytes = await GeoIpTestDatabaseDownloader.DownloadAsync(client, TestDatabaseUrl);
+            var tempPath = Path.Combine(
+                Path.GetTempPath(),
+                "twp-geolite2-country-test." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                await File.WriteAllBytesAsync(tempPath, bytes);
+                File.Move(tempPath, path, overwrite: true);
+            }
+            finally
+            {
+                TryDelete(tempPath);
+            }
         }
 
         using var reader = new Reader(path);
         _ = reader.Metadata;
         return path;
+    }
+
+    [TestMethod]
+    public async Task Download_Retries503ThenReturnsContent()
+    {
+        var responses = new Queue<HttpResponseMessage>(
+        [
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([1, 2, 3]),
+            },
+        ]);
+        using var handler = new StubHttpHandler(_ => responses.Dequeue());
+        using var client = new HttpClient(handler);
+        var waits = new List<TimeSpan>();
+
+        var bytes = await GeoIpTestDatabaseDownloader.DownloadAsync(
+            client,
+            "http://127.0.0.1/database.mmdb",
+            (delay, _) =>
+            {
+                waits.Add(delay);
+                return Task.CompletedTask;
+            });
+
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, bytes);
+        Assert.AreEqual(3, handler.RequestCount);
+        Assert.AreEqual(2, waits.Count);
+        Assert.IsTrue(waits[1] > waits[0], "retry waits must grow");
+    }
+
+    [TestMethod]
+    public async Task Download_404FailsWithoutRetry()
+    {
+        using var handler = new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        using var client = new HttpClient(handler);
+        var waits = 0;
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => GeoIpTestDatabaseDownloader.DownloadAsync(
+            client,
+            "http://127.0.0.1/database.mmdb",
+            (_, _) =>
+            {
+                waits++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.AreEqual(HttpStatusCode.NotFound, ex.StatusCode);
+        Assert.AreEqual(1, handler.RequestCount);
+        Assert.AreEqual(0, waits);
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(respond(request));
+        }
     }
 }

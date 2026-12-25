@@ -341,8 +341,14 @@ internal sealed class QuicFlow
     /// and returns it to the pool when the bytes have been framed. Every path, including a rejected write, returns the array.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ReturnOwned(byte[] rented)
+    private void ReturnOwned(byte[] rented, Action<byte[]>? returner)
     {
+        if (returner is not null)
+        {
+            returner(rented);
+            return;
+        }
+
         if (_buffers is not null)
         {
             _buffers.ReturnStream(rented);
@@ -352,7 +358,10 @@ internal sealed class QuicFlow
         ArrayPool<byte>.Shared.Return(rented);
     }
 
-    internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false)
+    internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false) =>
+        QueueOwned(streamId, rented, 0, length, out blocked, finish, null);
+
+    internal int QueueOwned(ulong streamId, byte[] rented, int offset, int length, out bool blocked, bool finish = false, Action<byte[]>? returner = null)
     {
         blocked = false;
         if (rented is null)
@@ -362,9 +371,9 @@ internal sealed class QuicFlow
             return 0;
         }
 
-        if (length <= 0 || length > rented.Length || !CanSend(streamId))
+        if (length <= 0 || offset < 0 || offset + length > rented.Length || !CanSend(streamId))
         {
-            ReturnOwned(rented);
+            ReturnOwned(rented, returner);
             blocked = true;
             SendBlocked = true;
             return 0;
@@ -373,14 +382,14 @@ internal sealed class QuicFlow
         StreamFlow stream = Open(streamId);
         if (stream.LocalSendClosed)
         {
-            ReturnOwned(rented);
+            ReturnOwned(rented, returner);
             blocked = false;
             SendBlocked = false;
             return 0;
         }
 
         int pendingBefore = stream.Send.Pending;
-        stream.Send.Adopt(rented, length);
+        stream.Send.Adopt(rented, offset, length, returner);
         if (finish)
         {
             stream.FinishRequested = true;
@@ -1133,6 +1142,13 @@ internal sealed class QuicFlow
         stream.StopError = applicationError;
         StopsDelivered++;
         return true;
+    }
+
+    internal void ForcePeerStopForTest(ulong streamId, long applicationError)
+    {
+        StreamFlow stream = OpenObserved(streamId);
+        stream.StopSending = true;
+        stream.StopError = applicationError;
     }
 
     internal bool TryGetPeerStop(ulong streamId, out long applicationError)
@@ -2272,6 +2288,9 @@ internal sealed class QuicSendBuffer
 
     internal const int MidSlab = 4096;
 
+    /// <summary>Adopts shorter than this copy into the tail; longer adopts seal the tail and take the buffer whole.</summary>
+    internal const int AdoptCopyThreshold = 4096;
+
     private readonly List<Block> _blocks = new(16);
 
     private long _framed;
@@ -2333,7 +2352,7 @@ internal sealed class QuicSendBuffer
             Block block = _blocks[index];
             int used = (int)(at - block.Start);
             int take = Math.Min(block.Capacity - used, data.Length);
-            data[..take].CopyTo(block.Data.AsSpan(used, take));
+            data[..take].CopyTo(block.Data.AsSpan(block.DataOffset + used, take));
             block.Length = used + take;
             _blocks[index] = block;
             data = data[take..];
@@ -2351,7 +2370,9 @@ internal sealed class QuicSendBuffer
     /// A tail slab that still has unused capacity is filled by copying instead. A new block at
     /// <see cref="End"/> would overlap that capacity, and the packer would send the unfilled tail as stream bytes.
     /// </summary>
-    internal void Adopt(byte[] rented, int length)
+    internal void Adopt(byte[] rented, int length) => Adopt(rented, 0, length, null);
+
+    internal void Adopt(byte[] rented, int offset, int length, Action<byte[]>? returner = null)
     {
         Collect();
         if (_blocks.Count > 0)
@@ -2359,14 +2380,22 @@ internal sealed class QuicSendBuffer
             Block tail = _blocks[^1];
             if (_end < tail.Start + tail.Capacity)
             {
-                Write(rented.AsSpan(0, length));
-                ReturnBlock(rented);
-                return;
+                if (length < AdoptCopyThreshold)
+                {
+                    Write(rented.AsSpan(offset, length));
+                    ReturnBlock(rented, returner);
+                    return;
+                }
+
+                // Seal the tail at the bytes it actually holds so the new block starts exactly at End
+                // without overlapping the tail's unused capacity.
+                tail.Capacity = (int)(_end - tail.Start);
+                _blocks[^1] = tail;
             }
         }
 
         long at = _end;
-        var block = new Block(rented, at, length);
+        var block = new Block(rented, at, length, offset, returner);
         block.Length = length;
         _blocks.Add(block);
         _end = at + length;
@@ -2474,7 +2503,7 @@ internal sealed class QuicSendBuffer
                 break;
             }
 
-            ReturnBlock(_blocks[0].Data);
+            ReturnBlock(_blocks[0].Data, _blocks[0].Returner);
             _blocks.RemoveAt(0);
         }
     }
@@ -2500,7 +2529,7 @@ internal sealed class QuicSendBuffer
         block.Refs--;
         if (block.Discarded && block.Refs == 0)
         {
-            ReturnBlock(block.Data);
+            ReturnBlock(block.Data, block.Returner);
             _blocks.RemoveAt(index);
             return;
         }
@@ -2529,7 +2558,7 @@ internal sealed class QuicSendBuffer
     internal (byte[] Array, int Offset) PayloadSpan(long at)
     {
         Block block = _blocks[BlockOf(at)];
-        return (block.Data, (int)(at - block.Start));
+        return (block.Data, block.DataOffset + (int)(at - block.Start));
     }
 
     internal int PooledBlockCount => _blocks.Count;
@@ -2556,7 +2585,7 @@ internal sealed class QuicSendBuffer
     internal ReadOnlySpan<byte> Read(long at, int count)
     {
         Block block = _blocks[BlockOf(at)];
-        return block.Data.AsSpan((int)(at - block.Start), count);
+        return block.Data.AsSpan(block.DataOffset + (int)(at - block.Start), count);
     }
 
     internal byte[] ToArray(long at, int count)
@@ -2566,8 +2595,14 @@ internal sealed class QuicSendBuffer
         return copy;
     }
 
-    private void ReturnBlock(byte[] data)
+    private void ReturnBlock(byte[] data, Action<byte[]>? returner)
     {
+        if (returner is not null)
+        {
+            returner(data);
+            return;
+        }
+
         if (_buffers is not null && data.Length == QuicBufferCache.StreamBytes)
         {
             _buffers.ReturnStream(data);
@@ -2590,7 +2625,7 @@ internal sealed class QuicSendBuffer
                 continue;
             }
 
-            ReturnBlock(block.Data);
+            ReturnBlock(block.Data, block.Returner);
             _blocks.RemoveAt(i);
         }
     }
@@ -2604,7 +2639,7 @@ internal sealed class QuicSendBuffer
             Block block = _blocks[BlockOf(at + written)];
             int used = (int)(at + written - block.Start);
             int take = Math.Min(block.Length - used, destination.Length - written);
-            block.Data.AsSpan(used, take).CopyTo(destination[written..]);
+            block.Data.AsSpan(block.DataOffset + used, take).CopyTo(destination[written..]);
             written += take;
         }
     }
@@ -2631,7 +2666,7 @@ internal sealed class QuicSendBuffer
 
     private struct Block
     {
-        internal Block(byte[] data, long start, int capacity)
+        internal Block(byte[] data, long start, int capacity, int dataOffset = 0, Action<byte[]>? returner = null)
         {
             Data = data;
             Start = start;
@@ -2639,6 +2674,8 @@ internal sealed class QuicSendBuffer
             Length = 0;
             Refs = 0;
             Discarded = false;
+            DataOffset = dataOffset;
+            Returner = returner;
         }
 
         internal byte[] Data;
@@ -2654,6 +2691,12 @@ internal sealed class QuicSendBuffer
 
         /// <summary>True once <see cref="QuicSendBuffer.Discard"/> has retired this block, so <see cref="QuicSendBuffer.Release"/> returns it when the last reference drops.</summary>
         internal bool Discarded;
+
+        /// <summary>Index in <see cref="Data"/> where the block's first byte lives. Non-zero for an adopted buffer whose payload starts after a frame header.</summary>
+        internal int DataOffset;
+
+        /// <summary>Returns an adopted buffer to the pool it was rented from; null uses the connection's stream pool.</summary>
+        internal Action<byte[]>? Returner;
     }
 }
 

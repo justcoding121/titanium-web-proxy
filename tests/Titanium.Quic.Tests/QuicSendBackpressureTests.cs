@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. These tests do not start the platform QUIC stack.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
@@ -998,6 +999,399 @@ public sealed class QuicSendBackpressureTests
         await inbound.DisposeAsync();
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AClientThatNeverAcknowledgesCannotTakeTheWholeOriginResponseWithOwnedWrites()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using X509Certificate2 certificate = CertificateFactory();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        listener.AdvertisedBidirectionalStreams = 4;
+        await using var relay = new AckHoldingRelay(listener.LocalEndPoint, cancel.Token);
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = relay.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
+            },
+        }, cancel.Token).AsTask();
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1 }, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] request = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(request, cancel.Token));
+
+        relay.HoldClientToServer = true;
+        const int relayChunk = 16 * 1024;
+        const long originBytes = 64L * 1024 * 1024;
+        var state = new RelayProgress();
+        using var writerCts = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        Task writer = Task.Run(async () =>
+        {
+            while (state.Completed < originBytes)
+            {
+                int want = (int)Math.Min(relayChunk, originBytes - state.Completed);
+                byte[] ownedBuffer = ArrayPool<byte>.Shared.Rent(relayChunk);
+                Volatile.Write(ref state.Taken, state.Completed + want);
+                Task write = inbound.WriteOwnedAsync(
+                    ownedBuffer,
+                    0,
+                    want,
+                    completeWrites: false,
+                    static buffer => ArrayPool<byte>.Shared.Return(buffer),
+                    writerCts.Token).AsTask();
+                if (!write.IsCompletedSuccessfully)
+                {
+                    Task first = await Task.WhenAny(write, Task.Delay(500, writerCts.Token));
+                    if (first != write && Volatile.Read(ref state.Parked) == 0)
+                    {
+                        Volatile.Write(ref state.Parked, 1);
+                        Volatile.Write(ref state.TakenAtPark, Volatile.Read(ref state.Taken));
+                        Volatile.Write(ref state.CompletedAtPark, state.Completed);
+                    }
+                }
+
+                await write;
+                state.Completed += want;
+                Volatile.Write(ref state.CompletedBytes, state.Completed);
+            }
+        }, writerCts.Token);
+
+        await WaitUntil(
+            () => Volatile.Read(ref state.Parked) != 0 || Volatile.Read(ref state.CompletedBytes) >= originBytes,
+            cancel.Token);
+        Assert.IsTrue(
+            Volatile.Read(ref state.Parked) != 0,
+            "the relay took all " + Volatile.Read(ref state.CompletedBytes) + " origin bytes with no acknowledgement");
+        long taken = Volatile.Read(ref state.TakenAtPark);
+        long completedAtPark = Volatile.Read(ref state.CompletedAtPark);
+        Assert.IsTrue(
+            taken <= QuicFlow.StreamSendPauseBytes + (2 * relayChunk),
+            "the owned relay took " + taken + " origin bytes while no acknowledgement arrived; the pause mark is "
+            + QuicFlow.StreamSendPauseBytes);
+        Assert.IsTrue(completedAtPark < originBytes, "the whole response was accepted without one acknowledgement");
+
+        await WaitUntil(() => relay.HeldDatagramCount > 0, cancel.Token);
+        Task reader = Task.Run(async () =>
+        {
+            byte[] sink = new byte[relayChunk];
+            try
+            {
+                while (await outbound.ReadAsync(sink, writerCts.Token) > 0)
+                {
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, writerCts.Token);
+        relay.ReleaseClientToServer();
+        await WaitUntil(
+            () => Volatile.Read(ref state.CompletedBytes) >= completedAtPark + relayChunk,
+            cancel.Token);
+
+        writerCts.Cancel();
+        try
+        {
+            await Task.WhenAll(writer, reader);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        await outbound.DisposeAsync();
+        await inbound.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(40000)]
+    public async Task OwnedWritesRespectTheStreamAndConnectionLimitsAndOrder()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+
+        await using (Session session = await Session.Open(cancel.Token, streams: 4))
+        {
+            byte[] chunk = Pattern(ChunkBytes, 61);
+            using var writerCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            int returned = 0;
+            Task writer = FillOwnedUntilPaused(
+                session.Outbound,
+                chunk,
+                4 * 1024 * 1024,
+                writerCancel.Token,
+                buffer =>
+                {
+                    Interlocked.Increment(ref returned);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                });
+
+            bool parked = await WaitUntilOrTimeout(
+                () => session.Outbound.SendPaused,
+                TimeSpan.FromSeconds(5),
+                cancel.Token);
+            Assert.IsTrue(parked, "an owned write did not park at the stream pause mark");
+            session.Client.SessionForTest.SetHoldSendResumeForTest(true);
+            Assert.IsTrue(session.Outbound.SendPaused, "the owned writer stayed parked at the stream pause mark");
+            Assert.IsTrue(
+                session.Outbound.UnsentSendBytes <= PauseBytes + ChunkBytes,
+                "owned unsent bytes stayed near the stream pause mark: " + session.Outbound.UnsentSendBytes);
+
+            byte[] later = Pattern(ChunkBytes, 62);
+            byte[] laterRented = ArrayPool<byte>.Shared.Rent(later.Length);
+            later.CopyTo(laterRented, 0);
+            int laterReturned = 0;
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+                session.Outbound.WriteOwnedAsync(
+                    laterRented,
+                    0,
+                    later.Length,
+                    completeWrites: false,
+                    buffer =>
+                    {
+                        Interlocked.Increment(ref laterReturned);
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    },
+                    cancel.Token).AsTask());
+            Assert.AreEqual(
+                1,
+                Volatile.Read(ref laterReturned),
+                "the rejected later owned write returned its buffer exactly once");
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+                session.Outbound.WriteAsync(later, cancel.Token).AsTask());
+
+            writerCancel.Cancel();
+            try
+            {
+                await writer;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            Assert.IsTrue(
+                Volatile.Read(ref returned) >= 1,
+                "the parked owned write returned its buffer when cancelled");
+            session.Client.SessionForTest.SetHoldSendResumeForTest(false);
+        }
+
+        const int streamCount = 12;
+        await using (Session session = await Session.Open(cancel.Token, streams: streamCount + 2))
+        {
+            var outbound = new ManagedQuicStream[streamCount];
+            var inbound = new ManagedQuicStream[streamCount];
+            outbound[0] = session.Outbound;
+            inbound[0] = session.Inbound;
+            for (int i = 1; i < streamCount; i++)
+            {
+                outbound[i] = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+                await outbound[i].WriteAsync(new byte[] { (byte)i }, cancel.Token);
+                inbound[i] = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+                byte[] opened = new byte[1];
+                Assert.AreEqual(1, await inbound[i].ReadAsync(opened, cancel.Token));
+            }
+
+            byte[] chunk = Pattern(ChunkBytes, 63);
+            using var fillCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            var writers = new Task[streamCount];
+            for (int i = 0; i < streamCount; i++)
+            {
+                writers[i] = FillOwnedUntilPaused(outbound[i], chunk, 2 * 1024 * 1024, fillCancel.Token);
+            }
+
+            bool parked = await WaitUntilOrTimeout(
+                () =>
+                {
+                    int paused = 0;
+                    for (int i = 0; i < streamCount; i++)
+                    {
+                        if (outbound[i].SendPaused)
+                        {
+                            paused++;
+                        }
+                    }
+
+                    return paused >= 2;
+                },
+                TimeSpan.FromSeconds(10),
+                cancel.Token);
+            Assert.IsTrue(parked, "owned writes did not park at the connection pause mark");
+            int unsent = 0;
+            for (int i = 0; i < streamCount; i++)
+            {
+                unsent += outbound[i].UnsentSendBytes;
+            }
+
+            Assert.IsTrue(
+                unsent <= QuicFlow.ConnectionSendPauseBytes + (streamCount * ChunkBytes),
+                "owned connection unsent bytes stayed near the connection pause mark: " + unsent);
+            Assert.IsTrue(
+                outbound[0].ConnectionUnsentSendBytes <= QuicFlow.ConnectionSendPauseBytes + (streamCount * ChunkBytes),
+                "the connection counter stayed near the pause mark: " + outbound[0].ConnectionUnsentSendBytes);
+
+            fillCancel.Cancel();
+            for (int i = 0; i < streamCount; i++)
+            {
+                try
+                {
+                    await writers[i];
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            for (int i = 1; i < streamCount; i++)
+            {
+                await outbound[i].DisposeAsync();
+                await inbound[i].DisposeAsync();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(40000)]
+    public async Task OwnedBufferReturnsExactlyOnceWhileWaitingAndOnEveryExit()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+
+        await using (Session session = await Session.Open(cancel.Token, streams: 4))
+        {
+            const int length = 64 * 1024;
+            byte[] payload = Pattern(length, 71);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+            payload.CopyTo(rented, 0);
+            int returned = 0;
+            Action<byte[]> returner = buffer =>
+            {
+                Interlocked.Increment(ref returned);
+                Array.Fill(buffer, (byte)0xEE);
+                ArrayPool<byte>.Shared.Return(buffer);
+            };
+            session.Client.SessionForTest.SetHoldSendResumeForTest(true);
+            session.Client.SessionForTest.ForcePauseOnceForTest();
+            ValueTask write = session.Outbound.WriteOwnedAsync(rented, 0, length, completeWrites: false, returner, cancel.Token);
+            Assert.IsTrue(session.Outbound.SendPaused, "the owned write parked while resume was held");
+            Assert.AreEqual(0, Volatile.Read(ref returned), "the waiting owned buffer stayed with the stream");
+            Assert.IsFalse(write.IsCompleted, "the parked owned write is still waiting");
+            Task<byte[]> reader = ReadExact(session.Inbound, length, cancel.Token);
+            session.Client.SessionForTest.SetHoldSendResumeForTest(false);
+            await write;
+            byte[] got = await reader;
+            CollectionAssert.AreEqual(payload, got);
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            byte[] trigger = new byte[1];
+            while (Volatile.Read(ref returned) == 0 && DateTime.UtcNow < deadline)
+            {
+                await session.Outbound.WriteAsync(trigger, cancel.Token);
+                if (Volatile.Read(ref returned) == 0)
+                {
+                    await Task.Delay(5, cancel.Token);
+                }
+            }
+
+            Assert.AreEqual(1, Volatile.Read(ref returned), "the owned buffer returned exactly once on success");
+            await Task.Delay(20, cancel.Token);
+            Assert.AreEqual(1, Volatile.Read(ref returned), "the owned buffer returned exactly once on success");
+        }
+
+        async Task RunFailureAsync(
+            Func<Session, Task> fail,
+            Type expected,
+            string label,
+            CancellationToken writeToken)
+        {
+            await using Session session = await Session.Open(cancel.Token, streams: 4);
+            const int length = 64 * 1024;
+            byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+            Pattern(length, 72).CopyTo(rented, 0);
+            int returned = 0;
+            Action<byte[]> returner = buffer =>
+            {
+                Interlocked.Increment(ref returned);
+                Array.Fill(buffer, (byte)0xEE);
+                ArrayPool<byte>.Shared.Return(buffer);
+            };
+            session.Client.SessionForTest.SetHoldSendResumeForTest(true);
+            session.Client.SessionForTest.ForcePauseOnceForTest();
+            ValueTask write = session.Outbound.WriteOwnedAsync(
+                rented,
+                0,
+                length,
+                completeWrites: false,
+                returner,
+                writeToken);
+            Assert.IsTrue(session.Outbound.SendPaused, label + ": the owned write parked while resume was held");
+            Assert.AreEqual(
+                0,
+                Volatile.Read(ref returned),
+                label + ": the waiting owned buffer stayed with the stream");
+            Assert.IsFalse(write.IsCompleted, label + ": the parked owned write is still waiting");
+            await fail(session);
+            Exception? error = null;
+            try
+            {
+                await write;
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+            }
+
+            Assert.IsNotNull(error, label + ": the parked owned write failed");
+            Assert.IsTrue(
+                expected.IsInstanceOfType(error!),
+                label + ": unexpected failure " + error!.GetType().Name + ": " + error.Message);
+            bool back = await WaitUntilOrTimeout(
+                () => Volatile.Read(ref returned) >= 1,
+                TimeSpan.FromSeconds(5),
+                cancel.Token);
+            Assert.IsTrue(back, label + ": the parked owned buffer returned");
+            await Task.Delay(20, cancel.Token);
+            Assert.AreEqual(
+                1,
+                Volatile.Read(ref returned),
+                label + ": the parked owned buffer returned exactly once");
+        }
+
+        await RunFailureAsync(
+            session =>
+            {
+                session.Outbound.Abort(QuicAbortDirection.Write, 0x55);
+                return Task.CompletedTask;
+            },
+            typeof(QuicException),
+            "reset",
+            cancel.Token);
+
+        using (var writeCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
+        {
+            await RunFailureAsync(
+                _ =>
+                {
+                    writeCancel.Cancel();
+                    return Task.CompletedTask;
+                },
+                typeof(OperationCanceledException),
+                "cancel",
+                writeCancel.Token);
+        }
+
+        await RunFailureAsync(
+            session => session.CloseClient(),
+            typeof(QuicException),
+            "connection close",
+            cancel.Token);
+
+        await RunFailureAsync(
+            session => session.Outbound.DisposeAsync().AsTask(),
+            typeof(QuicException),
+            "dispose",
+            cancel.Token);
+    }
+
     private sealed class RelayProgress
     {
         public long Completed;
@@ -1144,6 +1538,29 @@ public sealed class QuicSendBackpressureTests
         }
     }
 
+    private static async Task FillOwnedUntilPaused(
+        ManagedQuicStream stream,
+        byte[] chunk,
+        int cap,
+        CancellationToken cancellationToken,
+        Action<byte[]>? returner = null)
+    {
+        int sent = 0;
+        while (sent < cap)
+        {
+            byte[] rented = ArrayPool<byte>.Shared.Rent(chunk.Length);
+            chunk.CopyTo(rented, 0);
+            await stream.WriteOwnedAsync(
+                rented,
+                0,
+                chunk.Length,
+                completeWrites: false,
+                returner ?? (static buffer => ArrayPool<byte>.Shared.Return(buffer)),
+                cancellationToken);
+            sent += chunk.Length;
+        }
+    }
+
     private static async Task WriteAll(ManagedQuicStream stream, byte[] payload, CancellationToken cancellationToken)
     {
         int offset = 0;
@@ -1181,6 +1598,23 @@ public sealed class QuicSendBackpressureTests
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Delay(5, cancellationToken);
         }
+    }
+
+    private static async Task<bool> WaitUntilOrTimeout(Func<bool> condition, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        DateTime deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DateTime.UtcNow >= deadline)
+            {
+                return false;
+            }
+
+            await Task.Delay(5, cancellationToken);
+        }
+
+        return true;
     }
 
     private static byte[] Pattern(int length, int seed)
