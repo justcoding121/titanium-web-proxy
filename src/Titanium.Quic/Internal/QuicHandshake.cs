@@ -26,6 +26,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong _peerMaxDatagramFrameSize;
 
+    // RFC 9000 sections 18.2 and 19.3: Initial and Handshake ACK Delay uses exponent 3 until the peer's
+    // ack_delay_exponent is known. 1-RTT ACK Delay uses the peer's value. The default is 3.
+    private ulong _peerAckDelayExponent = 3;
+
+    /// <summary>Test hook. The next 1-RTT ACK writes this delay in units, then clears the hook.</summary>
+    internal ulong ForceAckDelayUnitsForTest;
+
     private int _datagramPacketBudget;
 
     internal QuicConnectionCore()
@@ -1497,7 +1504,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
         long flightBefore = _loss.BytesInFlight;
-        TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
+        int exponent = kind == QuicPacketKind.OneRtt ? (int)_peerAckDelayExponent : 3;
+        TimeSpan delay = DecodeAckDelay(frame.AckDelay, exponent);
         if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
         {
             MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
@@ -1980,6 +1988,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _flow.SetPeer(parsed);
             _peerMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
+            _peerAckDelayExponent = parsed.AckDelayExponent;
             NotePeerIdle(parsed.MaxIdleTimeout);
             if (parsed.MaxUdpPayloadSize <= int.MaxValue)
             {
@@ -3164,6 +3173,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// <summary>True when the path-MTU search has no size left to try.</summary>
     internal bool PathMtuSearchFinished => _mtu.Finished;
 
+    /// <summary>Test hook. Restarts the path-MTU search and stages one probe.</summary>
+    internal bool RestartPathMtuProbeForTest()
+    {
+        _mtu.RestartForTest();
+        return SendPathMtuProbe();
+    }
+
     internal bool SendPathMtuProbe(bool confirm = false)
     {
         if (IsClosed || _applicationSend is null)
@@ -4281,6 +4297,29 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return QuicFrameWriter.Write(in ack, ranges, frame);
     }
 
+    // ACK Delay is a varint. One unit is 2^exponent microseconds, or 10 << exponent TimeSpan ticks.
+    // A delay near 2^62 overflows that multiply. Cap the units so TimeSpan.FromTicks cannot throw.
+    internal static TimeSpan DecodeAckDelay(ulong units) => DecodeAckDelay(units, 3);
+
+    internal static TimeSpan DecodeAckDelay(ulong units, int exponent)
+    {
+        if ((uint)exponent > 20)
+        {
+            exponent = 3;
+        }
+
+        long ticksPerUnit = 10L << exponent;
+        ulong maxUnits = (ulong)(long.MaxValue / ticksPerUnit);
+        if (units > maxUnits)
+        {
+            units = maxUnits;
+        }
+
+        return TimeSpan.FromTicks((long)units * ticksPerUnit);
+    }
+
+    internal ulong PeerAckDelayExponent => _peerAckDelayExponent;
+
     // The peer's ack_delay_exponent is the default of 3, so one unit is 8 microseconds, or 80 ticks.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ulong AckDelayUnits()
@@ -4288,6 +4327,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (_applicationUnacked == 0 || _applicationLargestAt == default || _now <= _applicationLargestAt)
         {
             return 0;
+        }
+
+        if (ForceAckDelayUnitsForTest != 0)
+        {
+            ulong forced = ForceAckDelayUnitsForTest;
+            ForceAckDelayUnitsForTest = 0;
+            return forced;
         }
 
         long ticks = (_now - _applicationLargestAt).Ticks;

@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -21,6 +22,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 {
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
+
+    // Consecutive unknown receive errors before waiting between receives, and the longest wait.
+    private const int SocketErrorWaitThreshold = 16;
+
+    private const int MaxSocketErrorWaitMilliseconds = 1000;
+
+    private const int MaxBenignSocketErrorWaitMilliseconds = 100;
 
     // Receive buffer for the shared listener socket. The host may clamp the request.
     //
@@ -63,12 +71,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private volatile bool _deadlineDirty;
 
-    // Created on the first published deadline of a socket listener. An injected listener is driven by DriveAsync and never gets one.
-    private QuicDeadlineWake? _wake;
-
-    // Set before sessions are disposed so a late deadline cannot create a timer nobody owns.
-    private int _wakeClosed;
-
     private long _timeoutPasses;
 
     private long _timeoutPassesNothingDue;
@@ -79,9 +81,49 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
 
+    /// <summary>Test hook. The next new server connection throws on its first handled datagram.</summary>
+    internal bool FaultNextHandshakeForTest { get; set; }
+
+    /// <summary>Test hook. The next listener receive pass throws before it routes a datagram.</summary>
+    internal bool FaultNextPassForTest { get; set; }
+
+    /// <summary>Test hook. The next received datagram throws this exception while it is processed.</summary>
+    internal Exception? NextProcessingExceptionForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws.</summary>
+    internal bool FaultNextCompleteForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="CompleteAsync"/> throws this exception.</summary>
+    internal Exception? NextCompleteExceptionForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="StartServer"/> throws before a connection is stored.</summary>
+    internal bool FaultNextStartServerForTest { get; set; }
+
+    /// <summary>Test hook. The next <see cref="StartServer"/> throws this exception.</summary>
+    internal Exception? NextStartServerExceptionForTest { get; set; }
+
+    /// <summary>True once every shard has died and accepts can no longer succeed.</summary>
+    internal bool HasFailed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _shardFailure is not null;
+            }
+        }
+    }
+
+    /// <summary>Test hook. The next new server connection throws this exception on its first handled datagram.</summary>
+    internal Exception? NextHandshakeExceptionForTest { get; set; }
+
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
     private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
+
+    private bool _shardFailureRecorded;
+
+    private Exception? _shardFailure;
 
     private readonly bool _injected;
 
@@ -106,7 +148,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             for (int i = 0; i < shards.Length; i++)
             {
-                shards[i].Loop = RunShardAsync(shards[i], _stop.Token);
+                Task loop = RunShardAsync(shards[i], _stop.Token);
+                shards[i].Loop = loop;
+                _ = loop.ContinueWith(
+                    static async (task, state) =>
+                    {
+                        var pair = ((ManagedQuicListener Listener, UdpShard Shard))state!;
+                        await pair.Listener.OnShardLoopFaultedAsync(pair.Shard, task).ConfigureAwait(false);
+                    },
+                    (this, shards[i]),
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
     }
@@ -139,7 +192,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             for (int i = 0; i < shards.Length; i++)
             {
-                shards[i].Transport.Dispose();
+                DisposeShardTransport(shards[i]);
             }
 
             throw;
@@ -260,7 +313,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ManagedQuicConnectionOptionsCallback callback,
         TimeSpan handshakeTimeout)
     {
-        return new ManagedQuicListener([new UdpShard(transport, ReceiveReactorPool.Shared)], callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
+        return CreateForTest([transport], callback, handshakeTimeout);
+    }
+
+    internal static ManagedQuicListener CreateForTest(
+        IUdpPacketTransport[] transports,
+        ManagedQuicConnectionOptionsCallback callback,
+        TimeSpan handshakeTimeout)
+    {
+        ArgumentNullException.ThrowIfNull(transports);
+        if (transports.Length == 0)
+        {
+            throw new ArgumentException("A listener needs at least one transport.", nameof(transports));
+        }
+
+        var shards = new UdpShard[transports.Length];
+        for (int i = 0; i < transports.Length; i++)
+        {
+            shards[i] = new UdpShard(transports[i], ReceiveReactorPool.Shared);
+        }
+
+        return new ManagedQuicListener(shards, callback, handshakeTimeout, injected: false, enableEarlyData: false, earlySession: null);
     }
 
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
@@ -304,6 +377,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         TaskCompletionSource<ManagedQuicConnection> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
+            if (_shardFailure is { } failure)
+            {
+                throw failure;
+            }
+
             if (_ready.Count > 0)
             {
                 return _ready.Dequeue();
@@ -347,11 +425,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
-        Volatile.Write(ref _wakeClosed, 1);
-        Volatile.Read(ref _wake)?.Dispose();
         for (int i = 0; i < _shards.Length; i++)
         {
-            _shards[i].Transport.Dispose();
+            CloseShardWake(_shards[i]);
+        }
+
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            DisposeShardTransport(_shards[i]);
         }
 
         for (int i = 0; i < _shards.Length; i++)
@@ -402,86 +483,372 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _stop.Dispose();
     }
 
-    private readonly record struct ListenerStep
-    {
-        internal readonly bool ContinueLoop;
-        internal readonly int Immediate;
-        internal readonly ValueTask<UdpReceived> Carried;
-        internal readonly bool HasCarried;
-
-        internal ListenerStep(bool continueLoop, int immediate, ValueTask<UdpReceived> carried, bool hasCarried)
-        {
-            ContinueLoop = continueLoop;
-            Immediate = immediate;
-            Carried = carried;
-            HasCarried = hasCarried;
-        }
-    }
-
-    private static void MarkReceiveConsumed(ref bool hasCarried) => hasCarried = false;
+    private readonly record struct ListenerStep(bool ContinueLoop, int Immediate);
 
     private async Task RunShardAsync(UdpShard shard, CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var receiveRace = new QuicReceiveRace(cancellationToken);
         int immediate = 0;
-        ValueTask<UdpReceived> carried = default;
-        bool hasCarried = false;
+        var carry = new ShardCarry();
         var touched = new List<Tracked>(4);
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (!hasCarried)
-                {
-                    // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
-                    // read drops a datagram the socket already queued, and that datagram is often the
-                    // acknowledgement that would open the congestion window.
-                    carried = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
-                    hasCarried = true;
-                }
-
-                ListenerStep wait = await WaitListenerAsync(shard, receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
-                immediate = wait.Immediate;
-                if (wait.ContinueLoop)
-                {
-                    continue;
-                }
-
                 try
                 {
-                    ValueTask<UdpReceived> pending = carried;
-                    MarkReceiveConsumed(ref hasCarried);
-                    ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
+                    if (!carry.HasCarried)
+                    {
+                        // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                        // read drops a datagram the socket already queued, and that datagram is often the
+                        // acknowledgement that would open the congestion window.
+                        carry.SetValue(PostReceive(shard, buffer, cancellationToken));
+                        carry.HasCarried = true;
+                    }
+
+                    ListenerStep wait;
+                    try
+                    {
+                        wait = await WaitListenerAsync(shard, receiveRace, carry.PeekValue(), immediate, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (!IsStopping && error is SocketException or ObjectDisposedException)
+                    {
+                        throw new ReceiveFault(error);
+                    }
+
+                    immediate = wait.Immediate;
+                    if (wait.ContinueLoop)
+                    {
+                        continue;
+                    }
+
+                    ListenerStep pass = await ReceiveListenerPassAsync(shard, buffer, receiveRace, carry, touched, cancellationToken).ConfigureAwait(false);
                     immediate = pass.Immediate;
-                    carried = pass.Carried;
-                    hasCarried = pass.HasCarried;
                 }
-                catch (SocketException)
+                catch (ReceiveFault fault)
                 {
-                    // An unreachable peer is reported on the next receive. The listener stays up.
+                    if (!await HandleReceiveFaultAsync(shard, fault.InnerException!, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+                }
+                catch (Exception error) when (!IsStopping && IsProcessingTransient(error))
+                {
+                    // A disposal or cancellation belonging to one connection while its datagram is processed stays
+                    // with that connection and is never counted as a receive failure.
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (IsStopping)
         {
             // The accept loop ends when the listener is cancelled.
         }
-        catch (ObjectDisposedException)
+        catch (ObjectDisposedException) when (IsStopping)
         {
             // Dispose closes the socket under this loop.
         }
-        catch (SocketException)
+        catch (SocketException) when (IsStopping)
         {
             // A socket error after cancel is the close itself.
         }
         finally
         {
             // A kept receive still owns the buffer, so that buffer is left to the collector instead of going back to the pool.
-            if (!hasCarried)
+            if (!carry.HasCarried)
             {
                 ArrayPool<byte>.Shared.Return(buffer);
             }
+
+            if (IsStopping)
+            {
+                CancelWaiters();
+            }
+        }
+    }
+
+    private static ValueTask<UdpReceived> PostReceive(UdpShard shard, byte[] buffer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            throw new ReceiveFault(error);
+        }
+    }
+
+    private static bool IsBenignSocketError(SocketError error) =>
+        error is SocketError.ConnectionReset
+            or SocketError.NetworkReset
+            or SocketError.HostUnreachable
+            or SocketError.NetworkUnreachable
+            or SocketError.MessageSize
+            or SocketError.ConnectionRefused;
+
+    private static bool IsProcessingTransient(Exception exception) =>
+        exception is SocketException or OperationCanceledException or ObjectDisposedException;
+
+    private bool IsSocketClosed(UdpShard shard) => IsStopping || shard.Transport.IsClosed;
+
+    private async ValueTask<bool> HandleReceiveFaultAsync(UdpShard shard, Exception error, CancellationToken cancellationToken)
+    {
+        if (IsStopping)
+        {
+            return false;
+        }
+
+        if (error is UdpTransportFaultException)
+        {
+            await FailShardAsync(shard, error).ConfigureAwait(false);
+            return false;
+        }
+
+        if (error is ObjectDisposedException && IsSocketClosed(shard))
+        {
+            await FailShardAsync(shard, error).ConfigureAwait(false);
+            return false;
+        }
+
+        bool benign = error is SocketException benignSocket && IsBenignSocketError(benignSocket.SocketErrorCode);
+        if (error is SocketException socket)
+        {
+            if (socket.SocketErrorCode is SocketError.NotSocket or SocketError.OperationAborted && IsSocketClosed(shard))
+            {
+                await FailShardAsync(shard, error).ConfigureAwait(false);
+                return false;
+            }
+        }
+
+        shard.SocketErrorSeries++;
+        if (!benign && !shard.SocketErrorReported)
+        {
+            shard.SocketErrorReported = true;
+            ReportFault(error);
+        }
+
+        if (shard.SocketErrorSeries >= SocketErrorWaitThreshold)
+        {
+            int exponent = Math.Min(shard.SocketErrorSeries - SocketErrorWaitThreshold, 10);
+            int cap = benign ? MaxBenignSocketErrorWaitMilliseconds : MaxSocketErrorWaitMilliseconds;
+            TimeSpan delay = TimeSpan.FromMilliseconds(Math.Min(cap, 1 << exponent));
+            await WaitBeforeReceiveAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    // Waits before the next receive, serving any QUIC timer that falls due during the wait.
+    private async ValueTask WaitBeforeReceiveAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        DateTimeOffset end = TimeProvider.System.GetUtcNow() + delay;
+        int immediate = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DateTimeOffset now = TimeProvider.System.GetUtcNow();
+            TimeSpan remaining = end - now;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            TimeSpan timer = NextDelay(now);
+            if (timer <= TimeSpan.Zero && immediate < QuicConnectionSession.MaxImmediateTimeouts)
+            {
+                immediate++;
+                await OnTimeoutAsync(now).ConfigureAwait(false);
+                continue;
+            }
+
+            TimeSpan wait = timer > TimeSpan.Zero ? timer : QuicConnectionSession.StuckTimerRetry;
+            if (wait > remaining)
+            {
+                wait = remaining;
+            }
+
+            await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+            immediate = 0;
+        }
+    }
+
+    private static readonly TimeSpan TransportCloseWait = TimeSpan.FromSeconds(1);
+
+    private async Task FailShardAsync(UdpShard shard, Exception error, Exception? acceptError = null)
+    {
+        if (IsStopping || Interlocked.Exchange(ref shard.Died, 1) != 0)
+        {
+            return;
+        }
+
+        CloseShardWake(shard);
+        ReportFault(error);
+
+        TaskCompletionSource<ManagedQuicConnection>[]? waiters = null;
+        Exception? failure = null;
+        lock (_gate)
+        {
+            if (!_shardFailureRecorded && AllShardsDead())
+            {
+                _shardFailureRecorded = true;
+                _shardFailure = acceptError ?? error;
+                failure = _shardFailure;
+                waiters = _waiters.ToArray();
+                _waiters.Clear();
+            }
+        }
+
+        if (waiters is not null && failure is not null)
+        {
+            for (int i = 0; i < waiters.Length; i++)
+            {
+                waiters[i].TrySetException(failure);
+            }
+        }
+
+        var deadSessions = new List<QuicConnectionSession>();
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            Tracked tracked = entry.Value;
+            if (ReferenceEquals(tracked.Shard, shard))
+            {
+                deadSessions.Add(tracked.Session);
+                Contain(tracked, error, force: true);
+            }
+        }
+
+        if (deadSessions.Count > 0)
+        {
+            var waits = new List<Task>(deadSessions.Count);
+            for (int i = 0; i < deadSessions.Count; i++)
+            {
+                try
+                {
+                    waits.Add(deadSessions[i].WaitForSendIdle());
+                }
+                catch (Exception waitError) when (ShouldCloseFault(waitError))
+                {
+                    // The session is already closed; nothing is left to wait for.
+                }
+            }
+
+            if (waits.Count > 0)
+            {
+                await WaitForSendsAsync(waits, TransportCloseWait).ConfigureAwait(false);
+            }
+
+            for (int i = 0; i < deadSessions.Count; i++)
+            {
+                deadSessions[i].StopSendingForTransportClose();
+            }
+        }
+
+        DisposeShardTransport(shard);
+    }
+
+    private static async Task WaitForSendsAsync(List<Task> waits, TimeSpan timeout)
+    {
+        Task all = Task.WhenAll(waits);
+        Task finished = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+        if (finished == all)
+        {
+            try
+            {
+                await all.ConfigureAwait(false);
+            }
+            catch (Exception waitError) when (ShouldCloseFault(waitError))
+            {
+                // The session is already closed; its pending send finished or was cancelled.
+            }
+
+            return;
+        }
+
+        _ = all.ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static void DisposeShardTransport(UdpShard shard)
+    {
+        if (Interlocked.Exchange(ref shard.TransportDisposed, 1) == 0)
+        {
+            shard.Transport.Dispose();
+        }
+    }
+
+    private bool AllShardsDead()
+    {
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            if (Volatile.Read(ref _shards[i].Died) == 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void CloseShardWake(UdpShard shard)
+    {
+        Volatile.Write(ref shard.WakeClosed, 1);
+        QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
+        shard.AfterCloseWakeReadForTest?.Invoke();
+        wake?.Dispose();
+        // A publisher that installed after the read above still owns a live timer unless this second pass disposes it.
+        Volatile.Read(ref shard.Wake)?.Dispose();
+    }
+
+    private sealed class ReceiveFault : Exception
+    {
+        internal ReceiveFault(Exception inner)
+            : base(inner.Message, inner)
+        {
+        }
+    }
+
+    private sealed class ShardCarry
+    {
+        private ValueTask<UdpReceived> _value;
+
+        internal bool HasCarried;
+
+        internal bool IsCompleted => _value.IsCompleted;
+
+        internal void SetValue(ValueTask<UdpReceived> value) => _value = value;
+
+        internal ValueTask<UdpReceived> PeekValue() => _value;
+
+        internal ValueTask<UdpReceived> Consume(QuicReceiveRace receiveRace, bool useWatch)
+        {
+            ValueTask<UdpReceived> pending = _value;
+            _value = default;
+            HasCarried = false;
+            if (useWatch)
+            {
+                return new ValueTask<UdpReceived>(receiveRace.Take());
+            }
+
+            return pending;
+        }
+    }
+
+    private void CancelWaiters()
+    {
+        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        lock (_gate)
+        {
+            waiters = _waiters.ToArray();
+            _waiters.Clear();
+        }
+
+        for (int i = 0; i < waiters.Length; i++)
+        {
+            waiters[i].TrySetCanceled(_stop.Token);
         }
     }
 
@@ -519,7 +886,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             // The receive stays posted, so a datagram that arrives during the timeout is taken next.
             immediate++;
             await OnTimeoutAsync(now).ConfigureAwait(false);
-            return new ListenerStep(true, immediate, carried, true);
+            return new ListenerStep(true, immediate);
         }
         else if (waitFor <= TimeSpan.Zero)
         {
@@ -551,11 +918,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             Volatile.Write(ref shard.ReceiveWaitForTest, 0);
             await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
-            return new ListenerStep(true, immediate, carried, true);
+            return new ListenerStep(true, immediate);
         }
 
         Volatile.Write(ref shard.ReceiveWaitForTest, race is null && !ready ? 1 : 0);
-        return new ListenerStep(false, immediate, carried, true);
+        return new ListenerStep(false, immediate);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -563,12 +930,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         UdpShard shard,
         byte[] buffer,
         QuicReceiveRace receiveRace,
-        ValueTask<UdpReceived> pending,
+        ShardCarry carry,
         List<Tracked> touched,
         CancellationToken cancellationToken)
     {
+        if (FaultNextPassForTest)
+        {
+            FaultNextPassForTest = false;
+            throw new InvalidOperationException("injected listener pass fault");
+        }
+
         bool useWatch = receiveRace.Watching;
-        bool backlog = useWatch ? receiveRace.Ready : pending.IsCompleted;
+        bool backlog = useWatch ? receiveRace.Ready : carry.IsCompleted;
         if (useWatch)
         {
             while (!receiveRace.Ready)
@@ -577,10 +950,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
         }
 
-        UdpReceived received = useWatch
-            ? receiveRace.Take()
-            : await pending.ConfigureAwait(false);
+        UdpReceived received;
+        try
+        {
+            received = await carry.Consume(receiveRace, useWatch).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            throw new ReceiveFault(error);
+        }
+
         Volatile.Write(ref shard.ReceiveWaitForTest, 0);
+        shard.SocketErrorSeries = 0;
+        shard.SocketErrorReported = false;
+        if (NextProcessingExceptionForTest is { } processingError)
+        {
+            NextProcessingExceptionForTest = null;
+            throw processingError;
+        }
+
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
@@ -616,8 +1004,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         int taken = 1;
-        ValueTask<UdpReceived> carried = default;
-        bool hasCarried = false;
         bool drainQueued = backlog;
         while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
         {
@@ -666,11 +1052,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             drainQueued = true;
             await CompleteBatchAsync(touched).ConfigureAwait(false);
-            ValueTask<UdpReceived> more = shard.Transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+            ValueTask<UdpReceived> more = PostReceive(shard, buffer, cancellationToken);
             if (!more.IsCompleted)
             {
-                carried = more;
-                hasCarried = true;
+                carry.SetValue(more);
+                carry.HasCarried = true;
                 break;
             }
 
@@ -681,7 +1067,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 await Task.Yield();
             }
 
-            UdpReceived again = await more.ConfigureAwait(false);
+            UdpReceived again;
+            try
+            {
+                again = await more.ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                throw new ReceiveFault(error);
+            }
+
+            shard.SocketErrorSeries = 0;
+            shard.SocketErrorReported = false;
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ListenerDrained(1);
@@ -705,7 +1102,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
-        return new ListenerStep(false, 0, carried, hasCarried);
+        return new ListenerStep(false, 0);
     }
 
     private ValueTask<Tracked?> AcceptReceivedAsync(UdpShard shard, byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
@@ -800,10 +1197,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
                 {
                     string key = new string(hex[..hexLength]);
-                    tracked = StartServer(shard, id.ToArray(), remote, key);
-                    NoteIdLength(id.Length, 1);
-                    _connections[key] = tracked;
-                    created = true;
+                    try
+                    {
+                        tracked = StartServer(shard, id.ToArray(), remote, key);
+                    }
+                    catch (Exception exception) when (ShouldContain(exception))
+                    {
+                        ReportFault(exception);
+                        tracked = null;
+                    }
+
+                    if (tracked is not null)
+                    {
+                        NoteIdLength(id.Length, 1);
+                        _connections[key] = tracked;
+                        created = true;
+                    }
                 }
             }
         }
@@ -825,6 +1234,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (created)
         {
             tracked.Session.SetRemote(remote);
+            if (NextHandshakeExceptionForTest is { } handshakeError)
+            {
+                NextHandshakeExceptionForTest = null;
+                tracked.Session.NextHandleExceptionForTest = handshakeError;
+            }
+            else if (FaultNextHandshakeForTest)
+            {
+                FaultNextHandshakeForTest = false;
+                tracked.Session.FaultNextHandleForTest = true;
+            }
         }
 
         // A long-header datagram, or the one that finishes the handshake, stays on the listener: the certificate callback and the
@@ -845,14 +1264,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         !tracked.Connection.HandshakeCompleted || tracked.Session.HasPendingHello;
     private ValueTask<Tracked?> HandleHereAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
     {
-        PathInfo path = tracked.Session.CurrentPath();
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-        if (tracked.Session.TakePendingHello(out string serverName))
+        try
         {
-            return AcceptHelloAsync(tracked, serverName, cancellationToken);
-        }
+            PathInfo path = tracked.Session.CurrentPath();
+            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+            if (tracked.Session.TakePendingHello(out string serverName))
+            {
+                return AcceptHelloAsync(tracked, serverName, cancellationToken);
+            }
 
-        return new ValueTask<Tracked?>(tracked);
+            return new ValueTask<Tracked?>(tracked);
+        }
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
     }
 
     // Copies the datagram onto the connection's queue and returns at once, so the listener posts its next receive without waiting
@@ -899,6 +1326,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // claimed across the handoff, so the reactor continues the same drain and no second drain can start.
     private static bool DrainQueue(ShortHeaderQueue queue)
     {
+        if (queue.NextDrainExceptionForTest is { } injected)
+        {
+            queue.NextDrainExceptionForTest = null;
+            throw injected;
+        }
+
         byte[][] batch = queue.Batch;
         int[] lengths = queue.Lengths;
         while (true)
@@ -961,10 +1394,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             DeliverDrainBatch(queue, batch, lengths, taken, ref held, out leave);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // A connection that faults on its own thread must not take the drain down: the next datagram is still the
             // listener's to route, and the connection's own close path reports the fault to its reader.
+            if (!IsQuietClose(queue, exception) && queue.Owner is not null)
+            {
+                queue.Owner.Contain(queue, exception);
+            }
+
             DeliverPending(queue);
         }
 
@@ -1128,40 +1566,47 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // A drain that ends because the session stopped (a cancelled flush or a fault) must still finish its deferred bulk
     // reads and publish pending wakes, or a parked bulk read is left with no drain to complete it. StopDrain is safe to
-    // call more than once and never throws: the deferred and pending lists are taken out before the work runs, so a
-    // second call sees empty lists, and a fault in one finish cannot escape the stop.
+    // call more than once. Only out of memory may leave it: the deferred and pending lists are taken out before the work
+    // runs, so a second call sees empty lists, and any other fault is contained or ends quietly.
     private static void StopDrain(ShortHeaderQueue queue)
     {
         try
         {
-            try
+            if (queue.NextStopDrainExceptionForTest is { } injected)
             {
-                List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
-                if (deferred.Count > 0)
-                {
-                    queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
-                }
-
-                queue.DatagramsSinceBulk = 0;
-            }
-            catch (Exception)
-            {
-                // A fault while finishing a deferred bulk read must not escape the drain stop.
+                queue.NextStopDrainExceptionForTest = null;
+                throw injected;
             }
 
-            try
+            List<ManagedQuicStream> deferred = queue.TakeDeferredBulk();
+            if (deferred.Count > 0)
             {
-                DeliverPending(queue);
+                queue.Session.FinishDeferredBulk(deferred, force: true, queue.PendingNotify, queue.PendingDirect);
             }
-            catch (Exception)
-            {
-                // A fault while publishing pending wakes must not escape the drain stop.
-            }
+
+            queue.DatagramsSinceBulk = 0;
+            DeliverPending(queue);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            HandleStopDrainFault(queue, exception);
         }
         finally
         {
             queue.Stop();
         }
+    }
+
+    // StopDrain already ends the drain. A closing disposed or cancelled fault stays quiet; an open session is contained
+    // without calling StopDrain again.
+    private static void HandleStopDrainFault(ShortHeaderQueue queue, Exception exception)
+    {
+        if (IsQuietClose(queue, exception) || queue.Owner is null)
+        {
+            return;
+        }
+
+        queue.Owner.Contain(queue, exception);
     }
 
     private static void TryRelease(ShortHeaderQueue queue)
@@ -1170,11 +1615,46 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             queue.Session.ReleaseAcknowledgement();
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // A failed acknowledgement release must not tear down the listener.
+            HandleDrainException(queue, exception);
         }
     }
+
+    // A drain fault belongs to one connection. Close and forget that connection, then stop its drain.
+    // Only out of memory may leave the drain. A disposed or cancelled fault while the session or listener is
+    // closing ends the drain quietly; the same fault on an open session closes that connection.
+    private static void ContainDrainFault(ShortHeaderQueue queue, Exception exception)
+    {
+        if (queue.Owner is not null)
+        {
+            queue.Owner.Contain(queue, exception);
+        }
+
+        StopDrain(queue);
+    }
+
+    private static void HandleDrainException(ShortHeaderQueue queue, Exception exception)
+    {
+        if (IsQuietClose(queue, exception))
+        {
+            StopDrain(queue);
+            return;
+        }
+
+        ContainDrainFault(queue, exception);
+    }
+
+    private static bool IsQuietClose(ShortHeaderQueue queue, Exception exception) =>
+        exception is OperationCanceledException or ObjectDisposedException
+        && DrainIsClosing(queue);
+
+    private static bool DrainIsClosing(ShortHeaderQueue queue) =>
+        queue.IsClosed
+        || queue.Session.IsDisposed
+        || queue.Session.IsClosed
+        || queue.Session.IsClosing
+        || (queue.Owner is not null && queue.Owner.IsStopping);
 
     private static void ReturnBatch(ShortHeaderQueue queue, byte[][] batch, int taken)
     {
@@ -1208,15 +1688,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             await flush.ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             ReturnBatch(queue, batch, taken);
-            StopDrain(queue);
+            HandleDrainException(queue, exception);
             return;
-        }
-        catch (Exception)
-        {
-            // A failed flush is observed here; the connection's own close path reports it to its reader.
         }
 
         try
@@ -1241,15 +1717,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // The session stopped while this drain was flushing. The drain ends; the process does not.
-            StopDrain(queue);
-        }
-        catch (Exception)
-        {
-            // A connection that faults on its own thread must not take the drain down.
-            StopDrain(queue);
+            HandleDrainException(queue, exception);
         }
     }
 
@@ -1264,24 +1734,56 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // acknowledgement that would free the socket.
     private Task CompleteAsync(Tracked tracked)
     {
-        tracked.Session.ReleaseAcknowledgement();
-        tracked.Session.RequestFlush();
-        tracked.Session.NotifyStreams(resumeInline: false);
-        // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
-        // work never starts on that shared thread.
-        tracked.Session.FlushPeerAccept(resumeInline: false);
-        if (Expire(tracked))
+        try
         {
+            if (NextCompleteExceptionForTest is { } completeError)
+            {
+                NextCompleteExceptionForTest = null;
+                throw completeError;
+            }
+
+            if (FaultNextCompleteForTest)
+            {
+                FaultNextCompleteForTest = false;
+                throw new InvalidOperationException("injected complete fault");
+            }
+
+            tracked.Session.ReleaseAcknowledgement();
             tracked.Session.RequestFlush();
+            tracked.Session.NotifyStreams(resumeInline: false);
+            // Handshake datagrams stay on the listener. Resume the accept asynchronously so request
+            // work never starts on that shared thread.
+            tracked.Session.FlushPeerAccept(resumeInline: false);
+            if (Expire(tracked))
+            {
+                tracked.Session.RequestFlush();
+                return Task.CompletedTask;
+            }
+
+            Publish(tracked);
             return Task.CompletedTask;
         }
-
-        Publish(tracked);
-        return Task.CompletedTask;
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return Task.CompletedTask;
+        }
     }
 
     private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
     {
+        if (NextStartServerExceptionForTest is { } startError)
+        {
+            NextStartServerExceptionForTest = null;
+            throw startError;
+        }
+
+        if (FaultNextStartServerForTest)
+        {
+            FaultNextStartServerForTest = false;
+            throw new InvalidOperationException("injected start fault");
+        }
+
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
         {
@@ -1289,7 +1791,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
-        var session = new QuicConnectionSession(core, shard.Transport, LocalEndPoint, remote, ownsTransport: false);
+        var session = new QuicConnectionSession(core, shard.Transport, shard.Transport.LocalEndpoint, remote, ownsTransport: false);
         var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
         // A server response sends on the writer that produced it. Packing several responses into one actor
@@ -1418,7 +1920,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
             catch (Exception exception) when (ShouldCloseFault(exception))
             {
-                CloseFaultedConnection(tracked, exception);
+                if (IsQuietClose(tracked, exception))
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
+
+                Contain(tracked, exception);
             }
         }
 
@@ -1459,32 +1967,48 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         // A deadline that disappeared, or moved later, leaves the one-shot timer alone. It fires, sees the real earliest
         // time, and either arms for that or stays off. An injected listener has no receive loop to miss the arm.
-        if (dueTicks != 0 && !_injected && Volatile.Read(ref _wakeClosed) == 0)
+        if (dueTicks != 0 && !_injected)
         {
-            EnsureWake().Note(dueTicks);
+            UdpShard shard = tracked.Shard ?? _shards[0];
+            if (Volatile.Read(ref shard.WakeClosed) == 0)
+            {
+                EnsureWake(shard).Note(dueTicks);
+                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref shard.Wake)?.Dispose();
+                }
+            }
         }
     }
 
-    private QuicDeadlineWake EnsureWake()
+    private QuicDeadlineWake EnsureWake(UdpShard shard)
     {
-        QuicDeadlineWake? wake = Volatile.Read(ref _wake);
+        QuicDeadlineWake? wake = Volatile.Read(ref shard.Wake);
         if (wake is not null)
         {
+            if (Volatile.Read(ref shard.WakeClosed) != 0)
+            {
+                wake.Dispose();
+                return ClosedWake;
+            }
+
             return wake;
         }
 
-        if (Volatile.Read(ref _wakeClosed) != 0)
+        if (Volatile.Read(ref shard.WakeClosed) != 0)
         {
             return ClosedWake;
         }
 
+        BeforeWakeInstallForTest?.Invoke();
         var created = new QuicDeadlineWake(EarliestWakeTicks, OnWakeDue);
-        QuicDeadlineWake? winner = Interlocked.CompareExchange(ref _wake, created, null);
+        QuicDeadlineWake? winner = Interlocked.CompareExchange(ref shard.Wake, created, null);
         if (winner is null)
         {
-            if (Volatile.Read(ref _wakeClosed) != 0)
+            if (Volatile.Read(ref shard.WakeClosed) != 0)
             {
                 created.Dispose();
+                return ClosedWake;
             }
 
             return created;
@@ -1521,55 +2045,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         catch (Exception exception) when (ShouldCloseFault(exception))
         {
-            // Per-connection faults are closed inside the pass. Anything else still must not leave this thread.
+            // Per-connection faults are contained inside the pass. Anything else still must not leave this thread,
+            // and QuicDeadlineWake re-arms after this callback returns.
+            ReportFault(exception);
         }
     }
 
     private static bool ShouldCloseFault(Exception exception) =>
         exception is not OutOfMemoryException;
-
-    private void CloseFaultedConnection(Tracked tracked, Exception exception)
-    {
-        try
-        {
-            if (!tracked.Session.IsDisposed)
-            {
-                tracked.Session.Close(QuicConnectionSession.QuicTransportFault);
-            }
-        }
-        catch (Exception closeError) when (ShouldCloseFault(closeError))
-        {
-            // Closing after a fault is best-effort. The listener still forgets the connection.
-        }
-
-        try
-        {
-            if (!tracked.Session.IsDisposed)
-            {
-                tracked.Session.RequestFlush();
-            }
-        }
-        catch (Exception flushError) when (ShouldCloseFault(flushError))
-        {
-            // A faulted connection does not have to flush; a parked write still observes the close.
-        }
-
-        try
-        {
-            tracked.Session.NotifyStreams(resumeInline: false);
-        }
-        catch (Exception notifyError) when (ShouldCloseFault(notifyError))
-        {
-            // The connection is already being forgotten; a wake failure must not escape the timeout pass.
-        }
-
-        tracked.Queue?.Close();
-        Forget(tracked.Key, tracked);
-        if (!tracked.Connection.HandshakeCompleted)
-        {
-            Fail(tracked, new QuicException(QuicError.InternalError, null, exception.GetType().Name));
-        }
-    }
 
     // Recomputes the earliest deadline across the connection map when the cached minimum went stale. The scan reads
     // each session's published deadline without taking its gate, so it never blocks a connection's wake or drain.
@@ -1704,6 +2187,157 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         FailClaimed(error);
+    }
+
+    private bool ShouldContain(Exception exception) =>
+        exception is not OutOfMemoryException
+        && !IsStopping;
+
+    internal bool IsStopping => _stop.IsCancellationRequested;
+
+    private void Contain(ShortHeaderQueue queue, Exception exception)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Session, queue.Session) || ReferenceEquals(entry.Value.Queue, queue))
+            {
+                Contain(entry.Value, exception);
+                return;
+            }
+        }
+
+        try
+        {
+            queue.Close();
+        }
+        catch (Exception closeError) when (ShouldCloseFault(closeError))
+        {
+            // Closing the queue after a fault is best-effort.
+        }
+
+        CloseFaulted(queue.Session);
+        ReportFault(exception);
+    }
+
+    private void Contain(Tracked tracked, Exception exception, bool force = false)
+    {
+        if (!force && exception is SocketException)
+        {
+            return;
+        }
+
+        if (!force && IsQuietClose(tracked, exception))
+        {
+            Forget(tracked.Key, tracked);
+            return;
+        }
+
+        CloseFaulted(tracked.Session);
+        try
+        {
+            tracked.Queue?.Close();
+        }
+        catch (Exception closeError) when (ShouldCloseFault(closeError))
+        {
+            // Closing the queue after a fault is best-effort. The connection is still forgotten.
+        }
+
+        Forget(tracked.Key, tracked);
+        if (tracked.TryMarkFaulted())
+        {
+            ReportFault(tracked, exception);
+        }
+    }
+
+    private bool IsQuietClose(Tracked tracked, Exception exception) =>
+        exception is OperationCanceledException or ObjectDisposedException
+        && (tracked.Session.IsDisposed || tracked.Session.IsClosed || tracked.Session.IsClosing || IsStopping);
+
+    private static void CloseFaulted(QuicConnectionSession session)
+    {
+        try
+        {
+            if (!session.IsDisposed)
+            {
+                session.Close(QuicConnectionSession.QuicTransportFault);
+            }
+        }
+        catch (Exception closeError) when (ShouldCloseFault(closeError))
+        {
+            // Closing after a fault is best-effort. The streams are still woken and the connection forgotten.
+        }
+
+        try
+        {
+            if (!session.IsDisposed)
+            {
+                session.RequestFlush();
+            }
+        }
+        catch (Exception flushError) when (ShouldCloseFault(flushError))
+        {
+            // A faulted connection does not have to flush; a parked write still observes the close.
+        }
+
+        try
+        {
+            session.NotifyStreams(resumeInline: false);
+        }
+        catch (Exception notifyError) when (ShouldCloseFault(notifyError))
+        {
+            // A wake failure must not escape a drain, timer, or pool thread.
+        }
+    }
+
+    private int _faultReports;
+    private long _faultWindowTicks;
+
+    private void ReportFault(Tracked tracked, Exception exception)
+    {
+        var reported = new QuicException(QuicError.InternalError, null, exception.GetType().Name);
+        if (!tracked.Connection.HandshakeCompleted)
+        {
+            Fail(tracked, reported);
+        }
+
+        ReportFault(exception);
+    }
+
+    private void ReportFault(Exception exception)
+    {
+        long now = Environment.TickCount64;
+        long window = Volatile.Read(ref _faultWindowTicks);
+        if (now - window >= 1000)
+        {
+            Volatile.Write(ref _faultWindowTicks, now);
+            Volatile.Write(ref _faultReports, 0);
+        }
+
+        if (Interlocked.Increment(ref _faultReports) > 8)
+        {
+            return;
+        }
+
+        QuicEventSource.Log.ConnectionFault(FormatFault(exception));
+    }
+
+    private async Task OnShardLoopFaultedAsync(UdpShard shard, Task loop)
+    {
+        Exception? error = loop.Exception?.InnerException ?? loop.Exception;
+        if (error is null || IsStopping)
+        {
+            return;
+        }
+
+        try
+        {
+            await FailShardAsync(shard, error, error as QuicException ?? new QuicException(QuicError.InternalError, null, error.GetType().Name)).ConfigureAwait(false);
+        }
+        catch (Exception cleanupError) when (cleanupError is not OutOfMemoryException)
+        {
+            // Nobody awaits this continuation. Without the report a failed cleanup would go unnoticed.
+            ReportFault(cleanupError);
+        }
     }
 
     private void FailClaimed(Exception error)
@@ -1868,8 +2502,146 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return matched;
     }
 
+    internal void ReportFaultForTest()
+    {
+        try
+        {
+            throw new InvalidOperationException("injected report");
+        }
+        catch (InvalidOperationException exception)
+        {
+            ReportFault(exception);
+        }
+    }
+
+    internal static string FormatFault(Exception exception)
+    {
+        var text = new System.Text.StringBuilder(exception.GetType().Name);
+        StackTrace trace = new(exception, fNeedFileInfo: false);
+        int frames = Math.Min(8, trace.FrameCount);
+        for (int i = 0; i < frames; i++)
+        {
+            string? name = trace.GetFrame(i)?.GetMethod()?.Name;
+            if (!string.IsNullOrEmpty(name))
+            {
+                text.Append(' ').Append(name);
+            }
+        }
+
+        return text.ToString();
+    }
+
+    internal void ContainOrphanQueueForTest(QuicConnectionSession session)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Session, session))
+            {
+                Forget(entry.Key, entry.Value);
+                break;
+            }
+        }
+
+        var queue = new ShortHeaderQueue { Owner = this, Session = session };
+        Contain(queue, new InvalidOperationException("injected orphan fault"));
+    }
+
+    internal void TryReleaseForTest(ManagedQuicConnection connection)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is not null)
+        {
+            TryRelease(queue);
+        }
+    }
+
+    internal void FaultNextDrainForTest(ManagedQuicConnection connection, bool preferReactor)
+    {
+        FaultNextDrainForTest(connection, preferReactor, new InvalidOperationException("injected drain fault"));
+    }
+
+    internal void FaultNextDrainForTest(ManagedQuicConnection connection, bool preferReactor, Exception exception)
+    {
+        if (preferReactor)
+        {
+            connection.SessionForTest.PreferReceiveReactorForTest();
+        }
+
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is not null)
+        {
+            if (preferReactor)
+            {
+                queue.PreferReactor();
+            }
+
+            queue.NextDrainExceptionForTest = exception;
+        }
+    }
+
+    // path 0 = thread-pool DrainItem, 1 = reactor RunReactorDrain, 2 = DrainAfterFlush continuation.
+    internal void RunDrainFaultForTest(ManagedQuicConnection connection, int path, Exception exception)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is null)
+        {
+            return;
+        }
+
+        if (path == 2)
+        {
+            DrainAfterFlush(queue, queue.Batch, 0, ValueTask.FromException(exception));
+            return;
+        }
+
+        if (path == 3)
+        {
+            queue.NextDrainExceptionForTest = exception;
+            DrainAfterFlush(queue, queue.Batch, 0, ValueTask.CompletedTask);
+            return;
+        }
+
+        queue.NextDrainExceptionForTest = exception;
+        if (path == 1)
+        {
+            queue.PreferReactor();
+            queue.WakeDrainForTest();
+            queue.RunReactorDrain();
+            return;
+        }
+
+        queue.ExecutePoolDrainForTest();
+    }
+
+    internal void StopDrainForTest(ManagedQuicConnection connection, Exception exception)
+    {
+        ShortHeaderQueue? queue = FindQueue(connection);
+        if (queue is null)
+        {
+            return;
+        }
+
+        queue.NextStopDrainExceptionForTest = exception;
+        StopDrain(queue);
+    }
+
+    private ShortHeaderQueue? FindQueue(ManagedQuicConnection connection)
+    {
+        foreach (KeyValuePair<string, Tracked> entry in _connections)
+        {
+            if (ReferenceEquals(entry.Value.Connection, connection) || ReferenceEquals(entry.Value.Session, connection.SessionForTest))
+            {
+                return entry.Value.Queue;
+            }
+        }
+
+        return null;
+    }
+
     // Test hooks for the cached earliest-deadline tracker. They exercise the same update and recompute the receive loop uses.
     internal void NoteNextTimeoutForTest(object tracked, long dueTicks) => NoteNextTimeout((Tracked)tracked, dueTicks);
+
+    internal Task TickTimeoutsForTest() => OnTimeoutAsync(TimeProvider.System.GetUtcNow());
 
     internal TimeSpan NextDelayForTest(DateTimeOffset now) => NextDelay(now);
 
@@ -1914,17 +2686,98 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     internal long WakeTimeoutPassesForTest => Volatile.Read(ref _wakeTimeoutPasses);
 
-    internal bool WakeClosedForTest => Volatile.Read(ref _wakeClosed) != 0;
+    internal bool WakeClosedForTest
+    {
+        get
+        {
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                if (Volatile.Read(ref _shards[i].WakeClosed) == 0)
+                {
+                    return false;
+                }
+            }
 
-    internal bool WakeCreatedForTest => Volatile.Read(ref _wake) is not null;
+            return true;
+        }
+    }
 
-    internal long WakeArmedForTest => Volatile.Read(ref _wake)?.ArmedForTicks ?? long.MaxValue;
+    internal bool WakeCreatedForTest
+    {
+        get
+        {
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                if (Volatile.Read(ref _shards[i].Wake) is not null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal long WakeArmedForTest
+    {
+        get
+        {
+            long earliest = long.MaxValue;
+            for (int i = 0; i < _shards.Length; i++)
+            {
+                QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+                long armed = wake?.ArmedForTicks ?? long.MaxValue;
+                if (armed < earliest)
+                {
+                    earliest = armed;
+                }
+            }
+
+            return earliest;
+        }
+    }
+
+    internal string WakeDumpForTest()
+    {
+        var parts = new System.Text.StringBuilder();
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            QuicDeadlineWake? wake = Volatile.Read(ref _shards[i].Wake);
+            parts.Append(" shard").Append(i)
+                .Append(" closed=").Append(Volatile.Read(ref _shards[i].WakeClosed))
+                .Append(" wake=").Append(wake is null ? "null" : wake.GetHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(" armed=").Append(wake?.ArmedForTicks ?? long.MaxValue);
+        }
+
+        return parts.ToString();
+    }
+
+    internal Action? BeforeWakeInstallForTest;
+
+    internal Action? AfterCloseWakeReadForTest
+    {
+        get => _shards[0].AfterCloseWakeReadForTest;
+        set => _shards[0].AfterCloseWakeReadForTest = value;
+    }
 
     internal void ArmWakeForTest(long dueTicks)
     {
-        if (dueTicks != 0 && !_injected && Volatile.Read(ref _wakeClosed) == 0)
+        if (dueTicks == 0 || _injected)
         {
-            EnsureWake().Note(dueTicks);
+            return;
+        }
+
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            UdpShard shard = _shards[i];
+            if (Volatile.Read(ref shard.WakeClosed) == 0)
+            {
+                EnsureWake(shard).Note(dueTicks);
+                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref shard.Wake)?.Dispose();
+                }
+            }
         }
     }
 
@@ -1969,6 +2822,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal int ReceiveWaitForTest;
 
         internal Task Loop { get; set; } = Task.CompletedTask;
+
+        internal int SocketErrorSeries;
+
+        internal bool SocketErrorReported;
+
+        internal QuicDeadlineWake? Wake;
+
+        internal int WakeClosed;
+
+        internal int Died;
+
+        internal int TransportDisposed;
+
+        internal Action? AfterCloseWakeReadForTest;
     }
 
     private sealed class Tracked
@@ -2001,6 +2868,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         private int _published;
 
+        private int _faulted;
+
         private volatile bool _removed;
 
         /// <summary>
@@ -2008,6 +2877,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// caller, so concurrent shard timer and handshake-completion paths cannot both accept or fail it.
         /// </summary>
         internal bool TryMarkPublished() => Interlocked.CompareExchange(ref _published, 1, 0) == 0;
+
+        internal bool TryMarkFaulted() => Interlocked.Exchange(ref _faulted, 1) == 0;
 
         /// <summary>True once the connection has been removed from the listener's map, so a cached deadline skips it.</summary>
         internal bool Removed => _removed;
@@ -2345,16 +3216,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             Interlocked.Exchange(ref _drainWakeSignaled, 1);
                         }
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception exception) when (exception is not OutOfMemoryException)
                     {
-                        // The session stopped while this drain was flushing. The drain ends; the process does not.
-                        StopDrain(this);
-                        return;
-                    }
-                    catch (Exception)
-                    {
-                        // A connection that faults on its own thread must not take the drain down.
-                        StopDrain(this);
+                        HandleDrainException(this, exception);
                         return;
                     }
                 }
@@ -2525,20 +3389,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         }
                     }
                 }
-                catch (OperationCanceledException)
+                catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
-                    // The session stopped while this drain was flushing. The drain ends; the process does not.
-                    StopDrain(queue);
-                }
-                catch (Exception)
-                {
-                    // A connection that faults on its own thread must not take the drain down.
-                    StopDrain(queue);
+                    HandleDrainException(queue, exception);
                 }
             }
         }
 
         internal ManagedQuicListener Owner { get; set; } = null!;
+
+        /// <summary>Test hook. The next <see cref="DrainQueue"/> throws this exception.</summary>
+        internal Exception? NextDrainExceptionForTest { get; set; }
+
+        /// <summary>Test hook. The next <see cref="StopDrain"/> throws this exception.</summary>
+        internal Exception? NextStopDrainExceptionForTest { get; set; }
+
+        internal bool IsClosed => Volatile.Read(ref _closedFlag) != 0;
+
+        internal void WakeDrainForTest() => Interlocked.Exchange(ref _drainWakeSignaled, 1);
+
+        internal void ExecutePoolDrainForTest() => ((IThreadPoolWorkItem)new DrainItem(this)).Execute();
 
         internal QuicConnectionSession Session { get; set; } = null!;
 
