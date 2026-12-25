@@ -146,6 +146,74 @@ public sealed class QuicDeadlineWakeTests
     }
 
     [TestMethod]
+    [Timeout(10000)]
+    public async Task AnEarliestDeadlineFaultOnRearmRetriesAndServesTheDeadline()
+    {
+        long due = DateTimeOffset.UtcNow.AddMilliseconds(40).UtcTicks;
+        int earliestCalls = 0;
+        int fires = 0;
+        using var wake = new QuicDeadlineWake(
+            () =>
+            {
+                int call = Interlocked.Increment(ref earliestCalls);
+                if (call == 2)
+                {
+                    throw new InvalidOperationException("injected earliest deadline fault");
+                }
+
+                return Volatile.Read(ref fires) >= 2 ? long.MaxValue : due;
+            },
+            _ => Interlocked.Increment(ref fires));
+        wake.Note(due);
+
+        DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (Volatile.Read(ref fires) < 2 && DateTimeOffset.UtcNow < limit)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(2, fires, "the retry must serve the deadline after the earliest-deadline read threw once");
+        Assert.AreEqual(long.MaxValue, wake.ArmedForTicks);
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task DisposingWhileTheCallbackRunsStopsTheWake()
+    {
+        long due = DateTimeOffset.UtcNow.AddMilliseconds(20).UtcTicks;
+        int fires = 0;
+        QuicDeadlineWake? wake = null;
+        wake = new QuicDeadlineWake(() => due, _ =>
+        {
+            Interlocked.Increment(ref fires);
+            wake!.Dispose();
+        });
+        try
+        {
+            wake.Note(due);
+            DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (Volatile.Read(ref fires) == 0 && DateTimeOffset.UtcNow < limit)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.AreEqual(1, fires);
+            Assert.AreEqual(long.MaxValue, wake.ArmedForTicks, "dispose during the callback must not arm again");
+            DateTimeOffset window = DateTimeOffset.UtcNow.AddMilliseconds(200);
+            while (DateTimeOffset.UtcNow < window)
+            {
+                await Task.Yield();
+            }
+
+            Assert.AreEqual(1, fires, "no callback after dispose");
+        }
+        finally
+        {
+            wake.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task DisposeStopsAPendingFire()
     {
         long earliest = DateTimeOffset.UtcNow.AddMilliseconds(40).UtcTicks;
