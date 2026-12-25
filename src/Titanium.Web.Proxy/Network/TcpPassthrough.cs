@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -150,22 +151,14 @@ internal static class TcpPassthrough
         var upstream = new Socket(SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            if (options.ConnectTimeout > TimeSpan.Zero)
+            using var connectBudget = new ConnectHandshakeBudget(cancellationToken, options.ConnectTimeout);
+            try
             {
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                connectCts.CancelAfter(options.ConnectTimeout);
-                try
-                {
-                    await upstream.ConnectAsync(host, port, connectCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException($"Connecting to {host}:{port} timed out.");
-                }
+                await upstream.ConnectAsync(host, port, connectBudget.Token).ConfigureAwait(false);
             }
-            else
+            catch (OperationCanceledException) when (connectBudget.Expired && !cancellationToken.IsCancellationRequested)
             {
-                await upstream.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+                throw new TimeoutException($"Connecting to {host}:{port} timed out.");
             }
 
             if (!options.Preamble.IsEmpty)
