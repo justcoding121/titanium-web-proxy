@@ -350,9 +350,6 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. The next timeout pass throws.</summary>
     internal bool FaultNextTimeoutForTest { get; set; }
 
-    /// <summary>Test hook. The next transport send throws <see cref="SocketException"/>.</summary>
-    internal void FailNextSendForTest() => _transport.FailNextSendForTest();
-
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {

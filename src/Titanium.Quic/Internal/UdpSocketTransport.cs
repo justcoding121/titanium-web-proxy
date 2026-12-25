@@ -85,11 +85,6 @@ internal interface IUdpPacketTransport : IDisposable
 
     /// <summary>The largest datagram a path-MTU search on this transport may probe. Zero means no search: the path stays at the base size.</summary>
     int PathProbeLimit => 0;
-
-    /// <summary>Test hook. The next send throws <see cref="SocketException"/>. Production transports override this.</summary>
-    void FailNextSendForTest()
-    {
-    }
 }
 
 /// <summary>
@@ -108,8 +103,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     // Set before the socket is disposed so a send that races the close can see it without catching NullReferenceException.
     private int _closed;
-
-    private int _failNextSend;
 
     private const int PeerCacheSlots = 256;
 
@@ -494,11 +487,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // what is not handed out yet stays in the batch.
     private const int CoalescedMessages = LinuxUdp.ReceiveBatch.Capacity;
 
-    public void FailNextSendForTest() => Volatile.Write(ref _failNextSend, 1);
-
     public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
-        ThrowIfFailNextSend();
         if (datagram.Length > MaximumDatagramSize)
         {
             throw new ArgumentOutOfRangeException(nameof(datagram));
@@ -789,7 +779,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
-        ThrowIfFailNextSend();
         if (datagrams.Length > 0)
         {
             ThrowIfClosed();
@@ -1691,14 +1680,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfClosed() =>
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
-
-    private void ThrowIfFailNextSend()
-    {
-        if (Interlocked.Exchange(ref _failNextSend, 0) != 0)
-        {
-            throw new SocketException((int)SocketError.NetworkUnreachable);
-        }
-    }
 
     private bool CloseRaced(Exception exception) =>
         Volatile.Read(ref _closed) != 0 && exception is ObjectDisposedException or NullReferenceException;

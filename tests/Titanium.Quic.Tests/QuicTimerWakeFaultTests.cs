@@ -82,7 +82,8 @@ public sealed class QuicTimerWakeFaultTests
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
-        await using ManagedQuicConnection client = await Connect(listener, cancel.Token);
+        var connected = await ConnectWithFaultTransport(listener, cancel.Token);
+        await using ManagedQuicConnection client = connected.Connection;
         await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
         await Handshake(client, server, cancel.Token);
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -94,7 +95,7 @@ public sealed class QuicTimerWakeFaultTests
         server.SessionForTest.HoldForTest = hold;
         try
         {
-            client.SessionForTest.FailNextSendForTest();
+            connected.Transport.FailNextSend();
             try
             {
                 await outbound.WriteAsync(new byte[] { 2 }, cancel.Token);
@@ -232,6 +233,111 @@ public sealed class QuicTimerWakeFaultTests
                 RemoteCertificateValidationCallback = QuicTestCertificates.Accept,
             },
         }, cancellationToken).AsTask();
+
+    private static async Task<(ManagedQuicConnection Connection, FaultOnceTransport Transport)> ConnectWithFaultTransport(
+        ManagedQuicListener listener,
+        CancellationToken cancellationToken)
+    {
+        IPEndPoint remote = listener.LocalEndPoint;
+        IPEndPoint local = new(IPAddress.Loopback, 0);
+        IUdpPacketTransport inner = UdpTransports.Open(local, 4 * 1024 * 1024, useIoUring: false, 512 * 1024);
+        if (inner is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
+
+        var transport = new FaultOnceTransport(inner);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
+        try
+        {
+            core.UseServerCertificateValidation(QuicTestCertificates.Accept);
+            core.UseRevocationMode(X509RevocationMode.NoCheck);
+            byte[] localId = QuicConnectionSession.NewConnectionId();
+            core.StartClient(
+                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
+                localId,
+                QuicConnectionSession.NewConnectionId(),
+                QuicConnectionSession.Parameters(client: true, localId, 16, 16, 0, 0),
+                default,
+                "localhost",
+                QuicConnectionSession.ProtocolNames(null));
+            session.StartClientLoop();
+            var connection = new ManagedQuicConnection(session);
+            await session.Handshake.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return (connection, transport);
+        }
+        catch
+        {
+            await session.StopAsync().ConfigureAwait(false);
+            session.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class FaultOnceTransport : IUdpPacketTransport, IBatchReceiveUdpTransport
+    {
+        private readonly IUdpPacketTransport _inner;
+
+        private readonly IBatchReceiveUdpTransport? _batch;
+
+        private int _failNextSend;
+
+        public FaultOnceTransport(IUdpPacketTransport inner)
+        {
+            _inner = inner;
+            _batch = inner as IBatchReceiveUdpTransport;
+        }
+
+        public IPEndPoint LocalEndpoint => _inner.LocalEndpoint;
+
+        public int MaximumDatagramSize => _inner.MaximumDatagramSize;
+
+        public bool DatagramPending => _inner.DatagramPending;
+
+        public int ReceiveBufferBytes => _inner.ReceiveBufferBytes;
+
+        public int SendBufferBytes => _inner.SendBufferBytes;
+
+        public int PathProbeLimit => _inner.PathProbeLimit;
+
+        public bool HasBufferedDatagrams => _batch?.HasBufferedDatagrams ?? false;
+
+        public void FailNextSend() => Volatile.Write(ref _failNextSend, 1);
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            ThrowIfFaultArmed();
+            return _inner.SendAsync(datagram, destination, cancellationToken);
+        }
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            ThrowIfFaultArmed();
+            return _inner.SendBatchAsync(datagrams, destination, cancellationToken);
+        }
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            _inner.ReceiveAsync(buffer, cancellationToken);
+
+        public int ReceiveQueued(int limit) => _inner.ReceiveQueued(limit);
+
+        public void ReleaseQueued() => _inner.ReleaseQueued();
+
+        public ReadOnlySpan<byte> QueuedDatagram(int index) => _inner.QueuedDatagram(index);
+
+        public IPEndPoint QueuedRemote(int index) => _inner.QueuedRemote(index);
+
+        public void Dispose() => _inner.Dispose();
+
+        private void ThrowIfFaultArmed()
+        {
+            if (Interlocked.Exchange(ref _failNextSend, 0) != 0)
+            {
+                throw new SocketException((int)SocketError.NetworkUnreachable);
+            }
+        }
+    }
 
     private static X509Certificate2 Certificate()
     {
