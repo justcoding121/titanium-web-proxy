@@ -877,8 +877,6 @@ public sealed partial class ManagedQuicListener
                     continue;
                 }
 
-                OneThreadAfterConnection?.Invoke(tracked.Connection);
-
                 if (tracked.HomeLoop is not null && !ReferenceEquals(tracked.HomeLoop, this))
                 {
                     _owned.RemoveAt(i);

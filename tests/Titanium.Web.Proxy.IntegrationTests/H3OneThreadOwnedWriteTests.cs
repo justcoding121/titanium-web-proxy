@@ -199,6 +199,7 @@ public sealed class H3OneThreadOwnedWriteTests
 
     private static async Task WaitReturnedAsync()
     {
+#if DEBUG
         DateTime deadline = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < deadline)
         {
@@ -210,10 +211,14 @@ public sealed class H3OneThreadOwnedWriteTests
 
             await Task.Delay(50);
         }
+#else
+        await Task.Yield();
+#endif
     }
 
     private static void AssertCounts()
     {
+#if DEBUG
         H3OneThreadHttp3.ReadOriginCounts(out int live, out int doubles, out int rented, out int returned);
         Assert.AreEqual(0, doubles, "no origin buffer may be returned twice");
         Assert.AreEqual(0, live, "every origin buffer must be returned live=" + live + " rented=" + rented + " returned=" + returned + " poolLive=" + H3OneThreadHttp3.PoolOwnedLive);
@@ -221,6 +226,9 @@ public sealed class H3OneThreadOwnedWriteTests
         Assert.AreEqual(0, H3OneThreadHttp3.PoolOwnedDouble, "no ArrayPool frame may be returned twice");
         Assert.AreEqual(0, H3OneThreadHttp3.PoolOwnedLive, "every ArrayPool frame must be returned");
         Assert.IsTrue(rented > 0, "the large GET must have rented an origin buffer");
+#else
+        Assert.Inconclusive("Ownership counters are compiled only in Debug.");
+#endif
     }
 
     private static async Task<QuicConnection> ConnectAsync(int port)

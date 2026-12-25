@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -120,6 +121,7 @@ internal static class H3OneThreadHttp3
         }
     }
 
+#if DEBUG
     private static readonly ConcurrentDictionary<byte[], byte> PoolOwned = new(ReferenceEqualityComparer.Instance);
 
     private static int _poolOwnedLive;
@@ -141,19 +143,24 @@ internal static class H3OneThreadHttp3
             state.ReadOriginCounts(ref live, ref doubles, ref rented, ref returned);
         }
     }
+#endif
 
+    [Conditional("DEBUG")]
     private static void NotePoolRent(byte[] buffer)
     {
+#if DEBUG
         if (!PoolOwned.TryAdd(buffer, 0))
         {
             Interlocked.Increment(ref _poolOwnedDouble);
         }
 
         Interlocked.Increment(ref _poolOwnedLive);
+#endif
     }
 
     private static void ReturnPoolOwned(byte[] buffer)
     {
+#if DEBUG
         if (!PoolOwned.TryRemove(buffer, out _))
         {
             Interlocked.Increment(ref _poolOwnedDouble);
@@ -162,7 +169,7 @@ internal static class H3OneThreadHttp3
         {
             Interlocked.Decrement(ref _poolOwnedLive);
         }
-
+#endif
         ArrayPool<byte>.Shared.Return(buffer);
     }
 
@@ -178,6 +185,7 @@ internal static class H3OneThreadHttp3
 
         internal readonly List<Request> Live = [];
 
+#if DEBUG
         private readonly object _originGate = new();
 
         private readonly HashSet<byte[]> _originLive = new(ReferenceEqualityComparer.Instance);
@@ -233,6 +241,17 @@ internal static class H3OneThreadHttp3
                 returned += _originReturned;
             }
         }
+#else
+        internal byte[] RentOrigin() => OriginBufs.Count > 0 ? OriginBufs.Pop() : new byte[H3DataWire.BufferBytes];
+
+        internal void ReturnOrigin(byte[]? buf)
+        {
+            if (buf is not null)
+            {
+                OriginBufs.Push(buf);
+            }
+        }
+#endif
 
         internal byte[] RentHeader() => HeaderBufs.Count > 0 ? HeaderBufs.Pop() : new byte[4096];
 
