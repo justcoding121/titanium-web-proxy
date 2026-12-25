@@ -38,3 +38,11 @@ jobs:
           --settings tests/test.runsettings
           --filter FullyQualifiedName~H3OneThreadLoopHttpTests
           --blame-hang --blame-hang-timeout 2m
+
+      - name: One-thread loop QUIC tests
+        run: >
+          dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj
+          --configuration Release --nologo
+          --settings tests/test.runsettings
+          --filter FullyQualifiedName~H3OneThreadLoopTests
+          --blame-hang --blame-hang-timeout 2m
