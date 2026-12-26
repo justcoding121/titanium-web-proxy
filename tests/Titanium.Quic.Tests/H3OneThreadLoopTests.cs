@@ -2621,6 +2621,287 @@ public sealed partial class H3OneThreadLoopTests
         Assert.IsTrue(listener.OneThreadActiveForTest);
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task DirtyFlushReleaseFaultClosesOnlyThatConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.NextReleaseExceptionForTest = new InvalidOperationException("dirty release fault");
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!session.IsClosed && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.IsClosed, "the dirty flush release fault closed the connection");
+        Assert.IsNull(session.NextReleaseExceptionForTest, "the release fault hook was consumed");
+        await using Pair next = await Connect(listener);
+        await EchoOnce(next);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after a dirty flush fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task CompletedIncompleteFlushSocketFaultKeepsLoopAndConnectionOpen()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        int flushesBefore = session.LoopFlushCountForTest;
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.IncompleteFlushForTest = Task.FromException(new SocketException(104));
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.LoopFlushCountForTest <= flushesBefore && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.LoopFlushCountForTest > flushesBefore, "the loop took the socket-faulted flush");
+        Assert.IsFalse(session.IsClosed, "a socket send fault leaves the connection to loss recovery");
+        await EchoOnce(pair);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after a socket flush fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IncompleteFlushFaultedContinuationClosesOnlyThatConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var pending = new TaskCompletionSource<bool>();
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.IncompleteFlushForTest = pending.Task;
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(session.IncompleteFlushForTest, "the loop took the incomplete flush");
+        pending.SetException(new InvalidOperationException("continuation fault"));
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!session.IsClosed && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.IsClosed, "the faulted loop continuation closed its connection");
+        await using Pair next = await Connect(listener);
+        await EchoOnce(next);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after the continuation fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task IncompleteFlushSocketFaultedContinuationLeavesConnectionOpen()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var pending = new TaskCompletionSource<bool>();
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.IncompleteFlushForTest = pending.Task;
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(session.IncompleteFlushForTest, "the loop took the incomplete flush");
+        pending.SetException(new SocketException(104));
+        var done = new TaskCompletionSource<bool>();
+        loop.Post(() => done.SetResult(true));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(session.IsClosed, "a socket fault in the continuation is left to loss recovery");
+        await EchoOnce(pair);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after the socket continuation fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task FaultedContinuationAfterLoopExitIsObservedQuietly()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener listener = await Listen(certificate);
+        Pair pair = await Connect(listener);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var pending = new TaskCompletionSource<bool>();
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.IncompleteFlushForTest = pending.Task;
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(session.IncompleteFlushForTest, "the loop took the incomplete flush");
+        await listener.DisposeAsync();
+        pending.SetException(new InvalidOperationException("post-exit fault"));
+        Assert.IsTrue(pending.Task.IsFaulted, "the test completed the pending flush with a fault");
+        try
+        {
+            await pair.DisposeAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task FaultedContinuationWithoutOwnedEntryClosesSessionQuietly()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var pending = new TaskCompletionSource<bool>();
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            session.IncompleteFlushForTest = pending.Task;
+            session.ClearLoopDirty();
+            loop.MarkDirty(session);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (session.IncompleteFlushForTest is not null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsNull(session.IncompleteFlushForTest, "the loop took the incomplete flush");
+        session.Dispose();
+        var removed = new TaskCompletionSource<bool>();
+        while (loop.OwnedCountForTest != 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(0, loop.OwnedCountForTest, "the disposed session left the loop's owned set");
+        pending.SetException(new InvalidOperationException("unowned continuation fault"));
+        loop.Post(() => removed.SetResult(true));
+        await removed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(session.IsClosed, "the unowned faulted continuation closed the session quietly");
+        await using Pair next = await Connect(listener);
+        await EchoOnce(next);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after an unowned continuation fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PendingFlushFaultFlushesAnUnrelatedOwnedConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        await EchoOnce(first);
+        await using Pair second = await ConnectOnLoop(listener, loop);
+        await EchoOnce(second);
+        QuicConnectionSession failed = first.Server.SessionForTest;
+        QuicConnectionSession survivor = second.Server.SessionForTest;
+        var never = new TaskCompletionSource<bool>();
+        var armed = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            failed.IncompleteFlushForTest = never.Task;
+            failed.ClearLoopDirty();
+            loop.MarkDirty(failed);
+            armed.SetResult(true);
+        });
+        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (loop.PendingSendCountForTest != 1 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(1, loop.PendingSendCountForTest, "the failed connection is the only pending sender");
+        int survivorFlushesBefore = survivor.LoopFlushCountForTest;
+        var trigger = new TaskCompletionSource<bool>();
+        loop.Post(() =>
+        {
+            ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
+            trigger.SetResult(true);
+        });
+        await trigger.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while ((!failed.IsClosed || survivor.LoopFlushCountForTest <= survivorFlushesBefore) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(failed.IsClosed, "the pending flush fault closed the failed connection");
+        Assert.IsFalse(ManagedQuicListener.ThrowOnNextPendingFlushForTest, "the pending flush fault hook was consumed");
+        Assert.IsFalse(survivor.IsClosed, "the unrelated owned connection stayed open");
+        Assert.IsTrue(survivor.LoopFlushCountForTest > survivorFlushesBefore, "the unrelated owned connection was flushed in the faulting pass");
+        await EchoOnce(second);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after the pending flush fault");
+    }
+
     private static ManagedQuicListener InjectedOwner(X509Certificate2 certificate) => ManagedQuicListener.CreateInjected(
         new ManagedQuicListenerOptions
         {
