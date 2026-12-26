@@ -50,10 +50,12 @@ public sealed class PeerStreamAcceptResumeTests
         int resumeThread = 0;
         bool resumedDuringFlush = false;
         bool flushReturned = false;
+        int flushThread = Environment.CurrentManagedThreadId;
         var done = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
         wait.GetAwaiter().OnCompleted(() =>
         {
-            resumedDuringFlush = !Volatile.Read(ref flushReturned);
+            // The pool thread may run before the flush returns. Only a resume on the flushing thread itself is inline.
+            resumedDuringFlush = Environment.CurrentManagedThreadId == flushThread && !Volatile.Read(ref flushReturned);
             resumeThread = Environment.CurrentManagedThreadId;
             done.TrySetResult(wait.GetAwaiter().GetResult());
         });

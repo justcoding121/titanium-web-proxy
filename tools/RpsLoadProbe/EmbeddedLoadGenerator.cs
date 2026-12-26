@@ -212,7 +212,12 @@ internal static class EmbeddedLoadGenerator
                                     $"slow-consumer short read {read}/{expected} ver={response.Version}");
                         }
                         else
-                            await response.Content.CopyToAsync(Stream.Null, cts.Token);
+                        {
+                            // Copying the content directly ends in a blocking stream dispose. Over HTTP/3 that holds a pool thread until
+                            // the peer has closed its side, so the generator runs short of threads and limits the measured rate.
+                            await using var responseBody = await response.Content.ReadAsStreamAsync(cts.Token);
+                            await responseBody.CopyToAsync(Stream.Null, cts.Token);
+                        }
                         versionHits.AddOrUpdate(response.Version.ToString(), 1, static (_, n) => n + 1);
                         if (response.IsSuccessStatusCode)
                             Interlocked.Increment(ref ok);

@@ -101,6 +101,8 @@ internal sealed class QuicFlow
     // connection window cannot be computed from the map: this total only grows.
     private ulong _consumedAll;
 
+    private bool _unreadCredited;
+
     private readonly List<Outgoing> _readyScratch = [];
 
     private readonly QuicBufferCache? _buffers;
@@ -796,6 +798,10 @@ internal sealed class QuicFlow
         {
             _dataReceived = _dataReceived - stream.ReceivedEnd + end;
             stream.ReceivedEnd = end;
+            if (stream.ReceiveAbandoned)
+            {
+                CreditUnread(stream);
+            }
         }
 
         // A reader parked on this stream has something to read now. The test is the ring's own end, not the highest offset
@@ -1120,6 +1126,16 @@ internal sealed class QuicFlow
             return true;
         }
 
+        // The final size counts against both windows, also for bytes that never arrived (RFC 9000 section 4.5).
+        if (finalSize > stream.ReceiveLimit || _dataReceived - stream.ReceivedEnd + finalSize > _localMaxData)
+        {
+            error = FlowControlError;
+            return false;
+        }
+
+        _dataReceived = _dataReceived - stream.ReceivedEnd + finalSize;
+        stream.ReceivedEnd = finalSize;
+        CreditUnread(stream);
         stream.Reset = true;
         stream.FinalSize = finalSize;
         stream.ApplicationError = applicationError > long.MaxValue ? long.MaxValue : (long)applicationError;
@@ -1171,6 +1187,62 @@ internal sealed class QuicFlow
         stream.StopError = applicationError;
         StopsDelivered++;
         MarkWake(streamId);
+        return true;
+    }
+
+    /// <summary>
+    /// The application gave up reading this stream. What has arrived, and what still arrives, goes back to the connection
+    /// window at once, because no read will ever return it.
+    /// </summary>
+    internal void AbandonReceive(ulong streamId)
+    {
+        if (SendOnly(streamId) || !_streams.TryGetValue(streamId, out StreamFlow? stream) || stream.ReceiveAbandoned)
+        {
+            return;
+        }
+
+        stream.ReceiveAbandoned = true;
+        CreditUnread(stream);
+        ConsiderRetirement(streamId, stream);
+    }
+
+    // Bytes nobody will read still used the connection window. Without this every cancelled upload shrinks the window for good,
+    // until the peer cannot send on any stream of the connection.
+    private void CreditUnread(StreamFlow stream)
+    {
+        if (stream.ReceivedEnd <= stream.AppConsumed)
+        {
+            return;
+        }
+
+        _consumedAll += stream.ReceivedEnd - stream.AppConsumed;
+        stream.AppConsumed = stream.ReceivedEnd;
+        _unreadCredited = true;
+    }
+
+    /// <summary>True when unread bytes were given back and the connection window is low enough to announce a new limit.</summary>
+    internal bool TryTakeUnreadCredit(out ulong connectionLimit)
+    {
+        connectionLimit = 0;
+        if (!_unreadCredited)
+        {
+            return false;
+        }
+
+        _unreadCredited = false;
+        if (_localMaxData > _consumedAll && _localMaxData - _consumedAll >= (ulong)ReceiveCreditRefreshAt)
+        {
+            return false;
+        }
+
+        ulong limit = _consumedAll + ReceiveWindowBytes;
+        if (limit <= _localMaxData)
+        {
+            return false;
+        }
+
+        _localMaxData = limit;
+        connectionLimit = limit;
         return true;
     }
 
@@ -1238,9 +1310,9 @@ internal sealed class QuicFlow
     }
 
     /// <summary>
-    /// Drops anything not yet framed and closes the send side. The returned final size is every byte the
-    /// application already queued, which is the size a <c>RESET_STREAM</c> must advertise: the peer may
-    /// already have any prefix of it, and a smaller final size is a <c>FINAL_SIZE_ERROR</c>.
+    /// Drops anything not yet framed and closes the send side. The returned final size is every byte that was counted
+    /// against the peer's limits, which is the size a <c>RESET_STREAM</c> must advertise: the peer may already have any
+    /// prefix of it, so a smaller size is a <c>FINAL_SIZE_ERROR</c>, and a larger one could pass a limit the peer set.
     /// </summary>
     internal bool TryAbandonSend(ulong streamId, out ulong finalSize)
     {
@@ -1250,7 +1322,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        finalSize = (ulong)stream.Send.End;
+        finalSize = (ulong)stream.Send.Credited;
         stream.Send.Abandon();
         stream.LocalSendClosed = true;
         RemoveSending(stream);
@@ -2146,6 +2218,7 @@ internal sealed class QuicFlow
             ReceivedEnd = 0;
             FinalSize = 0;
             AppConsumed = 0;
+            ReceiveAbandoned = false;
             HandedOff = 0;
             Reset = false;
             ApplicationError = 0;
@@ -2236,6 +2309,8 @@ internal sealed class QuicFlow
         internal ulong FinalSize;
 
         internal ulong AppConsumed;
+
+        internal bool ReceiveAbandoned;
 
         /// <summary>Absolute offset already copied to the stream object. The ring does not keep those bytes.</summary>
         internal long HandedOff;

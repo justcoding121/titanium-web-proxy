@@ -1564,6 +1564,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         NoteUpload(frame.Data.Length);
+        GrantUnreadCredit();
         ReceivedStreamByte ??= _flow.FirstDelivered;
         return true;
     }
@@ -1599,7 +1600,28 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
+        GrantUnreadCredit();
         return true;
+    }
+
+    // Announces the connection window that came back from bytes no read will return: a reset or an abandoned stream.
+    private void GrantUnreadCredit()
+    {
+        if (_applicationSend is null || !_flow.TryTakeUnreadCredit(out ulong connectionLimit))
+        {
+            return;
+        }
+
+        Span<byte> frame = stackalloc byte[16];
+        var maxData = new QuicFrame { Kind = QuicFrameKind.MaxData, Limit = connectionLimit };
+        int count = QuicFrameWriter.Write(in maxData, default, frame);
+        if (count > 0)
+        {
+            QueueControlFrame(frame[..count]);
+        }
+
+        FlushControlFrames();
+        _flowCreditPending = true;
     }
 
     private bool ApplyStopSendingFrame(in QuicFrame frame)
@@ -2006,9 +2028,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (match)
         {
-            if (_client && parsed.StatelessResetToken is byte[] token)
+            if (_client && parsed.StatelessResetToken is byte[] token && _peerSourceId is not null)
             {
-                _ids.RememberResetToken(_originalDestinationId, token);
+                _ids.RememberResetToken(_peerSourceId, token);
             }
 
             return true;
@@ -3450,6 +3472,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
+        // Bytes the application queued but the peer's limits never admitted are dropped, not announced.
+        if (_flow.TryAbandonSend(streamId, out ulong counted))
+        {
+            finalSize = counted;
+        }
+
         var reset = new QuicFrame
         {
             Kind = QuicFrameKind.ResetStream,
@@ -3486,6 +3514,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, new SealExtras(probe: true));
         }
+
+        _flow.AbandonReceive(streamId);
+        GrantUnreadCredit();
+        EmitPendingMaxStreams();
     }
 
     private bool KeepAliveDue(DateTimeOffset now) =>

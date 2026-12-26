@@ -118,6 +118,51 @@ public sealed class QuicIdentityTests
     }
 
     [TestMethod]
+    public void AResetTokenForARetiredServerConnectionIdIsIgnored()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        byte[] original = [0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27];
+        var serverParameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = ServerId,
+            OriginalDestinationConnectionId = original,
+            StatelessResetToken = (byte[])ResetToken.Clone(),
+        };
+        byte[] serverEncoded = new byte[256];
+        int serverWritten = QuicTransportParametersCodec.Write(serverParameters, serverEncoded);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, reset: false));
+        server.StartServer(ServerId, certificate, serverEncoded[..serverWritten]);
+
+        // The simulator uses one ID for the server's source and the original destination.
+        // Separate them here and mark the original destination as used, as a real Initial packet does.
+        System.Reflection.FieldInfo originalField = typeof(QuicConnectionCore).GetField("_originalDestinationId", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        originalField.SetValue(client, original);
+        object ids = typeof(QuicConnectionCore).GetField("_ids", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(client)!;
+        var used = (System.Collections.Generic.List<byte[]>)typeof(QuicIdentity).GetField("_used", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ids)!;
+        used.Add(original);
+
+        Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
+        Assert.IsTrue(server.HandshakeComplete, "server handshake close {0}", server.CloseError);
+
+        server.IssueConnectionId(retirePriorTo: 1);
+        byte[] buffer = new byte[16384];
+        int count = server.PollTransmit(Now, buffer, out PathInfo path);
+        Assert.IsTrue(count > 0, "server NEW_CONNECTION_ID datagram");
+        client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        Assert.IsFalse(client.IsClosed, "client close {0}", client.CloseError);
+
+        byte[] bogus = new byte[48];
+        bogus[0] = 0x40;
+        ResetToken.CopyTo(bogus.AsSpan(^16));
+        client.HandleDatagram(Now, bogus, Path);
+        Assert.IsFalse(client.ClosedByStatelessReset, "reset token of the retired server connection ID closed the client");
+        Assert.IsFalse(client.IsClosed);
+    }
+
+    [TestMethod]
     public void APathChallengeValidatesTheNewPath()
     {
         using X509Certificate2 certificate = Certificate();
