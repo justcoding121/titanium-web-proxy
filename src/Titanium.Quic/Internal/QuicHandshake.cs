@@ -4332,7 +4332,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return 0;
             }
 
-            _compactSealSpans[0] = new QuicPlaintextSpan(frame, 0, header, null, 0);
+            _compactSealSpans[0] = new QuicPlaintextSpan(frame, 0, header, null, 0, null);
             return 1;
         }
 
@@ -4360,9 +4360,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return 0;
             }
 
-            _compactSealSpans[spanCount++] = new QuicPlaintextSpan(frame, headerAt, header, null, 0);
+            _compactSealSpans[spanCount++] = new QuicPlaintextSpan(frame, headerAt, header, null, 0, null);
             (byte[] array, int blockOffset) = buffer.PayloadSpan(at);
-            _compactSealSpans[spanCount++] = new QuicPlaintextSpan(array, blockOffset, chunk, buffer, at);
+            _compactSealSpans[spanCount++] = new QuicPlaintextSpan(array, blockOffset, chunk, buffer, at, null);
             headerAt += header;
             at += chunk;
             left -= chunk;

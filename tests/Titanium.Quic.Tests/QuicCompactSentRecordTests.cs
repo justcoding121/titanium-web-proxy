@@ -308,7 +308,9 @@ public sealed class QuicCompactSentRecordTests
         PumpData(client, server, laterClock);
         PumpAcks(server, client, laterClock);
         PumpData(client, server, laterClock);
-        CollectionAssert.AreEqual(first, server.ReceivedStream);
+        byte[] received = new byte[first.Length];
+        Assert.AreEqual(first.Length, server.CopyDelivered(0, 0, received), "stream 0 delivered " + server.AvailableDelivered(0, 0) + " total " + server.ReceivedStreamLength);
+        CollectionAssert.AreEqual(first, received);
         Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
         Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x"));
     }
@@ -515,8 +517,9 @@ public sealed class QuicCompactSentRecordTests
         PumpAcks(server, client);
         DateTimeOffset later = Now + TimeSpan.FromMilliseconds(400);
         client.HandleTimeout(later);
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 64 && server.ReceivedStreamLength < data.Length && !client.IsClosed && !server.IsClosed; i++)
         {
+            later += TimeSpan.FromMilliseconds(20);
             PumpData(client, server, later);
             PumpAcks(server, client, later);
             PumpAcks(client, server, later);
@@ -524,7 +527,8 @@ public sealed class QuicCompactSentRecordTests
 
         Assert.IsFalse(client.IsClosed, "client closed 0x" + client.CloseError.ToString("x"));
         Assert.IsFalse(server.IsClosed, "server closed 0x" + server.CloseError.ToString("x") + " got " + server.ReceivedStreamLength);
-        Assert.AreEqual(data.Length, server.ReceivedStreamLength, "got " + server.ReceivedStreamLength);
+        Assert.AreEqual(data.Length, server.ReceivedStreamLength, "got " + server.ReceivedStreamLength + " live=" + client.LiveCompactRecords);
+        CollectionAssert.AreEqual(data, server.ReceivedStream);
     }
 
     [TestMethod]

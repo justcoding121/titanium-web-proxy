@@ -2647,7 +2647,9 @@ internal sealed class QuicSendBuffer
     internal (byte[] Array, int Offset, Block Block) RetainPayload(long offset, int length)
     {
         int index = BlockOf(offset);
-        DropRef(index);
+        Block block = _blocks[index];
+        block.Refs++;
+        return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
     }
 
     /// <summary>Holds every block covering [<paramref name="offset"/>, <paramref name="offset"/> + <paramref name="length"/>).</summary>
@@ -2726,8 +2728,15 @@ internal sealed class QuicSendBuffer
     private void DropRef(int index)
     {
         Block block = _blocks[index];
-        block.Refs++;
-        return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
+        block.Refs--;
+        if (block.Discarded && block.Refs == 0)
+        {
+            ReturnBlock(block.Data, block.Returner);
+            _blocks.RemoveAt(index);
+            return;
+        }
+
+        _blocks[index] = block;
     }
 
     /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
