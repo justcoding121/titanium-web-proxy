@@ -266,8 +266,10 @@ internal sealed partial class QuicConnectionCore
     // Flushes that still have slices of _flight in a send. New seals fall back to their own buffers until the count returns to zero.
     private int _flightHolds;
 
-    // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
+    // Index PreviewTransmit selected and the path index InspectStaged already resolved for it. DrainOne consumes both.
     private int _prepared = -1;
+
+    private int _preparedPath = -1;
 
     // RFC 9002 section 7.7 send pacing. It refuses a data packet whose tokens are not there yet and publishes the
     // time they will be; the connection loop wakes on that deadline and drains again.
@@ -611,6 +613,7 @@ internal sealed partial class QuicConnectionCore
         _flightUsed = 0;
         _flightHolds = 0;
         _prepared = -1;
+        _preparedPath = -1;
     }
 
     internal void Migrate(in PathInfo path)
@@ -737,15 +740,16 @@ internal sealed partial class QuicConnectionCore
         shared = false;
         length = 0;
         _prepared = -1;
+        _preparedPath = -1;
         if (ClosedByStatelessReset || IdleTimedOut)
         {
             return false;
         }
 
-        int chosen = SelectStaged(budget, data: true);
+        int chosen = SelectStaged(budget, data: true, out int pathIndex);
         if (chosen < 0)
         {
-            chosen = SelectStaged(budget, data: false);
+            chosen = SelectStaged(budget, data: false, out pathIndex);
         }
 
         if (chosen < 0)
@@ -754,12 +758,8 @@ internal sealed partial class QuicConnectionCore
         }
 
         Staged staged = _staged[chosen];
-        if (!Fits(staged.Path, staged.Length, out _))
-        {
-            return false;
-        }
-
         _prepared = chosen;
+        _preparedPath = pathIndex;
         shared = staged.Shared;
         length = staged.Length;
         return true;
@@ -779,14 +779,16 @@ internal sealed partial class QuicConnectionCore
         slice = default;
         aliased = false;
         int chosen = _prepared;
+        int pathIndex = _preparedPath;
         _prepared = -1;
+        _preparedPath = -1;
         if (!StagedContains(chosen))
         {
             return 0;
         }
 
         Staged staged = _staged[chosen];
-        if (staged.Length > budget || !Fits(staged.Path, staged.Length, out int pathIndex))
+        if (staged.Length > budget || (uint)pathIndex >= (uint)_paths.Count)
         {
             return 0;
         }
@@ -891,10 +893,10 @@ internal sealed partial class QuicConnectionCore
 
     /// <summary>True when this 1-RTT payload can be sealed into the flight buffer. Small packets stay on the per-packet buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool CanSealDirect(QuicPacketKind kind, int payloadLength, int minimumDatagram, bool probe, PathInfo? path, bool pmtu, bool countCongestion)
+    private bool CanSealDirect(QuicPacketKind kind, int payloadLength, int minimumDatagram, bool probe, PathInfo? path, bool pmtu, bool countCongestion, bool allowSmall)
     {
         return kind == QuicPacketKind.OneRtt
-            && payloadLength >= DirectPayloadMinimum
+            && (allowSmall || payloadLength >= DirectPayloadMinimum)
             && minimumDatagram == 0
             && !probe
             && !pmtu
@@ -933,8 +935,9 @@ internal sealed partial class QuicConnectionCore
     private void RewindFlight(int offset) => _flightUsed = offset;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SelectStaged(int destinationLength, bool data)
+    private int SelectStaged(int destinationLength, bool data, out int pathIndex)
     {
+        pathIndex = -1;
         if (!data && _stagedExemptCount == 0)
         {
             return -1;
@@ -943,9 +946,14 @@ internal sealed partial class QuicConnectionCore
         for (int i = 0; i < _stagedCount; i++)
         {
             int physical = StagedSlot(i);
-            int decision = InspectStaged(_staged[physical], destinationLength, data);
+            int decision = InspectStaged(_staged[physical], destinationLength, data, out int candidatePath);
             if (decision != 0)
             {
+                if (decision > 0)
+                {
+                    pathIndex = candidatePath;
+                }
+
                 return decision < 0 ? -1 : physical;
             }
         }
@@ -953,15 +961,16 @@ internal sealed partial class QuicConnectionCore
         return -1;
     }
 
-    private int InspectStaged(Staged staged, int destinationLength, bool data)
+    private int InspectStaged(Staged staged, int destinationLength, bool data, out int pathIndex)
     {
+        pathIndex = -1;
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (data != counts)
         {
             return 0;
         }
 
-        if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
+        if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out pathIndex))
         {
             return 0;
         }
@@ -1207,6 +1216,12 @@ internal sealed partial class QuicConnectionCore
     internal int StagedSlotCapacityForTest => _staged.Length;
 
     internal int StagedLiveForTest => _stagedCount;
+
+    internal int FlightUsedForTest => _flightUsed;
+
+    internal int FlightHoldsForTest => _flightHolds;
+
+    internal int StagedSharedForTest => _stagedSharedCount;
 
     internal ulong StagedFrontNumberForTest => _staged[_stagedHead].Number;
 
