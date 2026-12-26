@@ -494,6 +494,8 @@ internal sealed class H3OneThreadHttpDriver
         var target = _target;
         var connection = _connection;
         var token = _token;
+        // The dial receives token and always posts its result (or cancellation error) back to the loop,
+        // so opt out of skipping this work item explicitly (S8949).
         _ = Task.Run(async () =>
         {
             TcpServerConnection? dialed = null;
@@ -530,7 +532,7 @@ internal sealed class H3OneThreadHttpDriver
                     FailOrHandoffBeforeHead(ex, "open-origin-failed");
                 }
             });
-        });
+        }, CancellationToken.None);
     }
 
     private void WriteOrigin()
@@ -1680,7 +1682,7 @@ internal sealed class H3OneThreadHttpDriver
         return false;
     }
 
-    internal static unsafe bool OriginStillOpen(int fd, TcpServerConnection origin)
+    internal static unsafe bool OriginStillOpen(int fd, TcpServerConnection origin) // NOSONAR S6640 -- recv peeks one byte into a stack local.
     {
         if (origin.IsClosed || fd < 0)
         {

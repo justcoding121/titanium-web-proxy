@@ -731,7 +731,7 @@ public sealed partial class ManagedQuicListener
 
             Interlocked.Increment(ref _wakeCount);
             ulong one = 1;
-            unsafe
+            unsafe // NOSONAR S6640 -- eventfd write of an 8-byte stack local.
             {
                 _ = LinuxEpollNative.Write(wake, (byte*)&one, 8);
             }
@@ -827,7 +827,7 @@ public sealed partial class ManagedQuicListener
                     Volatile.Write(ref _lastWaitTimeoutMs, timeout);
                     int count;
                     long waitStarted = Stopwatch.GetTimestamp();
-                    unsafe
+                    unsafe // NOSONAR S6640 -- epoll_wait fills the loop's fixed WaitSlots event array.
                     {
                         fixed (byte* pointer = _events)
                         {
@@ -869,7 +869,7 @@ public sealed partial class ManagedQuicListener
                     {
                         uint events;
                         ulong data;
-                        unsafe
+                        unsafe // NOSONAR S6640 -- reads one event slot inside the loop's fixed event array.
                         {
                             fixed (byte* pointer = _events)
                             {
@@ -1031,7 +1031,7 @@ public sealed partial class ManagedQuicListener
             }
 
             ulong value = 0;
-            unsafe
+            unsafe // NOSONAR S6640 -- eventfd read into an 8-byte stack local.
             {
                 _ = LinuxEpollNative.Read(wake, (byte*)&value, 8);
             }
