@@ -3541,14 +3541,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 /// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
 /// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Every buffer is SOH (at most 65,536 B, no LOH).
 /// A rent from an empty class and a return to a full class fall back to <see cref="ArrayPool{T}.Shared"/>.
-/// The smallest class holds a whole queue of datagrams, because every ordinary packet uses it and a smaller
+/// The smallest class holds 256 ordinary datagrams, because every ordinary packet uses it and a smaller
 /// class sends each burst above it through the shared pool, which refills by allocating. The larger classes
 /// keep at most <see cref="MaxPerLargeClass"/> each, so one connection cannot hold tens of megabytes.
 /// </summary>
 internal sealed class ShortHeaderDatagramSlab
 {
-    // The 2 KiB class: 1 MiB at most.
-    internal const int MaxSmall = ManagedQuicListener.ShortHeaderQueue.Capacity;
+    // The 2 KiB class: 512 KiB at most. Half the receive-queue capacity, still four times the previous 64.
+    internal const int MaxSmall = 256;
 
     // Each of the 4, 16 and 64 KiB classes: 5.25 MiB at most for the three together.
     internal const int MaxPerLargeClass = 64;

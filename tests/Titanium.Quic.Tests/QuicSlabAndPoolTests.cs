@@ -133,27 +133,34 @@ public sealed class QuicSlabAndPoolTests
     public void SlabKeepsAWholeQueueBurstForReuse()
     {
         var slab = new ShortHeaderDatagramSlab();
-        int count = ManagedQuicListener.ShortHeaderQueue.Capacity;
-        var buffers = new byte[count][];
-        for (int i = 0; i < count; i++)
+        int burst = ManagedQuicListener.ShortHeaderQueue.Capacity;
+        var buffers = new byte[burst][];
+        for (int i = 0; i < burst; i++)
         {
             buffers[i] = slab.Rent(1500);
         }
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < burst; i++)
         {
             slab.Return(buffers[i]);
         }
 
-        Assert.AreEqual(count, slab.PooledCount, "slab dropped buffers from a full queue burst back to the shared pool");
+        Assert.AreEqual(256, ShortHeaderDatagramSlab.MaxSmall);
+        Assert.AreEqual(
+            ShortHeaderDatagramSlab.MaxSmall,
+            slab.PooledCount,
+            "slab dropped small datagram buffers below the 256-slot class cap");
         var reused = new HashSet<byte[]>();
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < ShortHeaderDatagramSlab.MaxSmall; i++)
         {
             reused.Add(slab.Rent(1500));
         }
 
-        Assert.AreEqual(0, slab.PooledCount, "slab still holds buffers after renting a full burst");
-        Assert.AreEqual(count, reused.Count, "a full burst did not come from the slab's own buffers");
+        Assert.AreEqual(0, slab.PooledCount, "slab still holds buffers after renting a full small-class burst");
+        Assert.AreEqual(
+            ShortHeaderDatagramSlab.MaxSmall,
+            reused.Count,
+            "a full small-class burst did not come from the slab's own buffers");
     }
 
     [TestMethod]
