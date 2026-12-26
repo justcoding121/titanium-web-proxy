@@ -1569,6 +1569,39 @@ public sealed partial class H3OneThreadLoopTests
     }
 
     [TestMethod]
+    public async Task PostExitOffLoopGuardsIgnoreLoopOnlyState()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener owner = InjectedOwner(certificate);
+        try
+        {
+            using var transport = new IdleTestTransport();
+            var shard = new ManagedQuicListener.UdpShard(transport, ManagedQuicListener.ReceiveReactorPool.Shared);
+            var loop = new ManagedQuicListener.OneThreadLoop(owner, shard, 0);
+            loop.Stop();
+            using var sessionTransport = new UdpSocketTransport();
+            var core = new QuicConnectionCore();
+            var remote = new IPEndPoint(IPAddress.Loopback, 9);
+            var session = new QuicConnectionSession(
+                core, sessionTransport, sessionTransport.LocalEndpoint, remote, ownsTransport: false);
+            Action resume = () => { };
+            loop.Post(() =>
+            {
+                loop.AddPausedWriter(resume);
+                loop.RemovePausedWriter(resume);
+                loop.FlushPosted(session);
+            });
+            Assert.AreEqual(0, loop.PausedWriterCountForTest, "a post-exit paused writer is not added to loop state");
+            Assert.AreEqual(0, session.LoopFlushCountForTest, "a post-exit off-loop flush does not touch the session");
+            session.Dispose();
+        }
+        finally
+        {
+            await owner.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     public void StreamSendRoomApisReportIdleAndDisposedState()
     {
         using var transport = new UdpSocketTransport();

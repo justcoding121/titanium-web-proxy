@@ -339,11 +339,24 @@ public sealed partial class ManagedQuicListener
         internal void AddPausedWriter(Action resume)
         {
             ArgumentNullException.ThrowIfNull(resume);
+            if (!IsCurrent)
+            {
+                return;
+            }
+
             _pausedWriters.Add(resume);
         }
 
         /// <summary>Drops a paused writer that finished or failed.</summary>
-        internal void RemovePausedWriter(Action resume) => _pausedWriters.Remove(resume);
+        internal void RemovePausedWriter(Action resume)
+        {
+            if (!IsCurrent)
+            {
+                return;
+            }
+
+            _pausedWriters.Remove(resume);
+        }
 
         internal int OwnedCountForTest
         {
@@ -357,6 +370,8 @@ public sealed partial class ManagedQuicListener
         }
 
         internal int Index => _index;
+
+        internal int PausedWriterCountForTest => _pausedWriters.Count;
 
         /// <summary>Test hook. Walks the owned connections for the earliest deadline as a turn does after a change.</summary>
         internal long RecomputeDeadlineForTest()
@@ -973,6 +988,8 @@ public sealed partial class ManagedQuicListener
             {
                 DrainPosts();
                 DrainCoalescedFlushes();
+                _deferSends = false;
+                Volatile.Write(ref _loopThreadId, 0);
                 H3OneThreadGate.OnLoop = false;
                 H3OneThreadGate.CurrentLoop = null;
             }
@@ -1313,6 +1330,11 @@ public sealed partial class ManagedQuicListener
 
         private void FlushOwned(QuicConnectionSession session)
         {
+            if (!IsCurrent)
+            {
+                return;
+            }
+
             AssertOnLoop();
             Task flush = session.FlushOnLoop();
             if (!flush.IsCompleted)
