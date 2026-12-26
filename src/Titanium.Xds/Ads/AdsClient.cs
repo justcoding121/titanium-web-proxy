@@ -70,6 +70,12 @@ public sealed class AdsClient : IAsyncDisposable
             await _runCts.CancelAsync().ConfigureAwait(false);
         }
 
+        // Tear the HTTP/2 call down first so a blocked MoveNext cannot hold StopAsync.
+        var channel = _channel;
+        _channel = null;
+        _client = null;
+        channel?.Dispose();
+
         if (_runTask is not null)
         {
             try
@@ -82,9 +88,6 @@ public sealed class AdsClient : IAsyncDisposable
             }
         }
 
-        _channel?.Dispose();
-        _channel = null;
-        _client = null;
         _runCts?.Dispose();
         _runCts = null;
         _runTask = null;
@@ -100,8 +103,10 @@ public sealed class AdsClient : IAsyncDisposable
             try
             {
                 State = AdsConnectionState.Connecting;
+                var previous = _channel;
                 _channel = GrpcChannel.ForAddress(_options.ServerAddress);
                 _client = new AggregatedDiscoveryService.AggregatedDiscoveryServiceClient(_channel);
+                previous?.Dispose();
                 await StreamOnceAsync(cancellationToken).ConfigureAwait(false);
                 attempt = 0;
 

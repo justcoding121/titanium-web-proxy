@@ -20,4 +20,20 @@ internal static class AdsPhase
                 ex);
         }
     }
+
+    public static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan budget)
+    {
+        var started = DateTime.UtcNow;
+        while (!condition())
+        {
+            if (DateTime.UtcNow - started >= budget)
+            {
+                return false;
+            }
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+
+        return true;
+    }
 }

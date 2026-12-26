@@ -66,10 +66,9 @@ public class XdsControlPlaneHostTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         client.Start(cts.Token);
         await AdsPhase.Wait(acked.Task, TimeSpan.FromSeconds(15), "bare-host ACK");
-        Assert.AreEqual(AdsConnectionState.Synced,
-            SpinWait.SpinUntil(() => client.State == AdsConnectionState.Synced, TimeSpan.FromSeconds(5))
-                ? AdsConnectionState.Synced
-                : client.State);
+        Assert.IsTrue(
+            await AdsPhase.WaitUntil(() => client.State == AdsConnectionState.Synced, TimeSpan.FromSeconds(5)),
+            $"Expected Synced after ACK settle; was {client.State}");
     }
 
     [TestMethod]
@@ -188,7 +187,7 @@ public class XdsControlPlaneHostTests
         var config = await applied.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.AreEqual("c1", config.Clusters.Single().Id);
         Assert.AreEqual(18080, config.Listeners.Single().Port);
-        Assert.IsTrue(SpinWait.SpinUntil(() => host.ConnectionState == AdsConnectionState.Synced, TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(await AdsPhase.WaitUntil(() => host.ConnectionState == AdsConnectionState.Synced, TimeSpan.FromSeconds(5)));
         Assert.AreSame(config, host.LastGoodConfig);
     }
 
@@ -240,7 +239,7 @@ public class XdsControlPlaneHostTests
         host.Start(cts.Token);
 
         Assert.IsTrue(
-            SpinWait.SpinUntil(() => !state.Nacks.IsEmpty, TimeSpan.FromSeconds(30)),
+            await AdsPhase.WaitUntil(() => !state.Nacks.IsEmpty, TimeSpan.FromSeconds(30)),
             "the control plane must receive a NACK for the invalid snapshot");
         await Task.Delay(1200);
         Assert.AreEqual(0, Volatile.Read(ref appliedCount));

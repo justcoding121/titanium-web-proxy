@@ -37,7 +37,7 @@ public class AdsClientIntegrationTests
         Assert.IsTrue(client.Store.TryGetAll(Titanium.Xds.XdsTypeUrls.Cluster, out var clusters));
         Assert.IsTrue(clusters.Count > 0);
 
-        var synced = SpinWait.SpinUntil(
+        var synced = await AdsPhase.WaitUntil(
             () => client.State == AdsConnectionState.Synced,
             TimeSpan.FromSeconds(5));
         Assert.IsTrue(synced, $"Expected Synced after ACK settle; was {client.State}");
@@ -146,7 +146,7 @@ public class AdsClientIntegrationTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         client.Start(cts.Token);
-        var degraded = SpinWait.SpinUntil(
+        var degraded = await AdsPhase.WaitUntil(
             () => client.State == AdsConnectionState.Degraded,
             TimeSpan.FromSeconds(5));
         Assert.IsTrue(degraded, $"Expected Degraded after unreachable ADS; was {client.State}");
