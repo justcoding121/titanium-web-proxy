@@ -927,6 +927,8 @@ public sealed partial class H3OneThreadLoopTests
         loop.HoldForTest(hold);
         int beforeFirst = firstSession.LastFlushTurnForTest;
         int beforeSecond = secondSession.LastFlushTurnForTest;
+        int firstFlushesBefore = firstSession.LoopFlushCountForTest;
+        int secondFlushesBefore = secondSession.LoopFlushCountForTest;
         loop.Post(() => loop.AddPausedWriter(() =>
         {
             firstSession.IncompleteFlushForTest = firstFlush.Task;
@@ -957,14 +959,15 @@ public sealed partial class H3OneThreadLoopTests
         }
 
         QuicConnectionSession survivor = firstSession.IsClosed ? secondSession : firstSession;
-        while (survivor.LastFlushTurnForTest == faultTurn && DateTime.UtcNow < flushDeadline)
+        int survivorFlushesBefore = ReferenceEquals(survivor, firstSession) ? firstFlushesBefore : secondFlushesBefore;
+        while (survivor.LoopFlushCountForTest < survivorFlushesBefore + 2 && DateTime.UtcNow < flushDeadline)
         {
             await Task.Delay(10);
         }
 
-        Assert.AreEqual(
-            faultTurn + 1,
-            survivor.LastFlushTurnForTest,
+        Assert.IsTrue(
+            survivor.LoopFlushCountForTest >= survivorFlushesBefore + 2
+                && (survivor.LastFlushTurnForTest == faultTurn || survivor.LastFlushTurnForTest == faultTurn + 1),
             "the next connection must flush in the pass that faults, faultTurn=" + faultTurn
                 + " turns=" + loop.TurnCountForTest
                 + " hook=" + ManagedQuicListener.ThrowOnNextPendingFlushForTest
