@@ -1471,7 +1471,8 @@ public sealed class H3OneThreadLoopTests
                 threw.Set();
             });
             loop.ModifyOrigin(fd, write: false);
-            Assert.IsTrue(loop.Index >= 0);
+            Assert.AreEqual(loop.Index, Array.IndexOf(listener.LoopsForTest, loop));
+            Assert.IsTrue(loop.Index < listener.OneThreadLoopCountForTest);
             done.Set();
         });
         Assert.IsTrue(done.Wait(TimeSpan.FromSeconds(5)), "the origin watch updates ran on the loop");
@@ -1537,10 +1538,12 @@ public sealed class H3OneThreadLoopTests
         Assert.IsFalse(session.PeerResetSeen(4));
         Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
         session.NotifyStreamSendRoom();
+        Assert.IsFalse(session.HasPendingTransmit, "an idle disconnected session has nothing staged");
         session.HidePendingTransmitForTest = true;
         Assert.IsFalse(session.HasPendingTransmitForTest);
         session.HidePendingTransmitForTest = false;
-        _ = session.HasPendingTransmitForTest;
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitForTest);
+        Assert.IsFalse(session.HasPendingTransmitForTest);
         session.Dispose();
         Assert.AreEqual(0, session.StreamSendPending(4));
         Assert.AreEqual(0, session.StreamSendUnsent(4));
@@ -1553,29 +1556,47 @@ public sealed class H3OneThreadLoopTests
     [Timeout(30000)]
     public async Task LiveStreamReportsSendRoomAndAPeerReset()
     {
+        RequireLinuxLoop();
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         await using Pair pair = await Connect(listener);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
         ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        Assert.AreEqual(0, outbound.StreamSendPending);
+        Assert.AreEqual(0, outbound.StreamSendUnsent);
+        Assert.IsFalse(outbound.ClientResetObserved);
         await outbound.WriteAsync(new byte[] { 9, 8, 7 }, completeWrites: false, cancel.Token);
         ManagedQuicStream inbound = await accept;
-        Assert.IsTrue(outbound.StreamSendPending >= 0);
-        Assert.IsTrue(outbound.StreamSendUnsent >= outbound.StreamSendPending);
-        Assert.IsFalse(outbound.ClientResetObserved);
-        await outbound.WaitForSendRoomAsync();
+        int pendingAfterWrite = outbound.StreamSendPending;
+        int unsentAfterWrite = outbound.StreamSendUnsent;
+        Assert.IsTrue(
+            (pendingAfterWrite == 3 && unsentAfterWrite == 3)
+            || (pendingAfterWrite == 0 && unsentAfterWrite == 3)
+            || (pendingAfterWrite == 0 && unsentAfterWrite == 0),
+            "after a 3-byte write the stream reports queued, credited, or already framed bytes");
+        Assert.IsTrue(unsentAfterWrite >= pendingAfterWrite);
+        await outbound.WaitForSendRoomAsync().AsTask().WaitAsync(cancel.Token);
         var buffer = new byte[3];
         Assert.AreEqual(3, await inbound.ReadAsync(buffer, cancel.Token));
+        DateTime drainUntil = DateTime.UtcNow.AddSeconds(5);
+        while ((outbound.StreamSendPending != 0 || outbound.StreamSendUnsent != 0) && DateTime.UtcNow < drainUntil)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.AreEqual(0, outbound.StreamSendPending);
+        Assert.AreEqual(0, outbound.StreamSendUnsent);
         outbound.Abort(QuicAbortDirection.Write, 42);
         DateTime until = DateTime.UtcNow.AddSeconds(5);
-        while (!inbound.ClientResetObserved && DateTime.UtcNow < until)
+        while (!pair.Server.SessionForTest.PeerResetSeen((ulong)inbound.Id) && DateTime.UtcNow < until)
         {
             await Task.Delay(10, cancel.Token);
         }
 
         Assert.IsTrue(inbound.ClientResetObserved, "the peer reset is visible on the receiving stream");
-        Assert.IsTrue(pair.Server.SessionForTest.PeerResetSeen((ulong)inbound.Id) || inbound.ClientResetObserved);
+        Assert.IsTrue(pair.Server.SessionForTest.PeerResetSeen((ulong)inbound.Id),
+            "the server session recorded the peer RESET_STREAM");
     }
 
     private static void RequireLinuxLoop()
