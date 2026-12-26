@@ -94,18 +94,22 @@ internal static unsafe partial class SocketOptionInterop
         {
             const int Count = 11;
             // The kernel pulls the UDP header before running the reuseport filter, so positive offsets are
-            // relative to the UDP payload (QUIC packet byte 0). A negative absolute load resolves against the
-            // network header (SKF_NET_OFF); adding the IP header length reaches the UDP source port.
+            // relative to the UDP payload (QUIC packet byte 0). One halfword load reads both the header form bit
+            // and the first connection ID byte, keeping the short-header path to a single packet load. A negative
+            // absolute load resolves against the network header (SKF_NET_OFF); adding the IP header length
+            // reaches the UDP source port.
             uint ipHeaderBytes = socket.AddressFamily == AddressFamily.InterNetworkV6 ? 40u : 20u;
             uint sourcePortOffset = 0xfff00000u + ipHeaderBytes;
             SockFilter* filters = stackalloc SockFilter[Count];
             filters[0] = new SockFilter { Code = 0x80, K = 0 };
             filters[1] = new SockFilter { Code = 0x35, Jt = 0, Jf = 6, K = 2 };
-            filters[2] = new SockFilter { Code = 0x30, K = 0 };
-            filters[3] = new SockFilter { Code = 0x45, Jt = 4, Jf = 0, K = 0x80 };
-            filters[4] = new SockFilter { Code = 0x30, K = 1 };
+            filters[2] = new SockFilter { Code = 0x28, K = 0 };
+            filters[3] = new SockFilter { Code = 0x45, Jt = 4, Jf = 0, K = 0x8000 };
+            filters[4] = new SockFilter { Code = 0x54, K = 0xff };
             filters[5] = new SockFilter { Code = 0xa4, K = scidMask };
-            filters[6] = new SockFilter { Code = 0x94, K = (uint)shardCount };
+            filters[6] = (shardCount & (shardCount - 1)) == 0
+                ? new SockFilter { Code = 0x54, K = (uint)(shardCount - 1) }
+                : new SockFilter { Code = 0x94, K = (uint)shardCount };
             filters[7] = new SockFilter { Code = 0x16, K = 0 };
             filters[8] = new SockFilter { Code = 0x28, K = sourcePortOffset };
             filters[9] = new SockFilter { Code = 0x94, K = (uint)shardCount };
