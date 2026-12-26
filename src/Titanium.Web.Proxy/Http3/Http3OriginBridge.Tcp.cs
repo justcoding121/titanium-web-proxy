@@ -484,21 +484,42 @@ internal static partial class Http3OriginBridge
         return fallback;
     }
 
-    /// <summary>True when the unread window already holds a header block terminator.</summary>
+    /// <summary>
+    ///     True when the unread window already holds a complete origin header block.
+    ///     Leading blank lines are ignored: RFC 9112 allows them before the status line, and a
+    ///     bare <c>\n\n</c> is not a finished response head.
+    /// </summary>
     internal static bool HeaderBlockReady(HttpStream stream)
     {
         var span = stream.UnreadSpan;
-        for (var i = 0; i < span.Length; i++)
+        var i = 0;
+        while (i < span.Length && (span[i] == (byte)'\r' || span[i] == (byte)'\n'))
+        {
+            i++;
+        }
+
+        var sawStatus = false;
+        var lineStart = i;
+        for (; i < span.Length; i++)
         {
             if (span[i] != (byte)'\n')
+            {
                 continue;
-            if (i > 0 && span[i - 1] == (byte)'\n')
-                return true;
-            if (i >= 3
-                && span[i - 1] == (byte)'\r'
-                && span[i - 2] == (byte)'\n'
-                && span[i - 3] == (byte)'\r')
-                return true;
+            }
+
+            var lineLen = i - lineStart;
+            if (lineLen > 0 && span[i - 1] == (byte)'\r')
+            {
+                lineLen--;
+            }
+
+            if (lineLen == 0)
+            {
+                return sawStatus;
+            }
+
+            sawStatus = true;
+            lineStart = i + 1;
         }
 
         return false;

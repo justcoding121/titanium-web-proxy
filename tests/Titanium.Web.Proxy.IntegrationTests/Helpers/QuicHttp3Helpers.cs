@@ -374,7 +374,8 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
         IPEndPoint remoteEndPoint,
         string sniHost,
         RemoteCertificateValidationCallback? validationCallback = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        QuicReceiveWindowSizes? receiveWindowSizes = null)
     {
         var options = new QuicClientConnectionOptions
         {
@@ -392,6 +393,10 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
                         cert != null && TestCertificateAuthority.Validate(cert, errors))
             }
         };
+        if (receiveWindowSizes != null)
+        {
+            options.InitialReceiveWindowSizes = receiveWindowSizes;
+        }
 
         var connection = await QuicConnection.ConnectAsync(options, cancellationToken);
         var client = new QuicHttp3Client(connection);
@@ -879,6 +884,10 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
 
         return new H3Tunnel(stream, status, decoded);
     }
+
+    /// <summary>Opens a bidirectional HTTP/3 request stream so a test can write frames itself.</summary>
+    public Task<QuicStream> OpenBidirectionalStreamAsync(CancellationToken cancellationToken = default) =>
+        connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).AsTask();
 
     /// <summary>Opens a GET stream and finishes the request writes without reading the response.</summary>
     public async Task<QuicStream> StartGetAsync(

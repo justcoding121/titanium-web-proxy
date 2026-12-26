@@ -2775,8 +2775,7 @@ public sealed class ManagedQuicStream : Stream
     {
         get
         {
-            if (PeerStoppedSending || Volatile.Read(ref _writeAborted) != 0 || PeerResetPending
-                || _session.PeerResetSeen((ulong)Id))
+            if (PeerStoppedSending || Volatile.Read(ref _writeAborted) != 0 || PeerResetPending)
             {
                 return true;
             }
@@ -2784,6 +2783,14 @@ public sealed class ManagedQuicStream : Stream
             if (_session.TryGetPeerReset((ulong)Id, _offset, out long error))
             {
                 _peerResetError = error;
+                Volatile.Write(ref _peerReset, 1);
+                return true;
+            }
+
+            // The session flag survives a retired stream. Copy it onto this stream so a later
+            // session dispose cannot hide a reset the driver already observed.
+            if (_session.PeerResetSeen((ulong)Id))
+            {
                 Volatile.Write(ref _peerReset, 1);
                 return true;
             }

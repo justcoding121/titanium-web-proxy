@@ -126,8 +126,6 @@ internal sealed class H3OneThreadHttpDriver
     private bool _counted;
     private ValueTaskAwaiter<int> _readAwaiter;
     private bool _waitingRead;
-    private bool _requestEndWaited;
-    private int _headerReadCount;
     private bool _pausedForRoom;
     private int _bytesSinceFlush;
     private int _relayHeld;
@@ -236,11 +234,6 @@ internal sealed class H3OneThreadHttpDriver
         _readAwaiter = default;
         if (count > 0)
         {
-            if (_headers == null)
-            {
-                _headerReadCount++;
-            }
-
             _filled += count;
         }
 
@@ -417,7 +410,6 @@ internal sealed class H3OneThreadHttpDriver
             && !hasBody
             && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
         {
-            _requestEndWaited = true;
             WaitForRequestEnd();
             return;
         }
@@ -569,6 +561,7 @@ internal sealed class H3OneThreadHttpDriver
                 _originFd = (int)origin.TcpSocket.Handle;
                 _loop.SetOriginHandler(_originFd, OnOriginWritable);
                 _loop.ModifyOrigin(_originFd, write: true);
+                OnOriginWritable(0);
                 return;
             }
         }
@@ -647,12 +640,6 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
-    private void WatchOrigin()
-    {
-        _originFd = (int)_origin!.TcpSocket.Handle;
-        _loop.WatchOrigin(_originFd, OnOriginReady);
-    }
-
     private void UnwatchOrigin()
     {
         if (_originFd > 1)
@@ -679,6 +666,12 @@ internal sealed class H3OneThreadHttpDriver
                     Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
                 }
 
+                return;
+            }
+
+            if (_pendingWrite != null)
+            {
+                OnOriginWritable(events);
                 return;
             }
 
@@ -769,6 +762,7 @@ internal sealed class H3OneThreadHttpDriver
     {
         if (!TryPeekHead(_origin!.Stream.UnreadSpan, out var status, out var contentLength, out var chunked, out var close))
         {
+            Fail(new Http3StreamException(Http3ErrorCode.FrameError, "The origin status line could not be read."));
             return;
         }
 
@@ -871,12 +865,6 @@ internal sealed class H3OneThreadHttpDriver
                 // The socket is empty. Its next readiness event continues the body.
                 return;
             }
-        }
-
-        if (!_headersWritten)
-        {
-            WriteClient(ReadOnlyMemory<byte>.Empty);
-            return;
         }
 
         if (!_writePending)
@@ -1243,16 +1231,10 @@ internal sealed class H3OneThreadHttpDriver
             return false;
         }
 
-        if (_requestEndWaited || length <= 8192)
-        {
-            var frame = CopyFrame(type, header, (int)length);
-            _pendingWrite = null;
-            UnwatchOrigin();
-            ReleaseOrigin(close: true);
-            HandoffBeforeWrite(frame, reason);
-            return true;
-        }
-
+        // Loop-off takes every eligible GET on the flat runner, which retries a dead pooled
+        // origin once and then answers 503. Hand the same request there even when the FIN
+        // arrived after HEADERS or the header block is small: the complex path maps that
+        // origin close to 502 and the two modes disagree.
         _pendingWrite = null;
         UnwatchOrigin();
         ReleaseOrigin(close: true);
@@ -1521,12 +1503,8 @@ internal sealed class H3OneThreadHttpDriver
             return false;
         }
 
+        // IndexOfHeaderEnd already required a newline, so the status line always ends.
         var lineEnd = span.IndexOf((byte)'\n');
-        if (lineEnd < 0)
-        {
-            return false;
-        }
-
         var statusLine = span.Slice(0, lineEnd);
         if (statusLine.Length > 0 && statusLine[^1] == (byte)'\r')
         {

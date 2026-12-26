@@ -42,6 +42,7 @@ internal sealed class H3FlatRequestRunner
     private const int PhaseBody = 5;
     private const int PhaseClient = 6;
     private const int PhaseComplex = 7;
+    private const int PhaseRequestEnd = 8;
 
     // Sharded so the rent and the return of a runner are not one lock every stream on a connection fights over. The
     // capacity stays the process-wide 128.
@@ -83,6 +84,8 @@ internal sealed class H3FlatRequestRunner
     private bool _responseWritten;
     private bool _haveStatus;
     private bool _originEof;
+    private bool _requestEndWaited;
+    private byte[]? _endScratch;
     private int _httpStatus;
     private long _contentLength;
     private long _requestContentLength;
@@ -175,6 +178,8 @@ internal sealed class H3FlatRequestRunner
         _responseReady = 0;
         _haveStatus = false;
         _originEof = false;
+        _requestEndWaited = false;
+        ReturnEndScratch();
         _httpStatus = 0;
         _contentLength = -1;
         _requestContentLength = -1;
@@ -228,6 +233,9 @@ internal sealed class H3FlatRequestRunner
                     _writeAwaiter.GetResult();
                     _writeAwaiter = default;
                     Succeed();
+                    break;
+                case PhaseRequestEnd:
+                    OnRequestEndRead(_readAwaiter.GetResult());
                     break;
             }
         }
@@ -395,6 +403,24 @@ internal sealed class H3FlatRequestRunner
             && contentLengthKind != ContentLengthKind.Invalid
             && !hasTransferEncoding
             && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers);
+        // HEADERS can arrive before FIN. Handing that GET off maps a dead origin to 502, while the
+        // same request with FIN already present stays here and answers 503 after one retry.
+        if (!_requestEndWaited
+            && !_stream.IsAtReadEnd
+            && _filled == _frameHeader + _frameLength
+            && method is "GET" or "HEAD" or "DELETE" or "OPTIONS"
+            && protocol is null
+            && authority is not null
+            && path is not null
+            && contentLengthKind is ContentLengthKind.None or ContentLengthKind.Zero
+            && !hasTransferEncoding
+            && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
+        {
+            _requestEndWaited = true;
+            WaitForRequestEnd();
+            return;
+        }
+
         if ((!headersOnly && !streamingPost)
             || (isH2 && !headersOnly && !smallBody)
             || method is null
@@ -429,6 +455,64 @@ internal sealed class H3FlatRequestRunner
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
             _connection.EndPointForRunner, authority, _isHttps, _connection.AuthorityCache);
         OpenOrigin();
+    }
+
+    private void WaitForRequestEnd()
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(16);
+        _endScratch = scratch;
+        var read = _stream.ReadAsync(scratch.AsMemory(0, 16), _token);
+        if (read.IsCompletedSuccessfully)
+        {
+            OnRequestEndRead(read.GetAwaiter().GetResult());
+            return;
+        }
+
+        _phase = PhaseRequestEnd;
+        _readAwaiter = read.GetAwaiter();
+        _readAwaiter.UnsafeOnCompleted(_continue);
+    }
+
+    private void OnRequestEndRead(int count)
+    {
+        _readAwaiter = default;
+        _phase = 0;
+        var scratch = _endScratch;
+        _endScratch = null;
+        try
+        {
+            if (count > 0)
+            {
+                if (scratch != null)
+                {
+                    _stream.Unread(scratch.AsSpan(0, count));
+                }
+
+                ReturnLists();
+                HandoffFrame();
+                return;
+            }
+
+            ReturnLists();
+            AcceptFrame();
+        }
+        finally
+        {
+            if (scratch != null)
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
+        }
+    }
+
+    private void ReturnEndScratch()
+    {
+        var scratch = _endScratch;
+        _endScratch = null;
+        if (scratch != null)
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
     }
 
     private enum ContentLengthKind
@@ -630,17 +714,17 @@ internal sealed class H3FlatRequestRunner
         if (!_haveStatus)
         {
             var statusTask = _origin!.Stream.ReadResponseStatus(_token);
-            var status = statusTask.IsCompletedSuccessfully
-                ? statusTask.Result
-                : statusTask.AsTask().GetAwaiter().GetResult();
-            if (status == null)
+            if (!statusTask.IsCompletedSuccessfully)
             {
-                _originEof = true;
+                // HeaderBlockReady already saw a finished head, so the status line is in the
+                // buffer. If it is not, keep reading instead of blocking the fill.
                 return false;
             }
 
-            _haveStatus = true;
-            _httpStatus = status.Value.StatusCode;
+            if (!TakeOriginStatus(statusTask.Result))
+            {
+                return false;
+            }
         }
 
         if (!H3H1QpackResponseReader.TryReadBuffered(_origin!.Stream, _httpStatus, qpackContext: null, out var parsed)
@@ -673,6 +757,19 @@ internal sealed class H3FlatRequestRunner
         }
 
         StartComplex();
+        return true;
+    }
+
+    private bool TakeOriginStatus(ResponseStatusInfo? status)
+    {
+        if (status == null)
+        {
+            _originEof = true;
+            return false;
+        }
+
+        _haveStatus = true;
+        _httpStatus = status.Value.StatusCode;
         return true;
     }
 
@@ -958,6 +1055,7 @@ internal sealed class H3FlatRequestRunner
             return;
         Interlocked.Increment(ref Handoffs);
         ReturnLists();
+        ReturnEndScratch();
         var connection = _connection;
         var stream = _stream;
         var token = _token;
@@ -2196,6 +2294,7 @@ internal sealed class H3FlatRequestRunner
         if (Interlocked.Exchange(ref _settled, 1) != 0)
             return;
         ReturnWire();
+        ReturnEndScratch();
         if (_requestHeaders != null)
         {
             HeaderBuilder.Return(_requestHeaders);

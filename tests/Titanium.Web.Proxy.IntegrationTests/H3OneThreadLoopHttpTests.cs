@@ -2,22 +2,49 @@
 #pragma warning disable TWP001
 
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Linq;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Http3;
+using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
+
+internal static class H3OneThreadLoopCoverageInit
+{
+    [ModuleInitializer]
+    internal static void SetDumpPath()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
+        {
+            Environment.SetEnvironmentVariable(
+                "TITANIUM_H3_LOOP_COUNTS",
+                Path.Combine(Path.GetTempPath(), "h3-loop-counts-" + Guid.NewGuid().ToString("N")));
+        }
+    }
+}
 
 [TestClass]
 public sealed class H3OneThreadPeekHeadTests
@@ -68,6 +95,24 @@ public sealed class H3OneThreadPeekHeadTests
         Assert.IsFalse(chunked);
         Assert.IsFalse(close);
     }
+
+    [TestMethod]
+    public void Peek_TrimsTrailingSpacesAndSkipsALineWithoutAColon()
+    {
+        var bytes = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\nX-Note\r\nContent-Length: 12  \r\nX-Empty:\r\n\r\nbody-bytes!!");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(bytes, out var status, out var length, out var chunked, out var close));
+        Assert.AreEqual(200, status);
+        Assert.AreEqual(12, length);
+        Assert.IsFalse(chunked);
+        Assert.IsFalse(close);
+    }
+
+    [TestMethod]
+    public void Peek_RejectsAStatusCodeThatIsNotFollowedByASpace()
+    {
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 200OK\r\n\r\n"u8, out _, out _, out _, out _));
+    }
 }
 
 /// <summary>
@@ -92,6 +137,13 @@ public sealed class H3OneThreadLoopHttpTests
         }
 
         Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "1");
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
+        {
+            Environment.SetEnvironmentVariable(
+                "TITANIUM_H3_LOOP_COUNTS",
+                Path.Combine(Path.GetTempPath(), "h3-loop-counts-" + Guid.NewGuid().ToString("N")));
+        }
+
         Interlocked.Exchange(ref H3OneThreadHttpDriver.LoopCompletions, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.HandoffsBeforeWrite, 0);
         Interlocked.Exchange(ref H3OneThreadHttpDriver.HandoffsAfterHead, 0);
@@ -601,7 +653,6 @@ public sealed class H3OneThreadLoopHttpTests
         await using var client = await Connect(started.Port);
         var first = await client.SendAsync("GET", Authority(origin.Port), "/leftover");
         Assert.AreEqual(200, first.StatusCode, first.TextBody);
-        await Task.Delay(80);
         var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
         Assert.AreEqual(200, second.StatusCode, second.TextBody);
         Assert.AreEqual("ok-get", second.TextBody);
@@ -958,6 +1009,2173 @@ public sealed class H3OneThreadLoopHttpTests
         }
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task EmptyStream_HandsOffAndTheNextGetStillWorks()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("empty-stream", out var before);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            stream.CompleteWrites();
+            try
+            {
+                var buf = new byte[16];
+                _ = await stream.ReadAsync(buf);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("empty-stream", out var after);
+        Assert.IsTrue(after > before, Counters("an empty request stream must hand off as empty-stream"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DataBeforeHeaders_HandsOffAsTheFirstFrame()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("first-frame-not-headers", out var before);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("first-frame-not-headers", out var after);
+        Assert.IsTrue(after > before, Counters("a DATA frame before HEADERS must leave the loop"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TruncatedHeadersFrame_FailsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            await stream.WriteAsync(new byte[] { 0x01 });
+            stream.CompleteWrites();
+            try
+            {
+                var buf = new byte[16];
+                var read = await stream.ReadAsync(buf);
+                Assert.AreEqual(0, read, "a truncated HEADERS frame must not produce a response");
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            {
+            }
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a truncated HEADERS frame must not finish on the loop"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task InvalidQpack_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("qpack-decode-failed", out var before);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, new byte[] { 0xFF, 0xFF, 0xFF, 0xFF }, CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("qpack-decode-failed", out var after);
+        Assert.IsTrue(after > before, Counters("undecodable QPACK must leave the loop before the origin write"));
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+        catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+        {
+            await using var retry = await Connect(started.Port);
+            var response = await retry.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Get_FinAfterHeaders_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/get"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        await Task.Delay(80);
+        stream.CompleteWrites();
+        var status = await QuicHttp3Client.ReadStatusAsync(stream);
+        Assert.AreEqual(200, status);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose FIN arrives after HEADERS must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Get_DataAfterHeaders_HandsOffAtRequestEnd()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var extraBefore);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Task.Delay(80);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var extraAfter);
+        Assert.IsTrue(extraAfter > extraBefore, Counters("DATA after GET HEADERS must leave the loop as request-end-extra-frame"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_FinAfterHeaders_ReturnsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/get"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        await Task.Delay(80);
+        stream.CompleteWrites();
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream));
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this delayed FIN");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_DataAfterHeaders_HandsOffTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Task.Delay(80);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for DATA after HEADERS");
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Get_DataAlreadyBufferedAfterHeaders_HandsOffAtRequestEnd()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var extraBefore);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var extraAfter);
+        Assert.IsTrue(extraAfter > extraBefore, Counters("DATA already buffered after GET HEADERS must leave the loop as request-end-extra-frame"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_DataAlreadyBufferedAfterHeaders_HandsOffTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for DATA already buffered after HEADERS");
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TimeoutPath_DataAfterHeaders_HandsOffWithoutTheFlatRunner()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
+        await using var client = await Connect(started.Port);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TinyClientWindow_HeadWrite_StillReturnsTheHead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, started.Port),
+            "localhost",
+            receiveWindowSizes: new QuicReceiveWindowSizes
+            {
+                Connection = 8 * 1024,
+                LocallyInitiatedBidirectionalStream = 1024,
+                RemotelyInitiatedBidirectionalStream = 1024,
+                UnidirectionalStream = 1024,
+            });
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "HEAD"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/head"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        stream.CompleteWrites();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a tiny-window HEAD must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TinyClientWindow_LargeHead_StillReturnsTheHead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, started.Port),
+            "localhost",
+            receiveWindowSizes: new QuicReceiveWindowSizes
+            {
+                Connection = 8 * 1024,
+                LocallyInitiatedBidirectionalStream = 1024,
+                RemotelyInitiatedBidirectionalStream = 1024,
+                UnidirectionalStream = 1024,
+            });
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "HEAD"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/big-head"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        stream.CompleteWrites();
+        await Task.Delay(200);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a tiny-window HEAD with a large origin head must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TinyClientWindow_BurstWithoutAnImmediateRead_StillCompletes()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, started.Port),
+            "localhost",
+            receiveWindowSizes: new QuicReceiveWindowSizes
+            {
+                Connection = 8 * 1024,
+                LocallyInitiatedBidirectionalStream = 1024,
+                RemotelyInitiatedBidirectionalStream = 1024,
+                UnidirectionalStream = 1024,
+            });
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        await Task.Delay(400);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var total = 0;
+        while (total < 262144)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "the held burst body must resume after the tiny-window client reads, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a tiny client window must still finish a burst after a delayed read"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TwoByteIncompleteFrameHeader_FillsAgain()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            await stream.WriteAsync(new byte[] { 0x40, 0x01 });
+            await Task.Delay(40);
+            stream.CompleteWrites();
+            try
+            {
+                var buf = new byte[16];
+                var read = await stream.ReadAsync(buf);
+                Assert.AreEqual(0, read, "a two-byte incomplete frame header must not produce a response");
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            {
+            }
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a two-byte incomplete frame header must not finish on the loop"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task InterimThenClose_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/1xx-close", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes after 100 Continue must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an origin that closes after 100 Continue must not count as a loop completion"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_PostInterimThenClose_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync(
+                "POST", Authority(origin.Port), "/1xx-close", "xyz"u8.ToArray(), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a POST whose origin closes after 100 Continue must not look like success");
+            Assert.AreNotEqual("posted", response.TextBody, "a closed interim POST must not be answered from the default origin body");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this interim POST close");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TimeoutPath_PostInterimThenClose_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync(
+                "POST", Authority(origin.Port), "/1xx-close", "xyz"u8.ToArray(), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a timeout-path POST whose origin closes after 100 Continue must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the timeout-path POST");
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this timeout-path interim POST close");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_GarbageOriginStatus_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/bad-status", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a garbage origin status must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this garbage origin status");
+        try
+        {
+            var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, after.StatusCode, after.TextBody);
+            Assert.AreEqual("ok-get", after.TextBody);
+        }
+        catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or AuthenticationException)
+        {
+            await using var retry = await Connect(started.Port);
+            var after = await retry.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, after.StatusCode, after.TextBody);
+            Assert.AreEqual("ok-get", after.TextBody);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SplitHeadersFrame_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/get"),
+        };
+        var payload = QpackEncoder.Encode(headers);
+        var frame = new byte[16 + payload.Length];
+        var written = Titanium.Http3.Http3FrameCodec.Write(frame, Titanium.Http3.Http3FrameType.Headers, payload);
+        await stream.WriteAsync(frame.AsMemory(0, Math.Max(1, written / 2)));
+        await Task.Delay(40);
+        await stream.WriteAsync(frame.AsMemory(written / 2, written - written / 2));
+        stream.CompleteWrites();
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream));
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a HEADERS frame split across reads must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LargeRequestHeaders_StayOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('a', 1800)) };
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose HEADERS exceed the first 1 KiB buffer must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PathWithoutALeadingSlash_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a path without a leading slash must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TransferEncodingGet_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("not-loop-get", out var reasonBefore);
+        try
+        {
+            var extra = new List<(string Name, string Value)> { ("transfer-encoding", "chunked") };
+            _ = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite > before, Counters("a GET with transfer-encoding must leave the loop"));
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("not-loop-get", out var reasonAfter);
+        Assert.IsTrue(reasonAfter > reasonBefore, Counters("transfer-encoding is a not-loop-get hand-off"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task GzipRequest_HandsOffWhenDecompressionIsOn()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, decompressRequests: true);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        try
+        {
+            var extra = new List<(string Name, string Value)> { ("content-encoding", "gzip") };
+            _ = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite > before, Counters("a gzip GET must leave the loop when request decompression is on"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Connect_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using var tunnel = await client.OpenClassicConnectAsync(Authority(origin.Port), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, tunnel.Status, "CONNECT is not a loop GET");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("CONNECT must not finish on the loop"));
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite > before, Counters("CONNECT must hand off before the origin write"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task MissingAuthority_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite > before, Counters("a GET without :authority must leave the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ContentLengthZero_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/zero");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual(string.Empty, response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a known-length empty body must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Origin500_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/500");
+        Assert.AreEqual(500, response.StatusCode, response.TextBody);
+        Assert.AreEqual("origin-fail", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a known-length 500 must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginCloseBeforeHead_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/close-before-head");
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes before the head must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an origin close before the head must not count as a loop completion"));
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginGarbageHead_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/bad-status", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a garbage origin head must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a garbage origin head must not count as a loop completion"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginUnreadableHead_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/bad-head");
+            Assert.AreNotEqual(200, response.StatusCode, "an unreadable origin head must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an unreadable origin head must not count as a loop completion"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IdlePooledOriginClose_OpensANewConnection()
+    {
+        await using var origin = CleartextOrigin.Start(closeIdleAfterFirst: true);
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-get", first.TextBody);
+        await Task.Delay(1000);
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "a pooled origin that closed while idle must be replaced, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IdlePooledOriginClose_RentDropsTheClosedSocket()
+    {
+        await using var origin = CleartextOrigin.Start(closeIdleAfterFirst: true);
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        await Task.Delay(410);
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "renting a closed pooled origin must open a new connection, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IdlePooledOriginClose_RentBeforeIdleDropOpensANewConnection()
+    {
+        await using var origin = CleartextOrigin.Start(closeIdleAfterFirst: true);
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var first = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-get", first.TextBody);
+        await Task.Delay(400);
+        var second = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "a rent that races the idle close must open a new connection, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_DuringAKnownLengthBody_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/hold-rest");
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!origin.HoldRestWaiting && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(origin.HoldRestWaiting, "the origin held the rest of the known-length body");
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        origin.ReleaseHoldRest();
+        await stream.DisposeAsync();
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var before);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var response = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var after);
+        Assert.IsTrue(after > before, Counters("an HTTPS origin must leave the loop before the origin write"));
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, Counters("an HTTPS origin must not finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_PooledOriginReset_RetriesTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+        Assert.AreEqual("ok-get", warm.TextBody);
+        var retry = await client.SendAsync("GET", Authority(origin.Port), "/reset-once");
+        Assert.AreEqual(200, retry.StatusCode, retry.TextBody);
+        Assert.AreEqual("ok-get", retry.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "the reset pooled connection must be retried, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this retry");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IncompleteFrameHeader_FillsTheBufferAndFailsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var junk = new byte[65536];
+            Array.Fill(junk, (byte)0x80);
+            await stream.WriteAsync(junk);
+            stream.CompleteWrites();
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var buf = new byte[16];
+                var read = await stream.ReadAsync(buf, cts.Token);
+                Assert.AreEqual(0, read, "an incomplete HEADERS length must not produce a response");
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+                stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.FrameError);
+            }
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an incomplete frame header must not finish on the loop"));
+        await using var next = await Connect(started.Port);
+        var response = await next.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HugeContentLength_HandsOffAfterTheHead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("known-length-too-large", out var before);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            _ = await client.SendAsync("GET", Authority(origin.Port), "/huge-cl", cancellationToken: cts.Token);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("known-length-too-large", out var after);
+        Assert.IsTrue(after > before, Counters("a Content-Length above int.MaxValue must leave the loop after the head"));
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a Content-Length above int.MaxValue must not finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginDropOnAccept_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start(dropOnAccept: true);
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that resets on accept must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an origin reset on accept must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginThatNeverReads_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start(neverRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('b', 3_200_000)) };
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra, cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that never reads must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an origin that never reads must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SplitOriginHead_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/split-head");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("an origin head split across reads must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_BeforeTheOriginHead_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/stall-head");
+        await Task.Delay(80);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        await Task.Delay(1600);
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginResetOnRequest_RetriesTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+        try
+        {
+            _ = await client.SendAsync("GET", Authority(origin.Port), "/reset-on-request");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        var recovered = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, recovered.StatusCode, recovered.TextBody);
+        Assert.AreEqual("ok-get", recovered.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "a reset during the origin request must open a new connection, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this retry");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ConcurrentGets_CloseTheIdleOriginWhenThePoolIsFull()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, maxCachedConnections: 1);
+        await using var client = await Connect(started.Port);
+        var first = client.SendAsync("GET", Authority(origin.Port), "/pair");
+        var second = client.SendAsync("GET", Authority(origin.Port), "/pair");
+        var results = await Task.WhenAll(first, second);
+        Assert.AreEqual(200, results[0].StatusCode, results[0].TextBody);
+        Assert.AreEqual(200, results[1].StatusCode, results[1].TextBody);
+        Assert.AreEqual("ok-get", results[0].TextBody);
+        Assert.AreEqual("ok-get", results[1].TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "two overlapping GETs must open two origin connections, accepts=" + origin.Accepts);
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task LargeHeaderGet_ThreeMegabytes_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('d', 3_200_000)) };
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a 3.2 MiB request header GET must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task SlowOriginRead_StillFinishesALargeHeaderGet()
+    {
+        await using var origin = CleartextOrigin.Start(stallThenRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('c', 3_200_000)) };
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose origin waits before reading must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IncompleteHeaders_FillTheReceiveBuffer()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var junk = new byte[65536];
+            Array.Fill(junk, (byte)0x80);
+            await stream.WriteAsync(junk);
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var buf = new byte[16];
+                var read = await stream.ReadAsync(buf, cts.Token);
+                Assert.AreEqual(0, read, "an unfinished HEADERS length that fills the receive buffer must not produce a response");
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+                stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.ExcessiveLoad);
+            }
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a filled incomplete HEADERS buffer must not finish on the loop"));
+        await using var next = await Connect(started.Port);
+        var response = await next.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginDropOnAccept_RetriesOrFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start(dropOnAccept: true);
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that resets on accept must not return 200");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the proxy connection");
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this drop");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginCloseBeforeHead_DoesNotReturnALoopSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/close-before-head", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes before the head must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this close");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_BlankOriginHeaderBlock_RetriesThenFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/blank-block", cancellationToken: cts.Token);
+        Assert.AreNotEqual(200, response.StatusCode, "an origin that closes after a blank header block must not look like success");
+        Assert.IsTrue(response.StatusCode >= 500, "a blank origin header block must fail the GET, status=" + response.StatusCode);
+        Assert.IsTrue(origin.Accepts >= 2, "a blank origin header block on a GET must be retried once, accepts=" + origin.Accepts + " status=" + response.StatusCode);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this retry");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_ImmediateBlankHeaderBlock_RetriesThenFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/blank-now", cancellationToken: cts.Token);
+        Assert.AreNotEqual(200, response.StatusCode, "an origin that closes on a blank header block must not look like success");
+        Assert.IsTrue(response.StatusCode >= 500, "an immediate blank origin header block must fail the GET, status=" + response.StatusCode);
+        Assert.IsTrue(origin.Accepts >= 2, "an immediate blank origin header block on a GET must be retried once, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this retry");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_LeadingBlankLinesThenARealHead_ReturnsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/lead-blank");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this leading blank head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_LeadingBlankLinesThenAFullHeadAfterTheStatusWait_ReturnsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/lead-blank-ready");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this delayed full head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_LeadingBlankLinesThenASplitHead_ReturnsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/lead-blank-split");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this split leading blank head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_LeadingBlankLinesThenACutHead_RetriesThenFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/lead-blank-cut", cancellationToken: cts.Token);
+        Assert.AreNotEqual(200, response.StatusCode, "an origin that closes after a status line must not look like success, body=" + response.TextBody + " accepts=" + origin.Accepts);
+        Assert.AreNotEqual("ok-get", response.TextBody, "a cut origin head must not be answered from a completed default response");
+        Assert.IsTrue(response.StatusCode >= 500, "a cut origin head after leading blanks must fail the GET, status=" + response.StatusCode);
+        Assert.IsTrue(origin.Accepts >= 2, "a cut origin head on a GET must be retried once, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this cut leading blank head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_TruncatedHeadersFrame_FailsTheStream()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            await stream.WriteAsync(new byte[] { 0x01 });
+            stream.CompleteWrites();
+            try
+            {
+                var buf = new byte[16];
+                var read = await stream.ReadAsync(buf);
+                Assert.AreEqual(0, read, "a truncated HEADERS frame must not produce a response");
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            {
+            }
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this truncated HEADERS frame");
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+        catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or AuthenticationException)
+        {
+            await using var retry = await Connect(started.Port);
+            var response = await retry.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TimeoutPath_BlankOriginHeaderBlock_RetriesThenFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/blank-block", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes after a blank header block must not look like success");
+            Assert.IsTrue(response.StatusCode >= 500, "a blank origin header block on the timeout path must fail the GET, status=" + response.StatusCode);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 2, "a blank origin header block on a timeout-path GET must be retried once, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this timeout-path retry");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TimeoutPath_CancelDuringASplitOriginHead_DoesNotHang()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
+        await using var client = await Connect(started.Port);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/stall-after-status", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a cancelled GET must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this cancelled timeout-path GET");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task KnownLengthHeadWithABadHeaderLine_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/bad-head-cl", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a known-length head with a bad header line must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a known-length head with a bad header line must not count as a loop completion"));
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Get_FinImmediatelyAfterHeaders_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/get"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        stream.CompleteWrites();
+        var status = await QuicHttp3Client.ReadStatusAsync(stream);
+        Assert.AreEqual(200, status);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose FIN follows HEADERS immediately must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TruncatedFrameAfterHeaders_HandsOffAtRequestEnd()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var before);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Task.Delay(80);
+            await stream.WriteAsync(new byte[] { 0x01 });
+            stream.CompleteWrites();
+            try
+            {
+                var buf = new byte[16];
+                _ = await stream.ReadAsync(buf);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException or AuthenticationException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("request-end-extra-frame", out var after);
+        Assert.IsTrue(after > before, Counters("a truncated frame after GET HEADERS must leave the loop as request-end-extra-frame"));
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a truncated frame after HEADERS must not finish on the loop"));
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+        catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or AuthenticationException)
+        {
+            await using var retry = await Connect(started.Port);
+            var response = await retry.SendAsync("GET", Authority(origin.Port), "/get");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-get", response.TextBody);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_WhileWaitingForTheRequestEnd_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Task.Delay(80);
+            stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+            try
+            {
+                var buf = new byte[16];
+                _ = await stream.ReadAsync(buf);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a reset while the loop waits for the request end must not finish on the loop"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginResetDuringALargeWrite_RetriesTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start(stallSecondRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 2_000_000);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('p', 1_000_000)) };
+        var retry = await client.SendAsync("GET", Authority(origin.Port), "/reset-once", extraRequestHeaders: extra);
+        Assert.AreEqual(200, retry.StatusCode, retry.TextBody);
+        Assert.AreEqual("ok-get", retry.TextBody);
+        Assert.AreEqual(1, origin.Resets, "the origin must reset the pooled connection during the large write");
+        Assert.IsTrue(origin.Accepts >= 2, "the GET must be retried on a new origin connection, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this retry");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task SlowOriginDrain_StillFinishesALargeHeaderGet()
+    {
+        await using var origin = CleartextOrigin.Start(slowRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('e', 3_200_000)) };
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose origin drains slowly must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginThatPausesMidRead_StillFinishesALargeHeaderGet()
+    {
+        await using var origin = CleartextOrigin.Start(stallMidRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('f', 3_200_000)) };
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a GET whose origin pauses mid-read must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SmallClientWindow_PausesTheBodyWriteThenCompletes()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await ConnectWithSmallWindows(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        await Task.Delay(400);
+        var total = 0;
+        while (total < 262144)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "the paused 256 KiB body must resume after the small-window client reads, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a small client window must still finish the body on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TinyClientWindow_HoldsTheBodyWriteUntilTheClientReads()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, started.Port),
+            "localhost",
+            receiveWindowSizes: new QuicReceiveWindowSizes
+            {
+                Connection = 8 * 1024,
+                LocallyInitiatedBidirectionalStream = 1024,
+                RemotelyInitiatedBidirectionalStream = 1024,
+                UnidirectionalStream = 1024,
+            });
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        await Task.Delay(500);
+        var total = 0;
+        while (total < 262144)
+        {
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "the held 256 KiB body must resume after the tiny-window client reads, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a tiny client window must still finish the body on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ForcedSendPause_ParksTheLoopBodyWriteUntilTheClientReads()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        Assert.IsTrue(ForcePauseOnceOnProxy(started) > 0, "the proxy listener must expose the accepted session");
+        var total = 0;
+        while (total < 262144)
+        {
+            ForcePauseOnceOnProxy(started);
+            var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+            Assert.IsNotNull(next, "the parked 256 KiB body must resume after the client reads, got=" + total);
+            total += next!.Length;
+        }
+
+        Assert.AreEqual(262144, total);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("a forced send pause must still finish the body on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ForcedSendPause_ClientResetEndsTheParkedWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var warm = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+
+        await using (var stream = await client.StartGetAsync(Authority(origin.Port), "/burst"))
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+            Assert.IsTrue(ForcePauseOnceOnProxy(started) > 0, "the proxy listener must expose the accepted session");
+            await Task.Delay(50, cts.Token);
+            stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        }
+
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DataFrameWithTrailingBytes_HandsOffTheUnreadBytes()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("first-frame-not-headers", out var before);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var frame = new byte[16];
+            var written = Titanium.Http3.Http3FrameCodec.Write(frame, Titanium.Http3.Http3FrameType.Data, "xyz"u8);
+            var packet = new byte[written + 4];
+            frame.AsSpan(0, written).CopyTo(packet);
+            packet[written] = 0x01;
+            packet[written + 1] = 0x02;
+            packet[written + 2] = 0x03;
+            packet[written + 3] = 0x04;
+            await stream.WriteAsync(packet);
+            stream.CompleteWrites();
+            try
+            {
+                _ = await QuicHttp3Client.ReadStatusAsync(stream);
+            }
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("first-frame-not-headers", out var after);
+        Assert.IsTrue(after > before, Counters("a DATA frame with trailing bytes must leave the loop as first-frame-not-headers"));
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_AfterTheFirstBodyBytes_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
+        var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
+        Assert.IsNotNull(first);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientThatDoesNotReadASixteenMegabyteBody_KeepsTheWriteBounded()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/flood16");
+        await Task.Delay(2000);
+        Assert.IsTrue(
+            origin.FloodBytesWritten < 16 * 1024 * 1024,
+            "a client that does not read must stop the origin before a 16 MiB body is buffered, wrote="
+            + origin.FloodBytesWritten);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.RelayOutstandingBytesForTest <= 2 * 65536,
+            "outstanding relay bytes=" + H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_AfterHeadersBeforeFin_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.OpenBidirectionalStreamAsync();
+        var headers = new List<(string, string)>
+        {
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", Authority(origin.Port)),
+            (":path", "/stall-head"),
+        };
+        await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+        await Task.Delay(80);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        await Task.Delay(400);
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_SplitOriginHead_StillReturnsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/split-head");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this split head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_IncompleteOriginHeaders_RetriesThenFailsTheGet()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/trunc-head", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes mid-header must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 2, "an incomplete origin head on a GET must be retried once, accepts=" + origin.Accepts);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this truncated head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_UnreadableOriginHead_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/bad-head", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an unreadable origin head must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the proxy connection");
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this unreadable head");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopCounts_AreWrittenWhenTheDumpPathIsSet()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("the dump GET must finish on the loop"));
+        H3OneThreadHttpDriver.DumpHttpCounts();
+        var path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS") + ".http";
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        string? text = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(path))
+            {
+                text = File.ReadAllText(path);
+                if (text.Contains("loop=", StringComparison.Ordinal))
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.IsNotNull(text, "the loop count dump must write " + path);
+        Assert.IsTrue(text!.Contains("loop=", StringComparison.Ordinal), text);
+        StringAssert.Contains(text, "beforeWrite=");
+        StringAssert.Contains(text, "afterHead=");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SplitInterim1xx_HandsOffThenReadsTheFinalHead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsAfterHead;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/1xx-split");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("after-1xx", response.TextBody);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.HandoffsAfterHead > before,
+            Counters("a split 1xx must hand off after the interim head"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ChunkedOriginReset_DuringTheRelay_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/chunked-reset", cancellationToken: cts.Token);
+            Assert.AreNotEqual(
+                "partial-body",
+                response.TextBody,
+                "an origin reset before the last chunk must not look like a complete chunked body");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("a chunked origin reset must not count as a loop completion"));
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_SplitInterim1xx_ReturnsTheFinalHead()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/1xx-split");
+        Assert.IsTrue(
+            response.StatusCode is 100 or 200,
+            "a split 1xx must surface the interim or final status, got=" + response.StatusCode);
+        if (response.StatusCode == 200)
+        {
+            Assert.AreEqual("after-1xx", response.TextBody);
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this split 1xx");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginCloseAfterTheRequestBody_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, accessLog: true);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync(
+                "POST", Authority(origin.Port), "/drop-after-body", "xyz"u8.ToArray(), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that closes after the request body must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this close after the body");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_ClientResetDuringTheRequest_FailsTheStream()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", Authority(origin.Port)),
+                (":path", "/get"),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            await Task.Delay(80);
+            stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        }
+
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this client reset");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_WhileTheKnownLengthBodyIsFlowing_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/hold-rest");
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!origin.HoldRestWaiting && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(origin.HoldRestWaiting, "the origin held the rest of the known-length body");
+        origin.ReleaseHoldRest();
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task SmallClientWindow_HeadWrite_StillReturnsTheHead()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await ConnectWithSmallWindows(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("HEAD", Authority(origin.Port), "/head");
+        Assert.AreEqual(200, response.StatusCode);
+        Assert.AreEqual(string.Empty, response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("a small-window HEAD must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ChunkedOriginBadChunk_DuringTheRelay_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/chunked-bad", cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an illegal chunk size must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an illegal chunk must not count as a loop completion"));
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task OriginDropOnAccept_DuringALargeHeaderWrite_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start(dropOnAccept: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000);
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('z', 3_200_000)) };
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get", extraRequestHeaders: extra, cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that resets during a large write must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions, Counters("an origin reset during a large write must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task LoopOff_OriginBlankBlockAfterThePostBody_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, accessLog: true);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync(
+                "POST", Authority(origin.Port), "/blank-block", "xyz"u8.ToArray(), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an origin that answers a POST with a blank header block must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this blank POST head");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TimeoutPath_OriginBlankBlockAfterThePostBody_DoesNotReturnSuccess()
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
+        await using var client = await Connect(started.Port);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var response = await client.SendAsync(
+                "POST", Authority(origin.Port), "/blank-block", "xyz"u8.ToArray(), cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "a POST whose origin answers with a blank header block must not look like success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, "the loop stayed off for this timeout-path POST");
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ClientReset_DuringABurstBody_EndsTheStream()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/burst");
+        await Task.Delay(15);
+        stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        await stream.DisposeAsync();
+        var after = await client.SendAsync("GET", Authority(origin.Port), "/get");
+        Assert.AreEqual(200, after.StatusCode, after.TextBody);
+        Assert.AreEqual("ok-get", after.TextBody);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task IdentityTransferEncoding_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/te-identity");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before, Counters("an identity transfer-encoding must stay on the loop"));
+    }
+
+    [TestMethod]
+    public void Peek_RejectsChunkedSearchWhenTheCodingIsAbsent()
+    {
+        var bytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nxyz");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(bytes, out var status, out var length, out var chunked, out var close));
+        Assert.AreEqual(200, status);
+        Assert.AreEqual(3, length);
+        Assert.IsFalse(chunked);
+        Assert.IsFalse(close);
+    }
+
     private static string Counters(string why) =>
         why
         + " loop=" + H3OneThreadHttpDriver.LoopCompletions
@@ -969,13 +3187,33 @@ public sealed class H3OneThreadLoopHttpTests
     private static Task<QuicHttp3Client> Connect(int port) =>
         QuicHttp3Client.ConnectAsync(new IPEndPoint(IPAddress.Loopback, port), "localhost");
 
-    private static Running StartProxy(int originPort, int maxDecodedHeaderListBytes = 0)
+    private static Task<QuicHttp3Client> ConnectWithSmallWindows(int port) =>
+        QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, port),
+            "localhost",
+            receiveWindowSizes: new QuicReceiveWindowSizes
+            {
+                Connection = 32 * 1024,
+                LocallyInitiatedBidirectionalStream = 8 * 1024,
+                RemotelyInitiatedBidirectionalStream = 8 * 1024,
+                UnidirectionalStream = 8 * 1024,
+            });
+
+    private static Running StartProxy(
+        int originPort,
+        int maxDecodedHeaderListBytes = 0,
+        bool forwardCleartext = true,
+        bool decompressRequests = false,
+        string? forwardHost = null,
+        int maxCachedConnections = 0,
+        bool accessLog = false,
+        int requestTimeoutSeconds = 0)
     {
         var quicEp = new TransparentQuicProxyEndPoint(IPAddress.Loopback, 0)
         {
-            ForwardHost = "127.0.0.1",
+            ForwardHost = forwardHost ?? "127.0.0.1",
             ForwardPort = originPort,
-            ForwardCleartext = true,
+            ForwardCleartext = forwardCleartext,
         };
         quicEp.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -995,6 +3233,26 @@ public sealed class H3OneThreadLoopHttpTests
             proxy.MaxDecodedHeaderListBytes = maxDecodedHeaderListBytes;
         }
 
+        if (decompressRequests)
+        {
+            proxy.RequestDecompression = new RequestDecompressionConfig { Enabled = true };
+        }
+
+        if (maxCachedConnections > 0)
+        {
+            proxy.MaxCachedConnections = maxCachedConnections;
+        }
+
+        if (accessLog)
+        {
+            proxy.LiteAccessLogSink = new DiscardAccessLog();
+        }
+
+        if (requestTimeoutSeconds > 0)
+        {
+            proxy.RequestTimeoutSeconds = requestTimeoutSeconds;
+        }
+
         proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
         proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
         proxy.CertificateManager.SaveFakeCertificates = false;
@@ -1006,6 +3264,13 @@ public sealed class H3OneThreadLoopHttpTests
         proxy.AddEndPoint(quicEp);
         proxy.Start();
         return new Running(proxy, quicEp.Port);
+    }
+
+    private sealed class DiscardAccessLog : Titanium.Web.Proxy.Network.ILiteAccessLogSink
+    {
+        public void Record(in Titanium.Web.Proxy.Network.LiteAccessLogRecord record)
+        {
+        }
     }
 
     private sealed class Running : IDisposable
@@ -1020,7 +3285,64 @@ public sealed class H3OneThreadLoopHttpTests
 
         internal int Port { get; }
 
+        internal ProxyServer Proxy => _proxy;
+
         public void Dispose() => _proxy.Dispose();
+    }
+
+    private static int ForcePauseOnceOnProxy(Running started)
+    {
+        var paused = 0;
+        foreach (var endPoint in started.Proxy.ProxyEndPoints)
+        {
+            if (endPoint is not TransparentQuicProxyEndPoint quic)
+            {
+                continue;
+            }
+
+            paused += ForcePauseOnceOnListener(quic.ManagedQuicListener);
+            paused += ForcePauseOnceOnListener(quic.LoopbackV4ManagedQuicListener);
+        }
+
+        return paused;
+    }
+
+    private static int ForcePauseOnceOnListener(object? listener)
+    {
+        if (listener is null)
+        {
+            return 0;
+        }
+
+        var field = listener.GetType().GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field?.GetValue(listener) is not IEnumerable connections)
+        {
+            return 0;
+        }
+
+        var paused = 0;
+        foreach (var entry in connections)
+        {
+            var tracked = entry?.GetType().GetProperty("Value")?.GetValue(entry) ?? entry;
+            if (tracked is null)
+            {
+                continue;
+            }
+
+            var session = tracked.GetType().GetProperty("Session", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                ?.GetValue(tracked);
+            var method = session?.GetType()
+                .GetMethod("ForcePauseOnceForTest", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (method is null)
+            {
+                continue;
+            }
+
+            method.Invoke(session, null);
+            paused++;
+        }
+
+        return paused;
     }
 
     private sealed class CleartextOrigin : IAsyncDisposable
@@ -1029,6 +3351,12 @@ public sealed class H3OneThreadLoopHttpTests
         private readonly CancellationTokenSource _cts = new();
         private readonly bool _closeAfterFirst;
         private readonly bool _stallSecondRead;
+        private readonly bool _closeIdleAfterFirst;
+        private readonly bool _dropOnAccept;
+        private readonly bool _neverRead;
+        private readonly bool _slowRead;
+        private readonly bool _stallThenRead;
+        private readonly bool _stallMidRead;
         private int _accepts;
         private int _served;
         private int _lastPostBytes;
@@ -1041,11 +3369,26 @@ public sealed class H3OneThreadLoopHttpTests
         private int _pairArrived;
         private int _resets;
 
-        private CleartextOrigin(TcpListener listener, bool closeAfterFirst, bool stallSecondRead)
+        private CleartextOrigin(
+            TcpListener listener,
+            bool closeAfterFirst,
+            bool stallSecondRead,
+            bool closeIdleAfterFirst,
+            bool dropOnAccept,
+            bool neverRead,
+            bool slowRead,
+            bool stallThenRead,
+            bool stallMidRead)
         {
             _listener = listener;
             _closeAfterFirst = closeAfterFirst;
             _stallSecondRead = stallSecondRead;
+            _closeIdleAfterFirst = closeIdleAfterFirst;
+            _dropOnAccept = dropOnAccept;
+            _neverRead = neverRead;
+            _slowRead = slowRead;
+            _stallThenRead = stallThenRead;
+            _stallMidRead = stallMidRead;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _ = Task.Run(AcceptLoop);
         }
@@ -1068,11 +3411,60 @@ public sealed class H3OneThreadLoopHttpTests
 
         internal void ReleaseSlow() => _releaseSlow.Set();
 
-        internal static CleartextOrigin Start(bool closeAfterFirst = false, bool stallSecondRead = false)
+        internal static CleartextOrigin Start(
+            bool closeAfterFirst = false,
+            bool stallSecondRead = false,
+            bool closeIdleAfterFirst = false,
+            bool dropOnAccept = false,
+            bool neverRead = false,
+            bool slowRead = false,
+            bool stallThenRead = false,
+            bool stallMidRead = false)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return new CleartextOrigin(listener, closeAfterFirst, stallSecondRead);
+            return new CleartextOrigin(listener, closeAfterFirst, stallSecondRead, closeIdleAfterFirst, dropOnAccept, neverRead, slowRead, stallThenRead, stallMidRead);
+        }
+
+        private static int IndexOfHeaderEnd(byte[] buf, int filled)
+        {
+            for (var i = 3; i < filled; i++)
+            {
+                if (buf[i] == (byte)'\n' && buf[i - 1] == (byte)'\r' && buf[i - 2] == (byte)'\n' && buf[i - 3] == (byte)'\r')
+                {
+                    return i - 3;
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool ContainsAscii(byte[] buf, int filled, string token)
+        {
+            if (filled < token.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i <= filled - token.Length; i++)
+            {
+                var matched = true;
+                for (var j = 0; j < token.Length; j++)
+                {
+                    if (buf[i + j] != (byte)token[j])
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+
+                if (matched)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public async ValueTask DisposeAsync()
@@ -1114,7 +3506,71 @@ public sealed class H3OneThreadLoopHttpTests
             using (client)
             using (var stream = client.GetStream())
             {
-                var buf = new byte[8192];
+                if (_dropOnAccept)
+                {
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                    return;
+                }
+
+                if (_neverRead)
+                {
+                    try
+                    {
+                        client.Client.ReceiveBufferSize = 1024;
+                    }
+                    catch (SocketException)
+                    {
+                    }
+
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, _cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+
+                    return;
+                }
+
+                if (_stallThenRead)
+                {
+                    await Task.Delay(400, _cts.Token);
+                }
+
+                if (_stallMidRead)
+                {
+                    // Keep the origin receive window small so a 3.2 MiB write cannot finish in
+                    // one send. After a pause, drain slowly so OnOriginWritable resumes with a
+                    // partial send instead of completing the rest in one shot.
+                    try
+                    {
+                        client.Client.ReceiveBufferSize = 32 * 1024;
+                    }
+                    catch (SocketException)
+                    {
+                    }
+
+                    await Task.Delay(400, _cts.Token);
+                    var peek = new byte[1];
+                    _ = await stream.ReadAsync(peek, _cts.Token);
+                    await Task.Delay(300, _cts.Token);
+                    var drain = new byte[64];
+                    var drained = 1;
+                    while (drained < 96 * 1024)
+                    {
+                        var nDrain = await stream.ReadAsync(drain, _cts.Token);
+                        if (nDrain == 0)
+                        {
+                            return;
+                        }
+
+                        drained += nDrain;
+                        await Task.Delay(8, _cts.Token);
+                    }
+                }
+
+                var buf = new byte[_slowRead ? 512 : 8192];
                 var filled = 0;
                 var served = 0;
                 while (true)
@@ -1132,22 +3588,29 @@ public sealed class H3OneThreadLoopHttpTests
                         }
                     }
 
-                    var n = await stream.ReadAsync(buf.AsMemory(filled), _cts.Token);
+                    if (_slowRead)
+                    {
+                        await Task.Delay(2, _cts.Token);
+                    }
+
+                    var readWindow = _slowRead ? Math.Min(512, buf.Length - filled) : buf.Length - filled;
+                    var n = await stream.ReadAsync(buf.AsMemory(filled, readWindow), _cts.Token);
                     if (n == 0)
                     {
                         return;
                     }
 
                     filled += n;
-                    var text = Encoding.ASCII.GetString(buf, 0, filled);
-                    if (served > 0 && text.Contains(" /reset-once ", StringComparison.Ordinal))
+                    // HEAD reset the pooled socket as soon as the path arrived, before the 1 MiB
+                    // header block finished, so the rest of the write sees the reset.
+                    if (served > 0 && ContainsAscii(buf, filled, " /reset-once "))
                     {
                         Interlocked.Increment(ref _resets);
                         client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
                         return;
                     }
 
-                    var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    var headerEnd = IndexOfHeaderEnd(buf, filled);
                     if (headerEnd < 0)
                     {
                         if (filled == buf.Length)
@@ -1157,6 +3620,8 @@ public sealed class H3OneThreadLoopHttpTests
 
                         continue;
                     }
+
+                    var text = Encoding.ASCII.GetString(buf, 0, filled);
 
                     var bodyNeed = 0;
                     foreach (var line in text.Split("\r\n"))
@@ -1173,9 +3638,79 @@ public sealed class H3OneThreadLoopHttpTests
                         continue;
                     }
 
+                    if (text.Contains(" /drop-after-body ", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    if (text.Contains(" /blank-block ", StringComparison.Ordinal))
+                    {
+                        // Leave the blank block in the proxy buffer before the close so the
+                        // status fill stays incomplete and the runner has to resume it.
+                        await Write(stream, "\n\n");
+                        await Task.Delay(100, _cts.Token);
+                        return;
+                    }
+
+                    if (text.Contains(" /blank-now ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\n\n");
+                        return;
+                    }
+
+                    if (text.Contains(" /lead-blank-cut ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\n\n");
+                        await Task.Delay(40, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\n");
+                        await Task.Delay(80, _cts.Token);
+                        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                        return;
+                    }
+
+                    if (text.Contains(" /lead-blank-split ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\n\n");
+                        await Task.Delay(40, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\n");
+                        await Task.Delay(250, _cts.Token);
+                        await Write(stream, "Content-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+
+                    if (text.Contains(" /lead-blank-ready ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\n\n");
+                        await Task.Delay(150, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+
+                    if (text.Contains(" /lead-blank ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\n\n");
+                        await Task.Delay(150, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+
+                    if (text.Contains(" /stall-after-status ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\n");
+                        await Task.Delay(2000, _cts.Token);
+                        await Write(stream, "Content-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+
                     if (text.StartsWith("POST ", StringComparison.Ordinal))
                     {
                         Interlocked.Exchange(ref _lastPostBytes, bodyNeed);
+                        if (text.Contains(" /1xx-close ", StringComparison.Ordinal))
+                        {
+                            await Write(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+                            return;
+                        }
+
                         await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nposted");
                     }
                     else if (text.Contains(" /pair ", StringComparison.Ordinal))
@@ -1196,6 +3731,58 @@ public sealed class H3OneThreadLoopHttpTests
                     {
                         await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n");
                     }
+                    else if (text.Contains(" /big-head ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nX-Pad: " + new string('h', 3000) + "\r\nContent-Length: 7\r\n\r\n");
+                    }
+                    else if (text.Contains(" /te-identity ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 6\r\n\r\nok-get");
+                    }
+                    else if (text.Contains(" /zero ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    else if (text.Contains(" /500 ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\n\r\norigin-fail");
+                    }
+                    else if (text.Contains(" /close-before-head ", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                    else if (text.Contains(" /bad-status ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "NOT-HTTP\r\n\r\n");
+                        return;
+                    }
+                    else if (text.Contains(" /bad-head ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nNotAHeader\r\n\r\n");
+                        return;
+                    }
+                    else if (text.Contains(" /bad-head-cl ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nNotAHeader\r\nContent-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+                    else if (text.Contains(" /huge-cl ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\n\r\n");
+                        return;
+                    }
+                    else if (text.Contains(" /split-head ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\n");
+                        await stream.FlushAsync(_cts.Token);
+                        await Task.Delay(80, _cts.Token);
+                        await Write(stream, "Content-Length: 6\r\n\r\nok-get");
+                    }
+                    else if (text.Contains(" /stall-head ", StringComparison.Ordinal))
+                    {
+                        await Task.Delay(1500, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                    }
                     else if (text.Contains(" /204 ", StringComparison.Ordinal))
                     {
                         await Write(stream, "HTTP/1.1 204 No Content\r\n\r\n");
@@ -1204,9 +3791,32 @@ public sealed class H3OneThreadLoopHttpTests
                     {
                         await Write(stream, "HTTP/1.1 304 Not Modified\r\n\r\n");
                     }
+                    else if (text.Contains(" /1xx-close ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+                        return;
+                    }
+                    else if (text.Contains(" /1xx-split ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+                        await Task.Delay(150, _cts.Token);
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nafter-1xx");
+                    }
                     else if (text.Contains(" /1xx ", StringComparison.Ordinal))
                     {
                         await Write(stream, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nafter-1xx");
+                    }
+                    else if (text.Contains(" /chunked-reset ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\npartial-body\r\n");
+                        await Task.Delay(80, _cts.Token);
+                        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                        return;
+                    }
+                    else if (text.Contains(" /chunked-bad ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n");
+                        return;
                     }
                     else if (text.Contains(" /chunked ", StringComparison.Ordinal))
                     {
@@ -1296,11 +3906,14 @@ public sealed class H3OneThreadLoopHttpTests
                         client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
                         return;
                     }
-                    else if (text.Contains(" /flood ", StringComparison.Ordinal))
+                    else if (text.Contains(" /flood ", StringComparison.Ordinal)
+                        || text.Contains(" /flood16 ", StringComparison.Ordinal))
                     {
-                        const int total = 4 * 1024 * 1024;
+                        var total = text.Contains(" /flood16 ", StringComparison.Ordinal)
+                            ? 16 * 1024 * 1024
+                            : 4 * 1024 * 1024;
                         var chunk = new byte[65536];
-                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n");
+                        await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: " + total.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\r\n\r\n");
                         var written = 0;
                         while (written < total)
                         {
@@ -1320,6 +3933,13 @@ public sealed class H3OneThreadLoopHttpTests
                         {
                             return;
                         }
+
+                        if (_closeIdleAfterFirst && served == 0)
+                        {
+                            // Keep the socket open until the loop has pooled it, then close so OnIdle drops it.
+                            await Task.Delay(400, _cts.Token);
+                            return;
+                        }
                     }
 
                     served++;
@@ -1330,5 +3950,88 @@ public sealed class H3OneThreadLoopHttpTests
 
         private static Task Write(NetworkStream stream, string text) =>
             stream.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
+    }
+
+    private sealed class TlsOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+
+        private TlsOrigin(TcpListener listener)
+        {
+            _listener = listener;
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoop);
+        }
+
+        internal int Port { get; }
+
+        internal static TlsOrigin Start()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return new TlsOrigin(listener);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            await Task.Yield();
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoop()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+
+                _ = Task.Run(() => Serve(client));
+            }
+        }
+
+        private async Task Serve(TcpClient client)
+        {
+            using (client)
+            await using (var ssl = new SslStream(client.GetStream(), false))
+            {
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = TestCertificateAuthority.ServerCertificate,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                }, _cts.Token);
+
+                var buf = new byte[4096];
+                var filled = 0;
+                while (true)
+                {
+                    var n = await ssl.ReadAsync(buf.AsMemory(filled), _cts.Token);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    filled += n;
+                    var text = Encoding.ASCII.GetString(buf, 0, filled);
+                    if (text.IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                    {
+                        continue;
+                    }
+
+                    var body = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                    await ssl.WriteAsync(body, _cts.Token);
+                    filled = 0;
+                }
+            }
+        }
     }
 }

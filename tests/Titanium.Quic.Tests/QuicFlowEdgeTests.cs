@@ -475,6 +475,29 @@ public sealed class QuicFlowEdgeTests
     }
 
     [TestMethod]
+    public void GrantAfterRetirementRaisesTheRecordedWindowWithoutReopening()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(3, flow.Queue(streamId, [1, 2, 3], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out _, fin: true));
+        byte[] reply = new byte[1];
+        Assert.AreEqual(1, flow.CopyDelivered(streamId, 0, reply));
+        flow.TryExtendReadWindow(streamId, 1, out _, out _);
+        Assert.AreEqual(0, flow.LiveStreamCount, "the stream retired");
+
+        Assert.IsFalse(flow.Grant(streamId, 1 << 20, 1 << 20), "credit for a retired stream must not reopen it");
+        Assert.AreEqual(0, flow.LiveStreamCount);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out ulong error, fin: true), "duplicate error 0x{0:x}", error);
+        Assert.AreEqual(0, flow.LiveStreamCount, "the raised record still drops the duplicate");
+    }
+
+    [TestMethod]
     public void ASendOnlyStreamRetiresOnlyAfterItsFin()
     {
         var flow = new QuicFlow();

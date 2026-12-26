@@ -54,20 +54,10 @@ internal sealed class HttpServerStream : HttpStream
     /// </returns>
     internal ValueTask<ResponseStatusInfo?> ReadResponseStatus(CancellationToken cancellationToken = default)
     {
-        if (TryParseResponseLineFromBuffer(out var version, out var statusCode, out var description,
-                out var emptyLine))
+        while (TryParseResponseLineFromBuffer(out var version, out var statusCode, out var description,
+                   out var emptyLine))
         {
             if (!emptyLine)
-            {
-                return new ValueTask<ResponseStatusInfo?>(new ResponseStatusInfo
-                {
-                    Version = version, StatusCode = statusCode, Description = description
-                });
-            }
-
-            // Blank line before status — try again from the buffer, else fill.
-            if (TryParseResponseLineFromBuffer(out version, out statusCode, out description, out emptyLine)
-                && !emptyLine)
             {
                 return new ValueTask<ResponseStatusInfo?>(new ResponseStatusInfo
                 {
@@ -84,17 +74,19 @@ internal sealed class HttpServerStream : HttpStream
     {
         while (true)
         {
+            // Parse a status line already in the buffer before reading again. A peer that wrote
+            // the head and closed would otherwise look like EOF and drop a complete response.
+            if (TryParseResponseLineFromBuffer(out var version, out var statusCode, out var description,
+                    out var emptyLine))
+            {
+                if (emptyLine)
+                    continue;
+
+                return new ResponseStatusInfo { Version = version, StatusCode = statusCode, Description = description };
+            }
+
             if (!await FillBufferAsync(cancellationToken))
                 return null;
-
-            if (!TryParseResponseLineFromBuffer(out var version, out var statusCode, out var description,
-                    out var emptyLine))
-                continue;
-
-            if (emptyLine)
-                continue;
-
-            return new ResponseStatusInfo { Version = version, StatusCode = statusCode, Description = description };
         }
     }
 
