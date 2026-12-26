@@ -589,7 +589,7 @@ internal sealed partial class QuicConnectionCore
     {
         for (int i = 0; i < _stagedCount; i++)
         {
-            Staged staged = _staged[StagedSlot(i)];
+            ref readonly Staged staged = ref _staged[StagedSlot(i)];
             if (!staged.Shared && staged.Buffer is not null)
             {
                 _buffers.Return(staged.Buffer);
@@ -753,8 +753,8 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        Staged staged = _staged[chosen];
-        if (!Fits(staged.Path, staged.Length, out _))
+        ref readonly Staged staged = ref _staged[chosen];
+        if (!Fits(in staged.Path, staged.Length, out _))
         {
             return false;
         }
@@ -785,23 +785,24 @@ internal sealed partial class QuicConnectionCore
             return 0;
         }
 
-        Staged staged = _staged[chosen];
-        if (staged.Length > budget || !Fits(staged.Path, staged.Length, out int pathIndex))
+        ref readonly Staged staged = ref _staged[chosen];
+        if (staged.Length > budget || !Fits(in staged.Path, staged.Length, out int pathIndex))
         {
             return 0;
         }
 
-        if (!WriteStaged(staged, allowAlias, copyDest, ref slice, ref aliased))
+        if (!WriteStaged(in staged, allowAlias, copyDest, ref slice, ref aliased))
         {
             return 0;
         }
 
+        int length = staged.Length;
+        NoteSent(in staged, pathIndex, out path);
         RetireStaged(chosen);
-        NoteSent(staged, pathIndex, out path);
-        return staged.Length;
+        return length;
     }
 
-    private bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
+    private bool WriteStaged(in Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
     {
         if (allowAlias && staged.Shared)
         {
@@ -824,7 +825,7 @@ internal sealed partial class QuicConnectionCore
         return true;
     }
 
-    private void NoteSent(Staged staged, int pathIndex, out PathInfo path)
+    private void NoteSent(in Staged staged, int pathIndex, out PathInfo path)
     {
         PathState state = _paths[pathIndex];
         state.Sent += staged.Length;
@@ -943,7 +944,7 @@ internal sealed partial class QuicConnectionCore
         for (int i = 0; i < _stagedCount; i++)
         {
             int physical = StagedSlot(i);
-            int decision = InspectStaged(_staged[physical], destinationLength, data);
+            int decision = InspectStaged(in _staged[physical], destinationLength, data);
             if (decision != 0)
             {
                 return decision < 0 ? -1 : physical;
@@ -953,7 +954,7 @@ internal sealed partial class QuicConnectionCore
         return -1;
     }
 
-    private int InspectStaged(Staged staged, int destinationLength, bool data)
+    private int InspectStaged(in Staged staged, int destinationLength, bool data)
     {
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (data != counts)
@@ -1016,7 +1017,7 @@ internal sealed partial class QuicConnectionCore
     {
         for (int i = 0; i < _stagedCount; i++)
         {
-            Staged staged = _staged[StagedSlot(i)];
+            ref readonly Staged staged = ref _staged[StagedSlot(i)];
             if (staged.Buffer is null || !staged.Track || staged.Probe || staged.Exempt)
             {
                 continue;
@@ -1119,7 +1120,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void AddStaged(Staged staged)
+    private void AddStaged(in Staged staged)
     {
         if (_stagedCount == _staged.Length)
         {
@@ -1159,7 +1160,7 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void RetireStaged(int chosen)
     {
-        Staged staged = _staged[chosen];
+        ref readonly Staged staged = ref _staged[chosen];
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (!counts)
         {

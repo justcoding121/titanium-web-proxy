@@ -2458,7 +2458,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             QuicPlaintextSpans retransmit = QuicPlaintextSpans.FromCopy(_buffers, copy, payload.Length, copyPooled);
             var single = new QuicPlaintextSpan(copy, 0, payload.Length, null, 0, null);
-            int result = SealReserved(kind, protector, MemoryMarshal.CreateReadOnlySpan(ref single, 1), minimumDatagram, extras, ref buffer, retransmit);
+            int result = SealReserved(kind, protector, MemoryMarshal.CreateReadOnlySpan(ref single, 1), minimumDatagram, extras, ref buffer, retransmit, default);
             if (result == 0)
             {
                 // The span list was not adopted: a pre-seal failure left it holding plaintext. Release it exactly once.
@@ -2479,12 +2479,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SealAndStageSpans(QuicPacketKind kind, QuicPacketProtector protector, QuicPlaintextSpans payload, int minimumDatagram, SealExtras extras)
+    private int SealAndStageSpans(QuicPacketKind kind, QuicPacketProtector protector, QuicPlaintextSpans payload, int minimumDatagram, SealExtras extras, in OpenSslAesGcm.EncryptBatch batch)
     {
         SealBuffer buffer = ReserveSealBuffer(kind, payload.TotalLength, minimumDatagram, extras);
         try
         {
-            int result = SealReserved(kind, protector, payload.Spans, minimumDatagram, extras, ref buffer, payload);
+            int result = SealReserved(kind, protector, payload.Spans, minimumDatagram, extras, ref buffer, payload, batch);
             if (result == 0)
             {
                 payload.Release(_buffers);
@@ -2595,6 +2595,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         SealExtras extras,
         ref SealBuffer buffer,
         QuicPlaintextSpans? retransmit,
+        in OpenSslAesGcm.EncryptBatch batch,
         bool compact = false,
         QuicCompactSentRecord record = default)
     {
@@ -2634,7 +2635,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
         byte[] destinationId = DestinationId();
         int written = kind == QuicPacketKind.OneRtt
-            ? QuicPackets.SealShort(sealDest, destinationId, number, payload, protector, keyPhase)
+            ? QuicPackets.SealShort(sealDest, destinationId, number, payload, protector, keyPhase, batch)
             : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(destinationId, _localId, _initialToken), number, payload, protector, minimumDatagram);
         if (written == 0)
         {
@@ -3924,6 +3925,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         };
         try
         {
+            if (batchProtector is not null)
+            {
+                cursor.Batch = batchProtector.BeginEncryptBatch();
+            }
+
             if (PackReady(ready, ref cursor))
             {
                 // A retirement discovered while packing queued its MAX_STREAMS after the last packet was filled. One packet carries
@@ -3934,6 +3940,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
+            cursor.Batch.Dispose();
+
             // Every sealed packet's span list was adopted (or released) by SealAndStageSpans. Only the current, unsealed
             // span list is still held here, and it is empty because a packet is sealed before the cursor moves on.
             DropCompactHold(ref cursor);
@@ -4016,6 +4024,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal QuicSendBuffer? CompactBuffer;
         internal int CompactChunks;
         internal bool CompactHeld;
+        internal OpenSslAesGcm.EncryptBatch Batch;
 
         internal StageCursor(byte[] frame, int frameRoom, Span<byte> pendingAck, int ackLength, long held)
         {
@@ -4043,6 +4052,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CompactBuffer = null;
             CompactChunks = 0;
             CompactHeld = false;
+            Batch = default;
         }
     }
 
@@ -4204,7 +4214,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         QuicPlaintextSpans spans = cursor.Spans!;
         bool prepared = cursor.PreparedProtector is not null;
         QuicPacketProtector protector = cursor.PreparedProtector ?? _applicationSend!;
-        int sealedLength = SealAndStageSpans(QuicPacketKind.OneRtt, protector, spans, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase));
+        int sealedLength = SealAndStageSpans(QuicPacketKind.OneRtt, protector, spans, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase), cursor.Batch);
         cursor.Spans = null;
         cursor.Frame = null!;
         if (prepared && _applicationSend is not null)
@@ -4261,6 +4271,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase),
                 ref buffer,
                 retransmit: null,
+                batch: cursor.Batch,
                 compact: true,
                 record: record);
         }
@@ -4465,18 +4476,32 @@ internal sealed partial class QuicConnectionCore : IDisposable
             UpgradeCompact(ref cursor);
         }
 
-        // Frame straight out of the stream's pooled block, so no intermediate array holds
-        // the payload. A frame never spans two blocks because the writer needs one span.
-        var stream = new QuicFrame
+        int headerLen;
+        if (cursor.Compact)
         {
-            Kind = QuicFrameKind.Stream,
-            StreamId = outgoing.StreamId,
-            Offset = (ulong)at,
-            HasLength = true,
-            Fin = lastByte,
-            Data = outgoing.Slice(at, chunk),
-        };
-        int headerLen = QuicFrameWriter.WriteStreamHeader(in stream, cursor.Frame.AsSpan(cursor.FrameAt, cursor.FrameRoom - cursor.FrameAt));
+            // FillCompactSealSpans encodes the STREAM header once when the packet is sealed.
+            headerLen = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, chunk);
+            if (headerLen > cursor.FrameRoom - cursor.FrameAt)
+            {
+                headerLen = 0;
+            }
+        }
+        else
+        {
+            // Frame straight out of the stream's pooled block, so no intermediate array holds
+            // the payload. A frame never spans two blocks because the writer needs one span.
+            var stream = new QuicFrame
+            {
+                Kind = QuicFrameKind.Stream,
+                StreamId = outgoing.StreamId,
+                Offset = (ulong)at,
+                HasLength = true,
+                Fin = lastByte,
+                Data = outgoing.Slice(at, chunk),
+            };
+            headerLen = QuicFrameWriter.WriteStreamHeader(in stream, cursor.Frame.AsSpan(cursor.FrameAt, cursor.FrameRoom - cursor.FrameAt));
+        }
+
         if (headerLen == 0)
         {
             // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
