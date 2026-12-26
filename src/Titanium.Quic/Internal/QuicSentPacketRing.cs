@@ -35,9 +35,14 @@ internal sealed class QuicSentPacketRing
     /// <summary>Slots a new ring starts with. A 256 KiB flight of ~1,200-byte packets fits without growing.</summary>
     internal const int InitialCapacity = 256;
 
+    /// <summary>Upper bound on the ring's slot count (power of two) so span arithmetic can never wrap or overflow.</summary>
+    internal const int MaxCapacity = 1 << 20;
+
     private QuicSentPacket[] _slots = new QuicSentPacket[InitialCapacity];
 
     private bool[] _occupied = new bool[InitialCapacity];
+
+    private ulong _mask = InitialCapacity - 1;
 
     private ulong _oldest;
 
@@ -59,25 +64,12 @@ internal sealed class QuicSentPacketRing
     internal void Add(in QuicSentPacket packet)
     {
         ulong number = packet.Number;
-        if (_count == 0)
-        {
-            _oldest = number;
-            _newest = number;
-        }
-        else
-        {
-            if (number < _oldest)
-            {
-                _oldest = number;
-            }
+        ulong oldest = _count == 0 ? number : (number < _oldest ? number : _oldest);
+        ulong newest = _count == 0 ? number : (number > _newest ? number : _newest);
+        EnsureSpan(oldest, newest);
 
-            if (number > _newest)
-            {
-                _newest = number;
-            }
-        }
-
-        EnsureSpan();
+        _oldest = oldest;
+        _newest = newest;
         int index = IndexOf(number);
         if (_occupied[index])
         {
@@ -172,20 +164,25 @@ internal sealed class QuicSentPacketRing
     public Enumerator GetEnumerator() => new(this);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int IndexOf(ulong number) => (int)(number % (ulong)_slots.Length);
+    private int IndexOf(ulong number) => (int)(number & _mask);
 
-    private void EnsureSpan()
+    private void EnsureSpan(ulong oldest, ulong newest)
     {
-        ulong span = _newest - _oldest + 1;
-        if (span <= (ulong)_slots.Length)
+        ulong diff = newest - oldest;
+        if (diff < (ulong)_slots.Length)
         {
             return;
         }
 
-        int next = _slots.Length;
-        while ((ulong)next < span)
+        if (diff >= (ulong)MaxCapacity)
         {
-            next *= 2;
+            throw new InvalidOperationException("In-flight packet number span exceeds the ring capacity limit.");
+        }
+
+        int next = _slots.Length;
+        while ((ulong)next <= diff)
+        {
+            next <<= 1;
         }
 
         Grow(next);
@@ -195,38 +192,26 @@ internal sealed class QuicSentPacketRing
     {
         var slots = new QuicSentPacket[capacity];
         var occupied = new bool[capacity];
-        if (_count > 0)
+        ulong newMask = (ulong)(capacity - 1);
+        for (int i = 0; i < _slots.Length; i++)
         {
-            ulong number = _oldest;
-            ulong end = _newest;
-            while (true)
+            if (_occupied[i])
             {
-                int oldIndex = (int)(number % (ulong)_slots.Length);
-                if (_occupied[oldIndex] && _slots[oldIndex].Number == number)
-                {
-                    int newIndex = (int)(number % (ulong)capacity);
-                    slots[newIndex] = _slots[oldIndex];
-                    occupied[newIndex] = true;
-                }
-
-                if (number == end)
-                {
-                    break;
-                }
-
-                number++;
+                int newIndex = (int)(_slots[i].Number & newMask);
+                slots[newIndex] = _slots[i];
+                occupied[newIndex] = true;
             }
         }
 
         _slots = slots;
         _occupied = occupied;
+        _mask = newMask;
     }
 
     private void AdvanceOldest()
     {
         ulong number = _oldest + 1;
-        ulong end = _newest;
-        while (number <= end)
+        while (true)
         {
             int index = IndexOf(number);
             if (_occupied[index] && _slots[index].Number == number)
@@ -237,19 +222,12 @@ internal sealed class QuicSentPacketRing
 
             number++;
         }
-
-        _oldest = _newest;
     }
 
     private void RetreatNewest()
     {
-        if (_newest == 0)
-        {
-            return;
-        }
-
         ulong number = _newest - 1;
-        while (number >= _oldest)
+        while (true)
         {
             int index = IndexOf(number);
             if (_occupied[index] && _slots[index].Number == number)
@@ -258,15 +236,8 @@ internal sealed class QuicSentPacketRing
                 return;
             }
 
-            if (number == 0)
-            {
-                break;
-            }
-
             number--;
         }
-
-        _newest = _oldest;
     }
 
     internal struct Enumerator
@@ -296,25 +267,15 @@ internal sealed class QuicSentPacketRing
                 return false;
             }
 
-            ulong end = _ring._newest;
             ulong number = _next;
-            while (true)
+            while (!_ring.TryGet(number, out _current))
             {
-                if (_ring.TryGet(number, out _current))
-                {
-                    _remaining--;
-                    _next = number + 1;
-                    return true;
-                }
-
-                if (number == end)
-                {
-                    _remaining = 0;
-                    return false;
-                }
-
                 number++;
             }
+
+            _remaining--;
+            _next = number + 1;
+            return true;
         }
     }
 }

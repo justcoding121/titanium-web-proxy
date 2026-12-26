@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
@@ -172,6 +173,9 @@ internal sealed class QuicLossRecovery
 
     /// <summary>Ring capacity of one packet-number space, for a test that asserts wrap and growth.</summary>
     internal int FlightCapacityForTest(QuicPacketKind kind) => _flight[Space(kind)].Capacity;
+
+    /// <summary>Records a contiguous range of already-sent numbers, for a test that exercises large cumulative ACKs.</summary>
+    internal void RecordSentRangeForTest(QuicPacketKind kind, ulong smallest, ulong largest) => _sent[Space(kind)].AddRangeForTest(smallest, largest);
 
     // A gap above a CRYPTO buffer's cap closes the connection, so Initial and Handshake flight stays inside that cap.
     // Application data is bounded by the stream and connection windows the peer advertised, and by the cap below.
@@ -476,7 +480,11 @@ internal sealed class QuicLossRecovery
         int bytes = 0;
         foreach (QuicSentPacket packet in _flight[space])
         {
-            bytes += packet.Bytes;
+            if (!packet.Pmtu)
+            {
+                bytes += packet.Bytes;
+            }
+
             packet.Payload?.Release(_buffers);
         }
 
@@ -874,8 +882,6 @@ internal sealed class QuicLossRecovery
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryOldest(int space, out QuicSentPacket oldest)
     {
-        oldest = default;
-        bool found = false;
         foreach (QuicSentPacket packet in _flight[space])
         {
             if (packet.Pmtu)
@@ -883,14 +889,12 @@ internal sealed class QuicLossRecovery
                 continue;
             }
 
-            if (!found || packet.Number < oldest.Number)
-            {
-                oldest = packet;
-                found = true;
-            }
+            oldest = packet;
+            return true;
         }
 
-        return found;
+        oldest = default;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -943,39 +947,61 @@ internal sealed class QuicLossRecovery
             return;
         }
 
-        Span<ulong> starts = stackalloc ulong[rangeCount];
-        Span<ulong> ends = stackalloc ulong[rangeCount];
-        ulong end = largest;
-        ulong start = 0;
-        for (int i = 0; i < rangeCount; i++)
+        ulong[]? rented = null;
+        Span<ulong> starts = rangeCount <= QuicFrameReader.MaxAckRanges
+            ? stackalloc ulong[QuicFrameReader.MaxAckRanges]
+            : (rented = ArrayPool<ulong>.Shared.Rent(rangeCount * 2)).AsSpan(0, rangeCount);
+        Span<ulong> ends = rented is null
+            ? stackalloc ulong[QuicFrameReader.MaxAckRanges]
+            : rented.AsSpan(rangeCount, rangeCount);
+        try
         {
-            if (i > 0)
+            ulong end = largest;
+            ulong start = 0;
+            for (int i = 0; i < rangeCount; i++)
             {
-                end = start - ranges[i].Gap - 2;
+                if (i > 0)
+                {
+                    end = start - ranges[i].Gap - 2;
+                }
+
+                start = end - ranges[i].Length;
+                starts[i] = start;
+                ends[i] = end;
             }
 
-            start = end - ranges[i].Length;
-            starts[i] = start;
-            ends[i] = end;
+            // Ranges arrive newest first. Walking them from the last one up processes acknowledged packets in
+            // ascending number order, matching the previous whole-flight scan.
+            for (int i = rangeCount - 1; i >= 0; i--)
+            {
+                AcknowledgeRange(flight, starts[i], ends[i], ref acked);
+            }
         }
-
-        // Ranges arrive newest first. Walking them from the last one up processes acknowledged packets in
-        // ascending number order, matching the previous whole-flight scan.
-        for (int i = rangeCount - 1; i >= 0; i--)
+        finally
         {
-            AcknowledgeRange(flight, starts[i], ends[i], ref acked);
+            if (rented is not null)
+            {
+                ArrayPool<ulong>.Shared.Return(rented);
+            }
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AcknowledgeRange(QuicSentPacketRing flight, ulong start, ulong end, ref AckedSummary acked)
     {
-        if (start > end)
+        if (flight.Count == 0 || start > end)
         {
             return;
         }
 
-        ulong number = start;
+        ulong lo = start > flight.OldestNumber ? start : flight.OldestNumber;
+        ulong hi = end < flight.NewestNumber ? end : flight.NewestNumber;
+        if (lo > hi)
+        {
+            return;
+        }
+
+        ulong number = lo;
         while (true)
         {
             if (flight.TryRemove(number, out QuicSentPacket packet))
@@ -983,7 +1009,7 @@ internal sealed class QuicLossRecovery
                 ProcessAcked(in packet, ref acked);
             }
 
-            if (number == end)
+            if (number == hi || flight.Count == 0)
             {
                 break;
             }

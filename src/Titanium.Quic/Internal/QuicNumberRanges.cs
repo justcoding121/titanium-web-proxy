@@ -15,6 +15,8 @@ internal sealed class QuicNumberRanges
 
     internal int RangeCount => _ranges.Count;
 
+    internal void AddRangeForTest(ulong smallest, ulong largest) => _ranges.Add(new Range(smallest, largest));
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Add(ulong number)
     {

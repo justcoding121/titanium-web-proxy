@@ -442,6 +442,66 @@ public sealed class QuicBufferCacheTests
         Assert.AreEqual(16, ring.BlockListCapacityForTest, "the receive ring pre-sizes its block list like the send buffer");
     }
 
+    [TestMethod]
+    public void EverySendSlabBucketReusesReturnedArraysAndTrimsOnClose()
+    {
+        var cache = new QuicBufferCache();
+        int[] sizes =
+        [
+            QuicBufferCache.SendSlabSmall,
+            QuicBufferCache.SmallBytes,
+            QuicBufferCache.SendSlabMid,
+            QuicBufferCache.LargeBytes,
+            QuicBufferCache.SendSlabLarge,
+        ];
+
+        var rented = new byte[sizes.Length][];
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            rented[i] = cache.RentSendSlab(sizes[i]);
+            Assert.AreEqual(sizes[i], rented[i].Length);
+            cache.ReturnSendSlab(rented[i]);
+        }
+
+        Assert.AreEqual(sizes.Length, cache.SendSlabCountForTest);
+
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            byte[] reused = cache.RentSendSlab(sizes[i]);
+            Assert.AreSame(rented[i], reused, "bucket " + sizes[i] + " returned the same slab");
+            cache.ReturnSendSlab(reused);
+        }
+
+        cache.Trim();
+        Assert.AreEqual(0, cache.SendSlabCountForTest, "Trim clears all five send-slab pools");
+    }
+
+    [TestMethod]
+    public void SendSlabHandlesNullNonSlabSizesAndPoolCap()
+    {
+        var cache = new QuicBufferCache();
+        cache.ReturnSendSlab(null);
+        Assert.AreEqual(0, cache.SendSlabCountForTest);
+
+        byte[] foreign = cache.RentSendSlab(512);
+        Assert.IsTrue(foreign.Length >= 512);
+        cache.ReturnSendSlab(foreign);
+        Assert.AreEqual(0, cache.SendSlabCountForTest, "non-slab sizes go back to the shared pool");
+
+        byte[][] held = new byte[40][];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = cache.RentSendSlab(QuicBufferCache.SendSlabSmall);
+        }
+
+        for (int i = 0; i < held.Length; i++)
+        {
+            cache.ReturnSendSlab(held[i]);
+        }
+
+        Assert.AreEqual(32, cache.SendSlabCountForTest, "each send-slab bucket caps at 32 retained arrays");
+    }
+
     private static QuicTransportParameters Parameters(
         ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {

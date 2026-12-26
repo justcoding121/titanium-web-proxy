@@ -419,7 +419,11 @@ internal sealed class ReferenceQuicLossRecovery
         int bytes = 0;
         foreach (Flight packet in _flight[space])
         {
-            bytes += packet.Bytes;
+            if (!packet.Pmtu)
+            {
+                bytes += packet.Bytes;
+            }
+
             packet.Payload?.Release(_buffers);
         }
 

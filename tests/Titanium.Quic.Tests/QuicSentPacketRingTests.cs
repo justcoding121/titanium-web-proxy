@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Titanium.Quic.Tests;
@@ -276,6 +277,109 @@ public sealed class QuicSentPacketRingTests
         Assert.AreEqual(3UL, ring.NewestNumber);
         Assert.IsTrue(ring.TryRemove(3, out _));
         Assert.IsTrue(ring.IsEmpty);
+    }
+
+    [TestMethod]
+    public void DuplicateAddAndEmptyTryOldestPreserveRingInvariants()
+    {
+        var ring = new QuicSentPacketRing();
+        Assert.IsFalse(ring.TryOldest(out QuicSentPacket empty));
+        Assert.AreEqual(0UL, empty.Number);
+
+        ring.Add(new QuicSentPacket { Number = 10, Bytes = 1200, Kind = QuicPacketKind.OneRtt, Sent = Now });
+        ring.Add(new QuicSentPacket { Number = 10, Bytes = 900, Kind = QuicPacketKind.OneRtt, Sent = Now });
+        Assert.AreEqual(1, ring.Count);
+        Assert.IsTrue(ring.TryOldest(out QuicSentPacket oldest));
+        Assert.AreEqual(1200, oldest.Bytes, "duplicate insert does not overwrite or double-count");
+    }
+
+    [TestMethod]
+    public void GrowWithSparseGapsPreservesPacketsAndRejectsExcessiveSpan()
+    {
+        var ring = new QuicSentPacketRing();
+        ring.Add(new QuicSentPacket { Number = 1, Bytes = 1200, Kind = QuicPacketKind.OneRtt, Sent = Now });
+        ring.Add(new QuicSentPacket { Number = 4097, Bytes = 1300, Kind = QuicPacketKind.OneRtt, Sent = Now });
+
+        Assert.AreEqual(2, ring.Count);
+        Assert.AreEqual(8192, ring.Capacity);
+        Assert.IsTrue(ring.TryGet(1, out QuicSentPacket first));
+        Assert.AreEqual(1200, first.Bytes);
+        Assert.IsTrue(ring.TryGet(4097, out QuicSentPacket second));
+        Assert.AreEqual(1300, second.Bytes);
+        Assert.IsFalse(ring.TryGet(2048, out _));
+
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            ring.Add(new QuicSentPacket { Number = ulong.MaxValue, Bytes = 1200, Kind = QuicPacketKind.OneRtt, Sent = Now }));
+        Assert.AreEqual(2, ring.Count);
+        Assert.AreEqual(1UL, ring.OldestNumber);
+        Assert.AreEqual(4097UL, ring.NewestNumber);
+    }
+
+    [TestMethod]
+    public void ACumulativeAckClampsToTheInFlightSpanAndCompletesImmediately()
+    {
+        var controller = new QuicNewReno();
+        var loss = new QuicLossRecovery(controller);
+        loss.RecordSentRangeForTest(QuicPacketKind.OneRtt, 0, 9_999_994);
+        for (ulong number = 9_999_995; number <= 10_000_000; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        }
+
+        Assert.AreEqual(6, loss.InFlight);
+        Assert.AreEqual(6L * 1200, controller.BytesInFlight);
+
+        // A range entirely below the oldest in-flight number exits immediately without touching the flight.
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 9_999_990, TimeSpan.Zero, Range(9_999_990), 1, Now));
+        Assert.AreEqual(6, loss.InFlight);
+
+        // A cumulative ACK over [0 .. 10_000_000] clamps to [9_999_995 .. 10_000_000] and acknowledges only those 6 packets.
+        var sw = Stopwatch.StartNew();
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, 10_000_000, TimeSpan.Zero, Range(10_000_000), 1, Now));
+        sw.Stop();
+
+        Assert.AreEqual(0, loss.InFlight);
+        Assert.AreEqual(0L, controller.BytesInFlight);
+        Assert.IsTrue(sw.ElapsedMilliseconds < 1000, "cumulative ACK clamping took " + sw.ElapsedMilliseconds + " ms");
+    }
+
+    [TestMethod]
+    public void ManyAckRangesFallBackToPooledScratchInsteadOfStackalloc()
+    {
+        int rangeCount = QuicFrameReader.MaxAckRanges + 2;
+        ulong totalPackets = (ulong)(rangeCount * 2);
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 0; number < totalPackets; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        }
+
+        // Acknowledge every even packet number as its own single-packet range (Gap = 0 skips the odd packet between ranges).
+        var ranges = new QuicAckRange[rangeCount];
+        ranges[0] = new QuicAckRange { Length = 0 };
+        for (int i = 1; i < rangeCount; i++)
+        {
+            ranges[i] = new QuicAckRange { Gap = 0, Length = 0 };
+        }
+
+        ulong largest = totalPackets - 2;
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, largest, TimeSpan.Zero, ranges, rangeCount, Now));
+        Assert.AreEqual(2, loss.InFlight, "packets 65 and 67 stay in flight while older odd packets are declared lost");
+        Assert.AreEqual(rangeCount - 2, loss.DeclaredLost);
+    }
+
+    [TestMethod]
+    public void DiscardDoesNotSubtractPmtuProbeBytesFromCongestionFlight()
+    {
+        var controller = new QuicNewReno();
+        var loss = new QuicLossRecovery(controller);
+        loss.OnPacketSent(QuicPacketKind.Handshake, 0, 1200, Now, QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false));
+        loss.OnPacketSent(QuicPacketKind.Handshake, 1, 1400, Now, QuicPlaintextSpans.FromCopy([0x02], 1, pooled: false), pmtu: true);
+        Assert.AreEqual(1200L, controller.BytesInFlight, "PMTU probes are not counted in congestion bytes in flight");
+
+        loss.DiscardHandshake();
+        Assert.AreEqual(0, loss.InFlight);
+        Assert.AreEqual(0L, controller.BytesInFlight);
     }
 
     private static QuicAckRange[] Range(ulong length) => [new QuicAckRange { Length = length }];
