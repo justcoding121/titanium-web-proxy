@@ -11,16 +11,23 @@ internal partial class TcpConnectionFactory
 {
     /// <summary>
     ///     Per-thread L1 of idle HTTP/1.1 origin sockets. A hit never touches the shared
-    ///     <see cref="ConnectionBucket" /> stack, so a one-thread HTTP/3 loop keeps the origin
-    ///     TCP socket on the same core. Miss, overflow, and a different thread fall back to
-    ///     the shared pool. Each live slot counts toward <see cref="ProxyServer.MaxCachedConnections" />.
+    ///     <see cref="ConnectionBucket" /> lock or stack, so a one-thread HTTP/3 loop keeps
+    ///     the origin TCP socket on the same core. Miss, overflow, and a different thread
+    ///     fall back to the shared pool. Each live slot counts toward
+    ///     <see cref="ProxyServer.MaxCachedConnections" />.
     /// </summary>
     private const int ThreadOriginSlotCount = 4;
 
-    [ThreadStatic]
-    private static ThreadOriginCache? t_originCaches;
+    private ThreadLocal<ThreadOriginCache>? _threadLocalOriginCache = new(trackAllValues: true);
 
     private readonly ConcurrentDictionary<ThreadOriginCache, byte> _threadOriginCaches = new();
+
+    private enum ThreadParkResult
+    {
+        Skipped,
+        Parked,
+        Taken,
+    }
 
     /// <summary>Parked thread-local sockets currently held by this factory. Tests only.</summary>
     internal int ThreadLocalParkedCountForTests
@@ -49,31 +56,8 @@ internal partial class TcpConnectionFactory
         }
 
         long now = Environment.TickCount64;
-        for (var i = 0; i < ThreadOriginSlotCount; i++)
+        while (threadCache.TryTakeMatch(cacheKey, bucket, out var parked, out var parkedBucket) && parked != null)
         {
-            if (!threadCache.TryPeek(i, out var parked, out var parkedKey, out var parkedBucket) || parked == null)
-            {
-                continue;
-            }
-
-            if (bucket != null)
-            {
-                if (!ReferenceEquals(parkedBucket, bucket) &&
-                    !string.Equals(parked.CacheKey, cacheKey, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-            }
-            else if (!string.Equals(parkedKey, cacheKey, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (!threadCache.TryTake(i, parked))
-            {
-                continue;
-            }
-
             parkedBucket?.ReleaseParked();
             if (parkedBucket != null && parkedBucket.IsRemoved)
             {
@@ -103,50 +87,51 @@ internal partial class TcpConnectionFactory
         return false;
     }
 
-    private bool TryParkThreadLocal(TcpServerConnection connection)
+    private ThreadParkResult TryParkThreadLocal(TcpServerConnection connection)
     {
         if (_shuttingDown || disposed || !Server.EnableConnectionPool)
         {
-            return false;
+            return ThreadParkResult.Skipped;
         }
 
         var threadCache = GetThreadCache(create: true);
-        if (threadCache == null || threadCache.HasKey(connection.CacheKey) ||
-            !threadCache.TryFindEmptySlot(out var slot))
+        if (threadCache == null || !threadCache.CanPark(connection.CacheKey))
         {
-            return false;
+            return ThreadParkResult.Skipped;
         }
 
         var bucket = ResolveParkBucket(connection);
         if (bucket == null)
         {
-            return false;
+            return ThreadParkResult.Skipped;
         }
 
         var limit = connection.PoolSizeLimit ?? Server.MaxCachedConnections;
         if (!bucket.TryReserveParked(limit))
         {
-            return false;
+            return ThreadParkResult.Skipped;
         }
 
-        if (!threadCache.TryPark(slot, connection, bucket))
+        if (!threadCache.TryPark(connection, bucket, out var slot))
         {
             bucket.ReleaseParked();
-            return false;
+            return ThreadParkResult.Skipped;
         }
 
         RememberBucket(connection, bucket);
         if (!bucket.IsRemoved && !_shuttingDown)
         {
-            return true;
+            return ThreadParkResult.Parked;
         }
 
         if (threadCache.TryTake(slot, connection))
         {
             bucket.ReleaseParked();
+            return ThreadParkResult.Skipped;
         }
 
-        return false;
+        // Another thread (sweep, ClearPools, or eviction) already took ownership of this socket.
+        return ThreadParkResult.Taken;
     }
 
     private ConnectionBucket? ResolveParkBucket(TcpServerConnection connection)
@@ -197,30 +182,14 @@ internal partial class TcpConnectionFactory
 
     private void SweepThreadLocalConnections(long staleBefore, bool drainAll)
     {
+        var poolEnabled = Server.EnableConnectionPool;
         foreach (var threadCache in _threadOriginCaches.Keys)
         {
             var ownerDead = !threadCache.Owner.IsAlive;
             for (var i = 0; i < ThreadOriginSlotCount; i++)
             {
-                if (!threadCache.TryPeek(i, out var parked, out _, out var bucket) || parked == null)
-                {
-                    continue;
-                }
-
-                var stale = drainAll
-                    || ownerDead
-                    || !Server.EnableConnectionPool
-                    || parked.LastAccessTick64 < staleBefore
-                    || parked.IsClosed
-                    || parked.IsDisposalScheduled
-                    || (bucket != null && bucket.IsRemoved)
-                    || _shuttingDown;
-                if (!stale)
-                {
-                    continue;
-                }
-
-                if (!threadCache.TryTake(i, parked))
+                if (!threadCache.TryTakeStale(i, staleBefore, drainAll, ownerDead, poolEnabled, _shuttingDown,
+                        out var parked, out var bucket) || parked == null)
                 {
                     continue;
                 }
@@ -240,156 +209,268 @@ internal partial class TcpConnectionFactory
         }
     }
 
+    private void DisposeThreadLocalOriginCache()
+    {
+        _threadOriginCaches.Clear();
+        Interlocked.Exchange(ref _threadLocalOriginCache, null)?.Dispose();
+    }
+
     private ThreadOriginCache? GetThreadCache(bool create)
     {
-        for (var current = t_originCaches; current != null; current = current.NextOnThread)
-        {
-            if (current.Factory == this)
-            {
-                return current;
-            }
-        }
-
-        if (!create || disposed)
+        if (_shuttingDown || disposed)
         {
             return null;
         }
 
-        var created = new ThreadOriginCache(this, Thread.CurrentThread)
+        var threadLocal = Volatile.Read(ref _threadLocalOriginCache);
+        if (threadLocal == null)
         {
-            NextOnThread = t_originCaches,
-        };
-        t_originCaches = created;
-        _threadOriginCaches.TryAdd(created, 0);
-        return created;
+            return null;
+        }
+
+        try
+        {
+            if (threadLocal.IsValueCreated)
+            {
+                return threadLocal.Value;
+            }
+
+            if (!create)
+            {
+                return null;
+            }
+
+            var created = new ThreadOriginCache(Thread.CurrentThread);
+            threadLocal.Value = created;
+            _threadOriginCaches.TryAdd(created, 0);
+            if (_shuttingDown || disposed)
+            {
+                _threadOriginCaches.TryRemove(created, out _);
+                return null;
+            }
+
+            return created;
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
-    ///     Fixed-size per-thread slot table. Slot connection fields are mutated with
-    ///     <see cref="Interlocked" /> so the idle sweep can steal a parked socket.
+    ///     Fixed-size per-thread slot table. Slot connection, key, and bucket metadata are
+    ///     guarded together by <see cref="_gate" /> so the owning thread and the idle sweep
+    ///     never observe torn or clobbered slot state.
     /// </summary>
     internal sealed class ThreadOriginCache
     {
+        private readonly Lock _gate = new();
+
         private readonly string?[] _keys = new string?[ThreadOriginSlotCount];
 
         private readonly TcpServerConnection?[] _connections = new TcpServerConnection?[ThreadOriginSlotCount];
 
         private readonly ConnectionBucket?[] _buckets = new ConnectionBucket?[ThreadOriginSlotCount];
 
-        internal ThreadOriginCache(TcpConnectionFactory factory, Thread owner)
+        internal ThreadOriginCache(Thread owner)
         {
-            Factory = factory;
             Owner = owner;
         }
 
-        internal TcpConnectionFactory Factory { get; }
-
         internal Thread Owner { get; }
-
-        internal ThreadOriginCache? NextOnThread { get; set; }
 
         internal int ParkedCount
         {
             get
             {
-                var count = 0;
+                lock (_gate)
+                {
+                    var count = 0;
+                    for (var i = 0; i < ThreadOriginSlotCount; i++)
+                    {
+                        if (_connections[i] != null)
+                        {
+                            count++;
+                        }
+                    }
+
+                    return count;
+                }
+            }
+        }
+
+        internal bool CanPark(string cacheKey)
+        {
+            lock (_gate)
+            {
+                var hasEmpty = false;
                 for (var i = 0; i < ThreadOriginSlotCount; i++)
                 {
-                    if (Volatile.Read(ref _connections[i]) != null)
+                    if (_connections[i] == null)
                     {
-                        count++;
+                        hasEmpty = true;
+                        continue;
+                    }
+
+                    if (string.Equals(_keys[i], cacheKey, StringComparison.Ordinal))
+                    {
+                        return false;
                     }
                 }
 
-                return count;
+                return hasEmpty;
             }
         }
 
-        internal bool HasKey(string cacheKey)
+        internal bool TryPark(TcpServerConnection connection, ConnectionBucket bucket, out int slot)
         {
-            for (var i = 0; i < ThreadOriginSlotCount; i++)
+            var cacheKey = connection.CacheKey;
+            lock (_gate)
             {
-                if (Volatile.Read(ref _connections[i]) != null &&
-                    string.Equals(_keys[i], cacheKey, StringComparison.Ordinal))
+                slot = -1;
+                for (var i = 0; i < ThreadOriginSlotCount; i++)
                 {
-                    return true;
+                    if (_connections[i] == null)
+                    {
+                        if (slot < 0)
+                        {
+                            slot = i;
+                        }
+
+                        continue;
+                    }
+
+                    if (string.Equals(_keys[i], cacheKey, StringComparison.Ordinal))
+                    {
+                        slot = -1;
+                        return false;
+                    }
                 }
-            }
 
-            return false;
-        }
-
-        internal bool TryFindEmptySlot(out int slot)
-        {
-            for (var i = 0; i < ThreadOriginSlotCount; i++)
-            {
-                if (Volatile.Read(ref _connections[i]) == null)
+                if (slot < 0)
                 {
-                    slot = i;
-                    return true;
+                    return false;
                 }
+
+                _connections[slot] = connection;
+                _keys[slot] = cacheKey;
+                _buckets[slot] = bucket;
+                return true;
             }
-
-            slot = -1;
-            return false;
-        }
-
-        internal bool TryPeek(int slot, out TcpServerConnection? connection, out string? key,
-            out ConnectionBucket? bucket)
-        {
-            connection = Volatile.Read(ref _connections[slot]);
-            key = _keys[slot];
-            bucket = _buckets[slot];
-            return connection != null;
-        }
-
-        internal bool TryPark(int slot, TcpServerConnection connection, ConnectionBucket bucket)
-        {
-            if (Interlocked.CompareExchange(ref _connections[slot], connection, null) != null)
-            {
-                return false;
-            }
-
-            _keys[slot] = connection.CacheKey;
-            _buckets[slot] = bucket;
-            return true;
         }
 
         internal bool TryTake(int slot, TcpServerConnection expected)
         {
-            if (!ReferenceEquals(Interlocked.CompareExchange(ref _connections[slot], null, expected), expected))
+            lock (_gate)
             {
-                return false;
-            }
-
-            _keys[slot] = null;
-            _buckets[slot] = null;
-            return true;
-        }
-
-        internal bool TryStealKey(string cacheKey, out TcpServerConnection? connection, out ConnectionBucket? bucket)
-        {
-            connection = null;
-            bucket = null;
-            for (var i = 0; i < ThreadOriginSlotCount; i++)
-            {
-                var parked = Volatile.Read(ref _connections[i]);
-                if (parked == null || !string.Equals(_keys[i], cacheKey, StringComparison.Ordinal))
+                if (!ReferenceEquals(_connections[slot], expected))
                 {
-                    continue;
+                    return false;
                 }
 
-                var parkedBucket = _buckets[i];
-                if (!TryTake(i, parked))
+                _connections[slot] = null;
+                _keys[slot] = null;
+                _buckets[slot] = null;
+                return true;
+            }
+        }
+
+        internal bool TryTakeMatch(string cacheKey, ConnectionBucket? bucket,
+            out TcpServerConnection? connection, out ConnectionBucket? parkedBucket)
+        {
+            lock (_gate)
+            {
+                for (var i = 0; i < ThreadOriginSlotCount; i++)
                 {
-                    continue;
+                    var parked = _connections[i];
+                    if (parked == null)
+                    {
+                        continue;
+                    }
+
+                    var matched = bucket != null
+                        ? ReferenceEquals(_buckets[i], bucket)
+                        : string.Equals(_keys[i], cacheKey, StringComparison.Ordinal);
+                    if (!matched)
+                    {
+                        continue;
+                    }
+
+                    connection = parked;
+                    parkedBucket = _buckets[i];
+                    _connections[i] = null;
+                    _keys[i] = null;
+                    _buckets[i] = null;
+                    return true;
+                }
+            }
+
+            connection = null;
+            parkedBucket = null;
+            return false;
+        }
+
+        internal bool TryTakeStale(int slot, long staleBefore, bool drainAll, bool ownerDead,
+            bool poolEnabled, bool shuttingDown, out TcpServerConnection? connection, out ConnectionBucket? bucket)
+        {
+            lock (_gate)
+            {
+                var parked = _connections[slot];
+                if (parked == null)
+                {
+                    connection = null;
+                    bucket = null;
+                    return false;
+                }
+
+                var parkedBucket = _buckets[slot];
+                var stale = drainAll
+                    || ownerDead
+                    || !poolEnabled
+                    || parked.LastAccessTick64 < staleBefore
+                    || parked.IsClosed
+                    || parked.IsDisposalScheduled
+                    || (parkedBucket != null && parkedBucket.IsRemoved)
+                    || shuttingDown;
+                if (!stale)
+                {
+                    connection = null;
+                    bucket = null;
+                    return false;
                 }
 
                 connection = parked;
                 bucket = parkedBucket;
+                _connections[slot] = null;
+                _keys[slot] = null;
+                _buckets[slot] = null;
                 return true;
             }
+        }
 
+        internal bool TryStealKey(string cacheKey, out TcpServerConnection? connection, out ConnectionBucket? bucket)
+        {
+            lock (_gate)
+            {
+                for (var i = 0; i < ThreadOriginSlotCount; i++)
+                {
+                    var parked = _connections[i];
+                    if (parked == null || !string.Equals(_keys[i], cacheKey, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    connection = parked;
+                    bucket = _buckets[i];
+                    _connections[i] = null;
+                    _keys[i] = null;
+                    _buckets[i] = null;
+                    return true;
+                }
+            }
+
+            connection = null;
+            bucket = null;
             return false;
         }
     }

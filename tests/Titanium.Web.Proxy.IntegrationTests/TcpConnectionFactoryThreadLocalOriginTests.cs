@@ -1,5 +1,5 @@
+using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
@@ -22,9 +22,11 @@ public class TcpConnectionFactoryThreadLocalOriginTests
         using var testSuite = new TestSuite();
         var server = testSuite.GetServer();
         var hits = 0;
+        var connectionIds = new ConcurrentQueue<string>();
         server.HandleRequest(ctx =>
         {
             Interlocked.Increment(ref hits);
+            connectionIds.Enqueue(ctx.Connection.Id);
             return ctx.Response.WriteAsync("tl-origin");
         });
 
@@ -45,6 +47,11 @@ public class TcpConnectionFactoryThreadLocalOriginTests
         Assert.AreEqual("tl-origin", await first.Content.ReadAsStringAsync());
         Assert.AreEqual("tl-origin", await second.Content.ReadAsStringAsync());
         Assert.AreEqual(2, hits);
+
+        var ids = connectionIds.ToArray();
+        Assert.AreEqual(2, ids.Length);
+        Assert.IsFalse(string.IsNullOrEmpty(ids[0]));
+        Assert.AreEqual(ids[0], ids[1], "Both sequential requests must reuse the same origin TCP connection.");
 
         proxy.Stop();
         Assert.AreEqual(0, proxy.TcpConnectionFactory.ThreadLocalParkedCountForTests);

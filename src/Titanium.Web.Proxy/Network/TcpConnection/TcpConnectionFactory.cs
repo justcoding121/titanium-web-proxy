@@ -136,8 +136,8 @@ internal partial class TcpConnectionFactory : IDisposable
         try
         {
             poolLock.EnterWriteLock();
-            SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
             DrainAndClearBuckets();
+            SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
         }
         finally
         {
@@ -857,7 +857,7 @@ internal partial class TcpConnectionFactory : IDisposable
             return false;
         }
 
-        return TryRentFromBucket(proxyServer, bucket, applicationProtocols, out connection);
+        return TryPopFromBucket(proxyServer, bucket, applicationProtocols, out connection);
     }
 
     /// <summary>Pops one usable socket from a bucket the caller already resolved.</summary>
@@ -875,6 +875,13 @@ internal partial class TcpConnectionFactory : IDisposable
             return true;
         }
 
+        return TryPopFromBucket(proxyServer, bucket, applicationProtocols, out connection);
+    }
+
+    private bool TryPopFromBucket(ProxyServer proxyServer, ConnectionBucket bucket,
+        List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
+    {
+        connection = null;
         long now = Environment.TickCount64;
         while (bucket.TryPop(out var recentConnection) && recentConnection != null)
         {
@@ -2435,9 +2442,15 @@ internal partial class TcpConnectionFactory : IDisposable
         }
 
         connection.MarkPoolAccess();
-        if (TryParkThreadLocal(connection))
+        var parked = TryParkThreadLocal(connection);
+        if (parked == ThreadParkResult.Parked)
         {
             connection.Budget?.Pulse();
+            return Task.CompletedTask;
+        }
+
+        if (parked == ThreadParkResult.Taken)
+        {
             return Task.CompletedTask;
         }
 
@@ -2534,8 +2547,8 @@ internal partial class TcpConnectionFactory : IDisposable
             try
             {
                 poolLock.EnterWriteLock();
-                SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
                 DrainAndClearBuckets();
+                SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
             }
             finally
             {
@@ -2543,7 +2556,7 @@ internal partial class TcpConnectionFactory : IDisposable
             }
 
             DrainDisposalBag();
-            _threadOriginCaches.Clear();
+            DisposeThreadLocalOriginCache();
 
             // Join the cleanup loop before disposing its CTS so Token access cannot race Dispose.
             try { _cleanupTask.Wait(TimeSpan.FromSeconds(5), _cleanupCts.Token); }
@@ -2815,38 +2828,45 @@ internal partial class TcpConnectionFactory : IDisposable
 
         internal bool IsRemoved => _removed;
 
+        internal int ParkedCountForTests => Volatile.Read(ref _parked);
+
         internal bool IsEmpty
         {
             get
             {
                 lock (_gate)
-                    return _count == 0 && _parked == 0;
+                    return _count == 0 && Volatile.Read(ref _parked) == 0;
             }
         }
 
         internal bool TryReserveParked(int limit)
         {
-            lock (_gate)
+            if (_removed || limit <= 0)
             {
-                if (_removed || _count + _parked >= limit)
-                {
-                    return false;
-                }
+                return false;
+            }
 
-                _parked++;
+            var parked = Interlocked.Increment(ref _parked);
+            if (!_removed && Volatile.Read(ref _count) + parked < limit)
+            {
                 return true;
             }
+
+            lock (_gate)
+            {
+                if (!_removed && _count + Volatile.Read(ref _parked) <= limit)
+                {
+                    return true;
+                }
+            }
+
+            Interlocked.Decrement(ref _parked);
+            return false;
         }
 
         internal void ReleaseParked()
         {
-            lock (_gate)
-            {
-                if (_parked > 0)
-                {
-                    _parked--;
-                }
-            }
+            Interlocked.Decrement(ref _parked);
         }
 
         internal void MarkRemoved() => _removed = true;
@@ -2878,7 +2898,7 @@ internal partial class TcpConnectionFactory : IDisposable
         {
             lock (_gate)
             {
-                while (_count + _parked >= limit)
+                while (_count + Volatile.Read(ref _parked) >= limit)
                 {
                     if (_count == 0)
                     {
