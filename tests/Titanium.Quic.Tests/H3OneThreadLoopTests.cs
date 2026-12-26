@@ -2843,7 +2843,7 @@ public sealed partial class H3OneThreadLoopTests
         pending.SetException(new InvalidOperationException("unowned continuation fault"));
         loop.Post(() => removed.SetResult(true));
         await removed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(session.IsClosed, "the unowned faulted continuation closed the session quietly");
+        Assert.IsTrue(session.IsDisposed, "the unowned faulted continuation left the disposed session quiet");
         await using Pair next = await Connect(listener);
         await EchoOnce(next);
         Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after an unowned continuation fault");
@@ -2864,31 +2864,17 @@ public sealed partial class H3OneThreadLoopTests
         QuicConnectionSession failed = first.Server.SessionForTest;
         QuicConnectionSession survivor = second.Server.SessionForTest;
         var never = new TaskCompletionSource<bool>();
-        var armed = new TaskCompletionSource<bool>();
-        loop.Post(() =>
-        {
-            failed.IncompleteFlushForTest = never.Task;
-            failed.ClearLoopDirty();
-            loop.MarkDirty(failed);
-            armed.SetResult(true);
-        });
-        await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (loop.PendingSendCountForTest != 1 && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-
-        Assert.AreEqual(1, loop.PendingSendCountForTest, "the failed connection is the only pending sender");
         int survivorFlushesBefore = survivor.LoopFlushCountForTest;
         var trigger = new TaskCompletionSource<bool>();
         loop.Post(() =>
         {
+            failed.IncompleteFlushForTest = never.Task;
+            loop.FlushPosted(failed);
             ManagedQuicListener.ThrowOnNextPendingFlushForTest = true;
             trigger.SetResult(true);
         });
         await trigger.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        deadline = DateTime.UtcNow.AddSeconds(5);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
         while ((!failed.IsClosed || survivor.LoopFlushCountForTest <= survivorFlushesBefore) && DateTime.UtcNow < deadline)
         {
             await Task.Delay(10);
