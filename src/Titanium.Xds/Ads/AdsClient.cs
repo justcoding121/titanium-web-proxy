@@ -75,28 +75,28 @@ public sealed class AdsClient : IAsyncDisposable
 
     public async Task StopAsync()
     {
-        if (_runCts is not null)
-        {
-            await _runCts.CancelAsync().ConfigureAwait(false);
-        }
-
-        // Tear the HTTP/2 call down first so a blocked MoveNext cannot hold StopAsync.
-        GrpcChannel? channel;
+        CancellationTokenSource? runCts;
+        Task? runTask;
         lock (_channelGate)
         {
             _stopped = true;
-            channel = _channel;
-            _channel = null;
-            _client = null;
+            runCts = _runCts;
+            runTask = _runTask;
         }
 
-        channel?.Dispose();
+        if (runCts is not null)
+        {
+            await runCts.CancelAsync().ConfigureAwait(false);
+        }
 
-        if (_runTask is not null)
+        // Let the canceled call unwind before disposing its channel. Disposing a GrpcChannel while
+        // RunAsync is still creating or cancelling the HTTP/2 call races call teardown and can
+        // leave StopAsync awaiting a call that never completes.
+        if (runTask is not null)
         {
             try
             {
-                await _runTask.ConfigureAwait(false);
+                await runTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -104,8 +104,7 @@ public sealed class AdsClient : IAsyncDisposable
             }
         }
 
-        // RunAsync may have created a channel after the first snapshot and then
-        // abandoned it, or a late publish must still be released here.
+        GrpcChannel? channel;
         lock (_channelGate)
         {
             channel = _channel;
@@ -115,9 +114,15 @@ public sealed class AdsClient : IAsyncDisposable
 
         channel?.Dispose();
 
-        _runCts?.Dispose();
-        _runCts = null;
-        _runTask = null;
+        runCts?.Dispose();
+        lock (_channelGate)
+        {
+            if (ReferenceEquals(_runCts, runCts))
+            {
+                _runCts = null;
+                _runTask = null;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync() => await StopAsync();
