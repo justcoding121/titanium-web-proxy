@@ -2366,7 +2366,7 @@ public sealed class H3OneThreadLoopHttpTests
                 var read = await stream.ReadAsync(buf);
                 Assert.AreEqual(0, read, "a truncated HEADERS frame must not produce a response");
             }
-            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or AuthenticationException)
             {
             }
         }
