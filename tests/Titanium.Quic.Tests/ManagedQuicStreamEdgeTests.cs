@@ -60,8 +60,8 @@ public sealed class ManagedQuicStreamEdgeTests
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await inbound.ReadAsync(new byte[1], stopped.Token));
 
         await client.CloseAsync(0, cancel.Token);
-        int count = await inbound.ReadAsync(new byte[8], cancel.Token);
-        Assert.AreEqual(0, count);
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(async () => await inbound.ReadAsync(new byte[8], cancel.Token));
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
         await server.CloseAsync(0, cancel.Token);
     }
 

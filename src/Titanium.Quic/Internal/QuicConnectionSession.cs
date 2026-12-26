@@ -1575,7 +1575,7 @@ internal sealed class QuicConnectionSession : IDisposable
     internal bool TryGetPeerResetHeld(ulong streamId, long offset, out long applicationError) =>
         _core.TryGetPeerReset(streamId, offset, out applicationError);
 
-    internal bool IsClosedHeld => _core.IsClosed;
+    internal bool IsClosedHeld => _disposed || _core.IsClosed;
 
     internal bool ExtendReadWindowHeld(ulong streamId, long newOffset)
     {
@@ -1908,7 +1908,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             readClosed = _core.IsStreamReadClosed(streamId, offset);
-            closed = _core.IsClosed;
+            closed = _disposed || _core.IsClosed;
             return 0;
         }
     }

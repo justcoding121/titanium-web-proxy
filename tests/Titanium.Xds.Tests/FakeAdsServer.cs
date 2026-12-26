@@ -27,6 +27,9 @@ internal sealed class FakeAdsState
     /// <summary>When set, every ADS stream completes right after it opens (a control plane that hangs up at once).</summary>
     public bool CloseStreamsImmediately { get; set; }
 
+    /// <summary>When set, the stream stays open and never writes a response.</summary>
+    public bool HoldOpenWithoutReply { get; set; }
+
     /// <summary>Cancelled when the fake server is disposed so an open stream cannot hold shutdown for 30s.</summary>
     public CancellationTokenSource Stop { get; } = new();
 
@@ -166,6 +169,20 @@ internal sealed class FakeAdsService : AggregatedDiscoveryService.AggregatedDisc
         _state.CountStream();
         if (_state.CloseStreamsImmediately)
         {
+            return;
+        }
+
+        if (_state.HoldOpenWithoutReply)
+        {
+            using var hold = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, _state.Stop.Token);
+            try
+            {
+                await Task.Delay(Timeout.Infinite, hold.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (hold.IsCancellationRequested)
+            {
+            }
+
             return;
         }
 
