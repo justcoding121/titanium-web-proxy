@@ -98,6 +98,23 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         Span<byte> tag,
         ReadOnlySpan<byte> header)
     {
+        int total = 0;
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            total += plaintext[i].Length;
+        }
+
+        return TryEncryptSpans(nonce, plaintext, total, ciphertext, tag, header);
+    }
+
+    internal bool TryEncryptSpans(
+        ReadOnlySpan<byte> nonce,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        int plaintextLength,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header)
+    {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (Failed)
         {
@@ -111,13 +128,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             return false;
         }
 
-        int total = 0;
-        for (int i = 0; i < plaintext.Length; i++)
-        {
-            total += plaintext[i].Length;
-        }
-
-        if (ciphertext.Length < total)
+        if (ciphertext.Length < plaintextLength)
         {
             Poison(ciphertext, tag);
             return false;
@@ -139,64 +150,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                 return false;
             }
 
-            nint ctx = _ctx.DangerousGetHandle();
-            bool normal = OpenSslAesGcmLibrary.UseNormalPointersForTest;
-            int outl;
-            fixed (byte* n = nonce)
-            fixed (byte* a = header)
-            fixed (byte* c = ciphertext)
-            fixed (byte* t = tag)
-            {
-                if (EncryptInitNonce(ctx, n, normal) != 1)
-                {
-                    FailNative(ciphertext, tag);
-                    return false;
-                }
-
-                if (header.Length > 0 && EncryptUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
-                {
-                    FailNative(ciphertext, tag);
-                    return false;
-                }
-
-                int at = 0;
-                for (int i = 0; i < plaintext.Length; i++)
-                {
-                    ReadOnlySpan<byte> span = plaintext[i].AsSpan();
-                    if (span.Length == 0)
-                    {
-                        continue;
-                    }
-
-                    fixed (byte* p = span)
-                    {
-                        if (EncryptUpdate(ctx, c + at, &outl, p, span.Length, normal) != 1 || outl != span.Length)
-                        {
-                            FailNative(ciphertext, tag);
-                            return false;
-                        }
-                    }
-
-                    at += span.Length;
-                }
-
-                byte* dummy = stackalloc byte[16];
-                int fin;
-                if (EncryptFinal(ctx, dummy, &fin, normal) != 1 || fin != 0)
-                {
-                    FailNative(ciphertext, tag);
-                    return false;
-                }
-
-                if (CtrlGetTag(ctx, t, normal) != 1)
-                {
-                    FailNative(ciphertext, tag);
-                    return false;
-                }
-            }
-
-            _seals++;
-            return true;
+            return EncryptWithContext(_ctx.DangerousGetHandle(), nonce, plaintext, ciphertext, tag, header);
         }
         catch (Exception)
         {
@@ -211,6 +165,203 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             }
 
             Volatile.Write(ref _busy, 0);
+        }
+    }
+
+    /// <summary>
+    /// Acquires the context once for a batch of seals on the calling thread. Dispose releases the lease. Any conflicting
+    /// seal from another thread still sees the busy flag and fails, and a later lease starts clean.
+    /// </summary>
+    internal EncryptBatch BeginEncryptBatch()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("OpenSslAesGcm is already sealing on another thread.");
+        }
+
+        bool added = false;
+        try
+        {
+            _ctx.DangerousAddRef(ref added);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            return new EncryptBatch(this, _ctx.DangerousGetHandle(), added);
+        }
+        catch
+        {
+            if (added)
+            {
+                _ctx.DangerousRelease();
+            }
+
+            Volatile.Write(ref _busy, 0);
+            throw;
+        }
+    }
+
+    internal bool TryEncryptSpansLeased(
+        nint ctx,
+        ReadOnlySpan<byte> nonce,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        int plaintextLength,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Failed)
+        {
+            Fail(ciphertext, tag);
+            return false;
+        }
+
+        if (nonce.Length != 12 || tag.Length != 16)
+        {
+            Poison(ciphertext, tag);
+            return false;
+        }
+
+        if (ciphertext.Length < plaintextLength)
+        {
+            Poison(ciphertext, tag);
+            return false;
+        }
+
+        try
+        {
+            return EncryptWithContext(ctx, nonce, plaintext, ciphertext, tag, header);
+        }
+        catch (Exception)
+        {
+            Poison(ciphertext, tag);
+            return false;
+        }
+    }
+
+    private bool EncryptWithContext(
+        nint ctx,
+        ReadOnlySpan<byte> nonce,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header)
+    {
+        bool normal = OpenSslAesGcmLibrary.UseNormalPointersForTest;
+        int outl;
+        fixed (byte* n = nonce)
+        fixed (byte* a = header)
+        fixed (byte* c = ciphertext)
+        fixed (byte* t = tag)
+        {
+            if (EncryptInitNonce(ctx, n, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            if (header.Length > 0 && EncryptUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            int at = 0;
+            for (int i = 0; i < plaintext.Length; i++)
+            {
+                ReadOnlySpan<byte> span = plaintext[i].AsSpan();
+                if (span.Length == 0)
+                {
+                    continue;
+                }
+
+                fixed (byte* p = span)
+                {
+                    if (EncryptUpdate(ctx, c + at, &outl, p, span.Length, normal) != 1 || outl != span.Length)
+                    {
+                        FailNative(ciphertext, tag);
+                        return false;
+                    }
+                }
+
+                at += span.Length;
+            }
+
+            byte* dummy = stackalloc byte[16];
+            int fin;
+            if (EncryptFinal(ctx, dummy, &fin, normal) != 1 || fin != 0)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            if (CtrlGetTag(ctx, t, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+        }
+
+        _seals++;
+        return true;
+    }
+
+    private void EndEncryptBatch(bool added)
+    {
+        try
+        {
+            if (added)
+            {
+                _ctx.DangerousRelease();
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _busy, 0);
+        }
+    }
+
+    internal ref struct EncryptBatch
+    {
+        private OpenSslAesGcm? _owner;
+        private nint _ctx;
+        private bool _added;
+
+        internal EncryptBatch(OpenSslAesGcm owner, nint ctx, bool added)
+        {
+            _owner = owner;
+            _ctx = ctx;
+            _added = added;
+        }
+
+        internal readonly bool IsFor(OpenSslAesGcm owner) => ReferenceEquals(_owner, owner);
+
+        internal readonly bool TryEncryptSpans(
+            ReadOnlySpan<byte> nonce,
+            ReadOnlySpan<QuicPlaintextSpan> plaintext,
+            int plaintextLength,
+            Span<byte> ciphertext,
+            Span<byte> tag,
+            ReadOnlySpan<byte> header)
+        {
+            OpenSslAesGcm? owner = _owner;
+            return owner is not null
+                && owner.TryEncryptSpansLeased(_ctx, nonce, plaintext, plaintextLength, ciphertext, tag, header);
+        }
+
+        public void Dispose()
+        {
+            OpenSslAesGcm? owner = _owner;
+            if (owner is null)
+            {
+                return;
+            }
+
+            bool added = _added;
+            _owner = null;
+            _ctx = 0;
+            _added = false;
+            owner.EndEncryptBatch(added);
         }
     }
 

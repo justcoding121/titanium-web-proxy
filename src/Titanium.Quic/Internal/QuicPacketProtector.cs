@@ -111,13 +111,32 @@ internal sealed class QuicPacketProtector : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<QuicPlaintextSpan> plaintext)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         int plaintextLength = 0;
         for (int i = 0; i < plaintext.Length; i++)
         {
             plaintextLength += plaintext[i].Length;
         }
 
+        return Seal(destination, headerLength, packetNumber, plaintext, plaintextLength);
+    }
+
+    internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<QuicPlaintextSpan> plaintext, int plaintextLength)
+        => Seal(destination, headerLength, packetNumber, plaintext, plaintextLength, default);
+
+    /// <summary>Acquires one context lease for a batch of seals; a managed protector returns an inactive lease.</summary>
+    internal OpenSslAesGcm.EncryptBatch BeginEncryptBatch()
+        => _openssl is not null ? _openssl.BeginEncryptBatch() : default;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int Seal(
+        Span<byte> destination,
+        int headerLength,
+        ulong packetNumber,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        int plaintextLength,
+        in OpenSslAesGcm.EncryptBatch batch)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (headerLength < 1 || destination.Length < headerLength + plaintextLength + 16)
         {
             return 0;
@@ -136,7 +155,7 @@ internal sealed class QuicPacketProtector : IDisposable
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
-        if (!EncryptSpans(nonce, plaintext, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength]))
+        if (!EncryptSpans(nonce, plaintext, plaintextLength, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength], batch))
         {
             destination[..(headerLength + plaintextLength + 16)].Clear();
             return 0;
@@ -266,11 +285,23 @@ internal sealed class QuicPacketProtector : IDisposable
     /// assembled; the platform cipher and ChaCha20Poly1305 assemble a contiguous scratch buffer for the one-shot call.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool EncryptSpans(ReadOnlySpan<byte> nonce, ReadOnlySpan<QuicPlaintextSpan> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> header)
+    private bool EncryptSpans(
+        ReadOnlySpan<byte> nonce,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        int total,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header,
+        in OpenSslAesGcm.EncryptBatch batch)
     {
         if (_openssl is not null)
         {
-            return _openssl.TryEncryptSpans(nonce, plaintext, ciphertext, tag, header);
+            if (batch.IsFor(_openssl))
+            {
+                return batch.TryEncryptSpans(nonce, plaintext, total, ciphertext, tag, header);
+            }
+
+            return _openssl.TryEncryptSpans(nonce, plaintext, total, ciphertext, tag, header);
         }
 
         if (_managed is not null)
@@ -287,12 +318,6 @@ internal sealed class QuicPacketProtector : IDisposable
 
             stream.Finish(tag);
             return true;
-        }
-
-        int total = 0;
-        for (int i = 0; i < plaintext.Length; i++)
-        {
-            total += plaintext[i].Length;
         }
 
         byte[]? rented = total <= 1500 ? null : ArrayPool<byte>.Shared.Rent(total);
@@ -653,6 +678,17 @@ internal static class QuicPackets
         ReadOnlySpan<QuicPlaintextSpan> payload,
         QuicPacketProtector protector,
         bool keyPhase = false)
+        => SealShort(destination, destinationId, packetNumber, payload, protector, keyPhase, default);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static int SealShort(
+        Span<byte> destination,
+        ReadOnlySpan<byte> destinationId,
+        ulong packetNumber,
+        ReadOnlySpan<QuicPlaintextSpan> payload,
+        QuicPacketProtector protector,
+        bool keyPhase,
+        in OpenSslAesGcm.EncryptBatch batch)
     {
         const int packetNumberLength = 2;
         int headerLength = 1 + destinationId.Length + packetNumberLength;
@@ -679,6 +715,6 @@ internal static class QuicPackets
             destination[at + packetNumberLength - 1 - i] = (byte)(packetNumber >> (8 * i));
         }
 
-        return protector.Seal(destination, headerLength, packetNumber, payload);
+        return protector.Seal(destination, headerLength, packetNumber, payload, payloadLength, batch);
     }
 }

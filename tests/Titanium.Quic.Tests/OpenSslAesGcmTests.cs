@@ -716,6 +716,145 @@ public sealed unsafe class OpenSslAesGcmTests
         Assert.IsTrue(used.TransportParameters.Length > 0);
     }
 
+    [TestMethod]
+    public void ABatchLeaseRejectsConcurrentSealsAndBegin()
+    {
+        SkipUnlessOpenSsl();
+        byte[] key = RandomNumberGenerator.GetBytes(16);
+        using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(key)!;
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] plain = RandomNumberGenerator.GetBytes(64);
+        byte[] header = RandomNumberGenerator.GetBytes(8);
+        var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
+        byte[] ciphertext = new byte[plain.Length];
+        byte[] tag = new byte[16];
+        OpenSslAesGcm.EncryptBatch batch = gcm.BeginEncryptBatch();
+        try
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+            {
+                gcm.BeginEncryptBatch();
+            });
+            Exception? fault = null;
+            bool raced = true;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    byte[] racedCiphertext = new byte[plain.Length];
+                    byte[] racedTag = new byte[16];
+                    raced = gcm.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), racedCiphertext, racedTag, header);
+                }
+                catch (Exception ex)
+                {
+                    fault = ex;
+                }
+            });
+            thread.Start();
+            thread.Join();
+            Assert.IsNull(fault);
+            Assert.IsFalse(raced, "a conflicting seal must be rejected while the batch owns the context");
+            Assert.IsTrue(gcm.Failed);
+            Assert.IsFalse(batch.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), plain.Length, ciphertext, tag, header));
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void LeaseDisposalRestoresNormalSealingAndMatchesStandalone()
+    {
+        SkipUnlessOpenSsl();
+        byte[] key = RandomNumberGenerator.GetBytes(16);
+        using OpenSslAesGcm gcm = OpenSslAesGcm.TryCreate(key)!;
+        using OpenSslAesGcm standalone = OpenSslAesGcm.TryCreate(key)!;
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] header = RandomNumberGenerator.GetBytes(8);
+        byte[] plain = RandomNumberGenerator.GetBytes(3000);
+        var spans = new QuicPlaintextSpan[2];
+        spans[0] = new QuicPlaintextSpan(plain, 0, 1000, null, 0, null);
+        spans[1] = new QuicPlaintextSpan(plain, 1000, 2000, null, 0, null);
+        byte[] expected = new byte[plain.Length];
+        byte[] expectedTag = new byte[16];
+        Assert.IsTrue(standalone.TryEncryptSpans(nonce, spans, expected, expectedTag, header));
+        var batch = gcm.BeginEncryptBatch();
+        byte[] actual = new byte[plain.Length];
+        byte[] actualTag = new byte[16];
+        Assert.IsTrue(batch.TryEncryptSpans(nonce, spans, plain.Length, actual, actualTag, header));
+        CollectionAssert.AreEqual(expected, actual);
+        CollectionAssert.AreEqual(expectedTag, actualTag);
+        batch.Dispose();
+        batch.Dispose();
+        Assert.IsTrue(gcm.TryEncryptSpans(nonce, spans, actual, actualTag, header));
+        CollectionAssert.AreEqual(expected, actual);
+        CollectionAssert.AreEqual(expectedTag, actualTag);
+        var again = gcm.BeginEncryptBatch();
+        again.Dispose();
+    }
+
+    [TestMethod]
+    public void MultiPacketBatchSealMatchesStandaloneAndRoundTrips()
+    {
+        SkipUnlessOpenSsl();
+        using var batched = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        using var standalone = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        Assert.IsTrue(batched.UsesOpenSslAead);
+        var batch = batched.BeginEncryptBatch();
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                ulong packetNumber = (ulong)(i + 1);
+                byte[] payload = RandomNumberGenerator.GetBytes(200 + (i * 350));
+                byte[] batchedPacket = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
+                byte[] standalonePacket = new byte[batchedPacket.Length];
+                var payloadSpan = new QuicPlaintextSpan(payload, 0, payload.Length, null, 0, null);
+                Assert.AreEqual(batchedPacket.Length, QuicPackets.SealShort(batchedPacket, DestinationId, packetNumber, MemoryMarshal.CreateReadOnlySpan(ref payloadSpan, 1), batched, false, batch));
+                Assert.AreEqual(standalonePacket.Length, QuicPackets.SealShort(standalonePacket, DestinationId, packetNumber, payload, standalone));
+                CollectionAssert.AreEqual(standalonePacket, batchedPacket);
+                byte[] plain = new byte[payload.Length];
+                Assert.IsTrue(batched.Open(batchedPacket, 1 + DestinationId.Length, largest: packetNumber - 1, out ulong opened, plain, out int plainLength));
+                Assert.AreEqual(packetNumber, opened);
+                Assert.AreEqual(payload.Length, plainLength);
+                CollectionAssert.AreEqual(payload, plain);
+            }
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+
+        byte[] after = new byte[1 + DestinationId.Length + 2 + 8 + 16];
+        Assert.AreEqual(after.Length, QuicPackets.SealShort(after, DestinationId, 9, new byte[8], batched));
+    }
+
+    [TestMethod]
+    public void AProtectorWithoutOpenSslReturnsAnInactiveBatchAndStillSeals()
+    {
+        OpenSslAesGcmLibrary.ForceOffForTest(true);
+        QuicManagedAesGcm.UseForTest(true);
+        using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        Assert.IsFalse(protector.UsesOpenSslAead);
+        var batch = protector.BeginEncryptBatch();
+        try
+        {
+            byte[] payload = [1, 2, 3, 4];
+            byte[] packet = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
+            var payloadSpan = new QuicPlaintextSpan(payload, 0, payload.Length, null, 0, null);
+            Assert.AreEqual(packet.Length, QuicPackets.SealShort(packet, DestinationId, 1, MemoryMarshal.CreateReadOnlySpan(ref payloadSpan, 1), protector, false, batch));
+            byte[] plain = new byte[payload.Length];
+            Assert.IsTrue(protector.Open(packet, 1 + DestinationId.Length, largest: 0, out _, plain, out int plainLength));
+            Assert.AreEqual(payload.Length, plainLength);
+            CollectionAssert.AreEqual(payload, plain);
+        }
+        finally
+        {
+            batch.Dispose();
+        }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void AllocateAndDrop()
     {
