@@ -2813,6 +2813,11 @@ public sealed class ManagedQuicStream : Stream
             // session dispose cannot hide a reset the driver already observed.
             if (_session.PeerResetSeen((ulong)Id))
             {
+                if (_session.TryGetPeerReset((ulong)Id, _offset, out long resetError))
+                {
+                    _peerResetError = resetError;
+                }
+
                 Volatile.Write(ref _peerReset, 1);
                 return true;
             }

@@ -113,6 +113,23 @@ public sealed class H3OneThreadPeekHeadTests
     {
         Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 200OK\r\n\r\n"u8, out _, out _, out _, out _));
     }
+
+    [TestMethod]
+    public void Peek_SkipsLeadingBlankLinesBeforeTheStatusLine()
+    {
+        var bytes = Encoding.ASCII.GetBytes("\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(bytes, out var status, out var length, out var chunked, out var close));
+        Assert.AreEqual(200, status);
+        Assert.AreEqual(0, length);
+        Assert.IsFalse(chunked);
+        Assert.IsFalse(close);
+
+        var lfOnly = Encoding.ASCII.GetBytes("\n\nHTTP/1.1 204 No Content\n\n");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(lfOnly, out status, out length, out chunked, out close));
+        Assert.AreEqual(204, status);
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n"u8, out _, out _, out _, out _));
+    }
 }
 
 /// <summary>
@@ -2317,6 +2334,22 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task Get_LeadingBlankLineBeforeZeroLengthHead_StaysOnTheLoop()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", Authority(origin.Port), "/lead-blank-zero");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual(string.Empty, response.TextBody);
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("a GET with a leading blank line before a zero-length head must stay on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task LoopOff_TruncatedHeadersFrame_FailsTheStream()
     {
         Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
@@ -3683,6 +3716,12 @@ public sealed class H3OneThreadLoopHttpTests
                         await Write(stream, "\n\n");
                         await Task.Delay(150, _cts.Token);
                         await Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                        return;
+                    }
+
+                    if (text.Contains(" /lead-blank-zero ", StringComparison.Ordinal))
+                    {
+                        await Write(stream, "\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                         return;
                     }
 

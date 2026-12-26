@@ -492,11 +492,7 @@ internal static partial class Http3OriginBridge
     internal static bool HeaderBlockReady(HttpStream stream)
     {
         var span = stream.UnreadSpan;
-        var i = 0;
-        while (i < span.Length && (span[i] == (byte)'\r' || span[i] == (byte)'\n'))
-        {
-            i++;
-        }
+        var i = SkipLeadingBlankLines(span);
 
         var sawStatus = false;
         var lineStart = i;
@@ -523,6 +519,29 @@ internal static partial class Http3OriginBridge
         }
 
         return false;
+    }
+
+    internal static int SkipLeadingBlankLines(ReadOnlySpan<byte> span)
+    {
+        var i = 0;
+        while (i < span.Length)
+        {
+            if (span[i] == (byte)'\n')
+            {
+                i++;
+                continue;
+            }
+
+            if (span[i] == (byte)'\r' && i + 1 < span.Length && span[i + 1] == (byte)'\n')
+            {
+                i += 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return i;
     }
 
     /// <summary>

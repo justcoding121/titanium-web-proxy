@@ -267,7 +267,15 @@ internal sealed class H3OneThreadHttpDriver
         var read = _stream.ReadAsync(scratch.AsMemory(0, 16), _token);
         if (read.IsCompletedSuccessfully)
         {
-            FinishRequestEnd(read.GetAwaiter().GetResult(), scratch);
+            try
+            {
+                FinishRequestEnd(read.GetAwaiter().GetResult(), scratch);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
+
             return;
         }
 
@@ -276,53 +284,66 @@ internal sealed class H3OneThreadHttpDriver
 
     private async Task FinishRequestEndAsync(ValueTask<int> read, byte[] scratch)
     {
+        int count;
         try
         {
-            var count = await read.ConfigureAwait(false);
-            _loop.Post(() => FinishRequestEnd(count, scratch));
+            count = await read.ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             ArrayPool<byte>.Shared.Return(scratch);
+            _loop.Post(() => Fail(ex));
+            return;
+        }
+
+        byte[] carried;
+        try
+        {
+            carried = count > 0 ? scratch.AsSpan(0, count).ToArray() : [];
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+
+        try
+        {
+            _loop.Post(() => FinishRequestEnd(count, carried));
+        }
+        catch (Exception ex)
+        {
             _loop.Post(() => Fail(ex));
         }
     }
 
     private void FinishRequestEnd(int count, byte[] scratch)
     {
-        try
+        if (_settled != 0)
         {
-            if (_settled != 0)
+            return;
+        }
+
+        if (count > 0)
+        {
+            _stream.Unread(scratch.AsSpan(0, count));
+            if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
             {
+                HandoffBeforeWrite(null, "request-end-unparsed");
                 return;
             }
 
-            if (count > 0)
+            var frame = CopyFrame(type, header, (int)length);
+            if (_headers != null)
             {
-                _stream.Unread(scratch.AsSpan(0, count));
-                if (!FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header))
-                {
-                    HandoffBeforeWrite(null, "request-end-unparsed");
-                    return;
-                }
-
-                var frame = CopyFrame(type, header, (int)length);
-                if (_headers != null)
-                {
-                    Http3RequestStream.ReturnHeaderList(_headers);
-                    _headers = null;
-                }
-
-                HandoffBeforeWrite(frame, "request-end-extra-frame");
-                return;
+                Http3RequestStream.ReturnHeaderList(_headers);
+                _headers = null;
             }
 
-            AcceptHeaders();
+            HandoffBeforeWrite(frame, "request-end-extra-frame");
+            return;
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(scratch);
-        }
+
+        AcceptHeaders();
     }
 
     private bool TryTakeHeadersFrame()
@@ -1503,9 +1524,12 @@ internal sealed class H3OneThreadHttpDriver
             return false;
         }
 
+        var start = Http3OriginBridge.SkipLeadingBlankLines(span);
+        var head = span.Slice(start);
+        var headerEnd = end - start;
         // IndexOfHeaderEnd already required a newline, so the status line always ends.
-        var lineEnd = span.IndexOf((byte)'\n');
-        var statusLine = span.Slice(0, lineEnd);
+        var lineEnd = head.IndexOf((byte)'\n');
+        var statusLine = head.Slice(0, lineEnd);
         if (statusLine.Length > 0 && statusLine[^1] == (byte)'\r')
         {
             statusLine = statusLine.Slice(0, statusLine.Length - 1);
@@ -1531,7 +1555,7 @@ internal sealed class H3OneThreadHttpDriver
             return false;
         }
 
-        var rest = span.Slice(lineEnd + 1, end - (lineEnd + 1));
+        var rest = head.Slice(lineEnd + 1, headerEnd - (lineEnd + 1));
         while (rest.Length > 0)
         {
             var next = rest.IndexOf((byte)'\n');
@@ -1573,21 +1597,23 @@ internal sealed class H3OneThreadHttpDriver
 
     private static int IndexOfHeaderEnd(ReadOnlySpan<byte> span)
     {
-        for (var i = 0; i < span.Length; i++)
+        var start = Http3OriginBridge.SkipLeadingBlankLines(span);
+        var head = span.Slice(start);
+        for (var i = 0; i < head.Length; i++)
         {
-            if (span[i] != (byte)'\n')
+            if (head[i] != (byte)'\n')
             {
                 continue;
             }
 
-            if (i > 0 && span[i - 1] == (byte)'\n')
+            if (i > 0 && head[i - 1] == (byte)'\n')
             {
-                return i + 1;
+                return start + i + 1;
             }
 
-            if (i >= 3 && span[i - 1] == (byte)'\r' && span[i - 2] == (byte)'\n' && span[i - 3] == (byte)'\r')
+            if (i >= 3 && head[i - 1] == (byte)'\r' && head[i - 2] == (byte)'\n' && head[i - 3] == (byte)'\r')
             {
-                return i + 1;
+                return start + i + 1;
             }
         }
 

@@ -331,6 +331,16 @@ public class H3Commit9DTests
         Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(afterBlanks),
             "a full head after leading blank lines is ready");
 
+        var bareCrLine = new HttpServerStream(
+            proxy,
+            new ScriptedStream("\r\r\n\r\n"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(bareCrLine.TryPrepareFill(out var bareCrWindow));
+        bareCrLine.CommitDirectFill(await bareCrLine.Transport.ReadAsync(bareCrWindow));
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(bareCrLine),
+            "a bare CR is not a blank line and starts the status line");
+
         var closedAfterHead = new HttpServerStream(
             proxy,
             new ScriptedStream("\n\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray()),
