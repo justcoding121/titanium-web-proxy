@@ -277,12 +277,12 @@ internal sealed class H3OneThreadHttpDriver
         try
         {
             var count = await read.ConfigureAwait(false);
-            _loop.Post(() => FinishRequestEnd(count, scratch));
+            _loop.ResumeOnLoop(() => FinishRequestEnd(count, scratch));
         }
         catch (Exception ex)
         {
             ArrayPool<byte>.Shared.Return(scratch);
-            _loop.Post(() => Fail(ex));
+            _loop.ResumeOnLoop(() => Fail(ex));
         }
     }
 
@@ -483,7 +483,7 @@ internal sealed class H3OneThreadHttpDriver
                 error = ex;
             }
 
-            loop.Post(() =>
+            loop.ResumeOnLoop(() =>
             {
                 try
                 {
@@ -1000,7 +1000,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        _loop.Post(FinishWriteDone);
+        _loop.ResumeOnLoop(FinishWriteDone);
     }
 
     private void FinishWriteDone()
@@ -1110,11 +1110,11 @@ internal sealed class H3OneThreadHttpDriver
         try
         {
             await write.ConfigureAwait(false);
-            _loop.Post(Succeed);
+            _loop.ResumeOnLoop(Succeed);
         }
         catch (Exception ex)
         {
-            _loop.Post(() => Fail(ex));
+            _loop.ResumeOnLoop(() => Fail(ex));
         }
     }
 

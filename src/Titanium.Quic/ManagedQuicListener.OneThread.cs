@@ -224,6 +224,7 @@ public sealed partial class ManagedQuicListener
         private readonly UdpShard _shard;
         private readonly int _index;
         private readonly ConcurrentQueue<Action> _posts = new();
+        private readonly ConcurrentQueue<Action> _resumes = new();
         private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
@@ -541,6 +542,20 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        /// <summary>Runs work on the loop. Off-thread callers wake the loop without a counted post.</summary>
+        internal void ResumeOnLoop(Action work)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            if (IsCurrent)
+            {
+                work();
+                return;
+            }
+
+            _resumes.Enqueue(work);
+            Wake();
+        }
+
         internal void Post(Action work)
         {
             ArgumentNullException.ThrowIfNull(work);
@@ -600,7 +615,7 @@ public sealed partial class ManagedQuicListener
 
             var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _flushWaits.Enqueue(done);
-            Post(() =>
+            ResumeOnLoop(() =>
             {
                 _postedFlushes.Add((session, done));
                 MarkDirty(session);
@@ -754,7 +769,7 @@ public sealed partial class ManagedQuicListener
                 {
                     Interlocked.Increment(ref _turns);
                     int timeout = TimeoutMs();
-                    if (!_posts.IsEmpty || _workLeft)
+                    if (!_posts.IsEmpty || !_resumes.IsEmpty || _workLeft)
                     {
                         timeout = 0;
                     }
@@ -797,6 +812,7 @@ public sealed partial class ManagedQuicListener
                     _workLeft = false;
                     _moreUdp = false;
                     DrainPosts();
+                    DrainResumes();
                     DrainCoalescedFlushes();
                     bool udpReady = count == 0;
                     _originReady.Clear();
@@ -864,8 +880,9 @@ public sealed partial class ManagedQuicListener
                     for (int again = 0; again < OneThreadFlushAgainLimit; again++)
                     {
                         DrainPosts();
+                        DrainResumes();
                         DrainCoalescedFlushes();
-                        if (_posts.IsEmpty && _dirty.Count == 0)
+                        if (_posts.IsEmpty && _resumes.IsEmpty && _dirty.Count == 0)
                         {
                             break;
                         }
@@ -878,7 +895,7 @@ public sealed partial class ManagedQuicListener
                     DisarmWritableIfIdle();
                     _deferSends = false;
                     Volatile.Write(ref _sends, LinuxUdp.ThreadSendCount);
-                    _workLeft = _moreUdp || !_posts.IsEmpty || _dirty.Count > 0;
+                    _workLeft = _moreUdp || !_posts.IsEmpty || !_resumes.IsEmpty || _dirty.Count > 0;
                     if ((_turns & 31) == 0)
                     {
                         _owner.DumpLoopCountsNow();
@@ -1000,6 +1017,21 @@ public sealed partial class ManagedQuicListener
                 catch (Exception)
                 {
                     // A posted callback that faults must not take the loop down.
+                }
+            }
+        }
+
+        private void DrainResumes()
+        {
+            while (_resumes.TryDequeue(out Action? work))
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception)
+                {
+                    // A resumed callback that faults must not take the loop down.
                 }
             }
         }

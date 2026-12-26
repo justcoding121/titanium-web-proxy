@@ -937,7 +937,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                             tracked.Session.Close(0);
                         }
 
-                        loop?.Post(() =>
+                        loop?.ResumeOnLoop(() =>
                         {
                             try
                             {

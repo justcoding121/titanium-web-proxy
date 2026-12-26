@@ -384,7 +384,7 @@ internal sealed class Http3Connection
                 if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop loop
                     && !loop.IsCurrent)
                 {
-                    loop.Post(() => DispatchBidirectional(stream, ct));
+                    loop.ResumeOnLoop(() => DispatchBidirectional(stream, ct));
                 }
                 else
                 {
