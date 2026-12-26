@@ -37,17 +37,29 @@ public sealed partial class H3OneThreadLoopTests
     [TestMethod]
     public void SwitchFollowsTheOperatingSystemWhenTestsDoNotForceIt()
     {
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
-        if (!OperatingSystem.IsLinux())
+        try
         {
-            Assert.IsFalse(H3OneThreadGate.IsEnabled, "the loop stays off outside Linux");
-            return;
-        }
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.IsFalse(H3OneThreadGate.IsEnabled, "the loop stays off outside Linux");
+                return;
+            }
 
-        Assert.AreEqual(
-            H3OneThreadGate.DefaultEnabled
-                || string.Equals(Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable), "1", StringComparison.Ordinal),
-            H3OneThreadGate.IsEnabled);
+            Assert.IsTrue(H3OneThreadGate.IsEnabled, "the loop defaults on for Linux");
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            Assert.IsFalse(H3OneThreadGate.IsEnabled, "=0 opts out");
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "1");
+            Assert.IsTrue(H3OneThreadGate.IsEnabled, "=1 opts in");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+        }
     }
 
     [TestMethod]
@@ -56,7 +68,7 @@ public sealed partial class H3OneThreadLoopTests
     {
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
-        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
         try
         {
             using X509Certificate2 certificate = Certificate();
@@ -79,7 +91,7 @@ public sealed partial class H3OneThreadLoopTests
     {
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
-        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+        Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
         try
         {
             int before = ManagedQuicListener.ShardCountForTest;

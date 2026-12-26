@@ -493,7 +493,7 @@ public sealed class H3OneThreadLoopHttpTests
         bool loopOn, string resetPath, string headerName, string headerValue, int maxDecodedHeaderListBytes = 0, bool stallSecondRead = false)
     {
         string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP");
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : null);
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : "0");
         try
         {
             await using var origin = CleartextOrigin.Start(stallSecondRead: stallSecondRead);

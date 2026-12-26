@@ -985,6 +985,7 @@ public sealed class QuicSlabAndPoolTests
     public void ShardCountScalesToEightOnlyWhenOneThreadLoopIsEnabled()
     {
         H3OneThreadGate.ResetForTest();
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         try
         {
             if (!OperatingSystem.IsLinux())
@@ -993,7 +994,10 @@ public sealed class QuicSlabAndPoolTests
                 return;
             }
 
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
             Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-off path keeps the four-shard cap");
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(12), "the default loop-on path uses eight shards on a twelve-core host");
             H3OneThreadGate.EnableForTest();
             Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-on path uses eight shards on a twelve-core host");
             Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(8), "an eight-core host uses eight shards");
@@ -1002,6 +1006,7 @@ public sealed class QuicSlabAndPoolTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
             H3OneThreadGate.ResetForTest();
         }
     }
