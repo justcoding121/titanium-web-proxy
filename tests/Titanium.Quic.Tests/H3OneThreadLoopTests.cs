@@ -2121,7 +2121,7 @@ public sealed partial class H3OneThreadLoopTests
         QuicConnectionSession session = pair.Server.SessionForTest;
         ManagedQuicListener.OneThreadLoop owner = ManagedQuicListener.LoopForTest(pair.Server)!;
         ManagedQuicListener.Tracked tracked = (ManagedQuicListener.Tracked)listener.TrackedForTest(pair.Server)!;
-        using var foreignTransport = new IdleTestTransport();
+        using UdpSocketTransport foreignTransport = new();
         var foreignShard = new ManagedQuicListener.UdpShard(foreignTransport, ManagedQuicListener.ReceiveReactorPool.Shared);
         var foreign = new ManagedQuicListener.OneThreadLoop(listener, foreignShard, 0);
         foreign.Start();
