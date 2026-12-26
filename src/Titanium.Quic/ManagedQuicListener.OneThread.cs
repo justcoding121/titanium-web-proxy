@@ -241,11 +241,15 @@ public sealed partial class ManagedQuicListener
         private readonly int _index;
         private readonly ConcurrentQueue<Action> _posts = new();
         private readonly ConcurrentQueue<TaskCompletionSource<bool>> _flushWaits = new();
+        private readonly ConcurrentQueue<QuicConnectionSession> _pendingFlushes = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
         // Only the loop thread touches this list; the _owned lock does not protect it.
         private readonly List<QuicConnectionSession> _pendingSends = [];
         private readonly List<QuicConnectionSession> _dirty = [];
+        private readonly List<QuicConnectionSession> _scratchDirty = [];
+        private readonly List<QuicConnectionSession> _scratchPendingSends = [];
+        private readonly List<Tracked> _scratchOwned = [];
         private readonly List<Action> _pausedWriters = [];
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
@@ -254,6 +258,7 @@ public sealed partial class ManagedQuicListener
         private long _cachedMin = long.MaxValue;
         private Tracked? _minHolder;
         private int _deadlineDirty = 1;
+        private int _cleanupDirty;
         private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
         private readonly TaskCompletionSource<bool> _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Thread? _thread;
@@ -659,11 +664,7 @@ public sealed partial class ManagedQuicListener
             if (!wait)
             {
                 // One pending flag per session. Extra writers coalesce, and this path allocates nothing.
-                if (session.TryMarkLoopFlushPending())
-                {
-                    Wake();
-                }
-
+                QueuePendingFlush(session);
                 return default;
             }
 
@@ -671,6 +672,32 @@ public sealed partial class ManagedQuicListener
             _flushWaits.Enqueue(done);
             Post(() => CompletePostedFlush(session, done));
             return new ValueTask(done.Task);
+        }
+
+        private void QueuePendingFlush(QuicConnectionSession session)
+        {
+            if (session.TryMarkLoopFlushPending())
+            {
+                _pendingFlushes.Enqueue(session);
+                Wake();
+            }
+        }
+
+        /// <summary>Marks a disposed session for cleanup on the loop and wakes it.</summary>
+        internal void NotifyDisposed()
+        {
+            Volatile.Write(ref _cleanupDirty, 1);
+            Wake();
+        }
+
+        /// <summary>Marks a removed session for cleanup on the loop. Off-loop removals wake the loop.</summary>
+        internal void NotifyCleanup()
+        {
+            Volatile.Write(ref _cleanupDirty, 1);
+            if (!IsCurrent)
+            {
+                Wake();
+            }
         }
 
         internal void FlushPosted(QuicConnectionSession session) => FlushOwned(session);
@@ -1079,15 +1106,8 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            Tracked[] snapshot;
-            lock (_owned)
+            while (_pendingFlushes.TryDequeue(out QuicConnectionSession? session))
             {
-                snapshot = _owned.ToArray();
-            }
-
-            for (int i = 0; i < snapshot.Length; i++)
-            {
-                QuicConnectionSession session = snapshot[i].Session;
                 if (!session.LoopFlushPending || session.DisposedFast)
                 {
                     continue;
@@ -1204,11 +1224,12 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            QuicConnectionSession[] snapshot = _dirty.ToArray();
+            _scratchDirty.Clear();
+            _scratchDirty.AddRange(_dirty);
             _dirty.Clear();
-            for (int i = 0; i < snapshot.Length; i++)
+            for (int i = 0; i < _scratchDirty.Count; i++)
             {
-                QuicConnectionSession session = snapshot[i];
+                QuicConnectionSession session = _scratchDirty[i];
                 session.ClearLoopDirty();
                 if (session.DisposedFast)
                 {
@@ -1282,8 +1303,7 @@ public sealed partial class ManagedQuicListener
                 flush.ContinueWith(
                     _ =>
                     {
-                        session.TryMarkLoopFlushPending();
-                        Wake();
+                        QueuePendingFlush(session);
                     },
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
@@ -1369,15 +1389,20 @@ public sealed partial class ManagedQuicListener
 
         private void FlushPendingSends()
         {
-            QuicConnectionSession[] snapshot;
             lock (_owned)
             {
-                snapshot = _pendingSends.ToArray();
+                if (_pendingSends.Count == 0)
+                {
+                    return;
+                }
+
+                _scratchPendingSends.Clear();
+                _scratchPendingSends.AddRange(_pendingSends);
             }
 
-            for (int i = 0; i < snapshot.Length; i++)
+            for (int i = 0; i < _scratchPendingSends.Count; i++)
             {
-                QuicConnectionSession session = snapshot[i];
+                QuicConnectionSession session = _scratchPendingSends[i];
                 if (session.DisposedFast)
                 {
                     _pendingSends.Remove(session);
@@ -1426,15 +1451,24 @@ public sealed partial class ManagedQuicListener
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
             long nowTicks = now.UtcTicks;
-            Tracked[] snapshot;
-            lock (_owned)
+            lock (_deadlineGate)
             {
-                snapshot = _owned.ToArray();
+                if (_deadlineDirty == 0 && _cachedMin > nowTicks && Volatile.Read(ref _cleanupDirty) == 0)
+                {
+                    return;
+                }
             }
 
-            for (int i = 0; i < snapshot.Length; i++)
+            Volatile.Write(ref _cleanupDirty, 0);
+            _scratchOwned.Clear();
+            lock (_owned)
             {
-                Tracked tracked = snapshot[i];
+                _scratchOwned.AddRange(_owned);
+            }
+
+            for (int i = 0; i < _scratchOwned.Count; i++)
+            {
+                Tracked tracked = _scratchOwned[i];
                 if (tracked.Session.DisposedFast || tracked.Removed)
                 {
                     RemoveOwned(tracked);
