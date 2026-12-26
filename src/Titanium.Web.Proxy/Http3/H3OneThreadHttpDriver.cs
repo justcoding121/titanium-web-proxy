@@ -126,6 +126,8 @@ internal sealed class H3OneThreadHttpDriver
     private bool _counted;
     private ValueTaskAwaiter<int> _readAwaiter;
     private bool _waitingRead;
+    private bool _requestEndWaited;
+    private int _headerReadCount;
     private bool _pausedForRoom;
     private int _bytesSinceFlush;
     private int _relayHeld;
@@ -234,6 +236,11 @@ internal sealed class H3OneThreadHttpDriver
         _readAwaiter = default;
         if (count > 0)
         {
+            if (_headers == null)
+            {
+                _headerReadCount++;
+            }
+
             _filled += count;
         }
 
@@ -410,6 +417,7 @@ internal sealed class H3OneThreadHttpDriver
             && !hasBody
             && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers))
         {
+            _requestEndWaited = true;
             WaitForRequestEnd();
             return;
         }
@@ -446,6 +454,18 @@ internal sealed class H3OneThreadHttpDriver
     }
 
     private void OpenOrigin()
+    {
+        try
+        {
+            OpenOriginCore();
+        }
+        catch (Exception ex)
+        {
+            FailOrHandoffBeforeHead(ex, "open-origin-failed");
+        }
+    }
+
+    private void OpenOriginCore()
     {
         if (H3OneThreadOriginPool.TryRent(_loop, _target, out var rented) && rented != null)
         {
@@ -494,7 +514,7 @@ internal sealed class H3OneThreadHttpDriver
                 }
                 catch (Exception ex)
                 {
-                    Fail(ex);
+                    FailOrHandoffBeforeHead(ex, "open-origin-failed");
                 }
             });
         });
@@ -512,13 +532,30 @@ internal sealed class H3OneThreadHttpDriver
             var sent = 0;
             while (sent < segment.Count)
             {
-                if (!TrySend(origin.TcpSocket, segment.AsSpan(sent, segment.Count - sent), out var n))
+                bool ready;
+                int n;
+                try
+                {
+                    ready = TrySend(origin.TcpSocket, segment.AsSpan(sent, segment.Count - sent), out n);
+                }
+                catch (Exception ex)
+                {
+                    FailOrHandoffBeforeHead(ex, "origin-send-failed");
+                    return;
+                }
+
+                if (!ready)
                 {
                     break;
                 }
 
                 if (n <= 0)
                 {
+                    if (TryHandoffOriginBeforeHead("origin-send-closed"))
+                    {
+                        return;
+                    }
+
                     Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin write closed."));
                     return;
                 }
@@ -558,13 +595,30 @@ internal sealed class H3OneThreadHttpDriver
             var sent = 0;
             while (sent < _pendingWrite.Length)
             {
-                if (!TrySend(_origin.TcpSocket, _pendingWrite.AsSpan(sent), out var n))
+                bool ready;
+                int n;
+                try
+                {
+                    ready = TrySend(_origin.TcpSocket, _pendingWrite.AsSpan(sent), out n);
+                }
+                catch (Exception ex)
+                {
+                    FailOrHandoffBeforeHead(ex, "origin-send-failed");
+                    return;
+                }
+
+                if (!ready)
                 {
                     break;
                 }
 
                 if (n <= 0)
                 {
+                    if (TryHandoffOriginBeforeHead("origin-send-closed"))
+                    {
+                        return;
+                    }
+
                     Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin write closed."));
                     return;
                 }
@@ -589,7 +643,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception ex)
         {
-            Fail(ex);
+            FailOrHandoffBeforeHead(ex, "origin-writable-failed");
         }
     }
 
@@ -639,6 +693,11 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (_origin.Stream.IsClosed)
                 {
+                    if (TryHandoffOriginBeforeHead("origin-closed-before-head"))
+                    {
+                        return;
+                    }
+
                     HandoffAfterHead("origin-closed-before-head");
                 }
 
@@ -649,7 +708,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception ex)
         {
-            Fail(ex);
+            FailOrHandoffBeforeHead(ex, "origin-read-failed");
         }
     }
 
@@ -1143,6 +1202,62 @@ internal sealed class H3OneThreadHttpDriver
         {
             _loop.Post(() => Fail(ex));
         }
+    }
+
+    private void FailOrHandoffBeforeHead(Exception ex, string reason)
+    {
+        try
+        {
+            if (TryHandoffOriginBeforeHead(reason))
+            {
+                return;
+            }
+        }
+        catch (Exception handoffError)
+        {
+            Fail(handoffError);
+            return;
+        }
+
+        Fail(ex);
+    }
+
+    private bool TryHandoffOriginBeforeHead(string reason)
+    {
+        if (_settled != 0 || _headersWritten || _qpack != null)
+        {
+            return false;
+        }
+
+        if (_origin != null && _origin.Stream.UnreadCount > 0)
+        {
+            return false;
+        }
+
+        if (_filled < 2
+            || !FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header)
+            || type != Http3FrameType.Headers
+            || length > int.MaxValue
+            || _filled < header + (int)length)
+        {
+            return false;
+        }
+
+        if (_requestEndWaited || length <= 8192)
+        {
+            var frame = CopyFrame(type, header, (int)length);
+            _pendingWrite = null;
+            UnwatchOrigin();
+            ReleaseOrigin(close: true);
+            HandoffBeforeWrite(frame, reason);
+            return true;
+        }
+
+        _pendingWrite = null;
+        UnwatchOrigin();
+        ReleaseOrigin(close: true);
+        HandoffToFlatBeforeWrite(reason);
+        return true;
     }
 
     private void HandoffBeforeWrite(Http3Frame? frame, string reason)
