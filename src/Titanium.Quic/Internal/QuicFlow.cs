@@ -2652,6 +2652,93 @@ internal sealed class QuicSendBuffer
         return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
     }
 
+    /// <summary>Holds every block covering [<paramref name="offset"/>, <paramref name="offset"/> + <paramref name="length"/>).</summary>
+    internal void RetainRange(long offset, int length)
+    {
+        if (_blocks.Count == 0)
+        {
+            return;
+        }
+
+        if (length <= 0)
+        {
+            Retain(offset > 0 ? offset - 1 : offset, 0);
+            return;
+        }
+
+        long at = offset;
+        int left = length;
+        int index = BlockOf(at);
+        while (left > 0 && index < _blocks.Count)
+        {
+            Block block = _blocks[index];
+            block.Refs++;
+            _blocks[index] = block;
+            int used = (int)(at - block.Start);
+            int take = Math.Min(Math.Max(block.Length - used, 0), left);
+            if (take <= 0)
+            {
+                break;
+            }
+
+            at += take;
+            left -= take;
+            index++;
+        }
+    }
+
+    /// <summary>Drops one hold on every block covering the range. The matching <see cref="RetainRange"/> ran on send.</summary>
+    internal void ReleaseRange(long offset, int length)
+    {
+        if (_blocks.Count == 0)
+        {
+            return;
+        }
+
+        if (length <= 0)
+        {
+            Release(offset > 0 ? offset - 1 : offset, 0);
+            return;
+        }
+
+        long at = offset;
+        int left = length;
+        int index = BlockOf(at);
+        while (left > 0 && index < _blocks.Count)
+        {
+            Block block = _blocks[index];
+            int used = (int)(at - block.Start);
+            int take = Math.Min(Math.Max(block.Length - used, 0), left);
+            bool removed = block.Discarded && block.Refs == 1;
+            DropRef(index);
+            if (take <= 0)
+            {
+                break;
+            }
+
+            at += take;
+            left -= take;
+            if (!removed)
+            {
+                index++;
+            }
+        }
+    }
+
+    private void DropRef(int index)
+    {
+        Block block = _blocks[index];
+        block.Refs--;
+        if (block.Discarded && block.Refs == 0)
+        {
+            ReturnBlock(block.Data, block.Returner);
+            _blocks.RemoveAt(index);
+            return;
+        }
+
+        _blocks[index] = block;
+    }
+
     /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
     internal void Release(long offset, int length) => Release(_blocks[BlockOf(offset)]);
 
@@ -2739,6 +2826,19 @@ internal sealed class QuicSendBuffer
         var copy = new byte[count];
         Copy(at, copy);
         return copy;
+    }
+
+    /// <summary>Copies bytes starting at <paramref name="at"/> into <paramref name="destination"/>.</summary>
+    internal int CopyTo(long at, Span<byte> destination)
+    {
+        int count = Math.Min(destination.Length, (int)Math.Max(0, _end - at));
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        Copy(at, destination[..count]);
+        return count;
     }
 
     private void ReturnBlock(byte[] data, Action<byte[]>? returner)
