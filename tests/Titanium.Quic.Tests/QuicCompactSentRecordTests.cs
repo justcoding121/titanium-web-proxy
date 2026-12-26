@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -143,6 +144,126 @@ public sealed class QuicCompactSentRecordTests
         Assert.IsTrue(ring.TryGet(2047, out _));
         ring.ReleaseAll();
         send.Collect();
+    }
+
+    [TestMethod]
+    public void RingSparseAcknowledgementsAndWrapKeepAscendingOrder()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[4096]);
+        send.Frame(4096);
+        for (int i = 0; i < 40; i++)
+        {
+            send.RetainRange(i, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i, Length = 1 });
+        }
+
+        var prefix = new QuicAckRange[1];
+        prefix[0] = new QuicAckRange { Length = 34 };
+        ring.Acknowledge(34, prefix, 1);
+        Assert.AreEqual(5, ring.Count);
+        Assert.IsFalse(ring.TryGet(0, out _));
+        Assert.IsTrue(ring.TryGet(35, out _));
+
+        for (int i = 40; i < 80; i++)
+        {
+            send.RetainRange(i, 1);
+            ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i, Length = 1 });
+        }
+
+        Assert.AreEqual(45, ring.Count);
+        Assert.AreEqual(64, ring.Capacity, "head advance leaves room to wrap inside the same ring");
+        Assert.IsTrue(ring.TryGet(35, out _));
+        Assert.IsTrue(ring.TryGet(40, out _));
+        Assert.IsTrue(ring.TryGet(79, out _));
+
+        var sparse = new QuicAckRange[2];
+        sparse[0] = new QuicAckRange { Length = 5 };
+        sparse[1] = new QuicAckRange { Gap = 1, Length = 1 };
+        ring.Acknowledge(79, sparse, 2);
+        Assert.IsTrue(ring.TryGet(73, out _), "gap survivor stays live");
+        Assert.IsTrue(ring.TryGet(72, out _));
+        Assert.IsFalse(ring.TryGet(74, out _));
+        Assert.IsFalse(ring.TryGet(71, out _));
+        Assert.IsFalse(ring.TryGet(79, out _));
+        Assert.AreEqual(37, ring.Count);
+
+        Assert.IsTrue(ring.TryTake(73, out QuicCompactSentRecord taken));
+        Assert.AreEqual(73UL, taken.Number);
+        Assert.IsFalse(ring.TryGet(73, out _));
+        Assert.AreEqual(36, ring.Count);
+
+        ring.ReleaseAll();
+        Assert.AreEqual(0, ring.Count);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+    }
+
+    [TestMethod]
+    public void RingOutOfOrderNumbersUseTheLinearFallback()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[16]);
+        send.Frame(16);
+        send.RetainRange(0, 1);
+        send.RetainRange(1, 1);
+        ring.Add(new QuicCompactSentRecord { Number = 10, StreamId = 0, Buffer = send, Offset = 0, Length = 1 });
+        ring.Add(new QuicCompactSentRecord { Number = 1, StreamId = 0, Buffer = send, Offset = 1, Length = 1 });
+
+        var ack = new QuicAckRange[1];
+        ack[0] = new QuicAckRange { Length = 0 };
+        ring.Acknowledge(10, ack, 1);
+        Assert.AreEqual(1, ring.Count);
+        Assert.IsFalse(ring.TryGet(10, out _));
+        Assert.IsTrue(ring.TryGet(1, out _));
+
+        ack[0] = new QuicAckRange { Length = 9 };
+        ring.Acknowledge(10, ack, 1);
+        Assert.AreEqual(0, ring.Count);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+    }
+
+    [TestMethod]
+    public void DrainAliasesStagedPacketsAndReturnsBorrowedBuffers()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+
+        Assert.AreEqual(16, client.SendStream(4, Pattern(16)));
+        client.PrepareTransmit(Now);
+        Assert.IsTrue(client.PreviewTransmit(2048, out bool shared, out int length));
+        Assert.IsFalse(shared, "a short packet stays on its own staged buffer");
+        int pooledBeforeDrain = client.Buffers.CountForTest;
+        Assert.AreEqual(length, client.DrainOne(2048, Span<byte>.Empty, out _, out ReadOnlyMemory<byte> slice, out bool aliased));
+        Assert.IsTrue(aliased, "the drain hands the staged buffer out without copying it");
+        Assert.IsTrue(MemoryMarshal.TryGetArray(slice, out ArraySegment<byte> segment));
+        Assert.AreEqual(length, segment.Count);
+        Assert.AreEqual(QuicBufferCache.SmallBytes, segment.Array!.Length);
+        Assert.AreEqual(pooledBeforeDrain, client.Buffers.CountForTest, "the buffer is still owned by the send");
+
+        client.ReleaseDrainedOwned();
+        byte[] reused = client.Buffers.Rent(1);
+        Assert.AreSame(segment.Array, reused, "the borrowed buffer returns to the connection slab");
+        client.Buffers.Return(reused);
+
+        Assert.AreEqual(4000, client.SendStream(4, Pattern(4000)));
+        client.PrepareTransmit(Now);
+        Assert.IsTrue(client.PreviewTransmit(8192, out shared, out _));
+        Assert.IsTrue(shared, "a bulk packet seals into the shared flight buffer");
+        int pooledBeforeFlight = client.Buffers.CountForTest;
+        Assert.IsTrue(client.DrainOne(8192, Span<byte>.Empty, out _, out ReadOnlyMemory<byte> flightSlice, out aliased) > 0);
+        Assert.IsTrue(aliased);
+        Assert.IsTrue(MemoryMarshal.TryGetArray(flightSlice, out ArraySegment<byte> flightSegment));
+        Assert.AreNotSame(segment.Array, flightSegment.Array);
+        client.ReleaseDrainedOwned();
+        Assert.AreEqual(pooledBeforeFlight, client.Buffers.CountForTest, "the shared flight buffer is not returned as a borrowed buffer");
+        client.HoldFlight();
+        client.EndFlightSend();
     }
 
     [TestMethod]
