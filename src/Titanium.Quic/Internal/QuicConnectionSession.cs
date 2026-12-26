@@ -3721,6 +3721,14 @@ internal sealed class QuicConnectionSession : IDisposable
         WriteSignal[]? writeSignals = null;
         lock (_gate)
         {
+            // The previous send has completed, so the flight buffer is no longer referenced by the socket.
+            // Release the hold before draining the next batch so back-to-back drains can seal into it again.
+            if (cursor.FlightHeld)
+            {
+                _core.EndFlightSend();
+                cursor.FlightHeld = false;
+            }
+
             try
             {
                 DrainUntilIdle(slices, ref cursor);
@@ -4794,8 +4802,10 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
-    // acknowledgements while the next datagrams are sealed. 32 full-MTU packets stay inside the 64 KiB flight and\n    // drain buffers, so a bulk body leaves in one batched sendmmsg/GSO call instead of several.
-    internal const int MaxPacketsPerDrain = 32;
+    // acknowledgements while the next datagrams are sealed. The batch count matches DrainSlices and MaxSendBatch,
+    // while the 64 KiB byte budget keeps 55 full 1200-byte packets plus a small trailing control frame inside one
+    // contiguous GSO send instead of splitting the flight at 32 packets.
+    internal const int MaxPacketsPerDrain = 64;
 
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;
@@ -4888,14 +4898,22 @@ internal sealed class QuicConnectionSession : IDisposable
     private DrainStep AppendDrain(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, ref int count, ref int budgetUsed, ref int copyAt, ref bool flightHeld)
     {
         int budget = DrainBufferBytes - budgetUsed;
-        if (count == slices.Length || budget < DrainRoom)
+        if (count == slices.Length || budget <= 0)
         {
             return DrainStep.More;
         }
 
         if (!_core.PreviewTransmit(budget, out bool shared, out _))
         {
-            return DrainStep.Stop;
+            return budget < DrainRoom ? DrainStep.More : DrainStep.Stop;
+        }
+
+        if (count > 0 && shared != flightHeld)
+        {
+            // A batch stays homogeneous so its slices always come from one contiguous buffer: the shared flight
+            // for aliased packets, or the drain buffer for copied packets. A mixed batch would copy everything
+            // into the transport scratch buffer instead of going out in place.
+            return DrainStep.More;
         }
 
         Span<byte> copyDest = Span<byte>.Empty;

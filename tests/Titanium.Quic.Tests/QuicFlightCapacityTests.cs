@@ -10,6 +10,32 @@ namespace Titanium.Quic.Tests;
 public sealed class QuicFlightCapacityTests
 {
     [TestMethod]
+    public void BatchCapsStayInsideTheSharedFlightAndSmallObjectLimit()
+    {
+        Assert.AreEqual(54, QuicConnectionCore.MaxSealsPerStage);
+        Assert.AreEqual(64, QuicConnectionSession.MaxPacketsPerDrain);
+        Assert.IsTrue(QuicConnectionCore.MaxSealsPerStage <= 64, "within the Linux send batch and drain slice count");
+        Assert.IsTrue(QuicConnectionSession.MaxPacketsPerDrain <= 64, "within the Linux send batch and drain slice count");
+        Assert.IsTrue(
+            QuicConnectionCore.MaxSealsPerStage * QuicPathMtu.Base <= QuicConnectionCore.FlightCapacity,
+            "54 full 1200-byte packets fit the 64 KiB flight buffer");
+        Assert.IsTrue(
+            QuicConnectionCore.MaxSealsPerStage * QuicPathMtu.Base <= 65507,
+            "54 full 1200-byte packets fit one segmented send");
+        var slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(64);
+        try
+        {
+            Assert.IsTrue(
+                slices.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<ReadOnlyMemory<byte>>() <= 65536,
+                "the rented slice array stays on the small-object heap");
+        }
+        finally
+        {
+            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+        }
+    }
+
+    [TestMethod]
     public void FlightBuffer_StaysOnTheSmallObjectHeap()
     {
         Assert.AreEqual(64 * 1024, QuicConnectionCore.FlightCapacity);

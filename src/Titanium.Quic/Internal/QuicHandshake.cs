@@ -2481,7 +2481,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SealAndStageSpans(QuicPacketKind kind, QuicPacketProtector protector, QuicPlaintextSpans payload, int minimumDatagram, SealExtras extras)
     {
-        SealBuffer buffer = ReserveSealBuffer(kind, payload.TotalLength, minimumDatagram, extras);
+        SealBuffer buffer = ReserveSealBuffer(kind, payload.TotalLength, minimumDatagram, extras, allowSmall: true);
         try
         {
             int result = SealReserved(kind, protector, payload.Spans, minimumDatagram, extras, ref buffer, payload);
@@ -2575,9 +2575,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return false;
     }
 
-    private SealBuffer ReserveSealBuffer(QuicPacketKind kind, int payloadLength, int minimumDatagram, SealExtras extras)
+    private SealBuffer ReserveSealBuffer(QuicPacketKind kind, int payloadLength, int minimumDatagram, SealExtras extras, bool allowSmall = false)
     {
-        if (CanSealDirect(kind, payloadLength, minimumDatagram, extras.Probe, extras.Path, extras.Pmtu, extras.CountCongestion)
+        if (CanSealDirect(kind, payloadLength, minimumDatagram, extras.Probe, extras.Path, extras.Pmtu, extras.CountCongestion, allowSmall)
             && TryReserveFlight(payloadLength, out byte[] flight, out int flightAt))
         {
             return new SealBuffer(flight, true, flightAt);
@@ -3840,8 +3840,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     // How many 1-RTT packets one StageReady seals before it hands the lock back. The rest of the
-    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.\n    // 32 full-MTU packets fit the 64 KiB flight buffer, so a bulk body is staged in one pass.
-    private const int MaxSealsPerStage = 32;
+    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.
+    // 54 full 1200-byte packets fit the 64 KiB flight buffer (64800 <= 65536), so a bulk body is
+    // staged in one pass instead of splitting at 32 packets.
+    internal const int MaxSealsPerStage = 54;
+
+    // A larger path MTU fits fewer packets in the flight buffer. Capping at the count that fills it keeps the
+    // whole batch in the one shared buffer instead of spilling packets into per-packet buffers mid-pass.
+    private int MaxSealsForMtu()
+    {
+        int fitting = FlightCapacity / _mtu.Ceiling;
+        return fitting < MaxSealsPerStage ? Math.Max(1, fitting) : MaxSealsPerStage;
+    }
 
     private int _stageSeals;
 
@@ -4068,7 +4078,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
-        if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
+        if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsForMtu())
         {
             ReturnUnsent(ready, index, at);
             return false;
@@ -4249,7 +4259,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         bool prepared = cursor.PreparedProtector is not null;
         QuicPacketProtector protector = cursor.PreparedProtector ?? _applicationSend!;
-        SealBuffer buffer = ReserveSealBuffer(QuicPacketKind.OneRtt, cursor.PacketAt, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase));
+        SealBuffer buffer = ReserveSealBuffer(QuicPacketKind.OneRtt, cursor.PacketAt, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase), allowSmall: true);
         int sealedLength;
         try
         {
@@ -4467,37 +4477,47 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         // Frame straight out of the stream's pooled block, so no intermediate array holds
         // the payload. A frame never spans two blocks because the writer needs one span.
-        var stream = new QuicFrame
+        // The compact path seals the header from the record in FillCompactSealSpans, so it only
+        // needs the header length here and does not encode the same header twice.
+        int headerLen;
+        if (cursor.Compact)
         {
-            Kind = QuicFrameKind.Stream,
-            StreamId = outgoing.StreamId,
-            Offset = (ulong)at,
-            HasLength = true,
-            Fin = lastByte,
-            Data = outgoing.Slice(at, chunk),
-        };
-        int headerLen = QuicFrameWriter.WriteStreamHeader(in stream, cursor.Frame.AsSpan(cursor.FrameAt, cursor.FrameRoom - cursor.FrameAt));
-        if (headerLen == 0)
+            headerLen = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, chunk);
+        }
+        else
         {
-            // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
-            // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
-            // for the next pass.
-            if (cursor.PacketAt > cursor.Dirty)
+            var stream = new QuicFrame
             {
-                cursor.Dirty = cursor.PacketAt;
-            }
-
-            if (cursor.PacketAt > 0 && SealCursorPacket(ref cursor) > 0)
+                Kind = QuicFrameKind.Stream,
+                StreamId = outgoing.StreamId,
+                Offset = (ulong)at,
+                HasLength = true,
+                Fin = lastByte,
+                Data = outgoing.Slice(at, chunk),
+            };
+            headerLen = QuicFrameWriter.WriteStreamHeader(in stream, cursor.Frame.AsSpan(cursor.FrameAt, cursor.FrameRoom - cursor.FrameAt));
+            if (headerLen == 0)
             {
-                if (cursor.AckLength > 0)
+                // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
+                // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
+                // for the next pass.
+                if (cursor.PacketAt > cursor.Dirty)
                 {
-                    AcknowledgementSent(QuicPacketKind.OneRtt);
+                    cursor.Dirty = cursor.PacketAt;
                 }
 
-                ConsumeControl(cursor.ControlAt);
-            }
+                if (cursor.PacketAt > 0 && SealCursorPacket(ref cursor) > 0)
+                {
+                    if (cursor.AckLength > 0)
+                    {
+                        AcknowledgementSent(QuicPacketKind.OneRtt);
+                    }
 
-            return false;
+                    ConsumeControl(cursor.ControlAt);
+                }
+
+                return false;
+            }
         }
 
         if (cursor.Compact)
