@@ -20,4 +20,21 @@ internal static class AdsPhase
                 ex);
         }
     }
+
+    public static async Task WithStateOnTimeout(Func<Task> body, TimeSpan budget, Func<string> describe)
+    {
+        var started = DateTime.UtcNow;
+        using var timer = new CancellationTokenSource();
+        var running = body();
+        var delay = Task.Delay(budget, timer.Token);
+        if (await Task.WhenAny(running, delay).ConfigureAwait(false) != running)
+        {
+            var elapsed = DateTime.UtcNow - started;
+            throw new AssertFailedException(
+                $"Test did not finish within {budget.TotalSeconds:0.#}s (ran {elapsed.TotalSeconds:0.0}s); {describe()}");
+        }
+
+        timer.Cancel();
+        await running.ConfigureAwait(false);
+    }
 }
