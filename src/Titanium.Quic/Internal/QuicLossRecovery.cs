@@ -123,6 +123,12 @@ internal sealed class QuicLossRecovery
 
     private int _ptoCount;
 
+    private int _sendBatchDepth;
+
+    private bool _batchArmDirty;
+
+    private DateTimeOffset _batchArmNow;
+
     internal QuicLossRecovery(ICongestionController controller, QuicBufferCache buffers)
     {
         _controller = controller;
@@ -889,9 +895,37 @@ internal sealed class QuicLossRecovery
         _smoothed = TimeSpan.FromTicks((_smoothed.Ticks * 7 / 8) + (adjusted.Ticks / 8));
     }
 
+    /// <summary>Starts a send batch so <see cref="Arm"/> runs once when the batch ends instead of once per packet.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void BeginSendBatch() => _sendBatchDepth++;
+
+    /// <summary>Ends a send batch and arms the timer once if any packet in the batch changed it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void EndSendBatch()
+    {
+        if (_sendBatchDepth == 0)
+        {
+            return;
+        }
+
+        _sendBatchDepth--;
+        if (_sendBatchDepth == 0 && _batchArmDirty)
+        {
+            _batchArmDirty = false;
+            Arm(_batchArmNow);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Arm(DateTimeOffset now)
     {
+        if (_sendBatchDepth > 0)
+        {
+            _batchArmDirty = true;
+            _batchArmNow = now;
+            return;
+        }
+
         _ = now;
         DateTimeOffset? soonest = null;
         for (int i = 0; i < _lossTime.Length; i++)

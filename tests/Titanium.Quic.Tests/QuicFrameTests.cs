@@ -36,6 +36,35 @@ public sealed class QuicFrameTests
     }
 
     [TestMethod]
+    public void CompactStreamHeaderWriterMatchesTheFrameWriter()
+    {
+        ulong[] streamIds = [0, 63, 64, 16383, 16384, 1UL << 40];
+        ulong[] offsets = [0, 63, 64, 16383, 16384, 1UL << 40];
+        int[] lengths = [0, 1, 63, 64, 1200, 16383, 16384];
+        Span<byte> expected = stackalloc byte[64];
+        Span<byte> actual = stackalloc byte[64];
+        foreach (ulong streamId in streamIds)
+        foreach (ulong offset in offsets)
+        foreach (int length in lengths)
+        foreach (bool fin in new[] { false, true })
+        {
+            var frame = new QuicFrame
+            {
+                Kind = QuicFrameKind.Stream,
+                StreamId = streamId,
+                Offset = offset,
+                HasLength = true,
+                Fin = fin,
+                Data = new byte[length],
+            };
+            int expectedLength = QuicFrameWriter.WriteStreamHeader(in frame, expected);
+            int actualLength = QuicFrameWriter.WriteStreamHeader(streamId, offset, length, fin, actual);
+            Assert.AreEqual(expectedLength, actualLength);
+            Assert.IsTrue(expected[..expectedLength].SequenceEqual(actual[..actualLength]));
+        }
+    }
+
+    [TestMethod]
     public void AckWithMoreRangesThanTheReaderBufferIsValid()
     {
         // The shape of the 1-RTT payload the Kestrel origin actually sent on a local x64 Linux test host when a run produced the

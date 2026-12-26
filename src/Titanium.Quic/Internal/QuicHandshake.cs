@@ -4345,15 +4345,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int left = record.Length;
         if (left == 0)
         {
-            var fin = new QuicFrame
-            {
-                Kind = QuicFrameKind.Stream,
-                StreamId = record.StreamId,
-                Offset = (ulong)at,
-                HasLength = true,
-                Fin = record.Fin,
-            };
-            int header = QuicFrameWriter.WriteStreamHeader(in fin, frame);
+            int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, 0, record.Fin, frame);
             if (header == 0)
             {
                 return 0;
@@ -4370,25 +4362,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return 0;
             }
 
-            int chunk = Math.Min(left, buffer.UntilBlockEnd(at));
+            int untilEnd = buffer.PayloadView(at, out byte[] array, out int blockOffset);
+            int chunk = Math.Min(left, untilEnd);
             bool last = left == chunk;
-            var stream = new QuicFrame
-            {
-                Kind = QuicFrameKind.Stream,
-                StreamId = record.StreamId,
-                Offset = (ulong)at,
-                HasLength = true,
-                Fin = last && record.Fin,
-                Data = buffer.Read(at, chunk),
-            };
-            int header = QuicFrameWriter.WriteStreamHeader(in stream, frame.AsSpan(headerAt));
+            int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, chunk, last && record.Fin, frame.AsSpan(headerAt));
             if (header == 0)
             {
                 return 0;
             }
 
             _compactSealSpans[spanCount++] = new QuicPlaintextSpan(frame, headerAt, header, null, 0, null);
-            (byte[] array, int blockOffset) = buffer.PayloadSpan(at);
             _compactSealSpans[spanCount++] = new QuicPlaintextSpan(array, blockOffset, chunk, buffer, at, null);
             headerAt += header;
             at += chunk;
@@ -4632,27 +4615,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private static int ShortPacketOverhead(int destinationIdLength) => 1 + destinationIdLength + 2 + 16;
 
     // The writer leaves the offset out at zero, and a full frame always carries a two-byte length.
-    private static int StreamFrameHeaderSize(ulong streamId, ulong offset) => 1 + VarIntSize(streamId) + (offset == 0 ? 0 : VarIntSize(offset)) + 2;
+    private static int StreamFrameHeaderSize(ulong streamId, ulong offset) =>
+        1 + QuicVarInt.Size(streamId) + (offset == 0 ? 0 : QuicVarInt.Size(offset)) + 2;
 
-    private static int VarIntSize(ulong value)
-    {
-        if (value < 64)
-        {
-            return 1;
-        }
-
-        if (value < 16384)
-        {
-            return 2;
-        }
-
-        if (value < 1073741824)
-        {
-            return 4;
-        }
-
-        return 8;
-    }
+    private static int VarIntSize(ulong value) => QuicVarInt.Size(value);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)

@@ -62,9 +62,11 @@ internal static class QuicVarInt
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int Size(ulong value) => Length(value);
 
-    private static int Length(ulong value)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int Length(ulong value)
     {
         if (value <= 63)
         {
@@ -86,8 +88,11 @@ internal static class QuicVarInt
             return 8;
         }
 
-        throw new ArgumentOutOfRangeException(nameof(value));
+        return ThrowLength(value);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ThrowLength(ulong value) => throw new ArgumentOutOfRangeException(nameof(value));
 
     private static void Write(Span<byte> destination, ushort value)
     {

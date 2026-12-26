@@ -73,6 +73,37 @@ public sealed class QuicLossEdgeTests
     }
 
     [TestMethod]
+    public void ASendBatchEndsByArmingTheSameDeadlineAsPerPacketSends()
+    {
+        DateTimeOffset first = Now;
+        DateTimeOffset second = Now + TimeSpan.FromMilliseconds(5);
+        var immediate = new QuicLossRecovery(new QuicNewReno());
+        immediate.OnPacketSent(QuicPacketKind.OneRtt, 0, 100, first, Payload);
+        immediate.OnPacketSent(QuicPacketKind.OneRtt, 1, 100, second, Payload);
+        DateTimeOffset? expected = immediate.Timeout;
+        Assert.IsNotNull(expected);
+
+        var batched = new QuicLossRecovery(new QuicNewReno());
+        batched.BeginSendBatch();
+        batched.BeginSendBatch();
+        batched.OnPacketSent(QuicPacketKind.OneRtt, 0, 100, first, Payload);
+        batched.OnPacketSent(QuicPacketKind.OneRtt, 1, 100, second, Payload);
+        Assert.IsNull(batched.Timeout);
+        batched.EndSendBatch();
+        Assert.IsNull(batched.Timeout);
+        batched.EndSendBatch();
+        Assert.AreEqual(expected, batched.Timeout);
+    }
+
+    [TestMethod]
+    public void ASinglePacketOutsideABatchArmsImmediately()
+    {
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        loss.OnPacketSent(QuicPacketKind.OneRtt, 0, 100, Now, Payload);
+        Assert.AreEqual(Now + loss.CurrentProbeTimeout(), loss.Timeout);
+    }
+
+    [TestMethod]
     public void TheProbeTimeoutDoublesAndStopsAtTheShiftCap()
     {
         var loss = new QuicLossRecovery(new QuicNewReno());

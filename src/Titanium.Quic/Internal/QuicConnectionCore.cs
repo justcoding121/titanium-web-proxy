@@ -713,6 +713,14 @@ internal sealed partial class QuicConnectionCore
     /// <summary>True while the pacing bucket is holding the staged data until its deadline.</summary>
     private bool PacerHolds => _pacer.NextSend is DateTimeOffset due && due > _now;
 
+    /// <summary>Starts deferring per-packet loss timer re-arming for one drain batch.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void BeginSendBatch() => _loss.BeginSendBatch();
+
+    /// <summary>Arms the loss timer once for the packets drained since <see cref="BeginSendBatch"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void EndSendBatch() => _loss.EndSendBatch();
+
     /// <summary>One clock reading and one pass over ready stream bytes for a whole drain.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void PrepareTransmit(DateTimeOffset now)
@@ -853,7 +861,7 @@ internal sealed partial class QuicConnectionCore
             QuicPathCounters.AckOnly();
         }
 
-        _ids.MarkUsed(DestinationId());
+        _ids.MarkUsed(staged.DestinationId ?? DestinationId());
         if (staged.Track && staged.Compact)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;

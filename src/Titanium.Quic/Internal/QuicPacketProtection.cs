@@ -123,7 +123,7 @@ internal sealed class QuicHeaderProtection : IDisposable
             return false;
         }
 
-        Span<byte> mask = stackalloc byte[5];
+        Span<byte> mask = stackalloc byte[16];
         if (!Mask(sample, mask))
         {
             return false;
@@ -169,26 +169,18 @@ internal sealed class QuicHeaderProtection : IDisposable
             return true;
         }
 
-        Span<byte> encrypted = stackalloc byte[16];
         int written;
         if (_block is not null)
         {
-            _block.Encrypt(sample, encrypted);
+            _block.Encrypt(sample, mask);
             written = 16;
         }
         else
         {
-            written = _aes!.EncryptEcb(sample, encrypted, PaddingMode.None);
+            written = _aes!.EncryptEcb(sample, mask, PaddingMode.None);
         }
 
-        if (written < 5)
-        {
-            return false;
-        }
-
-        encrypted[..5].CopyTo(mask);
-        encrypted.Clear();
-        return true;
+        return written >= 5;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

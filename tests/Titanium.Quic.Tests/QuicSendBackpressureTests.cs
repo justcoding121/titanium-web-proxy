@@ -811,6 +811,7 @@ public sealed class QuicSendBackpressureTests
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using Session session = await Session.Open(cancel.Token, streams: 4);
         session.Outbound.SetSendOffsetsForTest(0, (long)int.MaxValue + 8192);
+        await session.Client.SessionForTest.FlushOnLoop();
         Assert.IsTrue(
             session.Client.SessionForTest.SendingStreamCountForTest > 0,
             "a send buffer larger than int.MaxValue stayed on the sending list");

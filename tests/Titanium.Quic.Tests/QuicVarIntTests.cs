@@ -20,6 +20,21 @@ public sealed class QuicVarIntTests
     }
 
     [TestMethod]
+    public void SizeMatchesTheShortestEncodingAtEveryBoundary()
+    {
+        Assert.AreEqual(1, QuicVarInt.Length(0));
+        Assert.AreEqual(1, QuicVarInt.Length(63));
+        Assert.AreEqual(2, QuicVarInt.Length(64));
+        Assert.AreEqual(2, QuicVarInt.Length(16_383));
+        Assert.AreEqual(4, QuicVarInt.Length(16_384));
+        Assert.AreEqual(4, QuicVarInt.Length(1_073_741_823));
+        Assert.AreEqual(8, QuicVarInt.Length(1_073_741_824));
+        Assert.AreEqual(8, QuicVarInt.Length(QuicVarInt.MaxValue));
+        Assert.AreEqual(QuicVarInt.Length(64), QuicVarInt.Size(64));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => QuicVarInt.Length(QuicVarInt.MaxValue + 1));
+    }
+
+    [TestMethod]
     public void LongerEncodingStillDecodes()
     {
         byte[] encoded = [0x40, 0x19];

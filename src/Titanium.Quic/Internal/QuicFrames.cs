@@ -648,6 +648,44 @@ internal static class QuicFrameWriter
         return at;
     }
 
+    /// <summary>
+    /// Writes a STREAM frame header that always carries its length, without building a frame or loading the payload.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int WriteStreamHeader(ulong streamId, ulong offset, int dataLength, bool fin, Span<byte> destination)
+    {
+        ulong type = 0x0A;
+        if (fin)
+        {
+            type |= 0x01;
+        }
+
+        if (offset != 0)
+        {
+            type |= 0x04;
+        }
+
+        int at = Put(type, streamId, destination);
+        if (at == 0)
+        {
+            return 0;
+        }
+
+        if (offset != 0)
+        {
+            int used = Put(offset, destination[at..]);
+            if (used == 0)
+            {
+                return 0;
+            }
+
+            at += used;
+        }
+
+        int length = QuicVarInt.Encode((ulong)dataLength, destination[at..]);
+        return length == 0 ? 0 : at + length;
+    }
+
     private static int WriteDatagram(in QuicFrame frame, Span<byte> destination)
     {
         if (!frame.HasLength)
