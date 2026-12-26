@@ -60,6 +60,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
 
+    // Server-chosen connection IDs that differ from the client's original destination ID. Kept separate so the
+    // primary map holds exactly one entry per connection and its scans stay proportional to the connection count.
+    private readonly ConcurrentDictionary<string, Tracked> _scidConnections = new(StringComparer.Ordinal);
+
     // The earliest next-timeout deadline across live connections, in UTC ticks, or long.MaxValue when none. Sessions
     // update it when they publish a new deadline, so the receive loop reads the earliest deadline in O(1) instead of
     // walking the connection map every pass. When the connection holding the minimum moves later or is removed, the
@@ -1263,7 +1267,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             Convert.TryToHexString(id, hex, out int hexLength);
             lock (_gate)
             {
-                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                if (!TryLookupConnection(hex[..hexLength], out tracked) && initial)
                 {
                     string key = new string(hex[..hexLength]);
                     try
@@ -1353,7 +1357,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             Convert.TryToHexString(id, hex, out int hexLength);
             lock (_gate)
             {
-                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                if (!TryLookupConnection(hex[..hexLength], out tracked) && initial)
                 {
                     int ownerShard = -1;
                     if (_scidRoutingActive)
@@ -2067,7 +2071,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         _connections[tracked.Key] = tracked;
         if (tracked.SecondaryKey is { } secondary)
         {
-            _connections[secondary] = tracked;
+            _scidConnections[secondary] = tracked;
         }
 
         NoteIdLength(tracked.LocalId.Length, 1);
@@ -2149,11 +2153,6 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         foreach (KeyValuePair<string, Tracked> entry in _connections)
         {
             Tracked tracked = entry.Value;
-            if (!string.Equals(entry.Key, tracked.Key, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
             if (tracked.Session.IsDisposed)
             {
                 Forget(entry.Key, tracked);
@@ -2448,10 +2447,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             }
 
             if (tracked.SecondaryKey is { } secondary
-                && _connections.TryGetValue(secondary, out Tracked? secondaryCurrent)
+                && _scidConnections.TryGetValue(secondary, out Tracked? secondaryCurrent)
                 && ReferenceEquals(secondaryCurrent, tracked))
             {
-                _connections.TryRemove(secondary, out _);
+                _scidConnections.TryRemove(secondary, out _);
                 matched = true;
             }
 
@@ -2801,6 +2800,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
         var lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+        var scidLookup = _scidConnections.GetAlternateLookup<ReadOnlySpan<char>>();
         for (int length = max; length >= 1; length--)
         {
             if (Volatile.Read(ref _idLengthCounts[length]) == 0)
@@ -2809,7 +2809,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             }
 
             Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
-            if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+            if (scidLookup.TryGetValue(hex[..written], out Tracked? tracked)
+                || lookup.TryGetValue(hex[..written], out tracked))
             {
                 known = tracked;
                 return true;
@@ -2817,6 +2818,16 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         return false;
+    }
+
+    private bool TryLookupConnection(ReadOnlySpan<char> hex, out Tracked? tracked)
+    {
+        if (_scidConnections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex, out tracked))
+        {
+            return true;
+        }
+
+        return _connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex, out tracked);
     }
 
     // The caller holds _gate. The count is read without the gate on the short-header lookup path, so publish it with a
