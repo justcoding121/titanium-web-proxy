@@ -576,8 +576,9 @@ public sealed class QuicListenerFaultContainmentTests
 
     [TestMethod]
     [Timeout(20000)]
-    public async Task ADrainFaultEndsAParkedReadAndWritePromptly()
-    {
+    public Task ADrainFaultEndsAParkedReadAndWritePromptly() =>
+        WithOneThreadLoopDisabled(async () =>
+        {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -611,9 +612,9 @@ public sealed class QuicListenerFaultContainmentTests
         Assert.IsTrue(server.SessionForTest.IsClosed, "the drain fault left the connection open");
         Task both = Task.WhenAll(SettleRead(read), SettleWrite(write));
         Task finished = await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(5), cancel.Token));
-        Assert.AreSame(both, finished, "the parked read and write did not end promptly after the drain fault");
-        await finished;
-    }
+            Assert.AreSame(both, finished, "the parked read and write did not end promptly after the drain fault");
+            await finished;
+        });
 
     [TestMethod]
     public void EmptyShardListIsRejected()
@@ -1256,7 +1257,10 @@ public sealed class QuicListenerFaultContainmentTests
         }
     }
 
-    private static async Task AssertDrainFaultCloses(Func<ManagedQuicListener, ManagedQuicConnection, ManagedQuicConnection, CancellationToken, Task> fault)
+    private static Task AssertDrainFaultCloses(Func<ManagedQuicListener, ManagedQuicConnection, ManagedQuicConnection, CancellationToken, Task> fault) =>
+        WithOneThreadLoopDisabled(() => AssertDrainFaultClosesWithGateOff(fault));
+
+    private static async Task AssertDrainFaultClosesWithGateOff(Func<ManagedQuicListener, ManagedQuicConnection, ManagedQuicConnection, CancellationToken, Task> fault)
     {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
@@ -1284,7 +1288,10 @@ public sealed class QuicListenerFaultContainmentTests
             return Task.CompletedTask;
         });
 
-    private static async Task AssertClosingDrainDisposedFaultEndsQuietly(int path)
+    private static Task AssertClosingDrainDisposedFaultEndsQuietly(int path) =>
+        WithOneThreadLoopDisabled(() => AssertClosingDrainDisposedFaultEndsQuietlyWithGateOff(path));
+
+    private static async Task AssertClosingDrainDisposedFaultEndsQuietlyWithGateOff(int path)
     {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate);
@@ -1346,6 +1353,19 @@ public sealed class QuicListenerFaultContainmentTests
             {
                 Payloads.Add(text);
             }
+        }
+    }
+
+    private static async Task WithOneThreadLoopDisabled(Func<Task> body)
+    {
+        H3OneThreadGate.DisableForTest();
+        try
+        {
+            await body().ConfigureAwait(false);
+        }
+        finally
+        {
+            H3OneThreadGate.ResetForTest();
         }
     }
 

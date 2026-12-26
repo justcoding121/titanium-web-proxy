@@ -1339,16 +1339,34 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         if (created)
         {
             tracked.Session.SetRemote(remote);
+            if (NextHandshakeExceptionForTest is { } handshakeError)
+            {
+                NextHandshakeExceptionForTest = null;
+                tracked.Session.NextHandleExceptionForTest = handshakeError;
+            }
+            else if (FaultNextHandshakeForTest)
+            {
+                FaultNextHandshakeForTest = false;
+                tracked.Session.FaultNextHandleForTest = true;
+            }
         }
 
-        PathInfo path = tracked.Session.CurrentPath();
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-        if (tracked.Session.TakePendingHello(out string serverName))
+        try
         {
-            StartHelloOffLoop(tracked, serverName);
-        }
+            PathInfo path = tracked.Session.CurrentPath();
+            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+            if (tracked.Session.TakePendingHello(out string serverName))
+            {
+                StartHelloOffLoop(tracked, serverName);
+            }
 
-        return new ValueTask<Tracked?>(tracked);
+            return new ValueTask<Tracked?>(tracked);
+        }
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
     }
 
     private void StartHelloOffLoop(Tracked tracked, string serverName)

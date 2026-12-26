@@ -1204,6 +1204,31 @@ public sealed partial class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task FlushFaultOnTheLoopClosesOnlyThatConnection()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        await EchoOnce(first);
+        QuicConnectionSession session = first.Server.SessionForTest;
+        session.FaultNextFlushForTest = true;
+        session.RequestFlush();
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!session.IsClosed && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.IsTrue(session.IsClosed, "the flush fault on the loop closed the connection");
+        Assert.IsFalse(session.FaultNextFlushForTest, "the flush fault hook was consumed");
+        await using Pair second = await Connect(listener);
+        await EchoOnce(second);
+        Assert.IsTrue(listener.OneThreadActiveForTest, "the loop stayed up after the flush fault");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task FullPostQueueWaitsOffTheLoopAndAStoppedLoopRunsThePost()
     {
         RequireLinuxLoop();

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1211,6 +1212,18 @@ public sealed partial class ManagedQuicListener
             AssertOnLoop();
             try
             {
+                if (_owner.NextCompleteExceptionForTest is { } completeError)
+                {
+                    _owner.NextCompleteExceptionForTest = null;
+                    throw completeError;
+                }
+
+                if (_owner.FaultNextCompleteForTest)
+                {
+                    _owner.FaultNextCompleteForTest = false;
+                    throw new InvalidOperationException("injected complete fault");
+                }
+
                 if (ThrowOnNextFinishForTest)
                 {
                     ThrowOnNextFinishForTest = false;
@@ -1230,9 +1243,9 @@ public sealed partial class ManagedQuicListener
                     MarkDirty(tracked.Session);
                 }
             }
-            catch (Exception)
+            catch (Exception exception) when (_owner.ShouldContain(exception))
             {
-                CloseOwned(tracked);
+                ContainOwned(tracked, exception);
             }
         }
 
@@ -1262,12 +1275,12 @@ public sealed partial class ManagedQuicListener
                         session.ReleaseAcknowledgement();
                         FlushOwned(session);
                     }
-                    catch (Exception)
+                    catch (Exception exception) when (exception is not OutOfMemoryException)
                     {
                         Tracked? owner = FindOwned(session);
                         if (owner is not null)
                         {
-                            CloseOwned(owner);
+                            ContainOwned(owner, exception);
                         }
                     }
                 }
@@ -1341,10 +1354,7 @@ public sealed partial class ManagedQuicListener
             {
                 // A send that cannot finish now must not park the loop. The continuation posts the rest back here.
                 flush.ContinueWith(
-                    _ =>
-                    {
-                        QueuePendingFlush(session);
-                    },
+                    completed => Post(() => CompleteLoopFlush(session, completed)),
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
@@ -1359,13 +1369,70 @@ public sealed partial class ManagedQuicListener
                 flush.GetAwaiter().GetResult();
                 session.NotifyStreamSendRoom();
             }
-            catch (Exception)
+            catch (Exception exception)
             {
-                // The session records the failure. The loop stays up.
+                if (exception is SocketException)
+                {
+                    NotePendingSend(session);
+                    DisarmWritableIfIdle();
+                    return;
+                }
+
+                ContainFlushFault(session, exception);
+                DisarmWritableIfIdle();
+                return;
             }
 
             NotePendingSend(session);
             DisarmWritableIfIdle();
+        }
+
+        private void CompleteLoopFlush(QuicConnectionSession session, Task flush)
+        {
+            try
+            {
+                flush.GetAwaiter().GetResult();
+                QueuePendingFlush(session);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                if (exception is SocketException)
+                {
+                    return;
+                }
+
+                ContainFlushFault(session, exception);
+            }
+        }
+
+        private void ContainFlushFault(QuicConnectionSession session, Exception exception)
+        {
+            _pendingSends.Remove(session);
+            Tracked? owner = FindOwned(session);
+            if (owner is null)
+            {
+                try
+                {
+                    session.CloseAfterFault(exception);
+                }
+                catch (Exception closeError) when (closeError is not OutOfMemoryException)
+                {
+                    // The connection is already leaving the loop, so a close failure changes nothing.
+                }
+
+                return;
+            }
+
+            ContainOwned(owner, exception);
+        }
+
+        private void ContainOwned(Tracked tracked, Exception exception)
+        {
+            _owner.Contain(tracked, exception);
+            if (tracked.Removed || tracked.Session.IsClosed || tracked.Session.IsDisposed)
+            {
+                RemoveOwned(tracked);
+            }
         }
 
         private void ArmWritable()
@@ -1452,7 +1519,7 @@ public sealed partial class ManagedQuicListener
 
                         session.NotifyStreamSendRoom();
                     }
-                    catch (Exception)
+                    catch (Exception exception) when (exception is not OutOfMemoryException)
                     {
                         Tracked? owner = null;
                         lock (_owned)
@@ -1469,7 +1536,7 @@ public sealed partial class ManagedQuicListener
 
                         if (owner is not null)
                         {
-                            CloseOwned(owner);
+                            ContainOwned(owner, exception);
                         }
 
                         _pendingSends.Remove(session);
@@ -1545,9 +1612,9 @@ public sealed partial class ManagedQuicListener
                             _owner.Publish(tracked);
                         }
                     }
-                    catch (Exception)
+                    catch (Exception exception) when (_owner.ShouldContain(exception))
                     {
-                        CloseOwned(tracked);
+                        ContainOwned(tracked, exception);
                     }
                 }
             }
@@ -1593,6 +1660,16 @@ public sealed partial class ManagedQuicListener
                 // Closing one connection must not take the loop down.
             }
 
+            try
+            {
+                tracked.Session.NotifyStreams();
+            }
+            catch (Exception)
+            {
+                // A connection being closed must still leave the owned set.
+            }
+
+            _owner.Forget(tracked.Key, tracked);
             RemoveOwned(tracked);
         }
     }
