@@ -189,6 +189,46 @@ public class ConnectHandshakeBudgetTests
     }
 
     [TestMethod]
+    [Timeout(10_000)]
+    public async Task AwaitHandshake_ClientCancellation_ObservesHandshakeFaultedByClose()
+    {
+        using var clientCts = new CancellationTokenSource();
+        using var budget = new ConnectHandshakeBudget(clientCts.Token, TimeSpan.FromSeconds(30));
+        var handshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshakeTask = handshake.Task;
+        var awaiting = ConnectHandshakeBudget.AwaitHandshakeAsync(handshakeTask, budget,
+            () => handshake.TrySetException(
+                new ObjectDisposedException("System.Net.Security.SafeDeleteSslContext")),
+            "host", 443, TimeSpan.FromSeconds(30), "30s");
+
+        var unobserved = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            unobserved++;
+            e.SetObserved();
+        };
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            clientCts.Cancel();
+            await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => awaiting);
+            Assert.IsTrue(handshakeTask.IsFaulted);
+
+            handshake = null!;
+            handshakeTask = null!;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Delay(100);
+            Assert.AreEqual(0, unobserved);
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    [TestMethod]
     public async Task ConnectHandshakeBudget_ExpiresAndClosesTransport()
     {
         var timeout = TimeSpan.FromMilliseconds(50);
