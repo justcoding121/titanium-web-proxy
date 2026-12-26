@@ -245,8 +245,8 @@ public sealed partial class ManagedQuicListener
         private readonly ConcurrentQueue<QuicConnectionSession> _pendingFlushes = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
-        // Only the loop thread touches these sets; the _owned lock does not protect them.
-        private readonly HashSet<QuicConnectionSession> _pendingSends = [];
+        // Only the loop thread touches this list; the _owned lock does not protect it.
+        private readonly List<QuicConnectionSession> _pendingSends = [];
         private readonly List<QuicConnectionSession> _dirty = [];
         private readonly List<QuicConnectionSession> _scratchDirty = [];
         private readonly List<QuicConnectionSession> _scratchPendingSends = [];
@@ -553,12 +553,20 @@ public sealed partial class ManagedQuicListener
                 throw new InvalidOperationException("The one-thread loop could not create epoll, eventfd, or the socket watch.");
             }
 
-            _thread = new Thread(Run)
+            try
             {
-                IsBackground = true,
-                Name = "twp-h3-loop-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            };
-            _thread.Start();
+                _thread = new Thread(Run)
+                {
+                    IsBackground = true,
+                    Name = "twp-h3-loop-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                };
+                _thread.Start();
+            }
+            catch (Exception exception)
+            {
+                CloseDescriptors();
+                throw new InvalidOperationException("The one-thread loop could not start its thread.", exception);
+            }
             if (!_running.Task.Wait(TimeSpan.FromSeconds(5)) || Volatile.Read(ref _started) == 0)
             {
                 Stop();
@@ -1358,7 +1366,10 @@ public sealed partial class ManagedQuicListener
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
-                _pendingSends.Add(session);
+                if (!_pendingSends.Contains(session))
+                {
+                    _pendingSends.Add(session);
+                }
 
                 ArmWritable();
                 return;
@@ -1482,7 +1493,10 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _pendingSends.Add(session);
+            if (!_pendingSends.Contains(session))
+            {
+                _pendingSends.Add(session);
+            }
         }
 
         private void FlushPendingSends()

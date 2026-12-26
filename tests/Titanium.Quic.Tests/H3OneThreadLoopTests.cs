@@ -2150,8 +2150,10 @@ public sealed partial class H3OneThreadLoopTests
         int postsBefore = session.OffLoopFlushPostsForTest;
         bool previousOnLoop = H3OneThreadGate.OnLoop;
         object? previousLoop = H3OneThreadGate.CurrentLoop;
+        using var hold = new ManualResetEventSlim(false);
         try
         {
+            loop.HoldForTest(hold);
             H3OneThreadGate.OnLoop = true;
             H3OneThreadGate.CurrentLoop = loop;
             Assert.IsFalse(loop.DeferSends, "the test thread is not staging a loop turn");
@@ -2160,6 +2162,7 @@ public sealed partial class H3OneThreadLoopTests
         }
         finally
         {
+            hold.Set();
             H3OneThreadGate.OnLoop = previousOnLoop;
             H3OneThreadGate.CurrentLoop = previousLoop;
         }
