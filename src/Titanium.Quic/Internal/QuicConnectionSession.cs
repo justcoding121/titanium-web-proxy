@@ -4802,10 +4802,9 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     // The most 1-RTT packets one drain seals before it drops the connection gate, so the receive loop can apply
-    // acknowledgements while the next datagrams are sealed. The batch count matches DrainSlices and MaxSendBatch,
-    // while the 64 KiB byte budget keeps 55 full 1200-byte packets plus a small trailing control frame inside one
-    // contiguous GSO send instead of splitting the flight at 32 packets.
-    internal const int MaxPacketsPerDrain = 64;
+    // acknowledgements while the next datagrams are sealed. 32 full-MTU packets stay inside the 64 KiB flight and
+    // drain buffers, so a bulk body leaves in one batched sendmmsg/GSO call without overrunning the receive buffer.
+    internal const int MaxPacketsPerDrain = 32;
 
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;

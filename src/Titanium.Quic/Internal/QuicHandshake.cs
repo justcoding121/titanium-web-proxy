@@ -3841,9 +3841,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     // How many 1-RTT packets one StageReady seals before it hands the lock back. The rest of the
     // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.
-    // 54 full 1200-byte packets fit the 64 KiB flight buffer (64800 <= 65536), so a bulk body is
-    // staged in one pass instead of splitting at 32 packets.
-    internal const int MaxSealsPerStage = 54;
+    // 32 full 1200-byte packets stay well inside the 64 KiB flight buffer and avoid UDP receive-buffer
+    // burst loss on bulk bodies.
+    internal const int MaxSealsPerStage = 32;
 
     // A larger path MTU fits fewer packets in the flight buffer. Capping at the count that fills it keeps the
     // whole batch in the one shared buffer instead of spilling packets into per-packet buffers mid-pass.
