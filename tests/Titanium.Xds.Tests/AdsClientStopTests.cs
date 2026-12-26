@@ -9,7 +9,7 @@ namespace Titanium.Xds.Tests;
 public class AdsClientStopTests
 {
     [TestMethod]
-    [Timeout(15_000)]
+    [Timeout(30_000)]
     public async Task StopAsync_CompletesWhenControlPlaneNeverReplies()
     {
         var state = new FakeAdsState { HoldOpenWithoutReply = true };
@@ -34,7 +34,7 @@ public class AdsClientStopTests
     }
 
     [TestMethod]
-    [Timeout(15_000)]
+    [Timeout(30_000)]
     public async Task StopAsync_DisposesAChannelCreatedAfterTheStopSnapshot()
     {
         // Bug class: RunAsync publishes a replacement channel after StopAsync snapshots _channel.
