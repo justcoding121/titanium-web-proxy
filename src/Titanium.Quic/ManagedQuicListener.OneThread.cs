@@ -917,7 +917,27 @@ public sealed partial class ManagedQuicListener
                         break;
                     }
 
-                    DrainWake();
+                    bool wakeReady = false;
+                    unsafe // NOSONAR S6640 -- reads one event slot inside the loop's fixed event array.
+                    {
+                        fixed (byte* pointer = _events)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (LinuxEpollNative.ReadData(pointer + (i * LinuxEpollNative.EventStride)) == 1)
+                                {
+                                    wakeReady = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (wakeReady)
+                    {
+                        DrainWake();
+                    }
+
                     Volatile.Write(ref _wakePending, 0);
                     _deferSends = true;
                     _workLeft = false;

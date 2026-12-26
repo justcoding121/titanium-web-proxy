@@ -3723,6 +3723,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             try
             {
+                _core.ReleaseDrainedOwned();
                 DrainUntilIdle(slices, ref cursor);
             }
             finally
@@ -3950,6 +3951,11 @@ internal sealed class QuicConnectionSession : IDisposable
         // up to the count a flush wrote, so stale entries beyond that count are never observed. The drain buffer is
         // pooled per connection, so the references it held are already kept alive by the connection.
         _ = count;
+        lock (_gate)
+        {
+            _core.ReleaseDrainedOwned();
+        }
+
         ReturnSlices(slices);
         _core.Buffers.ReturnDrain(buffer);
     }
@@ -4898,32 +4904,22 @@ internal sealed class QuicConnectionSession : IDisposable
             return DrainStep.Stop;
         }
 
-        Span<byte> copyDest = Span<byte>.Empty;
-        if (!shared)
-        {
-            buffer ??= _core.Buffers.RentDrain();
-            copyDest = buffer.AsSpan(copyAt);
-        }
-
-        int written = _core.DrainOne(budget, copyDest, out _, out ReadOnlyMemory<byte> slice, out bool aliased);
+        int written = _core.DrainOne(budget, Span<byte>.Empty, out _, out ReadOnlyMemory<byte> slice, out bool aliased);
         if (written <= 0)
         {
             return DrainStep.Stop;
         }
 
-        if (aliased)
+        if (!aliased)
         {
-            slices[count] = slice;
-            if (!flightHeld)
-            {
-                _core.HoldFlight();
-                flightHeld = true;
-            }
+            throw new InvalidOperationException("A drained packet must alias its staged buffer.");
         }
-        else
+
+        slices[count] = slice;
+        if (shared && !flightHeld)
         {
-            slices[count] = buffer!.AsMemory(copyAt, written);
-            copyAt += written;
+            _core.HoldFlight();
+            flightHeld = true;
         }
 
         count++;

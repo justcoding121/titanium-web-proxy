@@ -267,6 +267,10 @@ internal sealed partial class QuicConnectionCore
     // Flushes that still have slices of _flight in a send. New seals fall back to their own buffers until the count returns to zero.
     private int _flightHolds;
 
+    // Staged packet buffers handed out as send slices by DrainOne. The caller returns them here once the socket send
+    // that named them finishes, so a non-shared packet does not need a second copy into a drain buffer.
+    private readonly List<byte[]> _drainedOwned = [];
+
     // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
     private int _prepared = -1;
 
@@ -803,10 +807,15 @@ internal sealed partial class QuicConnectionCore
 
     private bool WriteStaged(in Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
     {
-        if (allowAlias && staged.Shared)
+        if (allowAlias)
         {
             slice = staged.Buffer.AsMemory(staged.Offset, staged.Length);
             aliased = true;
+            if (!staged.Shared)
+            {
+                _drainedOwned.Add(staged.Buffer);
+            }
+
             return true;
         }
 
@@ -822,6 +831,17 @@ internal sealed partial class QuicConnectionCore
         }
 
         return true;
+    }
+
+    /// <summary>Returns every staged packet buffer aliased by DrainOne since the previous call.</summary>
+    internal void ReleaseDrainedOwned()
+    {
+        for (int i = 0; i < _drainedOwned.Count; i++)
+        {
+            _buffers.Return(_drainedOwned[i]);
+        }
+
+        _drainedOwned.Clear();
     }
 
     private void NoteSent(in Staged staged, int pathIndex, out PathInfo path)
