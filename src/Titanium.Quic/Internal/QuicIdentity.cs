@@ -21,6 +21,8 @@ internal sealed class QuicIdentity
 
     private readonly List<byte[]> _used = [];
 
+    private byte[]? _lastMarkedId;
+
     private ulong _retirePriorTo;
 
     internal int IssuedActive
@@ -278,6 +280,21 @@ internal sealed class QuicIdentity
         }
 
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void MarkUsed(byte[] connectionId)
+    {
+        if (ReferenceEquals(connectionId, _lastMarkedId))
+        {
+            return;
+        }
+
+        MarkUsed(connectionId.AsSpan());
+        if (connectionId.Length > 0)
+        {
+            _lastMarkedId = connectionId;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

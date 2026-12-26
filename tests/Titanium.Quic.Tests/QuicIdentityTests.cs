@@ -307,6 +307,39 @@ public sealed class QuicIdentityTests
     }
 
     [TestMethod]
+    public void MarkUsedByteArrayFastPathTracksRepeatedAndRotatedIds()
+    {
+        var ids = new QuicIdentity();
+        var retire = new System.Collections.Generic.List<ulong>();
+        byte[] first = PeerId(1);
+        byte[] second = PeerId(2);
+        byte[] token1 = (byte[])ResetToken.Clone();
+        byte[] token2 = (byte[])ResetToken.Clone();
+        token2[0] ^= 0xFF;
+        Assert.IsTrue(ids.TryAddPeer(1, 0, first, token1, retire, out _));
+        Assert.IsTrue(ids.TryAddPeer(2, 0, second, token2, retire, out _));
+
+        byte[] reset1 = new byte[40];
+        token1.CopyTo(reset1.AsSpan(reset1.Length - 16));
+        byte[] reset2 = new byte[40];
+        token2.CopyTo(reset2.AsSpan(reset2.Length - 16));
+
+        ids.MarkUsed([]);
+        Assert.IsFalse(ids.MatchesReset(reset1));
+        Assert.IsFalse(ids.MatchesReset(reset2));
+
+        ids.MarkUsed(first);
+        ids.MarkUsed(first);
+        Assert.IsTrue(ids.MatchesReset(reset1));
+        Assert.IsFalse(ids.MatchesReset(reset2));
+
+        ids.MarkUsed(second);
+        ids.MarkUsed(second);
+        Assert.IsTrue(ids.MatchesReset(reset1));
+        Assert.IsTrue(ids.MatchesReset(reset2));
+    }
+
+    [TestMethod]
     public void RetiringTheLastConnectionIdClosesTheConnection()
     {
         using X509Certificate2 certificate = Certificate();
