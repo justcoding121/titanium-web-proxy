@@ -59,6 +59,63 @@ public sealed class QuicFlowEdgeTests
     }
 
     [TestMethod]
+    public void ResetStreamsGiveTheConnectionWindowBack()
+    {
+        const ulong window = QuicFlow.ReceiveWindowBytes;
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(window, window, window, window, 64, 4), client: false);
+        flow.SetPeer(Parameters(window, window, window, window, 4, 4));
+        ulong announced = window;
+        ulong used = 0;
+        for (ulong i = 0; i < 12; i++)
+        {
+            Assert.IsTrue(flow.AcceptStream(i * 4, 0, new byte[1000], out ulong error), "stream " + i + " error " + error);
+            Assert.IsTrue(flow.NoteReset(i * 4, window / 2, 7, out error), "reset " + i + " error " + error);
+            used += window / 2;
+            if (flow.TryTakeUnreadCredit(out ulong limit))
+            {
+                announced = limit;
+            }
+
+            Assert.AreEqual(used + window, announced, "every byte up to the final size came back");
+        }
+
+        Assert.IsFalse(flow.TryTakeUnreadCredit(out _), "credit is announced once");
+    }
+
+    [TestMethod]
+    public void AResetPastTheConnectionLimitIsRefused()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(100, 200, 200, 200, 4, 4), client: false);
+        flow.SetPeer(Parameters(100, 100, 100, 100, 4, 4));
+        Assert.IsTrue(flow.AcceptStream(0, 0, new byte[60], out _));
+        Assert.IsFalse(flow.NoteReset(4, 41, 7, out ulong error));
+        Assert.AreEqual(QuicFlow.FlowControlError, error);
+        Assert.IsFalse(flow.NoteReset(4, ulong.MaxValue >> 2, 7, out error));
+        Assert.AreEqual(QuicFlow.FlowControlError, error);
+        Assert.IsTrue(flow.NoteReset(4, 40, 7, out error), "error " + error);
+    }
+
+    [TestMethod]
+    public void AnAbandonedStreamGivesBackWhatArrivesLater()
+    {
+        const ulong window = QuicFlow.ReceiveWindowBytes;
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(window, window, window, window, 4, 4), client: false);
+        flow.SetPeer(Parameters(window, window, window, window, 4, 4));
+        byte[] half = new byte[(int)(window / 2)];
+        Assert.IsTrue(flow.AcceptStream(0, 0, half, out _));
+        Assert.IsFalse(flow.TryTakeUnreadCredit(out _), "the application may still read it");
+        flow.AbandonReceive(0);
+        Assert.IsTrue(flow.TryTakeUnreadCredit(out ulong limit));
+        Assert.AreEqual(window + window / 2, limit);
+        Assert.IsTrue(flow.AcceptStream(0, window / 2, half, out _));
+        Assert.IsTrue(flow.TryTakeUnreadCredit(out limit));
+        Assert.AreEqual(window * 2, limit);
+    }
+
+    [TestMethod]
     public void ReceiveCreditRejectsAWrapAndASecondLimit()
     {
         var flow = new QuicFlow();
