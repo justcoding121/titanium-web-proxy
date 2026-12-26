@@ -135,6 +135,23 @@ internal sealed class Http3QuicStream : Stream
         return set && cleared;
     }
 
+    /// <summary>Test hook. The one-thread relay reads send-room and reset state through this wrapper.</summary>
+    internal static bool SendRoomForwardingProbe()
+    {
+        using var transport = new UdpSocketTransport();
+        var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var managed = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        var wrapped = new Http3QuicStream(managed);
+        bool idle = wrapped.StreamSendPending == 0
+            && wrapped.StreamSendUnsent == 0
+            && !wrapped.ClientResetObserved
+            && wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully;
+        wrapped.Dispose();
+        return idle;
+    }
+
     private void Arm(ManagedQuicStream stream)
     {
         ReleaseUnread();

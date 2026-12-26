@@ -44,6 +44,13 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public void ManagedStreamSendRoomWrappersReadTheIdleStream()
+    {
+        Assert.IsTrue(Http3QuicStream.SendRoomForwardingProbe(),
+            "the H3 wrapper must expose idle send-room and reset state from the managed stream");
+    }
+
+    [TestMethod]
     public async Task FlatGetsReuseTheRunnerAndAStreamingPostCompletes()
     {
         using var listener = StartOrigin(out int port, chunked: false);

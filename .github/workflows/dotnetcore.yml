@@ -1102,6 +1102,16 @@ jobs:
         # The class is named with its namespace prefix so this matches only the Linux suite: a bare
         # `~H1InlineReactorTests` also matches `MacH1InlineReactorTests`, which would run Darwin-only tests on Linux.
         dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~UnitTests.H1InlineReactorTests|FullyQualifiedName~UnitTests.H1InlineOriginTlsCoverageTests|FullyQualifiedName~UnitTests.H1InlineConnectionTlsTests"
+    # The HTTP/3 one-thread loop only starts on Linux, and the integration shards run on Windows, so
+    # H3OneThreadHttpDriver and the loop hand-off paths would otherwise stay at 0% on the changed-line gate.
+    - name: HTTP/3 one-thread loop tests with coverage
+      if: runner.os == 'Linux'
+      env:
+        TITANIUM_REQUIRE_QUIC: "1"
+        TITANIUM_SKIP_ROOT_STORE_UI: "1"
+        TITANIUM_NO_ELEVATE: "1"
+      run: |
+        dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --no-build --no-restore --settings tests/test.runsettings --collect:"Code Coverage" --results-directory coverage/linux-h3-loop --filter "FullyQualifiedName~H3OneThread"
     # The SIGHUP reload handlers only run on Unix, so the Windows unit jobs report their lines at 0%.
     - name: SIGHUP reload handler coverage (Linux)
       if: runner.os == 'Linux'

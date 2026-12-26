@@ -1528,13 +1528,27 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         var statusLine = span.Slice(0, lineEnd);
+        if (statusLine.Length > 0 && statusLine[^1] == (byte)'\r')
+        {
+            statusLine = statusLine.Slice(0, statusLine.Length - 1);
+        }
+
         var firstSpace = statusLine.IndexOf((byte)' ');
         if (firstSpace < 0 || firstSpace + 4 > statusLine.Length)
         {
             return false;
         }
 
-        if (!int.TryParse(statusLine.Slice(firstSpace + 1, 3), out status))
+        var code = statusLine.Slice(firstSpace + 1, 3);
+        if (code[0] is < (byte)'0' or > (byte)'9'
+            || code[1] is < (byte)'0' or > (byte)'9'
+            || code[2] is < (byte)'0' or > (byte)'9')
+        {
+            return false;
+        }
+
+        status = ((code[0] - (byte)'0') * 100) + ((code[1] - (byte)'0') * 10) + (code[2] - (byte)'0');
+        if (firstSpace + 4 < statusLine.Length && statusLine[firstSpace + 4] != (byte)' ')
         {
             return false;
         }

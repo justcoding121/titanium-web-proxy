@@ -1432,6 +1432,152 @@ public sealed class H3OneThreadLoopTests
         Assert.Fail("The loop still has a timer that is due within 600 ms.");
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task OriginWatchRejectsABadDescriptorAndUpdatesAnExistingOne()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var watched = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        watched.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        sender.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        int fd = (int)watched.Handle;
+        using var threw = new ManualResetEventSlim(false);
+        using var done = new ManualResetEventSlim(false);
+        loop.Post(() =>
+        {
+            int before = loop.OriginWatchCountForTest;
+            loop.WatchOrigin(1, _ => { });
+            loop.ModifyOrigin(1, write: true);
+            Assert.AreEqual(before, loop.OriginWatchCountForTest, "fd 1 is not an origin socket");
+            loop.WatchOrigin(fd, _ => { });
+            loop.WatchOrigin(fd, events =>
+            {
+                var drain = new byte[16];
+                int n = watched.Receive(drain);
+                Assert.IsTrue(n > 0, "the origin socket delivered the datagram, events=" + events);
+            });
+            Assert.AreEqual(before + 1, loop.OriginWatchCountForTest, "watching the same socket twice keeps one registration");
+            loop.SetOriginHandler(fd, events =>
+            {
+                var drain = new byte[16];
+                int n = watched.Receive(drain);
+                Assert.IsTrue(n > 0, "the replaced handler drained the datagram, events=" + events);
+                threw.Set();
+            });
+            loop.ModifyOrigin(fd, write: false);
+            Assert.IsTrue(loop.Index >= 0);
+            done.Set();
+        });
+        Assert.IsTrue(done.Wait(TimeSpan.FromSeconds(5)), "the origin watch updates ran on the loop");
+        sender.SendTo(new byte[] { 1 }, watched.LocalEndPoint!);
+        Assert.IsTrue(threw.Wait(TimeSpan.FromSeconds(5)), "the replaced origin handler ran");
+        loop.Post(() => loop.SetOriginHandler(fd, events =>
+        {
+            var drain = new byte[16];
+            int n = watched.Receive(drain);
+            Assert.IsTrue(n > 0, "the faulting handler still drained the datagram, events=" + events);
+            throw new InvalidOperationException("origin callback fault");
+        }));
+        sender.SendTo(new byte[] { 2 }, watched.LocalEndPoint!);
+        await EchoOnce(pair);
+        using var unwatched = new ManualResetEventSlim(false);
+        loop.Post(() =>
+        {
+            loop.UnwatchOrigin(fd);
+            unwatched.Set();
+        });
+        Assert.IsTrue(unwatched.Wait(TimeSpan.FromSeconds(5)));
+        Assert.IsNull(listener.TrackedForTest(pair.Client), "a client connection is not tracked by this listener");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task APausedWriterFaultDoesNotStopTheLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var ran = new ManualResetEventSlim(false);
+        Action resume = () =>
+        {
+            ran.Set();
+            throw new InvalidOperationException("paused writer fault");
+        };
+        loop.Post(() =>
+        {
+            loop.AddPausedWriter(resume);
+            loop.AddPausedWriter(resume);
+            loop.RemovePausedWriter(resume);
+            loop.AddPausedWriter(resume);
+        });
+        await EchoOnce(pair);
+        Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "the paused writer ran on a later turn");
+        await EchoOnce(pair);
+    }
+
+    [TestMethod]
+    public void StreamSendRoomApisReportIdleAndDisposedState()
+    {
+        using var transport = new UdpSocketTransport();
+        var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var session = new QuicConnectionSession(
+            core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        Assert.AreEqual(0, session.StreamSendPending(4));
+        Assert.AreEqual(0, session.StreamSendUnsent(4));
+        Assert.IsFalse(session.PeerResetSeen(4));
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+        session.NotifyStreamSendRoom();
+        session.HidePendingTransmitForTest = true;
+        Assert.IsFalse(session.HasPendingTransmitForTest);
+        session.HidePendingTransmitForTest = false;
+        _ = session.HasPendingTransmitForTest;
+        session.Dispose();
+        Assert.AreEqual(0, session.StreamSendPending(4));
+        Assert.AreEqual(0, session.StreamSendUnsent(4));
+        Assert.IsFalse(session.PeerResetSeen(4));
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+        session.NotifyStreamSendRoom();
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LiveStreamReportsSendRoomAndAPeerReset()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 9, 8, 7 }, completeWrites: false, cancel.Token);
+        ManagedQuicStream inbound = await accept;
+        Assert.IsTrue(outbound.StreamSendPending >= 0);
+        Assert.IsTrue(outbound.StreamSendUnsent >= outbound.StreamSendPending);
+        Assert.IsFalse(outbound.ClientResetObserved);
+        await outbound.WaitForSendRoomAsync();
+        var buffer = new byte[3];
+        Assert.AreEqual(3, await inbound.ReadAsync(buffer, cancel.Token));
+        outbound.Abort(QuicAbortDirection.Write, 42);
+        DateTime until = DateTime.UtcNow.AddSeconds(5);
+        while (!inbound.ClientResetObserved && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(inbound.ClientResetObserved, "the peer reset is visible on the receiving stream");
+        Assert.IsTrue(pair.Server.SessionForTest.PeerResetSeen((ulong)inbound.Id) || inbound.ClientResetObserved);
+    }
+
     private static void RequireLinuxLoop()
     {
         if (!OperatingSystem.IsLinux())

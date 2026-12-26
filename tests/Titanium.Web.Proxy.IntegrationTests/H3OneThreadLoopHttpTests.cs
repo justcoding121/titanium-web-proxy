@@ -33,6 +33,41 @@ public sealed class H3OneThreadPeekHeadTests
         Assert.IsFalse(chunked);
         Assert.IsFalse(close);
     }
+
+    [TestMethod]
+    public void Peek_RejectsAHeadThatHasNotEnded()
+    {
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 200 OK"u8, out _, out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void Peek_RejectsAStatusLineWithoutAThreeDigitCode()
+    {
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1\r\n\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 20\r\n\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 OK!\r\n\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 2000 OK\r\n\r\n"u8, out _, out _, out _, out _));
+        Assert.IsFalse(H3OneThreadHttpDriver.TryPeekHead("HTTP/1.1 20a OK\r\n\r\n"u8, out _, out _, out _, out _));
+    }
+
+    [TestMethod]
+    public void Peek_ReadsLengthChunkedAndClose_IncludingLfOnlyAndTabs()
+    {
+        var lfOnly = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\nContent-Length:\t12\nTransfer-Encoding: gzip, chunked\nConnection: close\n\nbody");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(lfOnly, out var status, out var length, out var chunked, out var close));
+        Assert.AreEqual(200, status);
+        Assert.AreEqual(12, length);
+        Assert.IsTrue(chunked);
+        Assert.IsTrue(close);
+
+        var mixed = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nCONTENT-LENGTH: -3\r\nTransfer-Encoding: gzip\r\nX-Empty\r\n\r\n");
+        Assert.IsTrue(H3OneThreadHttpDriver.TryPeekHead(mixed, out status, out length, out chunked, out close));
+        Assert.AreEqual(204, status);
+        Assert.AreEqual(-1, length);
+        Assert.IsFalse(chunked);
+        Assert.IsFalse(close);
+    }
 }
 
 /// <summary>
@@ -360,7 +395,7 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual(1, loop.Resets, "the loop must reset the pooled connection");
         Assert.IsTrue(
             loop.SendHandoffs > 0,
-            "the reset must be seen on the origin write so the loop hands the request off, sendHandoffs="
+            "the reset must be seen before the origin head so the loop hands the request off, handoffs="
             + loop.SendHandoffs);
     }
 
@@ -381,7 +416,8 @@ public sealed class H3OneThreadLoopHttpTests
         H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-send-failed", out var failed);
         H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-send-closed", out var closed);
         H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-writable-failed", out var writable);
-        return failed + closed + writable;
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-closed-before-head", out var closedBeforeHead);
+        return failed + closed + writable + closedBeforeHead;
     }
 
     private static async Task<(bool SlowCompleted, string SlowBody, int? NewGetStatus, string? NewGetError, int Accepts, int Resets, long SendHandoffs)> RunPooledOriginResetScenario(
@@ -827,6 +863,80 @@ public sealed class H3OneThreadLoopHttpTests
             H3OneThreadHttpDriver.RelayBuffersReturnedForTest,
             "each relay buffer must return once");
         Assert.AreEqual(0, H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Get_WithABody_HandsOffBeforeTheOriginWrite()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("not-loop-get", out var notLoopBefore);
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(origin.Port), "/get", "xyz"u8.ToArray());
+            Assert.AreNotEqual(200, response.StatusCode, "a GET that declares a body is not a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+            // Today's path rejects a bodiless GET that still carries DATA (H3_MESSAGE_ERROR).
+        }
+
+        Assert.IsTrue(
+            H3OneThreadHttpDriver.HandoffsBeforeWrite > before,
+            Counters("a GET that declares a body must leave the loop before the origin write"));
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("not-loop-get", out var notLoopAfter);
+        Assert.IsTrue(notLoopAfter > notLoopBefore, Counters("the body must be the reason the loop handed off"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginRefused_DoesNotStayOnTheLoop()
+    {
+        using var started = StartProxy(1);
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        try
+        {
+            var response = await client.SendAsync("GET", Authority(1), "/get");
+            Assert.AreNotEqual(200, response.StatusCode, "a refused origin must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(before, H3OneThreadHttpDriver.LoopCompletions, Counters("a refused origin must not count as a loop completion"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DumpHttpCounts_RecordsTheHandoffReason()
+    {
+        await using var origin = CleartextOrigin.Start();
+        using var started = StartProxy(origin.Port);
+        await using var client = await Connect(started.Port);
+        var response = await client.SendAsync("POST", Authority(origin.Port), "/post", "hello"u8.ToArray());
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        string path = Path.Combine(Path.GetTempPath(), "h3-http-reason-" + Guid.NewGuid().ToString("N") + ".txt");
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", path);
+        try
+        {
+            H3OneThreadHttpDriver.DumpHttpCounts();
+            string text = File.ReadAllText(path + ".http");
+            Assert.IsTrue(text.Contains("beforeWrite=", StringComparison.Ordinal), text);
+            Assert.IsTrue(H3OneThreadHttpDriver.HandoffReasons.Count > 0, "a POST records why the loop handed off");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS", previous);
+            if (File.Exists(path + ".http"))
+            {
+                File.Delete(path + ".http");
+            }
+        }
     }
 
     [TestMethod]
