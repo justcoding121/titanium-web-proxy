@@ -17,6 +17,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace Titanium.Quic.Tests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class QuicListenerFaultContainmentTests
 {
     [TestMethod]
@@ -1361,14 +1362,14 @@ public sealed class QuicListenerFaultContainmentTests
 
     private static async Task WithOneThreadLoopDisabled(Func<Task> body)
     {
-        H3OneThreadGate.DisableForTest();
+        int previous = H3OneThreadGate.DisableForTest();
         try
         {
             await body().ConfigureAwait(false);
         }
         finally
         {
-            H3OneThreadGate.ResetForTest();
+            H3OneThreadGate.RestoreForTest(previous);
         }
     }
 

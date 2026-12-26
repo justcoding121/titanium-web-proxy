@@ -57,8 +57,11 @@ internal static class H3OneThreadGate
     /// <summary>Test seam. Turns the loop on for this process without editing a workflow.</summary>
     internal static void EnableForTest() => Volatile.Write(ref _testOverride, 1);
 
-    /// <summary>Test seam. Turns the loop off for this process so legacy-path tests run the receive loops.</summary>
-    internal static void DisableForTest() => Volatile.Write(ref _testOverride, -1);
+    /// <summary>Test seam. Turns the loop off for this process so legacy-path tests run the receive loops. Returns the previous override.</summary>
+    internal static int DisableForTest() => Interlocked.Exchange(ref _testOverride, -1);
+
+    /// <summary>Test seam. Restores a previously saved override value.</summary>
+    internal static void RestoreForTest(int previous) => Volatile.Write(ref _testOverride, previous);
 
     /// <summary>Test seam. Restores the shipping default.</summary>
     internal static void ResetForTest() => Volatile.Write(ref _testOverride, 0);

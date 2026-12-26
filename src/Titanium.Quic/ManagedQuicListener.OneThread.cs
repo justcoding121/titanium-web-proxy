@@ -566,6 +566,7 @@ public sealed partial class ManagedQuicListener
             }
             catch (Exception exception)
             {
+                _thread = null;
                 CloseDescriptors();
                 throw new InvalidOperationException("The one-thread loop could not start its thread.", exception);
             }
@@ -586,7 +587,9 @@ public sealed partial class ManagedQuicListener
             }
 
             Thread? thread = _thread;
-            if (thread is not null && thread != Thread.CurrentThread)
+            if (thread is not null
+                && thread != Thread.CurrentThread
+                && (thread.ThreadState & System.Threading.ThreadState.Unstarted) == 0)
             {
                 thread.Join(TimeSpan.FromSeconds(5));
             }
@@ -1253,7 +1256,7 @@ public sealed partial class ManagedQuicListener
                     MarkDirty(tracked.Session);
                 }
             }
-            catch (Exception exception) when (_owner.ShouldContain(exception))
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
                 ContainOwned(tracked, exception);
             }
@@ -1359,26 +1362,26 @@ public sealed partial class ManagedQuicListener
             }
 
             AssertOnLoop();
-            Task flush = session.FlushOnLoop();
-            if (!flush.IsCompleted)
-            {
-                // A send that cannot finish now must not park the loop. The continuation posts the rest back here.
-                flush.ContinueWith(
-                    completed => Post(() => CompleteLoopFlush(session, completed)),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                if (!_pendingSends.Contains(session))
-                {
-                    _pendingSends.Add(session);
-                }
-
-                ArmWritable();
-                return;
-            }
-
             try
             {
+                Task flush = session.FlushOnLoop();
+                if (!flush.IsCompleted)
+                {
+                    // A send that cannot finish now must not park the loop. The continuation posts the rest back here.
+                    flush.ContinueWith(
+                        completed => Post(() => CompleteLoopFlush(session, completed)),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    if (!_pendingSends.Contains(session))
+                    {
+                        _pendingSends.Add(session);
+                    }
+
+                    ArmWritable();
+                    return;
+                }
+
                 flush.GetAwaiter().GetResult();
                 session.NotifyStreamSendRoom();
             }
@@ -1402,6 +1405,20 @@ public sealed partial class ManagedQuicListener
 
         private void CompleteLoopFlush(QuicConnectionSession session, Task flush)
         {
+            if (!IsCurrent)
+            {
+                try
+                {
+                    flush.GetAwaiter().GetResult();
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    // The loop has exited, so there is no owned state to update; observing the result ends the fault cleanly.
+                }
+
+                return;
+            }
+
             try
             {
                 flush.GetAwaiter().GetResult();
@@ -1420,7 +1437,10 @@ public sealed partial class ManagedQuicListener
 
         private void ContainFlushFault(QuicConnectionSession session, Exception exception)
         {
-            _pendingSends.Remove(session);
+            if (IsCurrent)
+            {
+                _pendingSends.Remove(session);
+            }
             Tracked? owner = FindOwned(session);
             if (owner is null)
             {
@@ -1668,7 +1688,7 @@ public sealed partial class ManagedQuicListener
                             _owner.Publish(tracked);
                         }
                     }
-                    catch (Exception exception) when (_owner.ShouldContain(exception))
+                    catch (Exception exception) when (exception is not OutOfMemoryException)
                     {
                         ContainOwned(tracked, exception);
                     }
@@ -1708,7 +1728,6 @@ public sealed partial class ManagedQuicListener
         {
             try
             {
-                // Close the connection. The listener still owns disposal, so a later DisposeAsync is not a double free.
                 tracked.Session.Close(0);
             }
             catch (Exception)
@@ -1723,6 +1742,16 @@ public sealed partial class ManagedQuicListener
             catch (Exception)
             {
                 // A connection being closed must still leave the owned set.
+            }
+
+            try
+            {
+                // The failing loop owns disposal now. Disposal is idempotent if the listener disposes the session again.
+                tracked.Session.Dispose();
+            }
+            catch (Exception)
+            {
+                // Disposing one connection must not take the loop down.
             }
 
             _owner.Forget(tracked.Key, tracked);

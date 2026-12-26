@@ -1629,7 +1629,9 @@ public sealed partial class H3OneThreadLoopTests
             loop.Post(() =>
             {
                 loop.AddPausedWriter(resume);
+                Assert.AreEqual(0, loop.PausedWriterCountForTest, "a post-exit paused writer is not added to loop state");
                 loop.RemovePausedWriter(resume);
+                Assert.AreEqual(0, loop.PausedWriterCountForTest, "a post-exit paused writer removal is ignored");
                 loop.FlushPosted(session);
             });
             Assert.AreEqual(0, loop.PausedWriterCountForTest, "a post-exit paused writer is not added to loop state");
