@@ -921,6 +921,8 @@ public sealed partial class H3OneThreadLoopTests
 
         var firstFlush = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondFlush = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.SkipCoalescedFlushForTest = true;
+        loop.SkipUdpDrainForTest = true;
         using var hold = new ManualResetEventSlim(false);
         loop.HoldForTest(hold);
         int beforeFirst = firstSession.LastFlushTurnForTest;
