@@ -3539,17 +3539,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 /// <summary>
 /// A bounded, thread-safe pool of short-header datagram buffers owned by one connection's queue.
 /// Buffers are grouped into four power-of-two size classes (2 KiB, 4 KiB, 16 KiB, 64 KiB) so a
-/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Each class keeps at most
-/// <see cref="MaxPerClass"/> buffers (256 total across all classes), and every buffer is SOH
-/// (at most 65,536 B, no LOH). A rent from an empty class falls back to <see cref="ArrayPool{T}.Shared"/>;
-/// a return to a full class falls back to <see cref="ArrayPool{T}.Shared"/>.
+/// typical ~1.2 KiB QUIC datagram does not pin a 64 KiB slot. Every buffer is SOH (at most 65,536 B, no LOH).
+/// A rent from an empty class and a return to a full class fall back to <see cref="ArrayPool{T}.Shared"/>.
+/// The smallest class holds 256 ordinary datagrams, because every ordinary packet uses it and a smaller
+/// class sends each burst above it through the shared pool, which refills by allocating. The larger classes
+/// keep at most <see cref="MaxPerLargeClass"/> each, so one connection cannot hold tens of megabytes.
 /// </summary>
 internal sealed class ShortHeaderDatagramSlab
 {
-    // Per-class cap. Four classes * 64 = 256 buffers maximum, so the slab cannot grow unboundedly.
-    internal const int MaxPerClass = 64;
+    // The 2 KiB class: 512 KiB at most. Half the receive-queue capacity, still four times the previous 64.
+    internal const int MaxSmall = 256;
 
-    internal const int MaxBuffers = MaxPerClass * 4;
+    // Each of the 4, 16 and 64 KiB classes: 5.25 MiB at most for the three together.
+    internal const int MaxPerLargeClass = 64;
 
     // Power-of-two class sizes, all <= 65,536 B (SOH). ArrayPool<byte>.Shared returns the smallest
     // power-of-two bucket >= the request, so a buffer's Length maps back to its class unambiguously.
@@ -3565,7 +3567,7 @@ internal sealed class ShortHeaderDatagramSlab
     {
         for (int i = 0; i < _stacks.Length; i++)
         {
-            _stacks[i] = new byte[MaxPerClass][];
+            _stacks[i] = new byte[i == 0 ? MaxSmall : MaxPerLargeClass][];
         }
     }
 
@@ -3625,7 +3627,7 @@ internal sealed class ShortHeaderDatagramSlab
         lock (_gate)
         {
             int count = _counts[cls];
-            if (count < MaxPerClass)
+            if (count < _stacks[cls].Length)
             {
                 _stacks[cls][count] = buffer;
                 _counts[cls] = count + 1;

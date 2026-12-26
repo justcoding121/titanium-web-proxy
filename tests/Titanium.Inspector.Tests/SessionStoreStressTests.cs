@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Quic;
+using System.Net.Sockets;
+using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 using Titanium.TestKit.Shared;
@@ -94,60 +96,18 @@ public class SessionStoreStressTests
         Assert.IsTrue(QuicListener.IsSupported,
             "QuicListener.IsSupported must be true (install libmsquic/MsQuic on Linux/macOS CI).");
 
-        using var origin = new HttpListener();
-        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var originPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        origin.Prefixes.Add($"http://127.0.0.1:{originPort}/");
+        // Managed HttpListener (macOS/Linux) closes a keep-alive socket after 100
+        // reuses and sends Connection: close. 800 requests on a 16-wide pool is only
+        // 50 per connection when the load is even, but a busy runner lets one origin
+        // socket run past that cap. The replacement socket leaves the old row in
+        // FIN_WAIT or TIME_WAIT, which is how this assert saw 74 against a budget of
+        // 72. A TcpListener origin keeps the socket for the whole burst.
+        using var origin = new TcpListener(IPAddress.Loopback, 0);
         origin.Start();
-        var payload = new string('x', 1024);
-        var payloadBytes = System.Text.Encoding.UTF8.GetBytes(payload);
+        var originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+        var payloadBytes = Encoding.UTF8.GetBytes(new string('x', 1024));
         using var originCts = new CancellationTokenSource();
-        _ = Task.Run(async () =>
-        {
-            while (!originCts.IsCancellationRequested && origin.IsListening)
-            {
-                HttpListenerContext ctx;
-                try
-                {
-                    ctx = await origin.GetContextAsync().WaitAsync(originCts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (HttpListenerException)
-                {
-                    return;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-
-                // One failed write used to leave the accept loop, and the rest of the
-                // burst then reached the proxy as 502.
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        ctx.Response.StatusCode = 200;
-                        // HTTP/1.1 keep-alive is what lets the proxy pool this socket. Closing
-                        // without it (Connection: close / HTTP.sys DISCONNECT) turns every
-                        // capture into a new TIME_WAIT pair.
-                        ctx.Response.KeepAlive = true;
-                        ctx.Response.ContentLength64 = payloadBytes.Length;
-                        await ctx.Response.OutputStream.WriteAsync(payloadBytes, originCts.Token);
-                        ctx.Response.Close();
-                    }
-                    catch
-                    {
-                        try { ctx.Response.Abort(); } catch { /* client already gone */ }
-                    }
-                }, originCts.Token);
-            }
-        }, originCts.Token);
+        _ = Task.Run(() => AcceptKeepAliveOriginAsync(origin, payloadBytes, originCts.Token), originCts.Token);
 
         var dir = TempCacheDir();
         try
@@ -246,7 +206,6 @@ public class SessionStoreStressTests
             try
             {
                 origin.Stop();
-                origin.Close();
             }
             catch
             {
@@ -431,6 +390,85 @@ public class SessionStoreStressTests
 
             TryDeleteDir(dir);
         }
+    }
+
+    private static async Task AcceptKeepAliveOriginAsync(TcpListener origin, byte[] payloadBytes,
+        CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await origin.AcceptTcpClientAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (SocketException)
+            {
+                return;
+            }
+
+            _ = Task.Run(() => ServeKeepAliveOriginAsync(client, payloadBytes, cancellationToken),
+                cancellationToken);
+        }
+    }
+
+    private static async Task ServeKeepAliveOriginAsync(TcpClient client, byte[] payloadBytes,
+        CancellationToken cancellationToken)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var header = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Length: " + payloadBytes.Length
+                    + "\r\nConnection: keep-alive\r\n\r\n");
+                while (!cancellationToken.IsCancellationRequested
+                       && await ReadHttpHeadersAsync(stream, cancellationToken))
+                {
+                    await stream.WriteAsync(header, cancellationToken);
+                    await stream.WriteAsync(payloadBytes, cancellationToken);
+                }
+            }
+            catch
+            {
+                // The proxy closed the pooled socket, or the test cancelled.
+            }
+        }
+    }
+
+    private static async Task<bool> ReadHttpHeadersAsync(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        var seen = 0;
+        var one = new byte[1];
+        while (seen < 4)
+        {
+            var read = await stream.ReadAsync(one, cancellationToken);
+            if (read == 0)
+            {
+                return false;
+            }
+
+            var b = one[0];
+            if ((seen % 2 == 0 && b == (byte)'\r') || (seen % 2 == 1 && b == (byte)'\n'))
+            {
+                seen++;
+            }
+            else
+            {
+                seen = b == (byte)'\r' ? 1 : 0;
+            }
+        }
+
+        return true;
     }
 
     private static int CountTcpSocketsOnPort(int port)

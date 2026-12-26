@@ -2381,6 +2381,8 @@ internal readonly struct Outgoing
     /// <summary>Bytes from <paramref name="at"/> up to the end of the block that holds it.</summary>
     internal int UntilBlockEnd(long at) => _buffer.UntilBlockEnd(at);
 
+    internal long HeaderBytes() => _buffer.HeaderBytes(StreamId, Offset, _length);
+
     internal ReadOnlySpan<byte> Slice(long at, int count) => _buffer.Read(at, count);
 
     /// <summary>Copies the ready bytes out. Used by tests and diagnostics, never by the send path.</summary>
@@ -2706,6 +2708,23 @@ internal sealed class QuicSendBuffer
     {
         Block block = _blocks[BlockOf(at)];
         return (int)(block.Start + block.Length - at);
+    }
+
+    internal long HeaderBytes(ulong streamId, long offset, int length)
+    {
+        long headers = 0;
+        long at = offset;
+        long end = offset + length;
+        while (at < end)
+        {
+            Block block = _blocks[BlockOf(at)];
+            long blockEnd = block.Start + block.Length;
+            long next = Math.Min(end, blockEnd);
+            headers += QuicFrameWriter.StreamHeaderSize(streamId, (ulong)at, (int)(next - at));
+            at = next;
+        }
+
+        return headers;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

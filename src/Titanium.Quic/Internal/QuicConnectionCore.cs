@@ -603,6 +603,8 @@ internal sealed partial class QuicConnectionCore
 
     internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
 
+    internal TimeSpan MinRtt => _loss.MinRtt;
+
     /// <summary>True once an acknowledgement has given a round-trip sample. Send pacing has no rate before that.</summary>
     internal bool HasRoundTripSample => _loss.HasRoundTripSample;
 
@@ -958,8 +960,8 @@ internal sealed partial class QuicConnectionCore
 
         // RFC 9002 section 7.7: a window's worth of packets leaves spread over one round trip, not as one
         // queue-building burst, so a lossy path does not see a whole window dropped at once. The pacer
-        // bypasses itself on loopback, before the first round-trip sample, and at a handshake-sized window.
-        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.HasRoundTripSample,
+        // bypasses itself on a local path, before the first round-trip sample, and at a handshake-sized window.
+        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.MinRtt, _loss.HasRoundTripSample,
                 _loss.CongestionWindow, _loss.Controller.MinimumWindow, _loss.Controller.InSlowStart))
         {
             return -1;

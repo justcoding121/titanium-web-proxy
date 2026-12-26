@@ -3770,12 +3770,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         long batchStagingRoom = _loss.StagingRoom();
+        long readyBytes = 0;
+        long readyHeaders = 0;
+        for (int i = 0; i < ready.Count; i++)
+        {
+            readyBytes += ready[i].Length;
+            readyHeaders += ready[i].HeaderBytes();
+        }
+
         byte[] frame = _buffers.Rent(frameRoom);
         StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held)
         {
             PreparedProtector = batchProtector,
             PreparedKeyPhase = batchKeyPhase,
             StagingRoom = batchStagingRoom,
+            ReadyBytes = readyBytes,
+            ReadyHeaders = readyHeaders,
         };
         try
         {
@@ -3856,6 +3866,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal int ControlAt;
         internal long Headroom;
         internal long Held;
+        internal long ReadyBytes;
+        internal long ReadyHeaders;
         internal QuicPlaintextSpans? Spans;
         internal QuicPacketProtector? PreparedProtector;
         internal bool PreparedKeyPhase;
@@ -3873,6 +3885,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ControlAt = 0;
             Held = held;
             Headroom = 0;
+            ReadyBytes = 0;
+            ReadyHeaders = 0;
             Spans = null;
             PreparedProtector = null;
             PreparedKeyPhase = false;
@@ -3914,23 +3928,35 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
-        long room = cursor.FrameRoom - cursor.PacketAt - header;
-        if (cursor.Headroom - room < 0)
-        {
-            room += cursor.Headroom - room;
-        }
-
-        if (room <= 0)
+        int blockEnd = outgoing.UntilBlockEnd(at);
+        int segment = (int)Math.Min(blockEnd, end - at);
+        // The window bounds the whole packet, so what the packet already holds counts against it as well.
+        long limit = Math.Min(cursor.FrameRoom, cursor.Headroom) - cursor.PacketAt;
+        if (limit - header <= 0)
         {
             return SealAndRestart(ref cursor);
         }
 
-        int chunk = (int)Math.Min(Math.Min(room, end - at), outgoing.UntilBlockEnd(at));
+        // The header reserves two bytes for the length. A chunk under 64 bytes needs one, so the other carries data.
+        long room = limit - header;
+        room = room < 63 ? room + 1 : room;
+        int chunk = (int)Math.Min(Math.Min(room, end - at), blockEnd);
         bool lastByte = at + chunk == end && LastOutgoing(ready, index) && _flow.FinishPending(outgoing.StreamId);
         if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, ref cursor))
         {
             ReturnUnsent(ready, index, at);
             return false;
+        }
+
+        cursor.ReadyBytes -= chunk;
+        long headerBefore = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, segment);
+        if (chunk == segment)
+        {
+            cursor.ReadyHeaders -= headerBefore;
+        }
+        else
+        {
+            cursor.ReadyHeaders += QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)(at + chunk), segment - chunk) - headerBefore;
         }
 
         if (lastByte)
@@ -3955,10 +3981,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // bytes leave the queue only when this packet is sealed. A packet that ends up carrying nothing but an
         // acknowledgement is exempt from the window, as it always was; a packet that carries stream bytes is
         // bounded by the window below.
-        if (cursor.Headroom <= 0)
+        if (cursor.Headroom <= cursor.AckLength + Math.Min(_controlLength, cursor.FrameRoom - cursor.AckLength) + StreamFrameHeaderMaximum)
         {
             ReturnUnsent(ready, index, at);
             return false;
+        }
+
+        if (cursor.Headroom < cursor.FrameRoom)
+        {
+            int prefix = cursor.AckLength + Math.Min(_controlLength, cursor.FrameRoom - cursor.AckLength);
+            bool dataFits = prefix + cursor.ReadyBytes + cursor.ReadyHeaders <= cursor.Headroom;
+            bool idle = _loss.BytesInFlight == 0 && _stagedCount == 0;
+            if (!dataFits && !idle)
+            {
+                ReturnUnsent(ready, index, at);
+                return false;
+            }
         }
 
         cursor.Spans = _buffers.RentSpans();
@@ -4026,14 +4064,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
             cursor.Dirty = packetAt;
         }
 
-        if (SealCursorPacket(ref cursor) == 0)
+        int sealedLength = SealCursorPacket(ref cursor);
+        if (sealedLength == 0)
         {
             // The connection is closing (a key limit or a closed core). The frames the packet already holds
             // have left the flow's hand-out cursor, and nothing more can be sent on this connection.
             return false;
         }
 
-        cursor.Held += packetAt;
+        // The window counts whole packets. Counting only the frames would seal one packet more than the window releases at the
+        // end of a batch, and acknowledgements with higher numbers would then leave before it.
+        cursor.Held += sealedLength;
         if (cursor.AckLength > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
