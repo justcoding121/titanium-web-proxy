@@ -130,8 +130,9 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
-    public async Task AFaultedReceiveLoopFailsAPendingAccept()
-    {
+    public Task AFaultedReceiveLoopFailsAPendingAccept() =>
+        WithOneThreadLoopDisabled(async () =>
+        {
         using X509Certificate2 certificate = Certificate();
         ManagedQuicListener listener = ListenSingle(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -148,7 +149,7 @@ public sealed class QuicListenerFaultContainmentTests
         catch (InvalidOperationException)
         {
         }
-    }
+        });
 
     [TestMethod]
     public async Task ATimeoutFaultLeavesTheOtherClientsWorking()
@@ -461,8 +462,9 @@ public sealed class QuicListenerFaultContainmentTests
     }
 
     [TestMethod]
-    public async Task AFaultedReceiveLoopFailsEveryPendingAccept()
-    {
+    public Task AFaultedReceiveLoopFailsEveryPendingAccept() =>
+        WithOneThreadLoopDisabled(async () =>
+        {
         using X509Certificate2 certificate = Certificate();
         ManagedQuicListener listener = ListenSingle(certificate);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -480,7 +482,7 @@ public sealed class QuicListenerFaultContainmentTests
         catch (InvalidOperationException)
         {
         }
-    }
+        });
 
     [TestMethod]
     public async Task FaultReportsStopAtEightPerSecond()
@@ -942,8 +944,9 @@ public sealed class QuicListenerFaultContainmentTests
 
     [TestMethod]
     [Timeout(20000)]
-    public async Task AShardLoopFaultClosesItsTimerConnectionAndLaterAccepts()
-    {
+    public Task AShardLoopFaultClosesItsTimerConnectionAndLaterAccepts() =>
+        WithOneThreadLoopDisabled(async () =>
+        {
         using X509Certificate2 certificate = Certificate();
         ManagedQuicListener listener = ListenSingle(certificate);
         try
@@ -974,7 +977,7 @@ public sealed class QuicListenerFaultContainmentTests
             {
             }
         }
-    }
+        });
 
     [TestMethod]
     [Timeout(30000)]
