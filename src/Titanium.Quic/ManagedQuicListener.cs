@@ -530,6 +530,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             tracked = new Tracked[_connections.Count];
             _connections.Values.CopyTo(tracked, 0);
             _connections.Clear();
+            _scidConnections.Clear();
             waiters = _waiters.ToArray();
             _waiters.Clear();
         }
@@ -2079,6 +2080,19 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
     {
+        Volatile.Write(ref tracked.HelloRunning, 1);
+        try
+        {
+            await FinishHelloCoreAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref tracked.HelloRunning, 0);
+        }
+    }
+
+    private async Task FinishHelloCoreAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
+    {
         ManagedQuicServerConnectionOptions chosen;
         try
         {
@@ -2511,7 +2525,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     {
         if (!tracked.Connection.HandshakeCompleted)
         {
-            if (tracked.Session.Handshake.IsFaulted)
+            if (Volatile.Read(ref tracked.HelloRunning) == 0 && tracked.Session.Handshake.IsFaulted)
             {
                 Exception error = tracked.Session.Handshake.Exception?.InnerException
                     ?? new QuicException(QuicError.ConnectionAborted, null, "The handshake failed.");
@@ -3297,6 +3311,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         /// <summary>1 after the certificate callback has been posted off the loop.</summary>
         internal int HelloPosted;
+
+        /// <summary>1 while FinishHelloAsync is choosing the options and completing the hello.</summary>
+        internal int HelloRunning;
     }
 
     /// <summary>
