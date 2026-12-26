@@ -982,6 +982,30 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public void ShardCountScalesToEightOnlyWhenOneThreadLoopIsEnabled()
+    {
+        H3OneThreadGate.ResetForTest();
+        try
+        {
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(12));
+                return;
+            }
+
+            Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-off path keeps the four-shard cap");
+            H3OneThreadGate.EnableForTest();
+            Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-on path uses eight shards on a twelve-core host");
+            Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(4), "a four-core host stays at four shards");
+            Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one shard");
+        }
+        finally
+        {
+            H3OneThreadGate.ResetForTest();
+        }
+    }
+
+    [TestMethod]
     public void ShardCountIsAtLeastOne()
     {
         Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one receive shard");

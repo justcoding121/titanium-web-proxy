@@ -266,6 +266,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // SO_REUSEPORT receive parallelism that fixed the upload path while bounding the dedicated reactor threads and the
     // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
     private const int MaxShardCount = 4;
+    private const int MaxOneThreadShardCount = 8;
 
     private static IUdpPacketTransport OpenListenerTransport(ManagedQuicListenerOptions options, IPEndPoint local)
     {
@@ -288,7 +289,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             return 1;
         }
 
-        return Math.Clamp(processorCount, 1, MaxShardCount);
+        int maxShards = H3OneThreadGate.IsEnabled ? MaxOneThreadShardCount : MaxShardCount;
+        return Math.Clamp(processorCount, 1, maxShards);
     }
 
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
@@ -2304,6 +2306,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
                 tracked.MarkRemoved();
+                if (tracked.Loop is OneThreadLoop loop)
+                {
+                    loop.NotifyCleanup();
+                }
+
                 lock (_deadlineGate)
                 {
                     if (ReferenceEquals(_minHolder, tracked))

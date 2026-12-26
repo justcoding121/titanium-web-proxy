@@ -100,6 +100,34 @@ public sealed partial class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task LoopOwnedSessionNeverWakesSendReactorPool()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        Assert.IsNotNull(loop, "the server session is owned by a loop");
+        int runsBefore = session.ReactorRunsForTest;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() =>
+        {
+            session.RescheduleActorForTest();
+            session.RequestFlush();
+            done.TrySetResult(true);
+        });
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(session.SendWakeSignaledForTest, "a loop-owned session leaves no send reactor wake pending");
+        Assert.AreEqual(runsBefore, session.ReactorRunsForTest, "the shared send reactor did not run for a loop-owned session");
+        Assert.IsFalse(session.SendClaimedForTest, "no send reactor thread claimed the loop-owned session");
+        session.WakeSendReactorForTest();
+        Assert.IsFalse(session.SendWakeSignaledForTest, "a direct wake hook leaves the loop-owned session off the send reactor pool");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task OwnedConnectionStaysOnItsLoop()
     {
         RequireLinuxLoop();
