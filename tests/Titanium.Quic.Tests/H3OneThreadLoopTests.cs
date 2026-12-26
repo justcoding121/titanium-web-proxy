@@ -267,6 +267,8 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair pair = await Connect(listener);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         await WaitUntilNoTimerIsNear(loop);
+        // Wakes that arrive before the loop has settled into epoll_wait are merged, so let it settle first.
+        await Task.Delay(200);
         int wakesBefore = loop.WakeCountForTest;
         long due = DateTime.UtcNow.AddMilliseconds(200).Ticks;
         listener.ArmOwnedDeadlineForTest(pair.Server, due);
@@ -320,6 +322,8 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair second = await ConnectOnLoop(listener, loop);
 
         await WaitUntilNoTimerIsNear(loop);
+        // Wakes that arrive before the loop has settled into epoll_wait are merged, so let it settle first.
+        await Task.Delay(200);
         int wakesBefore = loop.WakeCountForTest;
         listener.ArmOwnedDeadlineForTest(second.Server, DateTime.UtcNow.AddMilliseconds(200).Ticks);
         var until = DateTime.UtcNow.AddSeconds(2);
