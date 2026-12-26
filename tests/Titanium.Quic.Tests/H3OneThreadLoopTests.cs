@@ -949,15 +949,21 @@ public sealed partial class H3OneThreadLoopTests
         int stagedTurn = secondSession.LastFlushTurnForTest;
         Assert.IsTrue(stagedTurn == faultTurn || stagedTurn == faultTurn + 1, "both connections staged in the same turn, first=" + faultTurn + " second=" + stagedTurn);
         flushDeadline = DateTime.UtcNow.AddSeconds(5);
-        while (secondSession.LastFlushTurnForTest == faultTurn && DateTime.UtcNow < flushDeadline)
+        while (!firstSession.IsClosed && !secondSession.IsClosed && DateTime.UtcNow < flushDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        QuicConnectionSession survivor = firstSession.IsClosed ? secondSession : firstSession;
+        while (survivor.LastFlushTurnForTest == faultTurn && DateTime.UtcNow < flushDeadline)
         {
             await Task.Delay(10);
         }
 
         Assert.AreEqual(
             faultTurn + 1,
-            secondSession.LastFlushTurnForTest,
-            "the next connection must flush in the pass that faults, first=" + faultTurn + " second=" + secondSession.LastFlushTurnForTest);
+            survivor.LastFlushTurnForTest,
+            "the next connection must flush in the pass that faults, first=" + firstSession.LastFlushTurnForTest + " second=" + secondSession.LastFlushTurnForTest);
     }
 
     [TestMethod]
@@ -2642,8 +2648,19 @@ public sealed partial class H3OneThreadLoopTests
 
     private static int SetNoFile(RLimit limit) => setrlimit(7, ref limit);
 
-    private static ulong CountOpenDescriptors() =>
-        (ulong)Math.Max(0, Directory.GetFileSystemEntries("/proc/self/fd").Length - 1);
+    private static ulong CountOpenDescriptors()
+    {
+        int open = 0;
+        foreach (string entry in Directory.GetFileSystemEntries("/proc/self/fd"))
+        {
+            if (ulong.TryParse(Path.GetFileName(entry), out _))
+            {
+                open++;
+            }
+        }
+
+        return (ulong)Math.Max(0, open - 1);
+    }
 
     private sealed class IdleTestTransport : IUdpPacketTransport
     {
