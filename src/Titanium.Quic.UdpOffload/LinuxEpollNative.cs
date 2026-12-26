@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 namespace Titanium.Quic.UdpOffload;
@@ -83,6 +84,39 @@ internal static unsafe partial class LinuxEpollNative // NOSONAR S6640 -- kernel
 
     [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
     internal static partial int Close(int descriptor);
+
+    [LibraryImport("libc", EntryPoint = "sched_getaffinity", SetLastError = true)]
+    private static partial int SchedGetAffinity(int pid, nuint cpusetsize, byte* mask);
+
+    // glibc's cpu_set_t is 1024 CPUs. sched_getaffinity fails with EINVAL when the mask is smaller than the kernel set.
+    private const int AffinityMaskBytes = 128;
+
+    /// <summary>
+    ///     Number of CPUs this process may run on. Linux keeps the host CPU count in Environment.ProcessorCount even under
+    ///     taskset, so the affinity mask is the real limit. Falls back to Environment.ProcessorCount off Linux or on error.
+    /// </summary>
+    internal static int AffinityCpuCount()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return Environment.ProcessorCount;
+        }
+
+        byte* mask = stackalloc byte[AffinityMaskBytes];
+        new Span<byte>(mask, AffinityMaskBytes).Clear();
+        if (SchedGetAffinity(0, AffinityMaskBytes, mask) != 0)
+        {
+            return Environment.ProcessorCount;
+        }
+
+        int count = 0;
+        for (int i = 0; i < AffinityMaskBytes; i++)
+        {
+            count += BitOperations.PopCount(mask[i]);
+        }
+
+        return count > 0 ? count : Environment.ProcessorCount;
+    }
 
     internal static int Control(int epoll, int operation, int descriptor, uint events, ulong data)
     {

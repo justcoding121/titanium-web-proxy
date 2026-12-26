@@ -280,7 +280,15 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         return UdpTransports.Open(local, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
     }
 
-    private static int ShardCount() => ShardCountForProcessorCount(Environment.ProcessorCount);
+    private static int ShardCount() => ShardCountForProcessorCount(EffectiveProcessorCount());
+
+    // Linux reports every host CPU through Environment.ProcessorCount even when the process is pinned with taskset.
+    // Reading sched_getaffinity keeps one-thread shards from oversubscribing the cores the process may actually use.
+    internal static int EffectiveProcessorCount()
+    {
+        int affinity = LinuxEpollNative.AffinityCpuCount();
+        return Math.Min(Environment.ProcessorCount, affinity);
+    }
 
     internal static int ShardCountForProcessorCount(int processorCount)
     {
