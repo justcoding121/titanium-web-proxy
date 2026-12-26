@@ -1556,12 +1556,52 @@ public sealed partial class ManagedQuicListener
                         }
 
                         _pendingSends.Remove(session);
+                        FlushOtherOwned(session);
                     }
                 }
             }
             finally
             {
                 _scratchPendingSends.Clear();
+            }
+        }
+
+        private void FlushOtherOwned(QuicConnectionSession failed)
+        {
+            var others = new List<QuicConnectionSession>();
+            lock (_owned)
+            {
+                for (int i = 0; i < _owned.Count; i++)
+                {
+                    QuicConnectionSession candidate = _owned[i].Session;
+                    if (!ReferenceEquals(candidate, failed) && !candidate.DisposedFast && !_pendingSends.Contains(candidate))
+                    {
+                        others.Add(candidate);
+                    }
+                }
+            }
+
+            for (int i = 0; i < others.Count; i++)
+            {
+                QuicConnectionSession candidate = others[i];
+                if (candidate.DisposedFast)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    FlushOwned(candidate);
+                    candidate.NotifyStreamSendRoom();
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    Tracked? owner = FindOwned(candidate);
+                    if (owner is not null)
+                    {
+                        ContainOwned(owner, exception);
+                    }
+                }
             }
         }
 
