@@ -362,13 +362,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
         Emit(output);
     }
 
-    internal void StartServer(ReadOnlySpan<byte> localId, X509Certificate2? certificate, ReadOnlySpan<byte> transportParameters)
+    internal void StartServer(ReadOnlySpan<byte> localId, X509Certificate2? certificate, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> originalDestinationId = default)
     {
         _localId = localId.ToArray();
-        _originalDestinationId = localId.ToArray();
+        _originalDestinationId = originalDestinationId.IsEmpty ? localId.ToArray() : originalDestinationId.ToArray();
         _ids.AddIssued(localId);
+        if (!originalDestinationId.IsEmpty && !originalDestinationId.SequenceEqual(localId))
+        {
+            _ids.AddOwnedExtra(originalDestinationId);
+        }
+
         _certificate = certificate;
-        InstallInitial(localId, clientSend: false);
+        InstallInitial(_originalDestinationId, clientSend: false);
         RememberLocalLimits(transportParameters, fromServer: true);
         _engine = new TlsEngine(TlsRole.Server)
         {
@@ -379,6 +384,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
             RevocationMode = _revocationMode,
         };
     }
+
+    internal void ConfigureScidShardRouting(int shardIndex, int shardCount, byte mask) =>
+        _ids.ConfigureShardRouting(shardIndex, shardCount, mask);
 
     internal void SendStreamByte(byte value)
     {
@@ -5015,6 +5023,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] source = new byte[8];
         RandomNumberGenerator.Fill(source);
+        _ids.StampIfConfigured(source);
         int body = 6 + _peerSourceId.Length + 1 + source.Length + _retryToken.Length;
         byte[] packet = new byte[body + 16];
         packet[0] = 0xF0;

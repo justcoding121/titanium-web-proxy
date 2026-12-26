@@ -10,6 +10,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -58,6 +59,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
 
     private readonly ConcurrentDictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+
+    // Server-chosen connection IDs that differ from the client's original destination ID. Kept separate so the
+    // primary map holds exactly one entry per connection and its scans stay proportional to the connection count.
+    private readonly ConcurrentDictionary<string, Tracked> _scidConnections = new(StringComparer.Ordinal);
 
     // The earliest next-timeout deadline across live connections, in UTC ticks, or long.MaxValue when none. Sessions
     // update it when they publish a new deadline, so the receive loop reads the earliest deadline in O(1) instead of
@@ -131,6 +136,12 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private readonly QuicEarlyDataSession? _earlySession;
 
+    private readonly byte _scidShardMask;
+
+    private bool _scidRoutingActive;
+
+    private int _nextShard;
+
     // The transport parameter a new connection advertises. The default is the fingerprint value. A test raises it so
     // many request streams can be open together.
     internal ulong AdvertisedBidirectionalStreams { get; set; } = 16;
@@ -143,6 +154,17 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         _injected = injected;
         _enableEarlyData = enableEarlyData;
         _earlySession = earlySession;
+        byte[] mask = new byte[1];
+        RandomNumberGenerator.Fill(mask);
+        _scidShardMask = mask[0];
+        if (!injected
+            && shards.Length > 1
+            && shards[0].Transport is UdpSocketTransport socketTransport
+            && SocketOptionInterop.TryAttachReusePortScidRouting(socketTransport.Socket, shards.Length, _scidShardMask))
+        {
+            _scidRoutingActive = true;
+        }
+
         LocalEndPoint = shards[0].Transport.LocalEndpoint;
         if (!injected)
         {
@@ -309,6 +331,27 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     /// <summary>Test hook. The transport of the first UDP receive shard.</summary>
     internal IUdpPacketTransport FirstShardTransportForTest => _shards[0].Transport;
+
+    /// <summary>Test hook. True when SCID shard routing is active for this listener.</summary>
+    internal bool ScidRoutingActiveForTest => _scidRoutingActive;
+
+    /// <summary>Test hook. The per-listener SCID shard mask.</summary>
+    internal byte ScidShardMaskForTest => _scidShardMask;
+
+    private int NextOwnerShard() => (int)((uint)Interlocked.Increment(ref _nextShard) % (uint)_shards.Length);
+
+    private int ShardIndexOf(UdpShard shard)
+    {
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            if (ReferenceEquals(_shards[i], shard))
+            {
+                return i;
+            }
+        }
+
+        return 0;
+    }
 
     /// <summary>
     /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
@@ -487,6 +530,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             tracked = new Tracked[_connections.Count];
             _connections.Values.CopyTo(tracked, 0);
             _connections.Clear();
+            _scidConnections.Clear();
             waiters = _waiters.ToArray();
             _waiters.Clear();
         }
@@ -1224,12 +1268,13 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             Convert.TryToHexString(id, hex, out int hexLength);
             lock (_gate)
             {
-                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                if (!TryLookupConnection(hex[..hexLength], out tracked) && initial)
                 {
                     string key = new string(hex[..hexLength]);
                     try
                     {
-                        tracked = StartServer(shard, id.ToArray(), remote, key);
+                        int ownerShard = _scidRoutingActive ? NextOwnerShard() : -1;
+                        tracked = StartServer(shard, id.ToArray(), remote, key, ownerShard);
                     }
                     catch (Exception exception) when (ShouldContain(exception))
                     {
@@ -1239,8 +1284,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
                     if (tracked is not null)
                     {
-                        NoteIdLength(id.Length, 1);
-                        _connections[key] = tracked;
+                        RegisterConnection(tracked);
                         created = true;
                     }
                 }
@@ -1290,7 +1334,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     // The one-thread loop already owns this datagram. Handshake and established packets stay on that thread.
     // The certificate callback is posted off the loop; the result is posted back.
-    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true)
+    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true, int ownerShardOverride = -1)
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
@@ -1307,21 +1351,43 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         Tracked? tracked = known;
         bool created = false;
+        int forwardShard = -1;
         if (tracked is null)
         {
             Span<char> hex = id.Length <= 128 ? stackalloc char[id.Length * 2] : new char[id.Length * 2];
             Convert.TryToHexString(id, hex, out int hexLength);
             lock (_gate)
             {
-                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                if (!TryLookupConnection(hex[..hexLength], out tracked) && initial)
                 {
-                    string key = new string(hex[..hexLength]);
-                    tracked = StartServer(shard, id.ToArray(), remote, key);
-                    NoteIdLength(id.Length, 1);
-                    _connections[key] = tracked;
-                    created = true;
+                    int ownerShard = -1;
+                    if (_scidRoutingActive)
+                    {
+                        ownerShard = ownerShardOverride >= 0 ? ownerShardOverride : NextOwnerShard();
+                        if (routeToOwner
+                            && _oneThreadLoops is { } loops
+                            && ownerShard != ShardIndexOf(shard)
+                            && (uint)ownerShard < (uint)loops.Length)
+                        {
+                            forwardShard = ownerShard;
+                        }
+                    }
+
+                    if (forwardShard < 0)
+                    {
+                        string key = new string(hex[..hexLength]);
+                        tracked = StartServer(shard, id.ToArray(), remote, key, ownerShard);
+                        RegisterConnection(tracked);
+                        created = true;
+                    }
                 }
             }
+        }
+
+        if (forwardShard >= 0)
+        {
+            _oneThreadLoops![forwardShard].RouteInitialForShard(datagram, remote, forwardShard);
+            return new ValueTask<Tracked?>((Tracked?)null);
         }
 
         if (tracked is null)
@@ -1943,7 +2009,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key)
+    private Tracked StartServer(UdpShard shard, byte[] localId, IPEndPoint remote, string key, int ownerShard = -1)
     {
         if (NextStartServerExceptionForTest is { } startError)
         {
@@ -1957,15 +2023,43 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             throw new InvalidOperationException("injected start fault");
         }
 
+        UdpShard owner = ownerShard >= 0 && _scidRoutingActive && (uint)ownerShard < (uint)_shards.Length ? _shards[ownerShard] : shard;
+        byte[] serverId = localId;
+        bool stamped = ownerShard >= 0 && _scidRoutingActive;
+        if (stamped)
+        {
+            serverId = new byte[QuicConnectionSession.ConnectionIdLength];
+            RandomNumberGenerator.Fill(serverId);
+            serverId[0] = QuicIdentity.StampShardByte(serverId[0], ownerShard, _shards.Length, _scidShardMask);
+        }
+
         var core = new QuicConnectionCore();
         if (_enableEarlyData && _earlySession is not null)
         {
             _earlySession.Apply(core, default, fingerprintProfile: false);
         }
 
-        core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
-        var session = new QuicConnectionSession(core, shard.Transport, shard.Transport.LocalEndpoint, remote, ownsTransport: false);
-        var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
+        core.StartServer(
+            serverId,
+            null,
+            QuicConnectionSession.Parameters(
+                client: false,
+                serverId,
+                maxStreamsBidi: AdvertisedBidirectionalStreams,
+                originalDestinationId: localId),
+            originalDestinationId: localId);
+        if (stamped)
+        {
+            core.ConfigureScidShardRouting(ownerShard, _shards.Length, _scidShardMask);
+        }
+
+        var session = new QuicConnectionSession(core, owner.Transport, owner.Transport.LocalEndpoint, remote, ownsTransport: false);
+        var tracked = new Tracked(session, new ManagedQuicConnection(session), serverId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, owner);
+        if (stamped)
+        {
+            tracked.SecondaryKey = Convert.ToHexString(serverId);
+        }
+
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
         BindOneThreadLoop(tracked);
         // A server response sends on the writer that produced it. Packing several responses into one actor
@@ -1973,7 +2067,31 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         return tracked;
     }
 
+    private void RegisterConnection(Tracked tracked)
+    {
+        _connections[tracked.Key] = tracked;
+        if (tracked.SecondaryKey is { } secondary)
+        {
+            _scidConnections[secondary] = tracked;
+        }
+
+        NoteIdLength(tracked.LocalId.Length, 1);
+    }
+
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
+    {
+        Volatile.Write(ref tracked.HelloRunning, 1);
+        try
+        {
+            await FinishHelloCoreAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref tracked.HelloRunning, 0);
+        }
+    }
+
+    private async Task FinishHelloCoreAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
     {
         ManagedQuicServerConnectionOptions chosen;
         try
@@ -2335,22 +2453,38 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     {
         lock (_gate)
         {
+            bool matched = false;
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
                 _connections.TryRemove(key, out _);
-                NoteIdLength(tracked.LocalId.Length, -1);
-                tracked.MarkRemoved();
-                if (tracked.Loop is OneThreadLoop loop)
-                {
-                    loop.NotifyCleanup();
-                }
+                matched = true;
+            }
 
-                lock (_deadlineGate)
+            if (tracked.SecondaryKey is { } secondary
+                && _scidConnections.TryGetValue(secondary, out Tracked? secondaryCurrent)
+                && ReferenceEquals(secondaryCurrent, tracked))
+            {
+                _scidConnections.TryRemove(secondary, out _);
+                matched = true;
+            }
+
+            if (!matched)
+            {
+                return;
+            }
+
+            NoteIdLength(tracked.LocalId.Length, -1);
+            tracked.MarkRemoved();
+            if (tracked.Loop is OneThreadLoop loop)
+            {
+                loop.NotifyCleanup();
+            }
+
+            lock (_deadlineGate)
+            {
+                if (ReferenceEquals(_minHolder, tracked))
                 {
-                    if (ReferenceEquals(_minHolder, tracked))
-                    {
-                        _deadlineDirty = true;
-                    }
+                    _deadlineDirty = true;
                 }
             }
         }
@@ -2391,7 +2525,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     {
         if (!tracked.Connection.HandshakeCompleted)
         {
-            if (tracked.Session.Handshake.IsFaulted)
+            if (Volatile.Read(ref tracked.HelloRunning) == 0 && tracked.Session.Handshake.IsFaulted)
             {
                 Exception error = tracked.Session.Handshake.Exception?.InnerException
                     ?? new QuicException(QuicError.ConnectionAborted, null, "The handshake failed.");
@@ -2680,6 +2814,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         Span<char> hex = stackalloc char[QuicDatagramReader.MaxConnectionIdLength * 2];
         var lookup = _connections.GetAlternateLookup<ReadOnlySpan<char>>();
+        var scidLookup = _scidConnections.GetAlternateLookup<ReadOnlySpan<char>>();
         for (int length = max; length >= 1; length--)
         {
             if (Volatile.Read(ref _idLengthCounts[length]) == 0)
@@ -2688,7 +2823,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             }
 
             Convert.TryToHexString(datagram.Slice(1, length), hex, out int written);
-            if (lookup.TryGetValue(hex[..written], out Tracked? tracked))
+            if (scidLookup.TryGetValue(hex[..written], out Tracked? tracked)
+                || lookup.TryGetValue(hex[..written], out tracked))
             {
                 known = tracked;
                 return true;
@@ -2696,6 +2832,16 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         return false;
+    }
+
+    private bool TryLookupConnection(ReadOnlySpan<char> hex, out Tracked? tracked)
+    {
+        if (_scidConnections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex, out tracked))
+        {
+            return true;
+        }
+
+        return _connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex, out tracked);
     }
 
     // The caller holds _gate. The count is read without the gate on the short-header lookup path, so publish it with a
@@ -3117,6 +3263,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         internal string Key { get; }
 
+        /// <summary>The stamped server SCID lookup key when SCID shard routing is active, or null.</summary>
+        internal string? SecondaryKey { get; set; }
+
         internal DateTimeOffset Deadline { get; }
 
         internal QuicConnectionSession Session { get; }
@@ -3162,6 +3311,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         /// <summary>1 after the certificate callback has been posted off the loop.</summary>
         internal int HelloPosted;
+
+        /// <summary>1 while FinishHelloAsync is choosing the options and completing the hello.</summary>
+        internal int HelloRunning;
     }
 
     /// <summary>

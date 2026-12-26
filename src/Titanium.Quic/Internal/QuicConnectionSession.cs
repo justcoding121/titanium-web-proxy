@@ -5571,7 +5571,7 @@ internal sealed class QuicConnectionSession : IDisposable
             (long)_core.CloseError,
             "The connection closed with error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture) + ".");
 
-    internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0, ulong maxDatagramFrameSize = 0, ulong ackDelayExponent = 3)
+    internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0, ulong maxDatagramFrameSize = 0, ulong ackDelayExponent = 3, byte[]? originalDestinationId = null)
     {
         var parameters = new QuicTransportParameters
         {
@@ -5588,7 +5588,7 @@ internal sealed class QuicConnectionSession : IDisposable
         };
         if (!client)
         {
-            parameters.OriginalDestinationConnectionId = localId;
+            parameters.OriginalDestinationConnectionId = originalDestinationId ?? localId;
         }
 
         byte[] buffer = new byte[512];

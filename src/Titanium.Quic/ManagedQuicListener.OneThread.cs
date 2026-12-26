@@ -373,6 +373,8 @@ public sealed partial class ManagedQuicListener
 
         internal int Index => _index;
 
+        internal int ShardIndex => _index;
+
         internal int PausedWriterCountForTest => _pausedWriters.Count;
 
         internal int PendingSendCountForTest => _pendingSends.Count;
@@ -1206,17 +1208,25 @@ public sealed partial class ManagedQuicListener
             int length = datagram.Length;
             byte[] copy = ArrayPool<byte>.Shared.Rent(length);
             datagram.CopyTo(copy);
-            Post(() => AcceptRoutedDatagram(copy, length, remote));
+            Post(() => AcceptRoutedDatagram(copy, length, remote, -1));
         }
 
-        private void AcceptRoutedDatagram(byte[] datagram, int length, IPEndPoint remote)
+        internal void RouteInitialForShard(ReadOnlySpan<byte> datagram, IPEndPoint remote, int ownerShard)
+        {
+            int length = datagram.Length;
+            byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+            datagram.CopyTo(copy);
+            Post(() => AcceptRoutedDatagram(copy, length, remote, ownerShard));
+        }
+
+        private void AcceptRoutedDatagram(byte[] datagram, int length, IPEndPoint remote, int ownerShardOverride)
         {
             Tracked? tracked = null;
             try
             {
                 if (IsCurrent)
                 {
-                    ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram.AsSpan(0, length), remote, routeToOwner: false);
+                    ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram.AsSpan(0, length), remote, routeToOwner: false, ownerShardOverride);
                     tracked = pending.IsCompletedSuccessfully
                         ? pending.Result
                         : pending.AsTask().GetAwaiter().GetResult();
