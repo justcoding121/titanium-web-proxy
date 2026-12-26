@@ -1292,10 +1292,11 @@ public sealed class H3OneThreadLoopHttpTests
                 (":authority", Authority(origin.Port)),
                 (":path", "/get"),
             };
-            using var combined = new MemoryStream();
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
-            await stream.WriteAsync(combined.ToArray(), completeWrites: true);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
             try
             {
                 _ = await QuicHttp3Client.ReadStatusAsync(stream);
@@ -1329,10 +1330,11 @@ public sealed class H3OneThreadLoopHttpTests
                 (":authority", Authority(origin.Port)),
                 (":path", "/get"),
             };
-            using var combined = new MemoryStream();
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
-            await stream.WriteAsync(combined.ToArray(), completeWrites: true);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
             try
             {
                 _ = await QuicHttp3Client.ReadStatusAsync(stream);
@@ -1364,10 +1366,11 @@ public sealed class H3OneThreadLoopHttpTests
                 (":authority", Authority(origin.Port)),
                 (":path", "/get"),
             };
-            using var combined = new MemoryStream();
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
-            await Http3Frame.WriteAsync(combined, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
-            await stream.WriteAsync(combined.ToArray(), completeWrites: true);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
+            stream.CompleteWrites();
             try
             {
                 _ = await QuicHttp3Client.ReadStatusAsync(stream);
