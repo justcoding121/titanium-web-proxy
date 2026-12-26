@@ -374,6 +374,8 @@ public sealed partial class ManagedQuicListener
 
         internal int PausedWriterCountForTest => _pausedWriters.Count;
 
+        internal int PendingSendCountForTest => _pendingSends.Count;
+
         /// <summary>Test hook. Walks the owned connections for the earliest deadline as a turn does after a change.</summary>
         internal long RecomputeDeadlineForTest()
         {

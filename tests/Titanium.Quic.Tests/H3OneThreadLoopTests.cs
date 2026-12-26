@@ -966,8 +966,9 @@ public sealed partial class H3OneThreadLoopTests
             "the next connection must flush in the pass that faults, faultTurn=" + faultTurn
                 + " turns=" + loop.TurnCountForTest
                 + " hook=" + ManagedQuicListener.ThrowOnNextPendingFlushForTest
+                + " pending=" + loop.PendingSendCountForTest
                 + " first=" + firstSession.LastFlushTurnForTest + "/" + firstSession.IsClosed + "/" + firstSession.LoopFlushCountForTest
-                + " second=" + secondSession.LastFlushTurnForTest + "/" + secondSession.IsClosed + "/" + secondSession.LoopFlushCountForTest);
+                + " second=" + secondSession.LastFlushTurnForTest + "/" + secondSession.IsClosed + "/" + secondSession.DisposedFast + "/" + secondSession.LoopFlushCountForTest);
     }
 
     [TestMethod]
