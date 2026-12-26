@@ -2789,6 +2789,45 @@ public sealed class ManagedQuicStream : Stream
 
     internal bool PeerStoppedSending => _session.TryGetPeerStop((ulong)Id, out _);
 
+    internal int StreamSendPending => _session.StreamSendPending((ulong)Id);
+
+    internal int StreamSendUnsent => _session.StreamSendUnsent((ulong)Id);
+
+    internal bool ClientResetObserved
+    {
+        get
+        {
+            if (PeerStoppedSending || Volatile.Read(ref _writeAborted) != 0 || PeerResetPending)
+            {
+                return true;
+            }
+
+            if (_session.TryGetPeerReset((ulong)Id, _offset, out long error))
+            {
+                _peerResetError = error;
+                Volatile.Write(ref _peerReset, 1);
+                return true;
+            }
+
+            // The session flag survives a retired stream. Copy it onto this stream so a later
+            // session dispose cannot hide a reset the driver already observed.
+            if (_session.PeerResetSeen((ulong)Id))
+            {
+                if (_session.TryGetPeerReset((ulong)Id, _offset, out long resetError))
+                {
+                    _peerResetError = resetError;
+                }
+
+                Volatile.Write(ref _peerReset, 1);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal ValueTask WaitForSendRoomAsync() => _session.WaitForStreamSendRoom((ulong)Id);
+
     private bool IsReadAborted => Volatile.Read(ref _readAborted) != 0;
 
     private long AbortError => _abortError;

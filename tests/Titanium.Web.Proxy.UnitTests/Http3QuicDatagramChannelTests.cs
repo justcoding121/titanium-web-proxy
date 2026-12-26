@@ -116,6 +116,8 @@ public class Http3QuicDatagramChannelTests
 
         public long PeerMaxDatagramFrameSize => 1200;
 
+        public object? OneThreadLoop => null;
+
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
         {
             if (FailNext is not null)

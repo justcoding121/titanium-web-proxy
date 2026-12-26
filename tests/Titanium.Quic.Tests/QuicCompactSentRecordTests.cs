@@ -95,7 +95,7 @@ public sealed class QuicCompactSentRecordTests
     }
 
     [TestMethod]
-    public void RingClearMalformedAckAndCapacityStayBounded()
+    public void RingClearMalformedAckAndGrowsBeyondBurstCap()
     {
         Assert.IsTrue(default(QuicCompactSentRecord).IsEmpty);
         var ring = new QuicCompactSentRing();
@@ -132,14 +132,15 @@ public sealed class QuicCompactSentRecordTests
         Assert.IsTrue(ring.TryGet(1, out _));
         ring.ReleaseAll();
 
-        for (int i = 0; i < QuicCompactSentRing.MaxCapacity; i++)
+        for (int i = 0; i < 2048; i++)
         {
             send.RetainRange(i % 8, 1);
             ring.Add(new QuicCompactSentRecord { Number = (ulong)i, StreamId = 0, Buffer = send, Offset = i % 8, Length = 1 });
         }
 
-        Assert.AreEqual(QuicCompactSentRing.MaxCapacity, ring.Capacity);
-        Assert.ThrowsExactly<InvalidOperationException>(() => ring.Add(new QuicCompactSentRecord { Number = 9999, Buffer = send, Offset = 0, Length = 1 }));
+        Assert.AreEqual(2048, ring.Count);
+        Assert.IsTrue(ring.Capacity >= 2048, "ring grows past the old 1024-record cap");
+        Assert.IsTrue(ring.TryGet(2047, out _));
         ring.ReleaseAll();
         send.Collect();
     }

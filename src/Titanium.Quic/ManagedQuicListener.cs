@@ -18,7 +18,7 @@ using Titanium.Quic.UdpOffload;
 namespace Titanium.Quic;
 
 /// <summary>A UDP listener that accepts managed QUIC connections.</summary>
-public sealed class ManagedQuicListener : IAsyncDisposable
+public sealed partial class ManagedQuicListener : IAsyncDisposable
 {
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
@@ -146,20 +146,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         LocalEndPoint = shards[0].Transport.LocalEndpoint;
         if (!injected)
         {
-            for (int i = 0; i < shards.Length; i++)
+            // Linux with the one-thread switch on takes the epoll loops. A start failure, or the switch
+            // off, keeps today's receive loops and shard count.
+            if (!TryStartOneThreadLoops())
             {
-                Task loop = RunShardAsync(shards[i], _stop.Token);
-                shards[i].Loop = loop;
-                _ = loop.ContinueWith(
-                    static async (task, state) =>
-                    {
-                        var pair = ((ManagedQuicListener Listener, UdpShard Shard))state!;
-                        await pair.Listener.OnShardLoopFaultedAsync(pair.Shard, task).ConfigureAwait(false);
-                    },
-                    (this, shards[i]),
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+                for (int i = 0; i < shards.Length; i++)
+                {
+                    Task loop = RunShardAsync(shards[i], _stop.Token);
+                    shards[i].Loop = loop;
+                    _ = loop.ContinueWith(
+                        static async (task, state) =>
+                        {
+                            var pair = ((ManagedQuicListener Listener, UdpShard Shard))state!;
+                            await pair.Listener.OnShardLoopFaultedAsync(pair.Shard, task).ConfigureAwait(false);
+                        },
+                        (this, shards[i]),
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
             }
         }
     }
@@ -206,7 +211,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         int count = ShardCount();
         var shards = new List<UdpShard>(count);
-        IUdpPacketTransport first = UdpTransports.Open(options.ListenEndPoint!, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
+        // The one-thread loop reads a socket with epoll. io_uring stays on today's path, which the switch leaves alone.
+        IUdpPacketTransport first = OpenListenerTransport(options, options.ListenEndPoint!);
         try
         {
             if (first is UdpSocketTransport socketTransport)
@@ -222,7 +228,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 IUdpPacketTransport next;
                 try
                 {
-                    next = UdpTransports.Open(shared, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
+                    next = OpenListenerTransport(options, shared);
                 }
                 catch (SocketException)
                 {
@@ -260,6 +266,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // SO_REUSEPORT receive parallelism that fixed the upload path while bounding the dedicated reactor threads and the
     // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
     private const int MaxShardCount = 4;
+
+    private static IUdpPacketTransport OpenListenerTransport(ManagedQuicListenerOptions options, IPEndPoint local)
+    {
+        if (H3OneThreadGate.IsEnabled)
+        {
+            var socket = new UdpSocketTransport(local, ListenerReceiveBufferBytes, ListenerSendBufferBytes, reusePort: true);
+            socket.EnableReceiveOffload();
+            return socket;
+        }
+
+        return UdpTransports.Open(local, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
+    }
 
     private static int ShardCount() => ShardCountForProcessorCount(Environment.ProcessorCount);
 
@@ -425,6 +443,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync().ConfigureAwait(false);
+        StopOneThreadLoops();
         for (int i = 0; i < _shards.Length; i++)
         {
             CloseShardWake(_shards[i]);
@@ -1259,6 +1278,123 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return AcceptShortHeaderAsync(tracked, datagram, cancellationToken);
     }
 
+    // The one-thread loop already owns this datagram. Handshake and established packets stay on that thread.
+    // The certificate callback is posted off the loop; the result is posted back.
+    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote)
+    {
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
+        {
+            byte[] reply = ArrayPool<byte>.Shared.Rent(64);
+            if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+            {
+                ArrayPool<byte>.Shared.Return(reply);
+                return new ValueTask<Tracked?>((Tracked?)null);
+            }
+
+            ReplyToUnknownVersionOnLoop(shard, reply, written, remote);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        Tracked? tracked = known;
+        bool created = false;
+        if (tracked is null)
+        {
+            Span<char> hex = id.Length <= 128 ? stackalloc char[id.Length * 2] : new char[id.Length * 2];
+            Convert.TryToHexString(id, hex, out int hexLength);
+            lock (_gate)
+            {
+                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                {
+                    string key = new string(hex[..hexLength]);
+                    tracked = StartServer(shard, id.ToArray(), remote, key);
+                    NoteIdLength(id.Length, 1);
+                    _connections[key] = tracked;
+                    created = true;
+                }
+            }
+        }
+
+        if (tracked is null)
+        {
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        if (tracked.Session.IsDisposed)
+        {
+            Forget(tracked.Key, tracked);
+            tracked.Queue?.Close();
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        if (created)
+        {
+            tracked.Session.SetRemote(remote);
+        }
+
+        PathInfo path = tracked.Session.CurrentPath();
+        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+        if (tracked.Session.TakePendingHello(out string serverName))
+        {
+            StartHelloOffLoop(tracked, serverName);
+        }
+
+        return new ValueTask<Tracked?>(tracked);
+    }
+
+    private void StartHelloOffLoop(Tracked tracked, string serverName)
+    {
+        if (Interlocked.CompareExchange(ref tracked.HelloPosted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        OneThreadLoop? loop = tracked.Loop as OneThreadLoop;
+        ThreadPool.UnsafeQueueUserWorkItem(
+            _ =>
+            {
+                FinishHelloAsync(tracked, serverName, _stop.Token).ContinueWith(
+                    task =>
+                    {
+                        if (task.IsFaulted)
+                        {
+                            tracked.Session.Close(0);
+                        }
+
+                        loop?.Post(() =>
+                        {
+                            try
+                            {
+                                tracked.Session.ReleaseAcknowledgement();
+                                if (loop is not null)
+                                {
+                                    loop.FlushPosted(tracked.Session);
+                                }
+
+                                tracked.Session.NotifyStreams();
+                                Publish(tracked);
+                            }
+                            catch (Exception)
+                            {
+                                tracked.Session.Close(0);
+                            }
+                        });
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            },
+            null);
+    }
+
+    private void ReplyToUnknownVersionOnLoop(UdpShard shard, byte[] reply, int written, IPEndPoint remote)
+    {
+        ValueTask<Tracked?> pending = ReplyToUnknownVersionAsync(shard, reply, written, remote, _stop.Token);
+        if (!pending.IsCompleted)
+        {
+            _ = pending.AsTask();
+        }
+    }
+
     // True while the connection still has work only the listener can do: a handshake in progress, or a server hello waiting for
     // the certificate callback.
     private static bool TrackHandshakeOnListener(Tracked tracked) =>
@@ -1795,6 +1931,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         var session = new QuicConnectionSession(core, shard.Transport, shard.Transport.LocalEndpoint, remote, ownsTransport: false);
         var tracked = new Tracked(session, new ManagedQuicConnection(session), localId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, shard);
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
+        BindOneThreadLoop(tracked);
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
         return tracked;
@@ -1951,6 +2088,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     _deadlineDirty = true;
                 }
 
+                PublishLoopDeadline(tracked, 0);
                 return;
             }
 
@@ -1959,16 +2097,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 _cachedMin = dueTicks;
                 _minHolder = tracked;
                 _deadlineDirty = false;
+                PublishLoopDeadline(tracked, dueTicks);
                 earliest = true;
             }
             else if (dueTicks == _cachedMin)
             {
                 // Another thread's recompute can read the published deadline before this call. It does not arm the timer.
+                PublishLoopDeadline(tracked, dueTicks);
                 earliest = true;
             }
-            else if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+            else
             {
-                _deadlineDirty = true;
+                PublishLoopDeadline(tracked, dueTicks);
+                if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
+                {
+                    _deadlineDirty = true;
+                }
             }
         }
 
@@ -2151,7 +2295,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Forget(string key, Tracked tracked)
+    internal void Forget(string key, Tracked tracked)
     {
         lock (_gate)
         {
@@ -2879,7 +3023,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     /// <summary>One UDP receive shard: its own socket, its own receive loop, and its own receive reactor.</summary>
-    private sealed class UdpShard
+    internal sealed class UdpShard
     {
         internal UdpShard(IUdpPacketTransport transport, ReceiveReactorPool reactor)
         {
@@ -2910,7 +3054,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal Action? AfterCloseWakeReadForTest;
     }
 
-    private sealed class Tracked
+    internal sealed class Tracked
     {
         internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner, UdpShard? shard = null)
         {
@@ -2944,6 +3088,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         private volatile bool _removed;
 
+        private volatile bool _onLoop;
+
+        /// <summary>True while a one-thread loop owns this connection. A deadline noted after that is ignored.</summary>
+        internal bool OnLoop
+        {
+            get => _onLoop;
+            set => _onLoop = value;
+        }
+
         /// <summary>
         /// Atomically claims the single publish/fail transition for this connection. Returns true only for the first
         /// caller, so concurrent shard timer and handshake-completion paths cannot both accept or fail it.
@@ -2962,6 +3115,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         /// arrives, so a handshake never pays for it.
         /// </summary>
         internal ShortHeaderQueue? Queue { get; set; }
+
+        /// <summary>The one-thread loop that accepted this connection, or null on today's path.</summary>
+        internal object? Loop { get; set; }
+
+        /// <summary>1 after the certificate callback has been posted off the loop.</summary>
+        internal int HelloPosted;
     }
 
     /// <summary>

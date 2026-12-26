@@ -548,6 +548,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryGetPeerStop(ulong streamId, out long applicationError) =>
         _flow.TryGetPeerStop(streamId, out applicationError);
 
+    internal bool PeerResetSeen(ulong streamId) => _flow.PeerResetSeen(streamId);
+
     internal bool TryGetLocalReset(ulong streamId, out long applicationError) =>
         _flow.TryGetLocalReset(streamId, out applicationError);
 
@@ -892,6 +894,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal void InjectApplicationPayload(ReadOnlySpan<byte> payload) => TakePayload(QuicPacketKind.OneRtt, payload);
 
     internal bool StreamSendBlocked => _flow.SendBlocked;
+
+    internal int StreamSendPending(ulong streamId) => _flow.StreamSendPending(streamId);
+
+    internal int StreamSendUnsent(ulong streamId) => _flow.StreamSendUnsent(streamId);
+
+    internal void CollectAcknowledgedSends() => _flow.CollectAcknowledgedSends();
 
     internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);
 

@@ -821,6 +821,8 @@ public sealed class H3FlatKnownLengthPostTests
 
         public long PeerMaxDatagramFrameSize => 0;
 
+        public object? OneThreadLoop => null;
+
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 

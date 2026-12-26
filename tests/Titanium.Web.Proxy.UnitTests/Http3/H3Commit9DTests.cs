@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -312,6 +313,96 @@ public class H3Commit9DTests
         Assert.IsTrue(stream.TryPrepareFill(out var window));
         stream.CommitDirectFill(await stream.Transport.ReadAsync(window));
         Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(stream));
+
+        var leading = new HttpServerStream(
+            proxy, new ScriptedStream("\n\n"u8.ToArray()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(leading.TryPrepareFill(out var leadingWindow));
+        leading.CommitDirectFill(await leading.Transport.ReadAsync(leadingWindow));
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(leading),
+            "leading blank lines are not a finished origin header block");
+
+        var afterBlanks = new HttpServerStream(
+            proxy,
+            new ScriptedStream("\n\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(afterBlanks.TryPrepareFill(out var afterWindow));
+        afterBlanks.CommitDirectFill(await afterBlanks.Transport.ReadAsync(afterWindow));
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(afterBlanks),
+            "a full head after leading blank lines is ready");
+
+        var bareCrLine = new HttpServerStream(
+            proxy,
+            new ScriptedStream("\r\r\n\r\n"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(bareCrLine.TryPrepareFill(out var bareCrWindow));
+        bareCrLine.CommitDirectFill(await bareCrLine.Transport.ReadAsync(bareCrWindow));
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(bareCrLine),
+            "a bare CR is not a blank line and starts the status line");
+
+        var closedAfterHead = new HttpServerStream(
+            proxy,
+            new ScriptedStream("\n\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(closedAfterHead.TryPrepareFill(out var closedWindow));
+        closedAfterHead.CommitDirectFill(await closedAfterHead.Transport.ReadAsync(closedWindow));
+        var closedStatus = closedAfterHead.ReadResponseStatus();
+        Assert.IsTrue(closedStatus.IsCompletedSuccessfully);
+        Assert.IsTrue(closedStatus.Result.HasValue);
+        Assert.AreEqual(200, closedStatus.Result.Value.StatusCode);
+
+        var lfOnly = new HttpServerStream(
+            proxy, new ScriptedStream("HTTP/1.1 200 OK\nContent-Length: 0\n\n"u8.ToArray()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(lfOnly.TryPrepareFill(out var lfWindow));
+        lfOnly.CommitDirectFill(await lfOnly.Transport.ReadAsync(lfWindow));
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(lfOnly),
+            "LF-only header lines still form a finished origin head");
+
+        var incomplete = new HttpServerStream(
+            proxy, new ScriptedStream("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"u8.ToArray()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(incomplete.TryPrepareFill(out var incompleteWindow));
+        incomplete.CommitDirectFill(await incomplete.Transport.ReadAsync(incompleteWindow));
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(incomplete),
+            "a status line without the terminating blank line is not ready");
+
+        var empty = new HttpServerStream(
+            proxy, new ScriptedStream(Array.Empty<byte>()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(empty),
+            "an empty unread window is not a finished origin head");
+
+        var crOnly = new HttpServerStream(
+            proxy, new ScriptedStream("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r"u8.ToArray()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(crOnly.TryPrepareFill(out var crWindow));
+        crOnly.CommitDirectFill(await crOnly.Transport.ReadAsync(crWindow));
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(crOnly),
+            "a head that ends on a bare CR is not ready");
+    }
+
+    [TestMethod]
+    public void OriginStillOpen_RejectsAClosedStreamAndANegativeDescriptor()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var serverStream = new HttpServerStream(
+            proxy, new ScriptedStream(Array.Empty<byte>()), proxy.BufferPool, CancellationToken.None);
+        var connection = new TcpServerConnection(
+            proxy, socket, serverStream, "127.0.0.1", 9, false, SslApplicationProtocol.Http11,
+            HttpVersion.Version11, null, null, "origin-still-open");
+        try
+        {
+            Assert.IsFalse(H3OneThreadHttpDriver.OriginStillOpen(-1, connection),
+                "a negative descriptor is not an open origin");
+            serverStream.MarkTransportClosed();
+            Assert.IsTrue(connection.IsClosed, "marking the transport closed must close the origin");
+            Assert.IsFalse(H3OneThreadHttpDriver.OriginStillOpen(0, connection),
+                "a closed origin stream is not still open");
+        }
+        finally
+        {
+            connection.Dispose();
+        }
     }
 
     [TestMethod]

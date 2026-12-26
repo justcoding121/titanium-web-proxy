@@ -348,18 +348,33 @@ public sealed unsafe class OpenSslAesGcmTests
 
         using OpenSslAesGcm raced = OpenSslAesGcm.TryCreate(key)!;
         int failures = 0;
-        var go = new ManualResetEventSlim(false);
+        int done = 0;
+        using var barrier = new Barrier(2, _ =>
+        {
+            if (Volatile.Read(ref failures) > 0)
+            {
+                Volatile.Write(ref done, 1);
+            }
+        });
         ThreadStart race = () =>
         {
-            go.Wait();
             byte[] ciphertext = new byte[plain.Length];
             byte[] tag = new byte[16];
             var span = new QuicPlaintextSpan(plain, 0, plain.Length, null, 0, null);
-            for (int i = 0; i < 2000; i++)
+            for (int round = 0; round < 200; round++)
             {
-                if (!raced.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, header))
+                barrier.SignalAndWait();
+                if (Volatile.Read(ref done) != 0)
                 {
-                    Interlocked.Increment(ref failures);
+                    break;
+                }
+
+                for (int i = 0; i < 200; i++)
+                {
+                    if (!raced.TryEncryptSpans(nonce, MemoryMarshal.CreateReadOnlySpan(ref span, 1), ciphertext, tag, header))
+                    {
+                        Interlocked.Increment(ref failures);
+                    }
                 }
             }
         };
@@ -367,7 +382,6 @@ public sealed unsafe class OpenSslAesGcmTests
         var second = new Thread(race);
         first.Start();
         second.Start();
-        go.Set();
         first.Join();
         second.Join();
         Assert.IsTrue(failures > 0, "two threads in one context must fail a seal");

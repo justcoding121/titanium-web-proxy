@@ -39,6 +39,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Test hook. The session behind this connection, for a test that needs to stall or inspect it.</summary>
     internal QuicConnectionSession SessionForTest => _session;
 
+    /// <summary>The one-thread loop that owns this connection, or null when the switch is off.</summary>
+    internal object? OneThreadLoop => _session.OneThreadLoop;
+
     /// <summary>Test hook. How many bidirectional streams the client may still open on the peer's current credit.</summary>
     internal int InitialBidirectionalStreamCreditForTest() => (int)_session.PeerBidirectionalStreamCreditForTest();
 
@@ -287,7 +290,14 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">A token that cancels the wait.</param>
     /// <returns>The accepted stream.</returns>
-    public ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default)
+    public ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default) =>
+        AcceptPeerInitiatedStreamCoreAsync(resumeInline: null, cancellationToken);
+
+    /// <summary>Product accept that may resume inline on the owning one-thread loop.</summary>
+    internal ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamInlineAsync(CancellationToken cancellationToken = default) =>
+        AcceptPeerInitiatedStreamCoreAsync(resumeInline: true, cancellationToken);
+
+    private ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamCoreAsync(bool? resumeInline, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!HandshakeCompleted)
@@ -295,7 +305,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new QuicException(QuicError.InternalError, null, "The handshake is not complete.");
         }
 
-        ValueTask<ulong> pending = _session.WaitPeerStreamAsync(cancellationToken);
+        ValueTask<ulong> pending = _session.WaitPeerStreamAsync(cancellationToken, resumeInline);
         if (pending.IsCompletedSuccessfully)
         {
             return new ValueTask<ManagedQuicStream>(MaterializePeerStream(pending.Result));
@@ -307,7 +317,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ManagedQuicStream> AcceptPeerInitiatedSlowAsync(ValueTask<ulong> pending)
     {
-        ulong id = await pending.ConfigureAwait(false);
+        ulong id = await pending.ConfigureAwait(!H3OneThreadGate.IsEnabled);
         return MaterializePeerStream(id);
     }
 

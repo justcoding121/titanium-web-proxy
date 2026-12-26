@@ -126,6 +126,129 @@ internal sealed class QuicConnectionSession : IDisposable
     // Client receive loop only. A server session is covered by the listener timer.
     private QuicDeadlineWake? _wake;
 
+    // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
+    private object? _oneThreadLoop;
+
+    // 1 while a no-wait flush is already posted to the owning loop. Extra writers coalesce onto that one flag.
+    private int _loopFlushPending;
+
+    /// <summary>The one-thread loop that owns this session, or null.</summary>
+    internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
+
+    /// <summary>True when the core still has a packet staged.</summary>
+    internal bool HasPendingTransmit
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return !_disposed && _core.HasPendingTransmit();
+            }
+        }
+    }
+
+    /// <summary>Test hook. When true, <see cref="HasPendingTransmitForTest"/> reports no staged packet.</summary>
+    internal bool HidePendingTransmitForTest;
+
+    /// <summary>Test hook. Same as <see cref="HasPendingTransmit"/> unless a test hides the staged packet.</summary>
+    internal bool HasPendingTransmitForTest => !HidePendingTransmitForTest && HasPendingTransmit;
+
+    internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
+
+    /// <summary>Marks a coalesced no-wait flush. Returns true when this caller is the one that must wake the loop.</summary>
+    internal bool TryMarkLoopFlushPending() => Interlocked.CompareExchange(ref _loopFlushPending, 1, 0) == 0;
+
+    private int _loopDirty;
+
+    /// <summary>Marks this session dirty for the owning loop's end-of-turn flush. Returns true once.</summary>
+    internal bool TryMarkLoopDirty() => Interlocked.CompareExchange(ref _loopDirty, 1, 0) == 0;
+
+    /// <summary>Clears the dirty flag so a later write can mark the session again.</summary>
+    internal void ClearLoopDirty() => Volatile.Write(ref _loopDirty, 0);
+
+    /// <summary>Clears the coalesced flush flag so a later writer can post again.</summary>
+    internal void ClearLoopFlushPending() => Volatile.Write(ref _loopFlushPending, 0);
+
+    /// <summary>True when a no-wait flush is waiting for the owning loop.</summary>
+    internal bool LoopFlushPending => Volatile.Read(ref _loopFlushPending) != 0;
+
+    /// <summary>Test hook. The next loop flush on this session returns this task so an incomplete send can be observed.</summary>
+    internal Task? IncompleteFlushForTest;
+
+    private int _loopFlushCalls;
+    private int _lastFlushTurn;
+
+    /// <summary>Test hook. How many loop flushes this session was asked to perform.</summary>
+    internal int LoopFlushCountForTest => Volatile.Read(ref _loopFlushCalls);
+
+    /// <summary>Test hook. The turn of the owning loop that last flushed this session.</summary>
+    internal int LastFlushTurnForTest => Volatile.Read(ref _lastFlushTurn);
+
+    /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
+    internal Task FlushOnLoop()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        {
+            Volatile.Write(ref _lastFlushTurn, loop.TurnCountForTest);
+        }
+
+        Interlocked.Increment(ref _loopFlushCalls);
+        Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
+        return pending ?? StartFlush(wait: true).AsTask();
+    }
+
+    private bool IsOwnedLoopCurrent()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return true;
+        }
+
+        return loop.IsCurrent;
+    }
+
+    // Mixed mode: a writer that is not the owning loop posts the send. The inline send of an owned
+    // connection runs only on that loop, including after a request was handed off.
+    private bool TryDeferFlushToLoop(bool wait, out ValueTask posted)
+    {
+        posted = default;
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        if (loop.IsCurrent)
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _offLoopFlushPosts);
+        posted = loop.PostFlush(this, wait);
+        return true;
+    }
+
+    private int _offLoopFlushPosts;
+
+    // On the owning loop, a turn stages every write and acknowledgement and sends once at the end.
+    private bool TryDeferSendToTurnEnd()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        if (!loop.IsCurrent || !loop.DeferSends)
+        {
+            return false;
+        }
+
+        loop.MarkDirty(this);
+        return true;
+    }
+
+    /// <summary>Test hook. How many flushes were posted to the loop from another thread.</summary>
+    internal int OffLoopFlushPostsForTest => Volatile.Read(ref _offLoopFlushPosts);
+
     // Reads detached by the client wake that is running, woken after the gate drops. Only the client receive loop uses this
     // one, and it is the only thread that runs a wake, so no second caller can be inside it.
     private readonly List<ManagedQuicStream.ReadOp> _directWakes = new(8);
@@ -264,6 +387,9 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal bool FastClosed => Volatile.Read(ref _alive) == 0;
 
+    /// <summary>Test hook. The gate that every operation on this session takes.</summary>
+    internal object GateForTest => _gate;
+
     /// <summary>Describes the connection close state for test diagnostics.</summary>
     internal string CloseDiagnostics()
     {
@@ -381,6 +507,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
         internal PathInfo Path { get; } = path;
     }
+
+    /// <summary>The same answer as <see cref="IsDisposed" />, read without the gate.</summary>
+    internal bool DisposedFast => Volatile.Read(ref _disposedFlag) != 0;
 
     /// <summary>True once the owner disposed this session. A listener drops such a session instead of driving it.</summary>
     internal bool IsDisposed
@@ -659,6 +788,10 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             DispatchInbound(wakes);
         }
+
+        // Accept resumes on this thread only after the connection lock is released, and after the
+        // datagram's stream bytes are visible to the reader.
+        FlushPeerAccept();
 
         if (!work.Inline)
         {
@@ -983,6 +1116,85 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             return !_disposed && _core.TakeSendRoomOpened();
+        }
+    }
+
+    internal int StreamSendPending(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamSendPending(streamId);
+        }
+    }
+
+    internal int StreamSendUnsent(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return _disposed ? 0 : _core.StreamSendUnsent(streamId);
+        }
+    }
+
+    /// <summary>Returns owned send buffers after the peer acknowledges them. The owning loop calls this once a turn.</summary>
+    internal void CollectAcknowledgedSends()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.CollectAcknowledgedSends();
+            }
+        }
+    }
+
+    private List<(ulong StreamId, TaskCompletionSource<bool> Wait)>? _sendRoomWaits;
+
+    internal ValueTask WaitForStreamSendRoom(ulong streamId)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _core.StreamSendPending(streamId) <= 0)
+            {
+                return default;
+            }
+
+            var wait = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _sendRoomWaits ??= [];
+            _sendRoomWaits.Add((streamId, wait));
+            return new ValueTask(wait.Task);
+        }
+    }
+
+    internal void NotifyStreamSendRoom()
+    {
+        List<TaskCompletionSource<bool>>? done = null;
+        lock (_gate)
+        {
+            if (_sendRoomWaits is null || _sendRoomWaits.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = _sendRoomWaits.Count - 1; i >= 0; i--)
+            {
+                (ulong streamId, TaskCompletionSource<bool> wait) = _sendRoomWaits[i];
+                if (_disposed || _core.StreamSendPending(streamId) <= 0)
+                {
+                    done ??= [];
+                    done.Add(wait);
+                    _sendRoomWaits.RemoveAt(i);
+                }
+            }
+        }
+
+        if (done is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < done.Count; i++)
+        {
+            done[i].TrySetResult(true);
         }
     }
 
@@ -1568,6 +1780,14 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             return _core.TryGetPeerStop(streamId, out applicationError);
+        }
+    }
+
+    internal bool PeerResetSeen(ulong streamId)
+    {
+        lock (_gate)
+        {
+            return !_disposed && _core.PeerResetSeen(streamId);
         }
     }
 
@@ -2313,7 +2533,12 @@ internal sealed class QuicConnectionSession : IDisposable
                             writesCompleted = true;
                         }
 
-                        TryStartExclusiveTurn(wait: false, ref flush);
+                        // Bytes may be queued on any thread. The send of a loop-owned connection runs on that loop.
+                        // During a turn the bytes stay staged until the loop flushes each dirty session once.
+                        if (IsOwnedLoopCurrent() && !TryDeferSendToTurnEnd())
+                        {
+                            TryStartExclusiveTurn(wait: false, ref flush);
+                        }
                     }
                     finally
                     {
@@ -2354,6 +2579,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (!flush.Inline)
         {
+            if (!IsOwnedLoopCurrent())
+            {
+                ScheduleFlush();
+            }
+
             return true;
         }
 
@@ -2377,11 +2607,24 @@ internal sealed class QuicConnectionSession : IDisposable
     // A flush with nothing queued returns before any buffer is rented. When a send is already in flight this only sets the
     // request bit, so a concurrent writer does not rent, stage, or wait. Close and the receive loop wait until the actor has
     // sent what was queued for them.
-    internal ValueTask FlushAsync() => StartFlush(wait: true);
+    internal ValueTask FlushAsync()
+    {
+        if (TryDeferFlushToLoop(wait: true, out ValueTask posted))
+        {
+            return posted;
+        }
+
+        if (TryDeferSendToTurnEnd())
+        {
+            return default;
+        }
+
+        return StartFlush(wait: true);
+    }
 
     // A flush whose wait can be abandoned when the caller's token fires. The actor turn keeps running; only the wait ends.
     internal ValueTask FlushAsync(CancellationToken cancellationToken) =>
-        AwaitFlush(StartFlush(wait: true), cancellationToken);
+        AwaitFlush(FlushAsync(), cancellationToken);
 
     private static ValueTask AwaitFlush(ValueTask flush, CancellationToken cancellationToken) =>
         flush.IsCompleted || !cancellationToken.CanBeCanceled
@@ -2392,10 +2635,33 @@ internal sealed class QuicConnectionSession : IDisposable
     /// Queues a send without waiting. Bytes are already in the connection send buffer; a synchronous socket send finishes
     /// before this returns, and a send that has to wait is finished by the actor after the caller has moved on.
     /// </summary>
-    internal void ScheduleFlush() => ScheduleFlush(runActorInline: false);
+    internal void ScheduleFlush()
+    {
+        if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
+        {
+            return;
+        }
+
+        ScheduleFlush(runActorInline: false);
+    }
 
     private void ScheduleFlush(bool runActorInline)
     {
+        if (!runActorInline && TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
+        {
+            return;
+        }
+
         ValueTask flush = StartFlush(wait: false, runActorInline);
         if (flush.IsCompletedSuccessfully)
         {
@@ -2418,6 +2684,16 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal void RequestFlush()
     {
+        if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return;
+        }
+
+        if (TryDeferSendToTurnEnd())
+        {
+            return;
+        }
+
         // A turn that is already running or queued drains the new work on its own: the in-flight pump re-checks the
         // actor state after its current send completes, and a queued turn runs the drain. Waking the reactor here
         // would only park it on the gate to set a bit, which is the per-flush semaphore round-trip a slow client
@@ -2813,6 +3089,11 @@ internal sealed class QuicConnectionSession : IDisposable
     private void SignalReactor()
     {
         if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            return;
+        }
+
+        if (TryDeferFlushToLoop(wait: false, out _))
         {
             return;
         }
@@ -4265,6 +4546,11 @@ internal sealed class QuicConnectionSession : IDisposable
             _core.Dispose();
         }
 
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        {
+            loop.Wake();
+        }
+
         _stop.Dispose();
     }
 
@@ -5039,9 +5325,10 @@ internal sealed class QuicConnectionSession : IDisposable
     /// The steady state reuses one <see cref="PeerStreamWait"/> and, for a repeated caller token, one
     /// registration. A second waiter while one is already parked is still rejected.
     /// </summary>
-    internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken)
+    internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken, bool? resumeInline = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        bool inline = resumeInline ?? Volatile.Read(ref _oneThreadLoop) is null;
         lock (_gate)
         {
             if (_disposed || _core.IsClosed)
@@ -5063,11 +5350,11 @@ internal sealed class QuicConnectionSession : IDisposable
             if (!cancellationToken.CanBeCanceled || connectionToken || _peerStickyToken.Equals(cancellationToken))
             {
                 _peerArmedStop = connectionToken;
-                return _peerWait.Arm();
+                return _peerWait.Arm(inline);
             }
         }
 
-        return AdoptStickyPeerWait(cancellationToken);
+        return AdoptStickyPeerWait(inline, cancellationToken);
     }
 
     /// <summary>How many times a new caller token took the reusable accept registration.</summary>
@@ -5116,7 +5403,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>True while this thread holds the connection lock. Tests use this to prove accept resume is outside it.</summary>
     internal bool IsGateHeldByCurrentThread => Monitor.IsEntered(_gate);
 
-    private ValueTask<ulong> AdoptStickyPeerWait(CancellationToken cancellationToken)
+    private ValueTask<ulong> AdoptStickyPeerWait(bool resumeInline, CancellationToken cancellationToken)
     {
         CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
             static state => ((QuicConnectionSession)state!).OnStickyPeerCancel(), this);
@@ -5145,7 +5432,7 @@ internal sealed class QuicConnectionSession : IDisposable
             _peerStickyToken = cancellationToken;
             _peerStickyAdopts++;
             _peerArmedStop = false;
-            ValueTask<ulong> wait = _peerWait.Arm();
+            ValueTask<ulong> wait = _peerWait.Arm(resumeInline);
             if (cancellationToken.IsCancellationRequested)
             {
                 _peerWait.TryCancel(cancellationToken);
@@ -5198,7 +5485,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <paramref name="resumeInline"/> is false on the listener thread, where a certificate callback
     /// already runs and a request must not start.
     /// </summary>
-    internal void FlushPeerAccept(bool resumeInline = true)
+    internal void FlushPeerAccept(bool? resumeInline = null)
     {
         ulong id = 0;
         bool have = false;
@@ -5229,6 +5516,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void RequeuePeerAccept(ulong id)
     {
+
         lock (_gate)
         {
             var rest = new Queue<ulong>();

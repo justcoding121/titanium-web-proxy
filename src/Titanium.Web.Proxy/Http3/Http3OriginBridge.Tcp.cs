@@ -484,24 +484,64 @@ internal static partial class Http3OriginBridge
         return fallback;
     }
 
-    /// <summary>True when the unread window already holds a header block terminator.</summary>
+    /// <summary>
+    ///     True when the unread window already holds a complete origin header block.
+    ///     Leading blank lines are ignored: RFC 9112 allows them before the status line, and a
+    ///     bare <c>\n\n</c> is not a finished response head.
+    /// </summary>
     internal static bool HeaderBlockReady(HttpStream stream)
     {
         var span = stream.UnreadSpan;
-        for (var i = 0; i < span.Length; i++)
+        var i = SkipLeadingBlankLines(span);
+
+        var sawStatus = false;
+        var lineStart = i;
+        for (; i < span.Length; i++)
         {
             if (span[i] != (byte)'\n')
+            {
                 continue;
-            if (i > 0 && span[i - 1] == (byte)'\n')
-                return true;
-            if (i >= 3
-                && span[i - 1] == (byte)'\r'
-                && span[i - 2] == (byte)'\n'
-                && span[i - 3] == (byte)'\r')
-                return true;
+            }
+
+            var lineLen = i - lineStart;
+            if (lineLen > 0 && span[i - 1] == (byte)'\r')
+            {
+                lineLen--;
+            }
+
+            if (lineLen == 0)
+            {
+                return sawStatus;
+            }
+
+            sawStatus = true;
+            lineStart = i + 1;
         }
 
         return false;
+    }
+
+    internal static int SkipLeadingBlankLines(ReadOnlySpan<byte> span)
+    {
+        var i = 0;
+        while (i < span.Length)
+        {
+            if (span[i] == (byte)'\n')
+            {
+                i++;
+                continue;
+            }
+
+            if (span[i] == (byte)'\r' && i + 1 < span.Length && span[i + 1] == (byte)'\n')
+            {
+                i += 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return i;
     }
 
     /// <summary>
@@ -703,7 +743,9 @@ internal static partial class Http3OriginBridge
         BeforeQuicAuthenticateEventArgs authArgs,
         Http3QuicStream? respondOn = null,
         Action<SessionEventArgs?, Http3StreamState>? onSessionCreated = null,
-        Http3Connection? streamOwner = null)
+        Http3Connection? streamOwner = null,
+        TcpServerConnection? preconnected = null,
+        bool skipOriginWrite = false)
     {
         var target = ResolveFlatOriginTarget(endPoint, authority, isHttps, qpackContext?.AuthorityCache);
         CancellationTokenSource? cts = null;
@@ -747,7 +789,12 @@ internal static partial class Http3OriginBridge
                 var bodyCommitted = smallBody is { Length: > 0 } && method is "POST" or "PUT";
                 try
                 {
-                    if (!(attempt == 0
+                    if (attempt == 0 && preconnected != null)
+                    {
+                        connection = preconnected;
+                        preconnected = null;
+                    }
+                    else if (!(attempt == 0
                           && TryRentFlatOrigin(clientConnection, server, target, out var rented)
                           && rented != null))
                     {
@@ -762,6 +809,8 @@ internal static partial class Http3OriginBridge
                         connection = rented;
                     }
 
+                    if (!skipOriginWrite)
+                    {
                     var headerBuilder = HeaderBuilder.Rent();
                     try
                     {
@@ -791,6 +840,9 @@ internal static partial class Http3OriginBridge
                     {
                         HeaderBuilder.Return(headerBuilder);
                     }
+                    }
+
+                    skipOriginWrite = false;
 
                     if (!HeaderBlockReady(connection.Stream))
                     {
@@ -830,26 +882,49 @@ internal static partial class Http3OriginBridge
                             "Server connection was closed before any response was received.");
                     }
 
-                    var httpStatus = await connection.Stream.ReadResponseStatus(token);
-                    if (httpStatus == null)
+                    ResponseStatusInfo? httpStatus = null;
+                    H3H1QpackResponseReader.Result? parsed = null;
+                    while (true)
                     {
-                        ReleaseFlatOrigin(server, connection, true);
-                        connection = null;
-                        if (CanRetryFlatOrigin(method, attempt, bodyCommitted))
+                        httpStatus = await connection.Stream.ReadResponseStatus(token);
+                        if (httpStatus == null)
+                        {
+                            ReleaseFlatOrigin(server, connection, true);
+                            connection = null;
+                            if (CanRetryFlatOrigin(method, attempt, bodyCommitted))
+                                break;
+                            if (bodyCommitted)
+                                throw new ProxyHttpException(
+                                    "Server connection was closed after the request body was written.", null, null);
+                            throw new RetryableServerConnectionException(
+                                "Server connection was closed before any response was received.");
+                        }
+
+                        parsed = await H3H1QpackResponseReader.TryReadAsync(
+                            connection.Stream, httpStatus.Value.StatusCode, qpackContext, token);
+                        if (parsed is null)
+                            throw new OperationCanceledException(token);
+
+                        if (httpStatus.Value.StatusCode is >= 100 and < 200)
+                        {
+                            if (parsed.Value.QpackRented)
+                            {
+                                System.Security.Cryptography.CryptographicOperations.ZeroMemory(parsed.Value.QpackHeaders);
+                                System.Buffers.ArrayPool<byte>.Shared.Return(parsed.Value.QpackHeaders);
+                            }
+                            parsed = null;
+                            if (!HeaderBlockReady(connection.Stream) && !connection.Stream.IsClosed)
+                                await FillUntilHeaderBlockAsync(connection.Stream, token);
                             continue;
-                        if (bodyCommitted)
-                            throw new ProxyHttpException(
-                                "Server connection was closed after the request body was written.", null, null);
-                        throw new RetryableServerConnectionException(
-                            "Server connection was closed before any response was received.");
+                        }
+
+                        break;
                     }
 
-                    var parsed = await H3H1QpackResponseReader.TryReadAsync(
-                        connection.Stream, httpStatus.Value.StatusCode, qpackContext, token);
-                    if (parsed is null)
-                        throw new OperationCanceledException(token);
+                    if (connection == null)
+                        continue;
 
-                    qpack = parsed.Value.QpackHeaders;
+                    qpack = parsed!.Value.QpackHeaders;
                     qpackRented = parsed.Value.QpackRented;
                     var qpackLength = parsed.Value.QpackLength;
                     var contentLength = parsed.Value.ContentLength;
@@ -857,7 +932,7 @@ internal static partial class Http3OriginBridge
                     var connectionClose = parsed.Value.ConnectionClose;
                     closeConnection |= connectionClose;
                     var mayHaveBody = ResponseMayHaveBody(
-                        httpStatus.Value.StatusCode, method, contentLength, isChunked, connectionClose);
+                        httpStatus!.Value.StatusCode, method, contentLength, isChunked, connectionClose);
                     var bodyLength = 0;
                     Func<Stream, CancellationToken, Task>? streamBody = null;
                     if (mayHaveBody)

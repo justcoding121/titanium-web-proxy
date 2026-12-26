@@ -41,9 +41,6 @@ internal sealed class QuicCompactSentRing
 {
     private const int InitialCapacity = 64;
 
-    /// <summary>Largest ring: 1024 records stay well under the 65,536-byte array cap.</summary>
-    internal const int MaxCapacity = 1024;
-
     private QuicCompactSentRecord[] _slots = new QuicCompactSentRecord[InitialCapacity];
 
     private int _head;
@@ -230,14 +227,9 @@ internal sealed class QuicCompactSentRing
     private void Grow()
     {
         int next = _slots.Length * 2;
-        if (next > MaxCapacity)
-        {
-            next = MaxCapacity;
-        }
-
         if (next <= _slots.Length)
         {
-            throw new InvalidOperationException("The compact sent-packet ring is full.");
+            throw new InvalidOperationException("The compact sent-packet ring cannot grow further.");
         }
 
         var grown = new QuicCompactSentRecord[next];

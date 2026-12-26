@@ -263,6 +263,8 @@ public sealed class Http3ClosedConnectionIoTests
 
         public long PeerMaxDatagramFrameSize => 0;
 
+        public object? OneThreadLoop => null;
+
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
@@ -296,6 +298,8 @@ public sealed class Http3ClosedConnectionIoTests
         public bool SupportsDatagrams => false;
 
         public long PeerMaxDatagramFrameSize => 0;
+
+        public object? OneThreadLoop => null;
 
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             ValueTask.CompletedTask;
@@ -338,6 +342,8 @@ public sealed class Http3ClosedConnectionIoTests
         public bool SupportsDatagrams => false;
 
         public long PeerMaxDatagramFrameSize => 0;
+
+        public object? OneThreadLoop => null;
 
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             ValueTask.CompletedTask;

@@ -3,6 +3,9 @@
 using System;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +19,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using Titanium.Web.Proxy.Models;
+using Titanium.Quic;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -41,6 +45,86 @@ public sealed class Commit9JH3ZeroAllocTests
     {
         Assert.IsTrue(Http3QuicStream.InlineContinuationForwardingProbe(),
             "the H3 relay InlineReadContinuation must reach the managed stream InlineBulkReadContinuation");
+    }
+
+    [TestMethod]
+    public void SinkStreamSendRoomWrappersStayIdle()
+    {
+        using var sink = new System.IO.MemoryStream();
+        var wrapped = new Http3QuicStream(sink, requiresExplicitFlush: false);
+        Assert.AreEqual(0, wrapped.StreamSendPending);
+        Assert.AreEqual(0, wrapped.StreamSendUnsent);
+        Assert.IsFalse(wrapped.ClientResetObserved);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+        wrapped.Dispose();
+        Assert.AreEqual(0, wrapped.StreamSendPending);
+        Assert.AreEqual(0, wrapped.StreamSendUnsent);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ManagedStreamSendRoomWrappersForwardWriteAndDrain()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = (_, _, _, _) => true,
+            },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Task<ManagedQuicStream> accept = server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        var wrapped = new Http3QuicStream(outbound);
+        Assert.AreEqual(0, wrapped.StreamSendPending);
+        Assert.AreEqual(0, wrapped.StreamSendUnsent);
+        Assert.IsFalse(wrapped.ClientResetObserved);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+
+        await wrapped.WriteAsync(new byte[] { 9, 8, 7 }, cancel.Token);
+        int pendingAfterWrite = wrapped.StreamSendPending;
+        int unsentAfterWrite = wrapped.StreamSendUnsent;
+        Assert.IsTrue(
+            (pendingAfterWrite == 3 && unsentAfterWrite == 3)
+            || (pendingAfterWrite == 0 && unsentAfterWrite == 3)
+            || (pendingAfterWrite == 0 && unsentAfterWrite == 0),
+            "after a 3-byte write the wrapper reports queued, credited, or already framed bytes");
+        Assert.IsTrue(unsentAfterWrite >= pendingAfterWrite);
+
+        ManagedQuicStream inbound = await accept;
+        var buffer = new byte[3];
+        Assert.AreEqual(3, await inbound.ReadAsync(buffer, cancel.Token));
+        DateTime until = DateTime.UtcNow.AddSeconds(5);
+        while ((wrapped.StreamSendPending != 0 || wrapped.StreamSendUnsent != 0) && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.AreEqual(0, wrapped.StreamSendPending);
+        Assert.AreEqual(0, wrapped.StreamSendUnsent);
+        await wrapped.WaitForSendRoomAsync().AsTask().WaitAsync(cancel.Token);
+        Assert.IsFalse(wrapped.ClientResetObserved);
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
     }
 
     [TestMethod]
@@ -1509,6 +1593,8 @@ public sealed class Commit9JH3ZeroAllocTests
         public bool SupportsDatagrams => false;
 
         public long PeerMaxDatagramFrameSize => 0;
+
+        public object? OneThreadLoop => null;
 
         public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
             throw new NotSupportedException();

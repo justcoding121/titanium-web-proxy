@@ -190,6 +190,24 @@ internal sealed class QuicFlow
 
     internal bool SendBlocked { get; private set; }
 
+    internal int StreamSendPending(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.Pending : 0;
+
+    internal int StreamSendUnsent(ulong streamId) =>
+        _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.Pending + stream.Send.Ready : 0;
+
+    /// <summary>
+    /// Returns owned send buffers whose frames the peer has acknowledged. A stream leaves the sending
+    /// list once nothing is unsent, so the next <see cref="TakeReady"/> would never collect those blocks.
+    /// </summary>
+    internal void CollectAcknowledgedSends()
+    {
+        foreach (StreamFlow stream in _streams.Values)
+        {
+            stream.Send.Collect();
+        }
+    }
+
     internal int ResetsDelivered { get; private set; }
 
     internal int StopsDelivered { get; private set; }
@@ -1168,6 +1186,7 @@ internal sealed class QuicFlow
         stream.StopSending = true;
         stream.StopError = applicationError;
         StopsDelivered++;
+        MarkWake(streamId);
         return true;
     }
 
@@ -1237,13 +1256,34 @@ internal sealed class QuicFlow
     internal bool TryGetPeerStop(ulong streamId, out long applicationError)
     {
         applicationError = 0;
-        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || !stream.StopSending)
+        if (_streams.TryGetValue(streamId, out StreamFlow? stream))
         {
-            return false;
+            if (!stream.StopSending)
+            {
+                return false;
+            }
+
+            applicationError = stream.StopError;
+            return true;
         }
 
-        applicationError = stream.StopError;
-        return true;
+        if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.StopSending)
+        {
+            applicationError = gone.ApplicationError;
+            return true;
+        }
+
+        return false;
+    }
+
+    internal bool PeerResetSeen(ulong streamId)
+    {
+        if (_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return stream.Reset;
+        }
+
+        return _retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset;
     }
 
     internal void NoteLocalReset(ulong streamId, long applicationError)
@@ -1391,7 +1431,7 @@ internal sealed class QuicFlow
             return;
         }
 
-        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
+        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError, stream.StopSending);
         if (sequence != _retiredFloor[kind] + 1)
         {
             _retiredOrder.Enqueue(streamId);
@@ -2337,7 +2377,7 @@ internal sealed class QuicFlow
     }
 
     /// <summary>What a retired stream left behind: the size that closed it, how it closed, and its last advertised window.</summary>
-    private readonly struct FinalSize(ulong size, bool reset, bool finished, ulong limit, long applicationError)
+    private readonly struct FinalSize(ulong size, bool reset, bool finished, ulong limit, long applicationError, bool stopSending = false)
     {
         internal ulong Size { get; } = size;
 
@@ -2349,7 +2389,9 @@ internal sealed class QuicFlow
 
         internal long ApplicationError { get; } = applicationError;
 
-        internal FinalSize WithLimit(ulong limit) => new(Size, Reset, Finished, limit, ApplicationError);
+        internal bool StopSending { get; } = stopSending;
+
+        internal FinalSize WithLimit(ulong limit) => new(Size, Reset, Finished, limit, ApplicationError, StopSending);
     }
 }
 
