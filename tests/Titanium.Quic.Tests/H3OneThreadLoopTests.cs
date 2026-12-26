@@ -963,7 +963,11 @@ public sealed partial class H3OneThreadLoopTests
         Assert.AreEqual(
             faultTurn + 1,
             survivor.LastFlushTurnForTest,
-            "the next connection must flush in the pass that faults, first=" + firstSession.LastFlushTurnForTest + " second=" + secondSession.LastFlushTurnForTest);
+            "the next connection must flush in the pass that faults, faultTurn=" + faultTurn
+                + " turns=" + loop.TurnCountForTest
+                + " hook=" + ManagedQuicListener.ThrowOnNextPendingFlushForTest
+                + " first=" + firstSession.LastFlushTurnForTest + "/" + firstSession.IsClosed + "/" + firstSession.LoopFlushCountForTest
+                + " second=" + secondSession.LastFlushTurnForTest + "/" + secondSession.IsClosed + "/" + secondSession.LoopFlushCountForTest);
     }
 
     [TestMethod]
