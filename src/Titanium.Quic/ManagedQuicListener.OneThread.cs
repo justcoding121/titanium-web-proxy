@@ -323,7 +323,7 @@ public sealed partial class ManagedQuicListener
         internal int OffThreadPostsForTest => Volatile.Read(ref _offThreadPosts);
 
         /// <summary>True while this turn is staging writes. The owning loop flushes dirty sessions at the end.</summary>
-        internal bool DeferSends => _deferSends;
+        internal bool DeferSends => _deferSends && ThreadFacts.ManagedThreadId == Volatile.Read(ref _loopThreadId);
 
         /// <summary>Records a session that must send or acknowledge at the end of this turn.</summary>
         internal void MarkDirty(QuicConnectionSession session)

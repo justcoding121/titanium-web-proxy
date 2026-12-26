@@ -2122,16 +2122,17 @@ public sealed partial class H3OneThreadLoopTests
         QuicConnectionSession session = pair.Server.SessionForTest;
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         int before = session.LoopFlushCountForTest;
-        int immediate = 0;
+        int immediate = -1;
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         loop.Post(() =>
         {
+            int atStart = session.LoopFlushCountForTest;
             session.PostedFlushForTest();
-            immediate = session.LoopFlushCountForTest;
+            immediate = session.LoopFlushCountForTest - atStart;
             done.TrySetResult(true);
         });
         await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(before, immediate, "the posted flush ran before the turn drained its dirty sessions");
+        Assert.AreEqual(0, immediate, "the posted flush ran before the turn drained its dirty sessions");
         DateTime deadline = DateTime.UtcNow.AddSeconds(5);
         while (session.LoopFlushCountForTest <= before && DateTime.UtcNow < deadline)
         {
@@ -2182,8 +2183,12 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
         QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        using var hold = new ManualResetEventSlim(false);
+        loop.HoldForTest(hold);
         session.IncompleteFlushForTest = Task.FromException(new InvalidOperationException("injected completed flush fault"));
         Task flush = session.FlushAsync().AsTask();
+        hold.Set();
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await flush.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.IsNull(session.IncompleteFlushForTest, "the loop consumed the faulted flush hook");
         await EchoOnce(pair);

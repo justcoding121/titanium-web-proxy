@@ -955,29 +955,61 @@ public sealed class QuicSlabAndPoolTests
     [TestMethod]
     public void ShardCountIsBoundedAndSingleOffLinux()
     {
-        int count = ManagedQuicListener.ShardCountForTest;
-        Assert.IsTrue(count is >= 1 and <= 4, "the shard count is capped at four to bound the per-shard reactor threads");
-        if (!OperatingSystem.IsLinux())
+        H3OneThreadGate.ResetForTest();
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
+        try
         {
-            Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.AreEqual(1, ManagedQuicListener.ShardCountForTest, "only Linux applies SO_REUSEPORT sharding");
+                return;
+            }
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            int count = ManagedQuicListener.ShardCountForTest;
+            Assert.IsTrue(count is >= 1 and <= 8, "the default loop-on shard count is capped at eight to bound the per-shard reactor threads");
+            if (Environment.ProcessorCount > 1)
+            {
+                Assert.IsTrue(count > 1, "a multi-core Linux host opens more than one receive shard");
+            }
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            int loopOff = ManagedQuicListener.ShardCountForTest;
+            Assert.IsTrue(loopOff is >= 1 and <= 4, "with the one-thread loop off the shard count is capped at four");
+            if (Environment.ProcessorCount > 1)
+            {
+                Assert.IsTrue(loopOff > 1, "a multi-core Linux host with the loop off still opens more than one receive shard");
+            }
         }
-        else if (Environment.ProcessorCount > 1)
+        finally
         {
-            Assert.IsTrue(count > 1, "a multi-core Linux host opens more than one receive shard");
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
     [TestMethod]
     public void ShardCountIsCappedAtFourOnManyCores()
     {
-        int count = ManagedQuicListener.ShardCountForProcessorCount(64);
-        if (OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsLinux())
         {
-            Assert.AreEqual(4, count, "a many-core Linux host caps the receive shards at four");
+            Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(64), "only Linux applies SO_REUSEPORT sharding");
+            return;
         }
-        else
+
+        H3OneThreadGate.ResetForTest();
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
+        try
         {
-            Assert.AreEqual(1, count, "only Linux applies SO_REUSEPORT sharding");
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(64), "a many-core Linux host caps the default loop-on receive shards at eight");
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(64), "a many-core Linux host caps the loop-off receive shards at four");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
