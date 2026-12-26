@@ -92,6 +92,26 @@ internal sealed class QuicBufferCache
 
     private readonly object _drainGate = new();
 
+    /// <summary>Send-buffer slab sizes. Bulk streams grow through these powers of two up to 16 KiB.</summary>
+    internal const int SendSlabSmall = 1024;
+
+    internal const int SendSlabMid = 4096;
+
+    internal const int SendSlabLarge = 16 * 1024;
+
+    /// <summary>Slabs of each size a connection keeps. A 256 KiB body holds about sixteen 16 KiB blocks until they are acknowledged.</summary>
+    private const int SendSlabSlots = 32;
+
+    private readonly Stack<byte[]> _send1k = new();
+
+    private readonly Stack<byte[]> _send2k = new();
+
+    private readonly Stack<byte[]> _send4k = new();
+
+    private readonly Stack<byte[]> _send8k = new();
+
+    private readonly Stack<byte[]> _send16k = new();
+
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)
     {
@@ -247,6 +267,59 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>
+    /// A stream send slab of exactly <paramref name="size"/> bytes. These used to come from
+    /// <see cref="System.Buffers.ArrayPool{T}.Shared"/>, and the last acknowledgement of a finished stream returned
+    /// them there from <see cref="QuicPlaintextSpans.Release"/>. The connection slab keeps that return off the shared pool.
+    /// </summary>
+    internal byte[] RentSendSlab(int size)
+    {
+        Stack<byte[]>? pool = SendSlabPool(size);
+        if (pool is not null && pool.Count > 0)
+        {
+            return pool.Pop();
+        }
+
+        if (pool is not null)
+        {
+            return GC.AllocateUninitializedArray<byte>(size);
+        }
+
+        return System.Buffers.ArrayPool<byte>.Shared.Rent(size);
+    }
+
+    /// <summary>Returns a stream send slab to its pool, or to the shared pool when it is not a slab size.</summary>
+    internal void ReturnSendSlab(byte[]? buffer)
+    {
+        if (buffer is null)
+        {
+            return;
+        }
+
+        Stack<byte[]>? pool = SendSlabPool(buffer.Length);
+        if (pool is not null)
+        {
+            if (pool.Count < SendSlabSlots)
+            {
+                pool.Push(buffer);
+            }
+
+            return;
+        }
+
+        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    private Stack<byte[]>? SendSlabPool(int size) => size switch
+    {
+        SendSlabSmall => _send1k,
+        SmallBytes => _send2k,
+        SendSlabMid => _send4k,
+        LargeBytes => _send8k,
+        SendSlabLarge => _send16k,
+        _ => null,
+    };
+
     /// <summary>Rents a span list for one packet, reusing a released instance when the pool has one.</summary>
     internal QuicPlaintextSpans RentSpans()
     {
@@ -296,6 +369,11 @@ internal sealed class QuicBufferCache
         }
 
         _spans.Clear();
+        _send1k.Clear();
+        _send2k.Clear();
+        _send4k.Clear();
+        _send8k.Clear();
+        _send16k.Clear();
         lock (_streamGate)
         {
             while (_stream.Count > 0)
@@ -342,4 +420,7 @@ internal sealed class QuicBufferCache
             }
         }
     }
+
+    /// <summary>Stream send slabs the pool is holding, for a test that asserts the acknowledgement path stopped sharing the process pool.</summary>
+    internal int SendSlabCountForTest => _send1k.Count + _send2k.Count + _send4k.Count + _send8k.Count + _send16k.Count;
 }

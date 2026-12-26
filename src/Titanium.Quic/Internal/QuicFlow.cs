@@ -268,6 +268,18 @@ internal sealed class QuicFlow
         Flush();
     }
 
+    /// <summary>
+    /// Returns stream blocks whose frames have been handed out and whose in-flight span lists have dropped the last
+    /// reference. Called after an acknowledgement so a finished block does not wait for the next write.
+    /// </summary>
+    internal void CollectSent()
+    {
+        foreach (StreamFlow stream in _streams.Values)
+        {
+            stream.Send.Collect();
+        }
+    }
+
     /// <summary>Returns every pooled block once the connection is gone.</summary>
     internal void Discard()
     {
@@ -2463,7 +2475,7 @@ internal sealed class QuicSendBuffer
                 int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
                 long buffered = _blocks.Count == 0 ? 0 : at - _blocks[0].Start;
                 int slab = SlabSize(data.Length, previous, buffered);
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), at, slab));
+                _blocks.Add(new Block(RentSlab(slab), at, slab));
                 index = _blocks.Count - 1;
             }
 
@@ -2755,8 +2767,16 @@ internal sealed class QuicSendBuffer
             return;
         }
 
+        if (_buffers is not null)
+        {
+            _buffers.ReturnSendSlab(data);
+            return;
+        }
+
         ArrayPool<byte>.Shared.Return(data);
     }
+
+    private byte[] RentSlab(int slab) => _buffers is not null ? _buffers.RentSendSlab(slab) : ArrayPool<byte>.Shared.Rent(slab);
 
     internal void Discard()
     {

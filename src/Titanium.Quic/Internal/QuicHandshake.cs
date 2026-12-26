@@ -928,6 +928,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         CryptographicOperations.ZeroMemory(_secretScratch);
         CryptographicOperations.ZeroMemory(_openPlain);
         ReleaseStaged();
+        _loss.ReleaseAll();
         _flow.Discard();
         if (_flight is not null)
         {
@@ -1533,6 +1534,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _loss.Pending.Clear();
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            _flow.CollectSent();
+        }
+
         StageReady();
         return true;
     }

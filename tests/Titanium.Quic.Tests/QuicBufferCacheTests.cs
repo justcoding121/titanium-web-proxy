@@ -15,6 +15,8 @@ public sealed class QuicBufferCacheTests
         Assert.IsTrue(QuicBufferCache.SmallBytes < 85_000);
         Assert.IsTrue(QuicBufferCache.LargeBytes < 85_000);
         Assert.IsTrue(QuicBufferCache.SmallBytes <= QuicBufferCache.LargeBytes);
+        Assert.IsTrue(QuicBufferCache.SendSlabLarge < 85_000);
+        Assert.IsTrue(QuicBufferCache.SendSlabLarge <= 65_536);
     }
 
     [TestMethod]

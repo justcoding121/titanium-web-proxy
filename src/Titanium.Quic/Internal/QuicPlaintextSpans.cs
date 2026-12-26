@@ -129,16 +129,17 @@ internal sealed class QuicPlaintextSpans
             return;
         }
 
-        for (int i = 0; i < Count; i++)
+        QuicPlaintextSpan[] spans = _spans;
+        int count = Count;
+        for (int i = 0; i < count; i++)
         {
-            QuicPlaintextSpan span = _spans[i];
-            QuicSendBuffer.Block? owner = span.Owner;
+            QuicSendBuffer.Block? owner = spans[i].Owner;
             if (owner is not null)
             {
-                span.Source!.Release(owner);
+                spans[i].Source!.Release(owner);
             }
 
-            _spans[i] = default;
+            spans[i] = default;
         }
 
         byte[]? header = HeaderBuffer;

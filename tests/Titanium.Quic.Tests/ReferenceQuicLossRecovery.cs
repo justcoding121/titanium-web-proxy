@@ -420,6 +420,7 @@ internal sealed class ReferenceQuicLossRecovery
         foreach (Flight packet in _flight[space])
         {
             bytes += packet.Bytes;
+            packet.Payload?.Release(_buffers);
         }
 
         _flight[space].Clear();
