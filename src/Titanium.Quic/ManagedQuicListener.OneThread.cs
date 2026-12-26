@@ -694,7 +694,11 @@ public sealed partial class ManagedQuicListener
         internal void NotifyCleanup()
         {
             Volatile.Write(ref _cleanupDirty, 1);
-            if (!IsCurrent)
+            if (IsCurrent)
+            {
+                _workLeft = true;
+            }
+            else
             {
                 Wake();
             }
@@ -1227,28 +1231,35 @@ public sealed partial class ManagedQuicListener
             _scratchDirty.Clear();
             _scratchDirty.AddRange(_dirty);
             _dirty.Clear();
-            for (int i = 0; i < _scratchDirty.Count; i++)
+            try
             {
-                QuicConnectionSession session = _scratchDirty[i];
-                session.ClearLoopDirty();
-                if (session.DisposedFast)
+                for (int i = 0; i < _scratchDirty.Count; i++)
                 {
-                    continue;
-                }
-
-                try
-                {
-                    session.ReleaseAcknowledgement();
-                    FlushOwned(session);
-                }
-                catch (Exception)
-                {
-                    Tracked? owner = FindOwned(session);
-                    if (owner is not null)
+                    QuicConnectionSession session = _scratchDirty[i];
+                    session.ClearLoopDirty();
+                    if (session.DisposedFast)
                     {
-                        CloseOwned(owner);
+                        continue;
+                    }
+
+                    try
+                    {
+                        session.ReleaseAcknowledgement();
+                        FlushOwned(session);
+                    }
+                    catch (Exception)
+                    {
+                        Tracked? owner = FindOwned(session);
+                        if (owner is not null)
+                        {
+                            CloseOwned(owner);
+                        }
                     }
                 }
+            }
+            finally
+            {
+                _scratchDirty.Clear();
             }
         }
 
@@ -1400,50 +1411,57 @@ public sealed partial class ManagedQuicListener
                 _scratchPendingSends.AddRange(_pendingSends);
             }
 
-            for (int i = 0; i < _scratchPendingSends.Count; i++)
+            try
             {
-                QuicConnectionSession session = _scratchPendingSends[i];
-                if (session.DisposedFast)
+                for (int i = 0; i < _scratchPendingSends.Count; i++)
                 {
-                    _pendingSends.Remove(session);
-                    continue;
-                }
-
-                try
-                {
-                    if (ThrowOnNextPendingFlushForTest)
+                    QuicConnectionSession session = _scratchPendingSends[i];
+                    if (session.DisposedFast)
                     {
-                        ThrowOnNextPendingFlushForTest = false;
-                        throw new InvalidOperationException("pending flush fault");
+                        _pendingSends.Remove(session);
+                        continue;
                     }
 
-                    // An incomplete flush can leave stream bytes that are not yet a staged packet.
-                    FlushOwned(session);
-
-                    session.NotifyStreamSendRoom();
-                }
-                catch (Exception)
-                {
-                    Tracked? owner = null;
-                    lock (_owned)
+                    try
                     {
-                        for (int j = 0; j < _owned.Count; j++)
+                        if (ThrowOnNextPendingFlushForTest)
                         {
-                            if (ReferenceEquals(_owned[j].Session, session))
+                            ThrowOnNextPendingFlushForTest = false;
+                            throw new InvalidOperationException("pending flush fault");
+                        }
+
+                        // An incomplete flush can leave stream bytes that are not yet a staged packet.
+                        FlushOwned(session);
+
+                        session.NotifyStreamSendRoom();
+                    }
+                    catch (Exception)
+                    {
+                        Tracked? owner = null;
+                        lock (_owned)
+                        {
+                            for (int j = 0; j < _owned.Count; j++)
                             {
-                                owner = _owned[j];
-                                break;
+                                if (ReferenceEquals(_owned[j].Session, session))
+                                {
+                                    owner = _owned[j];
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    if (owner is not null)
-                    {
-                        CloseOwned(owner);
-                    }
+                        if (owner is not null)
+                        {
+                            CloseOwned(owner);
+                        }
 
-                    _pendingSends.Remove(session);
+                        _pendingSends.Remove(session);
+                    }
                 }
+            }
+            finally
+            {
+                _scratchPendingSends.Clear();
             }
         }
 
@@ -1466,52 +1484,59 @@ public sealed partial class ManagedQuicListener
                 _scratchOwned.AddRange(_owned);
             }
 
-            for (int i = 0; i < _scratchOwned.Count; i++)
+            try
             {
-                Tracked tracked = _scratchOwned[i];
-                if (tracked.Session.DisposedFast || tracked.Removed)
+                for (int i = 0; i < _scratchOwned.Count; i++)
                 {
-                    RemoveOwned(tracked);
-                    _owner.Forget(tracked.Key, tracked);
-                    continue;
-                }
-
-                long due = tracked.Session.NextTimeoutTicksFast();
-                bool handshakeDue = !tracked.Connection.HandshakeCompleted && tracked.Deadline.UtcTicks <= nowTicks;
-                if ((due == 0 || due > nowTicks) && !handshakeDue)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    Interlocked.Increment(ref _timeoutWalks);
-                    tracked.Session.Timeout(now, out bool flush, out bool notify);
-                    if (flush)
+                    Tracked tracked = _scratchOwned[i];
+                    if (tracked.Session.DisposedFast || tracked.Removed)
                     {
-                        MarkDirty(tracked.Session);
-                    }
-
-                    if (notify)
-                    {
-                        tracked.Session.NotifyStreams();
-                    }
-
-                    if (_owner.Expire(tracked))
-                    {
-                        MarkDirty(tracked.Session);
                         RemoveOwned(tracked);
                         _owner.Forget(tracked.Key, tracked);
+                        continue;
                     }
-                    else
+
+                    long due = tracked.Session.NextTimeoutTicksFast();
+                    bool handshakeDue = !tracked.Connection.HandshakeCompleted && tracked.Deadline.UtcTicks <= nowTicks;
+                    if ((due == 0 || due > nowTicks) && !handshakeDue)
                     {
-                        _owner.Publish(tracked);
+                        continue;
+                    }
+
+                    try
+                    {
+                        Interlocked.Increment(ref _timeoutWalks);
+                        tracked.Session.Timeout(now, out bool flush, out bool notify);
+                        if (flush)
+                        {
+                            MarkDirty(tracked.Session);
+                        }
+
+                        if (notify)
+                        {
+                            tracked.Session.NotifyStreams();
+                        }
+
+                        if (_owner.Expire(tracked))
+                        {
+                            MarkDirty(tracked.Session);
+                            RemoveOwned(tracked);
+                            _owner.Forget(tracked.Key, tracked);
+                        }
+                        else
+                        {
+                            _owner.Publish(tracked);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        CloseOwned(tracked);
                     }
                 }
-                catch (Exception)
-                {
-                    CloseOwned(tracked);
-                }
+            }
+            finally
+            {
+                _scratchOwned.Clear();
             }
         }
 

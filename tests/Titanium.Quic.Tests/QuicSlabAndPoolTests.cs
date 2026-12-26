@@ -996,6 +996,7 @@ public sealed class QuicSlabAndPoolTests
             Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-off path keeps the four-shard cap");
             H3OneThreadGate.EnableForTest();
             Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-on path uses eight shards on a twelve-core host");
+            Assert.AreEqual(8, ManagedQuicListener.ShardCountForProcessorCount(8), "an eight-core host uses eight shards");
             Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(4), "a four-core host stays at four shards");
             Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one shard");
         }
@@ -1009,6 +1010,16 @@ public sealed class QuicSlabAndPoolTests
     public void ShardCountIsAtLeastOne()
     {
         Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one receive shard");
+    }
+
+    [TestMethod]
+    public void AffinityCpuCountIsBoundedByProcessorCount()
+    {
+        int count = Titanium.Quic.UdpOffload.LinuxEpollNative.AffinityCpuCount();
+        Assert.IsTrue(count >= 1, "the effective CPU count is positive");
+        Assert.IsTrue(count <= Environment.ProcessorCount, "the affinity mask cannot exceed the process processor count");
+        int effective = ManagedQuicListener.EffectiveProcessorCount();
+        Assert.IsTrue(effective >= 1 && effective <= Environment.ProcessorCount, "the effective count stays in range");
     }
 
     [TestMethod]
