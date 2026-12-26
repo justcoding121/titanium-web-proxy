@@ -40,8 +40,9 @@ public sealed class TcpConnectionPoolCacheTests
             await factory.Release(connection);
             Assert.IsFalse(cache.ContainsKey("pool-cache"));
             Assert.AreSame(bucket, connection.PoolBucket);
-            Assert.IsTrue(bucket.TryPop(out TcpServerConnection? popped));
-            Assert.AreSame(connection, popped);
+            Assert.AreEqual(1, factory.ThreadLocalParkedCountForTests);
+            Assert.IsTrue(factory.TryRentPooled(proxy, "pool-cache", null, out TcpServerConnection? reused));
+            Assert.AreSame(connection, reused);
             connection.Dispose();
         }
     }
@@ -76,7 +77,7 @@ public sealed class TcpConnectionPoolCacheTests
             other.Remember(connection);
             Assert.IsFalse(H1FlatWireRelay.TryRentLane(proxy, "lane-b", other, out _));
             await factory.Release(connection);
-            Assert.IsTrue(cached.TryPop(out TcpServerConnection? popped));
+            Assert.IsTrue(factory.TryRentFromBucket(proxy, cached, null, out TcpServerConnection? popped));
             Assert.AreSame(connection, popped);
             connection.Dispose();
         }

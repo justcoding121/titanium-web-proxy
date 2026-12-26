@@ -136,6 +136,7 @@ internal partial class TcpConnectionFactory : IDisposable
         try
         {
             poolLock.EnterWriteLock();
+            SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
             DrainAndClearBuckets();
         }
         finally
@@ -811,6 +812,11 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     private bool TryEvictOneIdle(string cacheKey)
     {
+        if (TryEvictOneThreadLocal(cacheKey))
+        {
+            return true;
+        }
+
         if (!cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
             return false;
@@ -836,8 +842,17 @@ internal partial class TcpConnectionFactory : IDisposable
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
     {
         connection = null;
-        if (!proxyServer.EnableConnectionPool || noCache ||
-            !cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
+        if (!proxyServer.EnableConnectionPool || noCache)
+        {
+            return false;
+        }
+
+        if (TryRentThreadLocal(proxyServer, cacheKey, applicationProtocols, bucket: null, out connection))
+        {
+            return true;
+        }
+
+        if (!cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
             return false;
         }
@@ -853,6 +868,11 @@ internal partial class TcpConnectionFactory : IDisposable
         if (!proxyServer.EnableConnectionPool || bucket.IsRemoved)
         {
             return false;
+        }
+
+        if (TryRentThreadLocal(proxyServer, cacheKey: string.Empty, applicationProtocols, bucket, out connection))
+        {
+            return true;
         }
 
         long now = Environment.TickCount64;
@@ -2415,6 +2435,12 @@ internal partial class TcpConnectionFactory : IDisposable
         }
 
         connection.MarkPoolAccess();
+        if (TryParkThreadLocal(connection))
+        {
+            connection.Budget?.Pulse();
+            return Task.CompletedTask;
+        }
+
         PoolReleased(connection);
         return Task.CompletedTask;
     }
@@ -2486,6 +2512,7 @@ internal partial class TcpConnectionFactory : IDisposable
     {
         long now = Environment.TickCount64;
         long staleBefore = now - (Server.ConnectionTimeOutSeconds * 1000L);
+        SweepThreadLocalConnections(staleBefore, drainAll: false);
         foreach (var item in cache)
         {
             SweepBucket(item.Key, item.Value, staleBefore);
@@ -2507,6 +2534,7 @@ internal partial class TcpConnectionFactory : IDisposable
             try
             {
                 poolLock.EnterWriteLock();
+                SweepThreadLocalConnections(staleBefore: 0, drainAll: true);
                 DrainAndClearBuckets();
             }
             finally
@@ -2515,6 +2543,7 @@ internal partial class TcpConnectionFactory : IDisposable
             }
 
             DrainDisposalBag();
+            _threadOriginCaches.Clear();
 
             // Join the cleanup loop before disposing its CTS so Token access cannot race Dispose.
             try { _cleanupTask.Wait(TimeSpan.FromSeconds(5), _cleanupCts.Token); }
@@ -2780,6 +2809,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
         private int _count;
 
+        private int _parked;
+
         private volatile bool _removed;
 
         internal bool IsRemoved => _removed;
@@ -2789,7 +2820,32 @@ internal partial class TcpConnectionFactory : IDisposable
             get
             {
                 lock (_gate)
-                    return _count == 0;
+                    return _count == 0 && _parked == 0;
+            }
+        }
+
+        internal bool TryReserveParked(int limit)
+        {
+            lock (_gate)
+            {
+                if (_removed || _count + _parked >= limit)
+                {
+                    return false;
+                }
+
+                _parked++;
+                return true;
+            }
+        }
+
+        internal void ReleaseParked()
+        {
+            lock (_gate)
+            {
+                if (_parked > 0)
+                {
+                    _parked--;
+                }
             }
         }
 
@@ -2822,10 +2878,14 @@ internal partial class TcpConnectionFactory : IDisposable
         {
             lock (_gate)
             {
-                while (_count >= limit)
+                while (_count + _parked >= limit)
                 {
                     if (_count == 0)
-                        break;
+                    {
+                        if (connection.TryScheduleDisposal())
+                            disposal.Add(connection);
+                        return;
+                    }
 
                     var index = --_count;
                     var stale = _slots[index];
