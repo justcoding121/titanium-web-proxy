@@ -651,7 +651,7 @@ internal static partial class Http3OriginBridge
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (logger.IsEnabled(LogLevel.Debug))
+            if (logger.IsEnabled(LogLevel.Debug) && ex is not IOException)
                 logger.LogDebug(ex, "H3→H3 origin forwarding failed for {Host}:{Port}", sniHost, port);
 
             if (originStream != null)
@@ -1073,7 +1073,7 @@ internal static partial class Http3OriginBridge
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    if (logger.IsEnabled(LogLevel.Debug))
+                    if (logger.IsEnabled(LogLevel.Debug) && ex is not IOException)
                         logger.LogDebug(ex, "H3→H3 fast forward failed for {Host}:{Port}", connectHost, port);
 
                     if (originStream != null)

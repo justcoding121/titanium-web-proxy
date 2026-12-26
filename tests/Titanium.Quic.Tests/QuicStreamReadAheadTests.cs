@@ -227,7 +227,9 @@ public sealed class QuicStreamReadAheadTests
         await pair.Client.CloseAsync(0, cancel.Token);
 
         using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(0, await outbound.ReadAsync(new byte[8], quick.Token), "a closed connection reads as the end");
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => await outbound.ReadAsync(new byte[8], quick.Token));
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
     }
 
     [TestMethod]
@@ -306,6 +308,83 @@ public sealed class QuicStreamReadAheadTests
 
         CollectionAssert.AreEqual(payload, got);
         Assert.AreEqual(0, await inbound.ReadAsync(new byte[8], cancel.Token), "FIN already arrived");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ALocalCloseWithUnfinishedInboundStreamThrowsAfterDeliveringData()
+    {
+        byte[] payload = Pattern(37);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 0xA5 }, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] head = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(head, cancel.Token));
+        Assert.AreEqual(0xA5, head[0]);
+
+        await inbound.WriteAsync(payload, cancel.Token);
+        byte[] got = await ReadExact(outbound, payload.Length, cancel.Token);
+        CollectionAssert.AreEqual(payload, got);
+
+        await pair.Client.CloseAsync(0, cancel.Token);
+
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => await outbound.ReadAsync(new byte[8], cancel.Token));
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AParkedReadThrowsWhenTheConnectionClosesLocally()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 0xA5 }, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] head = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(head, cancel.Token));
+        Assert.AreEqual(0xA5, head[0]);
+
+        ValueTask<int> parked = outbound.ReadAsync(new byte[8], cancel.Token);
+        Assert.IsFalse(parked.IsCompleted, "the read parks before the local close");
+        await Task.Delay(30, cancel.Token);
+
+        await pair.Client.CloseAsync(0, cancel.Token);
+
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(async () => await parked);
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task AProtocolErrorDetectedLocallyThrowsAfterDeliveringData()
+    {
+        byte[] payload = Pattern(37);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(payload, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] got = await ReadExact(inbound, payload.Length, cancel.Token);
+        CollectionAssert.AreEqual(payload, got);
+
+        byte[] encoded = new byte[16];
+        var frame = new QuicFrame { Kind = QuicFrameKind.Datagram, Data = [9, 9, 9] };
+        int written = QuicFrameWriter.Write(frame, [], encoded);
+        pair.Server.SessionForTest.CoreForTest.InjectApplicationPayload(encoded.AsSpan(0, written));
+        Assert.IsTrue(pair.Server.SessionForTest.IsClosed, "the protocol error closes our own connection");
+        Assert.AreEqual(QuicFrameReader.ProtocolViolation, pair.Server.SessionForTest.CoreForTest.CloseError);
+        pair.Server.SessionForTest.NotifyStreams();
+
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => await inbound.ReadAsync(new byte[8], cancel.Token));
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
     }
 
     [TestMethod]

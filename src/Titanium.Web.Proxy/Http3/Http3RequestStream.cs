@@ -637,10 +637,11 @@ internal static partial class Http3RequestStream
             catch (OperationCanceledException) { /* shutdown */ }
             catch (Exception ex) when (ex is QuicException || ex.GetBaseException() is QuicException)
             {
-                // Peer already reset/cancelled the stream (load-gen concurrency steps, client timeout).
-                // Re-aborting as H3_INTERNAL_ERROR made slow-consumer fail the 0.1% error SLO.
+                // Peer already reset/cancelled the stream (load-gen concurrency steps, client timeout),
+                // or our own connection closed it. Re-aborting as H3_INTERNAL_ERROR made slow-consumer
+                // fail the 0.1% error SLO. Do not report the exception as an error.
                 if (logger.IsEnabled(LogLevel.Debug))
-                    logger.LogDebug(ex, "HTTP/3 stream {StreamId} ended with QuicException", stream.Id);
+                    logger.LogDebug("HTTP/3 stream {StreamId} ended with QuicException", stream.Id);
             }
             catch (Exceptions.UpstreamCapacityException ex) when (sessionArgs is not null)
             {
@@ -1070,9 +1071,10 @@ internal static partial class Http3RequestStream
             }
             catch (Exception ex) when (ex is QuicException || ex.GetBaseException() is QuicException)
             {
-                // Client cancelled mid-body (concurrency step / throttle). Do not escalate.
+                // Client cancelled mid-body (concurrency step / throttle), or our connection closed
+                // it. Do not escalate or report the exception as an error.
                 if (logger.IsEnabled(LogLevel.Debug))
-                    logger.LogDebug(ex, "HTTP/3 fast-path stream {StreamId} write aborted by peer", stream.Id);
+                    logger.LogDebug("HTTP/3 fast-path stream {StreamId} write aborted by peer", stream.Id);
             }
         }
         finally

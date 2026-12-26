@@ -69,12 +69,9 @@ public sealed class ManagedQuicStream : Stream
 
     private const string PeerResetMessage = "The stream was aborted by the peer.";
 
-    // The connection is gone. A parked read with no slab left returns zero without taking the connection gate.
+    // The connection is gone. A read with no FIN after this delivers what arrived, then throws the closed-connection
+    // error instead of reporting the end of the stream.
     private int _connClosed;
-
-    // The connection closed without a FIN: a peer close, an idle timeout, or a stateless reset. A read with no
-    // buffered bytes throws the closed-connection error instead of reporting the end of the stream.
-    private int _connAbnormal;
 
     // 1 while a single small read is parked (or a stream actively doing small reads has no pull in flight) and no slab is
     // held, so the connection may hand bytes directly under its existing gate. _pulling prevents any ReadOp.Pull from racing
@@ -112,6 +109,8 @@ public sealed class ManagedQuicStream : Stream
     private long _abortError;
 
     private bool _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed);
 
     // Connection actor ingress. The session links streams that have bytes or a FIN waiting, and the flag keeps a stream
     // on that stack once.
@@ -306,7 +305,6 @@ public sealed class ManagedQuicStream : Stream
         Volatile.Write(ref _peerReset, 0);
         _peerResetError = 0;
         Volatile.Write(ref _connClosed, 0);
-        Volatile.Write(ref _connAbnormal, 0);
         Volatile.Write(ref _hasParkedSmall, 0);
         Volatile.Write(ref _hasParkedBulk, 0);
         Volatile.Write(ref _bulkDeferred, 0);
@@ -816,9 +814,6 @@ public sealed class ManagedQuicStream : Stream
     private QuicException PeerResetException() =>
         new(QuicError.OperationAborted, _peerResetError, PeerResetMessage);
 
-    private bool ConnectionAbnormallyClosed =>
-        Volatile.Read(ref _connAbnormal) != 0 || _session.AbnormalConnectionClose;
-
     private static QuicException ConnectionClosedException() =>
         new(QuicError.ConnectionAborted, null, "The connection closed.");
 
@@ -831,14 +826,9 @@ public sealed class ManagedQuicStream : Stream
     {
         ReadOp? first;
         List<ReadOp>? more;
-        bool abnormal = _session.AbnormalConnectionClose;
         lock (_readGate)
         {
             Volatile.Write(ref _connClosed, 1);
-            if (abnormal)
-            {
-                Volatile.Write(ref _connAbnormal, 1);
-            }
 
             _generation++;
             first = _parked;
@@ -918,12 +908,17 @@ public sealed class ManagedQuicStream : Stream
                     throw PeerResetException();
                 }
 
-                bool abruptClose = Volatile.Read(ref _connClosed) != 0 && ConnectionAbnormallyClosed;
-                if (Volatile.Read(ref _readAheadClosed) != 0 || (Volatile.Read(ref _connClosed) != 0 && !abruptClose))
+                if (Volatile.Read(ref _readAheadClosed) != 0)
                 {
                     return true;
                 }
 
+                if (Volatile.Read(ref _connClosed) != 0 && IsDisposed)
+                {
+                    return true;
+                }
+
+                bool abruptClose = Volatile.Read(ref _connClosed) != 0;
                 generation = _generation;
                 willPark = _generation == _drainedGeneration && !fastClosed && !abruptClose;
                 if (!willPark)
@@ -1190,7 +1185,6 @@ public sealed class ManagedQuicStream : Stream
         count = _session.CopyDeliveredHeld(streamId, offset, destination);
         bool readClosed = _session.IsStreamReadClosedHeld(streamId, count > 0 ? offset + count : offset);
         bool connectionClosed = _session.IsClosedHeld;
-        bool abnormalClose = connectionClosed && _session.AbnormalConnectionCloseHeld();
         if (count == 0 && !readClosed && !connectionClosed)
         {
             _drainedGeneration = _generation;
@@ -1204,13 +1198,8 @@ public sealed class ManagedQuicStream : Stream
             _offset = newOffset;
         }
 
-        if (abnormalClose)
-        {
-            Volatile.Write(ref _connAbnormal, 1);
-        }
-
         NoteBulkClose(parked, streamId, offset, newOffset, count, readClosed);
-        if (count == 0 && !readClosed && abnormalClose)
+        if (count == 0 && !readClosed && connectionClosed && !IsDisposed)
         {
             parked.ArmPeerReset(ConnectionClosedException());
         }
@@ -2653,7 +2642,7 @@ public sealed class ManagedQuicStream : Stream
                 {
                     error = _owner.PeerResetException();
                 }
-                else if (!readClosed && connectionClosed && _owner.ConnectionAbnormallyClosed)
+                else if (!readClosed && connectionClosed && !_owner.IsDisposed)
                 {
                     error = ConnectionClosedException();
                 }
