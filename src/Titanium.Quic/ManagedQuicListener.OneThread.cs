@@ -244,13 +244,14 @@ public sealed partial class ManagedQuicListener
         private readonly ConcurrentQueue<QuicConnectionSession> _pendingFlushes = new();
         private readonly object _postGate = new();
         private readonly List<Tracked> _owned = [];
-        // Only the loop thread touches this list; the _owned lock does not protect it.
-        private readonly List<QuicConnectionSession> _pendingSends = [];
+        // Only the loop thread touches these sets; the _owned lock does not protect them.
+        private readonly HashSet<QuicConnectionSession> _pendingSends = [];
         private readonly List<QuicConnectionSession> _dirty = [];
         private readonly List<QuicConnectionSession> _scratchDirty = [];
         private readonly List<QuicConnectionSession> _scratchPendingSends = [];
         private readonly List<Tracked> _scratchOwned = [];
-        private readonly List<Action> _pausedWriters = [];
+        private readonly HashSet<Action> _pausedWriters = [];
+        private readonly List<Action> _scratchPausedWriters = [];
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
@@ -338,10 +339,7 @@ public sealed partial class ManagedQuicListener
         internal void AddPausedWriter(Action resume)
         {
             ArgumentNullException.ThrowIfNull(resume);
-            if (!_pausedWriters.Contains(resume))
-            {
-                _pausedWriters.Add(resume);
-            }
+            _pausedWriters.Add(resume);
         }
 
         /// <summary>Drops a paused writer that finished or failed.</summary>
@@ -1270,22 +1268,31 @@ public sealed partial class ManagedQuicListener
                 return false;
             }
 
-            Action[] snapshot = _pausedWriters.ToArray();
+            _scratchPausedWriters.Clear();
+            _scratchPausedWriters.AddRange(_pausedWriters);
             _pausedWriters.Clear();
             int dirtyBefore = _dirty.Count;
-            for (int i = 0; i < snapshot.Length; i++)
+            int before = _scratchPausedWriters.Count;
+            try
             {
-                try
+                for (int i = 0; i < _scratchPausedWriters.Count; i++)
                 {
-                    snapshot[i]();
+                    try
+                    {
+                        _scratchPausedWriters[i]();
+                    }
+                    catch (Exception)
+                    {
+                        // A paused writer that faults closes its own stream.
+                    }
                 }
-                catch (Exception)
-                {
-                    // A paused writer that faults closes its own stream.
-                }
-            }
 
-            return _dirty.Count > dirtyBefore || _pausedWriters.Count < snapshot.Length;
+                return _dirty.Count > dirtyBefore || _pausedWriters.Count < before;
+            }
+            finally
+            {
+                _scratchPausedWriters.Clear();
+            }
         }
 
         private Tracked? FindOwned(QuicConnectionSession session)
@@ -1319,10 +1326,7 @@ public sealed partial class ManagedQuicListener
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
-                if (!_pendingSends.Contains(session))
-                {
-                    _pendingSends.Add(session);
-                }
+                _pendingSends.Add(session);
 
                 ArmWritable();
                 return;
@@ -1366,12 +1370,9 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            lock (_owned)
+            if (_pendingSends.Count > 0)
             {
-                if (_pendingSends.Count > 0)
-                {
-                    return;
-                }
+                return;
             }
 
             Interlocked.Increment(ref _epollCtl);
@@ -1392,24 +1393,18 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            if (!_pendingSends.Contains(session))
-            {
-                _pendingSends.Add(session);
-            }
+            _pendingSends.Add(session);
         }
 
         private void FlushPendingSends()
         {
-            lock (_owned)
+            if (_pendingSends.Count == 0)
             {
-                if (_pendingSends.Count == 0)
-                {
-                    return;
-                }
-
-                _scratchPendingSends.Clear();
-                _scratchPendingSends.AddRange(_pendingSends);
+                return;
             }
+
+            _scratchPendingSends.Clear();
+            _scratchPendingSends.AddRange(_pendingSends);
 
             try
             {
