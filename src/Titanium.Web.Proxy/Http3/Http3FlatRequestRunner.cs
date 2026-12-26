@@ -192,7 +192,7 @@ internal sealed class H3FlatRequestRunner
         }
         catch (Exception ex)
         {
-            Fail(ex);
+            FailOrRetryOrigin(ex);
         }
     }
 
@@ -233,7 +233,7 @@ internal sealed class H3FlatRequestRunner
         }
         catch (Exception ex)
         {
-            Fail(ex);
+            FailOrRetryOrigin(ex);
         }
     }
 
@@ -2160,6 +2160,35 @@ internal sealed class H3FlatRequestRunner
         ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
+    }
+
+    // Linger-0 origin resets often surface as a thrown IOException on write or read, not as a
+    // zero-byte read. Treat that the same as OnOriginClosed so a pooled GET is replayed once.
+    private void FailOrRetryOrigin(Exception ex)
+    {
+        if (TryRetryOriginIo(ex))
+            return;
+        Fail(ex);
+    }
+
+    private bool TryRetryOriginIo(Exception ex)
+    {
+        if (_settled != 0 || _h2 || _responseWritten || _haveStatus || _origin == null)
+            return false;
+        if (ex is not IOException and not SocketException and not ObjectDisposedException)
+            return false;
+
+        if (_requestHeaders != null)
+        {
+            HeaderBuilder.Return(_requestHeaders);
+            _requestHeaders = null;
+        }
+
+        _phase = 0;
+        _writeAwaiter = default;
+        _readAwaiter = default;
+        OnOriginClosed();
+        return true;
     }
 
     private void Fail(Exception ex)
