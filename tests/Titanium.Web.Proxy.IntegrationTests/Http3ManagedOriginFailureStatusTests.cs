@@ -240,8 +240,14 @@ public class Http3ManagedOriginFailureStatusTests
     {
         await using var origin = await ManagedH3Origin.StartAsync();
         origin.DropConnectionWithoutFin = true;
+        var logs = new LevelCapturingLoggerFactory();
         await using var started = await StartManagedReverseProxyAsync(
             origin.Port, origin.Port,
+            configure: proxy =>
+            {
+                proxy.Logging.LoggerFactory = logs;
+                proxy.ApplyLoggingConfiguration();
+            },
             upstreamProtocol: UpstreamHttpProtocol.Http3,
             originUseHttps: true);
         await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);

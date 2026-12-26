@@ -62,6 +62,7 @@ internal sealed class Http3QuicStream : Stream
     private readonly Stream? _sink;
     private readonly bool _sinkFlush;
     private readonly bool _sinkAtEnd;
+    private readonly bool _disposeSink;
     private readonly bool _fromPool;
     private ManagedQuicStream? _managed;
     private byte[]? _unread;
@@ -176,11 +177,12 @@ internal sealed class Http3QuicStream : Stream
     }
 
     /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
-    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true)
+    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true, bool disposeSink = false)
     {
         _sink = sink;
         _sinkFlush = requiresExplicitFlush;
         _sinkAtEnd = atReadEnd;
+        _disposeSink = disposeSink;
     }
 
     internal long Id => _platform is not null ? _platform.Id : _managed is not null ? _managed.Id : 0;
@@ -355,7 +357,7 @@ internal sealed class Http3QuicStream : Stream
             return default;
         ReleaseUnread();
         if (_sink is not null)
-            return default;
+            return _disposeSink ? _sink.DisposeAsync() : default;
         if (_platform is not null)
             return _platform.DisposeAsync();
         var managed = _managed;
@@ -372,6 +374,8 @@ internal sealed class Http3QuicStream : Stream
             ReleaseUnread();
             if (_sink is not null)
             {
+                if (_disposeSink)
+                    _sink.Dispose();
                 base.Dispose(disposing);
                 return;
             }

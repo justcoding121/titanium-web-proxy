@@ -389,6 +389,30 @@ public sealed class QuicStreamReadAheadTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task AParkedBulkReadThrowsWhenTheConnectionClosesWithoutFin()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 0xA5 }, cancel.Token);
+        ManagedQuicStream inbound = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] head = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(head, cancel.Token));
+        Assert.AreEqual(0xA5, head[0]);
+
+        ValueTask<int> parked = outbound.ReadAsync(new byte[SlabBytes], cancel.Token);
+        Assert.IsFalse(parked.IsCompleted, "the bulk read parks before the close");
+        await Task.Delay(30, cancel.Token);
+
+        await pair.Client.CloseAsync(0, cancel.Token);
+
+        QuicException closed = await Assert.ThrowsExactlyAsync<QuicException>(async () => await parked);
+        Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task AZeroLengthReadReturnsWithoutWaiting()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
