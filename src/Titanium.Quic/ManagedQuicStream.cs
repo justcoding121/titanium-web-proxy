@@ -69,7 +69,8 @@ public sealed class ManagedQuicStream : Stream
 
     private const string PeerResetMessage = "The stream was aborted by the peer.";
 
-    // The connection is gone. A parked read with no slab left returns zero without taking the connection gate.
+    // The connection is gone. A read with no FIN after this delivers what arrived, then throws the closed-connection
+    // error instead of reporting the end of the stream.
     private int _connClosed;
 
     // 1 while a single small read is parked (or a stream actively doing small reads has no pull in flight) and no slab is
@@ -108,6 +109,8 @@ public sealed class ManagedQuicStream : Stream
     private long _abortError;
 
     private bool _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed);
 
     // Connection actor ingress. The session links streams that have bytes or a FIN waiting, and the flag keeps a stream
     // on that stack once.
@@ -811,6 +814,9 @@ public sealed class ManagedQuicStream : Stream
     private QuicException PeerResetException() =>
         new(QuicError.OperationAborted, _peerResetError, PeerResetMessage);
 
+    private static QuicException ConnectionClosedException() =>
+        new(QuicError.ConnectionAborted, null, "The connection closed.");
+
     /// <summary>
     /// Records that the connection closed and detaches the reads parked here, so their owner wakes them without the
     /// connection gate. Called with the connection gate held, which is when the session learns of the close.
@@ -823,6 +829,7 @@ public sealed class ManagedQuicStream : Stream
         lock (_readGate)
         {
             Volatile.Write(ref _connClosed, 1);
+
             _generation++;
             first = _parked;
             more = _parkedMore;
@@ -901,13 +908,19 @@ public sealed class ManagedQuicStream : Stream
                     throw PeerResetException();
                 }
 
-                if (Volatile.Read(ref _readAheadClosed) != 0 || Volatile.Read(ref _connClosed) != 0)
+                if (Volatile.Read(ref _readAheadClosed) != 0)
                 {
                     return true;
                 }
 
+                if (Volatile.Read(ref _connClosed) != 0 && IsDisposed)
+                {
+                    return true;
+                }
+
+                bool abruptClose = Volatile.Read(ref _connClosed) != 0;
                 generation = _generation;
-                willPark = _generation == _drainedGeneration && !fastClosed;
+                willPark = _generation == _drainedGeneration && !fastClosed && !abruptClose;
                 if (!willPark)
                 {
                     _pulling++;
@@ -1186,6 +1199,11 @@ public sealed class ManagedQuicStream : Stream
         }
 
         NoteBulkClose(parked, streamId, offset, newOffset, count, readClosed);
+        if (count == 0 && !readClosed && connectionClosed && !IsDisposed)
+        {
+            parked.ArmPeerReset(ConnectionClosedException());
+        }
+
         _parked = null;
         _generation++;
         if (count < destination.Length)
@@ -2623,6 +2641,10 @@ public sealed class ManagedQuicStream : Stream
                 else if (_owner.PeerResetPending)
                 {
                     error = _owner.PeerResetException();
+                }
+                else if (!readClosed && connectionClosed && !_owner.IsDisposed)
+                {
+                    error = ConnectionClosedException();
                 }
 
                 return StepResult.Done;

@@ -18,6 +18,10 @@ internal readonly struct QuicRetransmit
     /// because the acknowledgement that later removes that packet is what releases the list.
     /// </summary>
     internal bool ReleaseAfterSeal { get; init; }
+
+    internal bool Compact { get; init; }
+
+    internal QuicCompactSentRecord Record { get; init; }
 }
 
 /// <summary>
@@ -70,6 +74,8 @@ internal sealed class QuicLossRecovery
 
     private readonly List<Flight>[] _flight = [[], [], [], []];
 
+    private readonly QuicCompactSentRing _compact = new();
+
     // True while each space's flight is in ascending packet-number order, which lets the ack and loss scans stop at
     // the first packet above the acknowledged range and bulk-copy the survivor tail. A packet sent with a lower number
     // than the previous one (a PMTU probe can do this) clears the flag for that space until the flight empties.
@@ -96,6 +102,12 @@ internal sealed class QuicLossRecovery
     private readonly DateTimeOffset?[] _lastAckEliciting = new DateTimeOffset?[4];
 
     private readonly ulong?[] _largestAcked = new ulong?[4];
+
+    // Peak bytes in flight over the current round trip. A pause by the pacer or a slow acknowledgement does not look
+    // like an unused window because the peak is kept over the whole round trip, not sampled at one acknowledgement.
+    private long _roundPeak;
+
+    private DateTimeOffset _roundStart = DateTimeOffset.MinValue;
 
     private TimeSpan _smoothed = InitialRtt;
 
@@ -150,9 +162,17 @@ internal sealed class QuicLossRecovery
         }
     }
 
+    /// <summary>Live compact records, for a test that asserts the ring returns to idle.</summary>
+    internal int LiveCompactRecords => _compact.Count;
+
+    internal int CompactRingCapacity => _compact.Capacity;
+
     internal DateTimeOffset? Timeout { get; private set; }
 
     internal TimeSpan SmoothedRtt => _smoothed;
+
+    /// <summary>The smallest round-trip sample seen, which describes the path without the load of either endpoint.</summary>
+    internal TimeSpan MinRtt => _minRtt;
 
     /// <summary>True once an acknowledgement has produced a round-trip sample. Send pacing has no rate before that.</summary>
     internal bool HasRoundTripSample => _hasSample;
@@ -254,6 +274,72 @@ internal sealed class QuicLossRecovery
             _controller.OnSent(bytes);
         }
 
+        if (_roundStart == DateTimeOffset.MinValue)
+        {
+            _roundStart = sent;
+        }
+
+        long flightBytes = _controller.BytesInFlight;
+        if (flightBytes > _roundPeak)
+        {
+            _roundPeak = flightBytes;
+        }
+
+        Arm(sent);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void OnCompactPacketSent(ulong number, int bytes, DateTimeOffset sent, QuicCompactSentRecord record, SentTail tail)
+    {
+        bool pmtu = tail.Pmtu;
+        int space = 2;
+        _sent[space].Add(number);
+        if (bytes == 0)
+        {
+            record.Buffer?.ReleaseRange(record.Offset, record.Length);
+            return;
+        }
+
+        record.Number = number;
+        if (pmtu)
+        {
+            record.Flags |= QuicCompactSentRecord.FlagPmtu;
+        }
+
+        _compact.Add(in record);
+
+        List<Flight> flight = _flight[space];
+        if (flight.Count > 0 && number <= flight[^1].Number)
+        {
+            _flightAscending[space] = false;
+        }
+
+        flight.Add(new Flight
+        {
+            Number = number,
+            Sent = sent,
+            Bytes = bytes,
+            Kind = QuicPacketKind.OneRtt,
+            Compact = true,
+            Pmtu = pmtu,
+        });
+        if (!pmtu)
+        {
+            _lastAckEliciting[space] = sent;
+            _controller.OnSent(bytes);
+        }
+
+        if (_roundStart == DateTimeOffset.MinValue)
+        {
+            _roundStart = sent;
+        }
+
+        long flightBytes = _controller.BytesInFlight;
+        if (flightBytes > _roundPeak)
+        {
+            _roundPeak = flightBytes;
+        }
+
         Arm(sent);
     }
 
@@ -287,12 +373,30 @@ internal sealed class QuicLossRecovery
             UpdateRtt(ackDelay, now);
         }
 
+        if (space == 2)
+        {
+            _compact.Acknowledge(largest, ranges, rangeCount);
+        }
+
         // Losses first, as in RFC 9002 A.7: the controller cuts its window from the bytes in flight, and those must still
         // hold what this acknowledgement covers. Taken afterwards, a cut leaves almost nothing of the window.
         DeclareLost(space, now);
+        bool roundEnded = acked.Any && acked.LastSent > _roundStart;
+        long flightBeforeAck = _controller.BytesInFlight;
+        long peak = _roundPeak;
         if (acked.Bytes > 0)
         {
-            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow);
+            // RFC 9002 section 7.8: a window that was not used must not grow. The decision uses the peak from before
+            // this acknowledgement removes its bytes, and keeping the byte count inside both controllers keeps their
+            // slow-start and avoidance paths aligned.
+            bool used = _controller.CongestionWindow < 2 * peak;
+            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow && used);
+        }
+
+        if (roundEnded)
+        {
+            _roundStart = now;
+            _roundPeak = flightBeforeAck;
         }
 
         _ptoCount = 0;
@@ -316,7 +420,11 @@ internal sealed class QuicLossRecovery
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ProcessAcked(in Flight packet, ref AckedSummary acked)
     {
-        ReleasePayload(in packet);
+        if (!packet.Compact)
+        {
+            ReleasePayload(in packet);
+        }
+
         acked.Any = true;
         acked.LastNumber = packet.Number;
         acked.LastSent = packet.Sent;
@@ -397,6 +505,13 @@ internal sealed class QuicLossRecovery
             {
                 DatagramProbePending = true;
             }
+            else if (packet.Compact)
+            {
+                if (_compact.TryGet(packet.Number, out QuicCompactSentRecord probeRecord))
+                {
+                    Pending.Add(new QuicRetransmit { Kind = packet.Kind, Compact = true, Record = probeRecord });
+                }
+            }
             else
             {
                 Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload });
@@ -423,7 +538,14 @@ internal sealed class QuicLossRecovery
             QuicRetransmit entry = Pending[i];
             if (entry.ReleaseAfterSeal)
             {
-                entry.Payload?.Release(_buffers);
+                if (entry.Compact)
+                {
+                    entry.Record.Buffer?.ReleaseRange(entry.Record.Offset, entry.Record.Length);
+                }
+                else
+                {
+                    entry.Payload?.Release(_buffers);
+                }
             }
         }
 
@@ -609,6 +731,19 @@ internal sealed class QuicLossRecovery
             {
                 // RFC 9221 section 5: the loss still counts, and the DATAGRAM frame is not sent again.
                 packet.Payload?.Release(_buffers);
+            }
+            else if (packet.Compact)
+            {
+                if (_compact.TryTake(packet.Number, out QuicCompactSentRecord lostRecord))
+                {
+                    Pending.Add(new QuicRetransmit
+                    {
+                        Kind = packet.Kind,
+                        Compact = true,
+                        Record = lostRecord,
+                        ReleaseAfterSeal = true,
+                    });
+                }
             }
             else
             {
@@ -855,7 +990,23 @@ internal sealed class QuicLossRecovery
         ulong? oldest = Oldest(space)?.Number;
         foreach (Flight packet in _flight[space])
         {
-            if (packet.Pmtu || packet.Unreliable || packet.Number == oldest || !IsFinalStream(packet.Payload))
+            if (packet.Pmtu || packet.Unreliable || packet.Number == oldest)
+            {
+                continue;
+            }
+
+            if (packet.Compact)
+            {
+                if (_compact.TryGet(packet.Number, out QuicCompactSentRecord finalRecord) && finalRecord.Fin)
+                {
+                    Pending.Add(new QuicRetransmit { Kind = packet.Kind, Compact = true, Record = finalRecord });
+                    return;
+                }
+
+                continue;
+            }
+
+            if (!IsFinalStream(packet.Payload))
             {
                 continue;
             }
@@ -1196,5 +1347,33 @@ internal sealed class QuicLossRecovery
         internal bool Pmtu;
 
         internal bool Unreliable;
+
+        internal bool Compact;
+    }
+
+    /// <summary>
+    /// Releases every remaining in-flight payload and compact record. Called once when the connection closes so each
+    /// stream range and header buffer returns exactly once.
+    /// </summary>
+    internal void ReleaseRemaining()
+    {
+        ClearPending();
+        for (int space = 0; space < _flight.Length; space++)
+        {
+            List<Flight> flight = _flight[space];
+            for (int i = 0; i < flight.Count; i++)
+            {
+                Flight packet = flight[i];
+                if (!packet.Compact)
+                {
+                    ReleasePayload(in packet);
+                }
+            }
+
+            flight.Clear();
+            _flightAscending[space] = true;
+        }
+
+        _compact.ReleaseAll();
     }
 }

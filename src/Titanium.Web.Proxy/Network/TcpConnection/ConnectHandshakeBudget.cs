@@ -221,7 +221,17 @@ internal sealed class ConnectHandshakeBudget : IDisposable
 
     private static void Observe(Task task)
     {
-        if (task.IsCompleted) return;
+        // WaitAsync can lose a race with a handshake fault (cancellation wins) and
+        // closeTransport can dispose SslStream while CompleteHandshake is still in
+        // VerifyRemoteCertificate, faulting AuthenticateAsClientAsync with
+        // ObjectDisposedException on SafeDeleteSslContext. Observe already-completed
+        // faults as well as later ones so they never reach UnobservedTaskException.
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
         _ = task.ContinueWith(static completed => _ = completed.Exception,
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,

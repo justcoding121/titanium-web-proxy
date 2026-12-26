@@ -41,10 +41,15 @@ public sealed class AdsClient : IAsyncDisposable
     private readonly AdsClientOptions _options;
     private readonly AdsResourceStore _store = new();
     private readonly SemaphoreSlim _applyGate = new(1, 1);
+    private readonly object _channelGate = new();
     private GrpcChannel? _channel;
     private AggregatedDiscoveryService.AggregatedDiscoveryServiceClient? _client;
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
+    private bool _stopped;
+
+    /// <summary>Lets a test hold channel publication until StopAsync has marked the client stopped.</summary>
+    internal Func<Task>? PauseAfterChannelCreatedForTests { get; set; }
 
     public AdsClient(AdsClientOptions options) => _options = options;
 
@@ -58,6 +63,11 @@ public sealed class AdsClient : IAsyncDisposable
 
     public void Start(CancellationToken cancellationToken)
     {
+        lock (_channelGate)
+        {
+            _stopped = false;
+        }
+
         _runCts?.Dispose();
         _runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _runTask = RunAsync(_runCts.Token);
@@ -65,16 +75,28 @@ public sealed class AdsClient : IAsyncDisposable
 
     public async Task StopAsync()
     {
-        if (_runCts is not null)
+        CancellationTokenSource? runCts;
+        Task? runTask;
+        lock (_channelGate)
         {
-            await _runCts.CancelAsync().ConfigureAwait(false);
+            _stopped = true;
+            runCts = _runCts;
+            runTask = _runTask;
         }
 
-        if (_runTask is not null)
+        if (runCts is not null)
+        {
+            await runCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        // Let the canceled call unwind before disposing its channel. Disposing a GrpcChannel while
+        // RunAsync is still creating or cancelling the HTTP/2 call races call teardown and can
+        // leave StopAsync awaiting a call that never completes.
+        if (runTask is not null)
         {
             try
             {
-                await _runTask.ConfigureAwait(false);
+                await runTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -82,12 +104,25 @@ public sealed class AdsClient : IAsyncDisposable
             }
         }
 
-        _channel?.Dispose();
-        _channel = null;
-        _client = null;
-        _runCts?.Dispose();
-        _runCts = null;
-        _runTask = null;
+        GrpcChannel? channel;
+        lock (_channelGate)
+        {
+            channel = _channel;
+            _channel = null;
+            _client = null;
+        }
+
+        channel?.Dispose();
+
+        runCts?.Dispose();
+        lock (_channelGate)
+        {
+            if (ReferenceEquals(_runCts, runCts))
+            {
+                _runCts = null;
+                _runTask = null;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync() => await StopAsync();
@@ -100,9 +135,38 @@ public sealed class AdsClient : IAsyncDisposable
             try
             {
                 State = AdsConnectionState.Connecting;
-                _channel = GrpcChannel.ForAddress(_options.ServerAddress);
-                _client = new AggregatedDiscoveryService.AggregatedDiscoveryServiceClient(_channel);
-                await StreamOnceAsync(cancellationToken).ConfigureAwait(false);
+                var created = GrpcChannel.ForAddress(_options.ServerAddress);
+                var createdClient = new AggregatedDiscoveryService.AggregatedDiscoveryServiceClient(created);
+                if (PauseAfterChannelCreatedForTests is { } pause)
+                {
+                    await pause().ConfigureAwait(false);
+                }
+
+                GrpcChannel? previous;
+                var abandoned = false;
+                lock (_channelGate)
+                {
+                    if (_stopped || cancellationToken.IsCancellationRequested)
+                    {
+                        abandoned = true;
+                        previous = null;
+                    }
+                    else
+                    {
+                        previous = _channel;
+                        _channel = created;
+                        _client = createdClient;
+                    }
+                }
+
+                if (abandoned)
+                {
+                    created.Dispose();
+                    return;
+                }
+
+                previous?.Dispose();
+                await StreamOnceAsync(createdClient, cancellationToken).ConfigureAwait(false);
                 attempt = 0;
 
                 // The control plane closed the stream cleanly. Pause before reconnecting so a server that hangs up
@@ -124,14 +188,11 @@ public sealed class AdsClient : IAsyncDisposable
         }
     }
 
-    private async Task StreamOnceAsync(CancellationToken cancellationToken)
+    private async Task StreamOnceAsync(
+        AggregatedDiscoveryService.AggregatedDiscoveryServiceClient client,
+        CancellationToken cancellationToken)
     {
-        if (_client is null)
-        {
-            return;
-        }
-
-        using var call = _client.StreamAggregatedResources(cancellationToken: cancellationToken);
+        using var call = client.StreamAggregatedResources(cancellationToken: cancellationToken);
         var versions = _options.ResourceTypeOrder.ToDictionary(t => t, _ => string.Empty, StringComparer.Ordinal);
         var nonces = new Dictionary<string, string>(StringComparer.Ordinal);
 

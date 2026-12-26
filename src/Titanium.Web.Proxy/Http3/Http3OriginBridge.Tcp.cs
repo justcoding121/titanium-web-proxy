@@ -1118,7 +1118,7 @@ internal static partial class Http3OriginBridge
         {
             closeConnection = true;
             if (logger.IsEnabled(LogLevel.Debug))
-                logger.LogDebug(ex, "HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
+                logger.LogDebug("HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
             return default;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

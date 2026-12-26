@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -187,6 +188,99 @@ public class ConnectHandshakeBudgetTests
 
         await Task.Delay(50);
     }
+
+    // Unique object name so UnobservedTaskException from other tests cannot satisfy or fail this assertion.
+    private const string HandshakeFaultMarker = "twp-handshake-fault-observe";
+
+    [TestMethod]
+    [Timeout(10_000)]
+    [DoNotParallelize]
+    public void AwaitHandshake_ClientCancellation_ObservesHandshakeFaultedByClose()
+    {
+        var unobserved = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            if (!ExceptionContainsMarker(e.Exception, HandshakeFaultMarker))
+                return;
+            Interlocked.Increment(ref unobserved);
+            e.SetObserved();
+        };
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            var probe = RunCanceledHandshakeFaultProbe();
+            Assert.IsTrue(probe.Canceled, "AwaitHandshakeAsync must surface the client cancellation.");
+            Assert.IsTrue(probe.Faulted, "closeTransport must fault the handshake task.");
+
+            for (var i = 0; i < 40 && probe.HandshakeTask.IsAlive; i++)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            }
+
+            Assert.IsFalse(probe.HandshakeTask.IsAlive,
+                "The faulted handshake task must be collectible so its finalizer can raise UnobservedTaskException.");
+            GC.WaitForPendingFinalizers();
+            Assert.AreEqual(0, unobserved,
+                "ConnectHandshakeBudget.Observe must observe the handshake fault before the task is finalized.");
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    // Keep awaiting / handshakeTask off the test method so their completed state machines cannot root the
+    // faulted task. A live root would skip the Task finalizer and make unobserved == 0 pass even if Observe
+    // never ran.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static HandshakeFaultProbe RunCanceledHandshakeFaultProbe()
+    {
+        using var clientCts = new CancellationTokenSource();
+        using var budget = new ConnectHandshakeBudget(clientCts.Token, TimeSpan.FromSeconds(30));
+        var handshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshakeTask = handshake.Task;
+        var awaiting = ConnectHandshakeBudget.AwaitHandshakeAsync(handshakeTask, budget,
+            () => handshake.TrySetException(new ObjectDisposedException(HandshakeFaultMarker)),
+            "host", 443, TimeSpan.FromSeconds(30), "30s");
+
+        clientCts.Cancel();
+
+        var canceled = false;
+        try
+        {
+            awaiting.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            canceled = true;
+        }
+
+        return new HandshakeFaultProbe(new WeakReference(handshakeTask), canceled, handshakeTask.IsFaulted);
+    }
+
+    private static bool ExceptionContainsMarker(Exception exception, string marker)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current.Message.Contains(marker, StringComparison.Ordinal))
+                return true;
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    if (!ReferenceEquals(inner, current.InnerException) &&
+                        ExceptionContainsMarker(inner, marker))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private readonly record struct HandshakeFaultProbe(WeakReference HandshakeTask, bool Canceled, bool Faulted);
 
     [TestMethod]
     public async Task ConnectHandshakeBudget_ExpiresAndClosesTransport()

@@ -412,10 +412,22 @@ internal sealed partial class QuicConnectionCore
                 {
                     foreach (QuicRetransmit probe in _loss.Pending)
                     {
-                        Retransmit(probe.Kind, probe.Payload!);
-                        if (probe.ReleaseAfterSeal)
+                        if (probe.Compact)
                         {
-                            probe.Payload!.Release(_buffers);
+                            QuicCompactSentRecord probeRecord = probe.Record;
+                            RetransmitCompact(in probeRecord);
+                            if (probe.ReleaseAfterSeal)
+                            {
+                                probe.Record.Buffer?.ReleaseRange(probe.Record.Offset, probe.Record.Length);
+                            }
+                        }
+                        else
+                        {
+                            Retransmit(probe.Kind, probe.Payload!);
+                            if (probe.ReleaseAfterSeal)
+                            {
+                                probe.Payload!.Release(_buffers);
+                            }
                         }
                     }
                 }
@@ -507,6 +519,10 @@ internal sealed partial class QuicConnectionCore
 
         internal QuicPlaintextSpans? Payload { get; init; }
 
+        internal bool Compact { get; init; }
+
+        internal QuicCompactSentRecord Record { get; init; }
+
         internal bool Probe { get; init; }
 
         internal bool Pmtu { get; init; }
@@ -555,6 +571,8 @@ internal sealed partial class QuicConnectionCore
             Kind = kind,
             Number = number,
             Payload = payload,
+            Compact = sealedPacket.Compact,
+            Record = sealedPacket.Record,
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
@@ -578,6 +596,10 @@ internal sealed partial class QuicConnectionCore
             }
 
             staged.Payload?.Release(_buffers);
+            if (staged.Compact)
+            {
+                staged.Record.Buffer?.ReleaseRange(staged.Record.Offset, staged.Record.Length);
+            }
         }
 
         _staged = new Staged[StagedRingInitial];
@@ -602,6 +624,8 @@ internal sealed partial class QuicConnectionCore
     }
 
     internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
+
+    internal TimeSpan MinRtt => _loss.MinRtt;
 
     /// <summary>True once an acknowledgement has given a round-trip sample. Send pacing has no rate before that.</summary>
     internal bool HasRoundTripSample => _loss.HasRoundTripSample;
@@ -812,7 +836,22 @@ internal sealed partial class QuicConnectionCore
         }
 
         _ids.MarkUsed(DestinationId());
-        if (staged.Track && staged.Payload is not null)
+        if (staged.Track && staged.Compact)
+        {
+            int accounted = staged.Exempt ? 0 : staged.Length;
+            _loss.OnCompactPacketSent(staged.Number, accounted, _now, staged.Record, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
+            if (staged.Kind == QuicPacketKind.OneRtt)
+            {
+                LastSentApplication = staged.Number;
+            }
+
+            if (!staged.Pmtu && !staged.Exempt)
+            {
+                NoteAckElicitingSend();
+                _pacer.OnSent(staged.Length, _now);
+            }
+        }
+        else if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
             _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
@@ -958,8 +997,8 @@ internal sealed partial class QuicConnectionCore
 
         // RFC 9002 section 7.7: a window's worth of packets leaves spread over one round trip, not as one
         // queue-building burst, so a lossy path does not see a whole window dropped at once. The pacer
-        // bypasses itself on loopback, before the first round-trip sample, and at a handshake-sized window.
-        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.HasRoundTripSample,
+        // bypasses itself on a local path, before the first round-trip sample, and at a handshake-sized window.
+        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.MinRtt, _loss.HasRoundTripSample,
                 _loss.CongestionWindow, _loss.Controller.MinimumWindow, _loss.Controller.InSlowStart))
         {
             return -1;
@@ -1226,6 +1265,10 @@ internal sealed partial class QuicConnectionCore
         internal ulong Number;
 
         internal QuicPlaintextSpans? Payload;
+
+        internal bool Compact;
+
+        internal QuicCompactSentRecord Record;
 
         internal bool Pmtu;
 

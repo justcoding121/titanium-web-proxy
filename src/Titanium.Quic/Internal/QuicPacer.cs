@@ -12,8 +12,9 @@ namespace Titanium.Quic;
 /// </para>
 /// <para>
 /// Pacing is switched off wherever it can only cost time: before the first round-trip sample (there is no
-/// rate to derive), on a path under <see cref="LanRoundTripFloor" /> (loopback and a local link answer inside
-/// the timer's own granularity, so a pacing delay there is pure overhead), and while the window is at or below
+/// rate to derive), on a path whose minimum round trip is under <see cref="LanRoundTripFloor" /> (loopback and a
+/// local link answer inside the timer's own granularity, so a pacing delay there is pure overhead; the smoothed
+/// round trip rises with machine load but the minimum describes the path), and while the window is at or below
 /// twice the minimum (a window that narrow is already a handshake-sized flight and pacing it would only
 /// serialize the packets that reopen it).
 /// </para>
@@ -21,7 +22,7 @@ namespace Titanium.Quic;
 internal sealed class QuicPacer
 {
     /// <summary>
-    /// A smoothed round trip at or below this is a loopback or local-link path. The connection loop resolves
+    /// A minimum round trip below this is a loopback or local-link path. The connection loop resolves
     /// timeouts to <see cref="QuicLossRecovery.Granularity" />, so a pacing delay below that is not observable
     /// as a delay at all — it only turns one send into two wakeups.
     /// </summary>
@@ -51,6 +52,9 @@ internal sealed class QuicPacer
     /// <summary>True once a refill has run, so <see cref="OnSent" /> knows the bucket is live.</summary>
     private bool _active;
 
+    /// <summary>True from a refusal until the next refill: the time in between was spent waiting for this bucket.</summary>
+    private bool _held;
+
     /// <summary>When a packet the bucket refused may be sent, or <see langword="null" /> when nothing is paced out.</summary>
     internal DateTimeOffset? NextSend => _nextSend;
 
@@ -65,34 +69,36 @@ internal sealed class QuicPacer
 
     /// <summary>
     /// True when a path, a window, and a round-trip sample make pacing meaningful. False is the whole bypass
-    /// set: no sample yet, a LAN-grade round trip, or a window that is no wider than two minimum windows.
+    /// set: no sample yet, a minimum round trip under the LAN floor, or a window that is no wider than two
+    /// minimum windows. The smoothed round trip is the rate's denominator; the minimum decides whether the path is local.
     /// </summary>
-    internal static bool Required(TimeSpan smoothedRoundTrip, bool haveSample, long congestionWindow,
-        long minimumWindow) =>
+    internal static bool Required(TimeSpan smoothedRoundTrip, TimeSpan minRoundTrip, bool haveSample,
+        long congestionWindow, long minimumWindow) =>
         haveSample
-        && smoothedRoundTrip >= LanRoundTripFloor
+        && minRoundTrip >= LanRoundTripFloor
         && congestionWindow > 2 * minimumWindow;
 
     /// <summary>
     /// Refills the bucket to <paramref name="now" /> and reports whether <paramref name="bytes" /> may go now.
     /// A refusal records the time the deficit clears in <see cref="NextSend" />; the connection loop wakes on it.
+    /// The rate uses <paramref name="smoothedRoundTrip" />; <paramref name="minRoundTrip" /> decides whether the path is local.
     /// </summary>
-    internal bool Allows(DateTimeOffset now, int bytes, TimeSpan smoothedRoundTrip, bool haveSample,
-        long congestionWindow, long minimumWindow, bool slowStart)
+    internal bool Allows(DateTimeOffset now, int bytes, TimeSpan smoothedRoundTrip, TimeSpan minRoundTrip,
+        bool haveSample, long congestionWindow, long minimumWindow, bool slowStart)
     {
         if (bytes <= 0)
         {
             return true;
         }
 
-        if (!Required(smoothedRoundTrip, haveSample, congestionWindow, minimumWindow))
+        if (!Required(smoothedRoundTrip, minRoundTrip, haveSample, congestionWindow, minimumWindow))
         {
             Bypass(now);
             return true;
         }
 
         var rate = Rate(smoothedRoundTrip, congestionWindow, slowStart);
-        Refill(now, rate);
+        Refill(now, rate, congestionWindow);
         if (_tokens >= bytes)
         {
             _nextSend = null;
@@ -110,6 +116,7 @@ internal sealed class QuicPacer
         }
 
         _nextSend = now + delay;
+        _held = true;
         return false;
     }
 
@@ -141,6 +148,7 @@ internal sealed class QuicPacer
     private void Bypass(DateTimeOffset now)
     {
         _nextSend = null;
+        _held = false;
         _active = false;
         _lastRefill = now;
         if (_tokens < CapacityBytes)
@@ -150,7 +158,7 @@ internal sealed class QuicPacer
         }
     }
 
-    private void Refill(DateTimeOffset now, double rate)
+    private void Refill(DateTimeOffset now, double rate, long congestionWindow)
     {
         if (_lastRefill is not DateTimeOffset last)
         {
@@ -165,10 +173,14 @@ internal sealed class QuicPacer
             return;
         }
 
+        // The burst limit is for idle time. A connection the bucket held back keeps what it earned while it waited, up to
+        // half a window: a busy machine wakes it late, and cutting that credit would make every late wake-up lower the rate.
+        double capacity = _held ? Math.Max(CapacityBytes, congestionWindow / 2.0) : CapacityBytes;
+        _held = false;
         _tokens += (now - last).TotalSeconds * rate;
-        if (_tokens > CapacityBytes)
+        if (_tokens > capacity)
         {
-            _tokens = CapacityBytes;
+            _tokens = capacity;
         }
 
         _lastRefill = now;
@@ -176,8 +188,14 @@ internal sealed class QuicPacer
 
     private static double Rate(TimeSpan smoothedRoundTrip, long congestionWindow, bool slowStart)
     {
-        // Only reached once Required has accepted the path, so the round trip is at least LanRoundTripFloor.
+        // Required compares the minimum round trip, which UpdateRtt never lets above the smoothed one, so an accepted
+        // path has a positive smoothed round trip. Guard a directly-passed zero so the rate can never divide by zero.
         var seconds = smoothedRoundTrip.TotalSeconds;
+        if (seconds <= 0)
+        {
+            return MinimumRateBytesPerSecond;
+        }
+
         var gain = slowStart ? SlowStartGain : CongestionAvoidanceGain;
         var rate = gain * congestionWindow / seconds;
         return rate > MinimumRateBytesPerSecond ? rate : MinimumRateBytesPerSecond;

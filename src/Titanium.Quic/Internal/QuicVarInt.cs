@@ -62,6 +62,8 @@ internal static class QuicVarInt
         return true;
     }
 
+    internal static int Size(ulong value) => Length(value);
+
     private static int Length(ulong value)
     {
         if (value <= 63)

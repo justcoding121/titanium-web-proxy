@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Quic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -248,7 +249,11 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
         {
             return null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (Exception ex)
         {
             LogShutdown(ex, "HTTP/3 origin AcceptInboundStreamAsync ended");
             return null;
@@ -290,7 +295,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
     private async Task DisposeUnexpectedBidiStreamQuietlyAsync(Http3QuicStream stream)
     {
         try { await stream.DisposeAsync(); }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not IOException and not ObjectDisposedException)
         {
             if (_proxyServer.Logger.IsEnabled(LogLevel.Debug))
                 _proxyServer.Logger.LogDebug(ex, "Failed disposing unexpected inbound bidi stream");
@@ -317,7 +322,15 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
                 // QPACK / push / unknown: drain so connection flow control never stalls.
                 await DrainBytesAsync(stream, ct);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException)
+            {
+                // The origin session is shutting down.
+            }
+            catch (IOException)
+            {
+                // A locally or remotely closed connection ends the drain quietly.
+            }
+            catch (Exception ex)
             {
                 LogShutdown(ex, "HTTP/3 origin inbound uni-stream drain ended");
             }

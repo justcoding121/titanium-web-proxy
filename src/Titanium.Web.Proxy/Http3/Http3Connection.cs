@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Quic;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -465,6 +466,10 @@ internal sealed class Http3Connection
                 // this one stream as if nothing happened.
                 await AbortConnectionAsync(ex.ErrorCode, ex);
             }
+            catch (IOException)
+            {
+                // A locally or remotely closed connection ends the control/QPACK stream quietly.
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 if (_logger.IsEnabled(LogLevel.Debug))
@@ -741,6 +746,10 @@ internal sealed class Http3Connection
             // not just this one stream.
             await AbortConnectionAsync(ex.ErrorCode, ex);
         }
+        catch (IOException)
+        {
+            // A locally or remotely closed connection ends the stream quietly.
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
@@ -815,7 +824,7 @@ internal sealed class Http3Connection
             await Http3Frame.WriteAsync(controlStream, Http3FrameType.GoAway, payload.AsMemory(0, len), CancellationToken.None);
             controlStream.CompleteWrites();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not IOException and not ObjectDisposedException)
         {
             _logger.LogDebug(ex, "Error sending HTTP/3 GOAWAY");
         }
@@ -827,7 +836,7 @@ internal sealed class Http3Connection
             {
                 await controlStream.DisposeAsync().ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not IOException and not ObjectDisposedException)
             {
                 _logger.LogDebug(ex, "Error disposing HTTP/3 control stream after GOAWAY");
             }

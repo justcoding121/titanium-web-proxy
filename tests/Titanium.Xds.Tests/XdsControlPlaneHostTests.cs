@@ -44,32 +44,48 @@ public class XdsControlPlaneHostTests
     [Timeout(30_000)]
     public async Task BareHost_IsNormalizedToCleartextAds()
     {
-        await using var server = new FakeAdsServer();
-        await server.StartAsync();
+        FakeAdsServer? server = null;
+        AdsClient? client = null;
+        var phase = "init";
+        await AdsPhase.WithStateOnTimeout(
+            async () =>
+            {
+                phase = "start-server";
+                await using var s = new FakeAdsServer();
+                server = s;
+                await s.StartAsync();
 
-        // Same cleartext normalization XdsControlPlaneHost applies to a bare host:port.
-        await using var client = new AdsClient(new AdsClientOptions
-        {
-            ServerAddress = "http://" + server.BareAddress,
-            Node = new Node { Id = "test", Cluster = "test" },
-            ResourceTypeOrder = [Titanium.Xds.XdsTypeUrls.Cluster],
-            SettleWindow = TimeSpan.FromMilliseconds(50),
-        });
+                // Same cleartext normalization XdsControlPlaneHost applies to a bare host:port.
+                phase = "start-client";
+                await using var c = new AdsClient(new AdsClientOptions
+                {
+                    ServerAddress = "http://" + s.BareAddress,
+                    Node = new Node { Id = "test", Cluster = "test" },
+                    ResourceTypeOrder = [Titanium.Xds.XdsTypeUrls.Cluster],
+                    SettleWindow = TimeSpan.FromMilliseconds(50),
+                });
+                client = c;
 
-        var acked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.ValidateSnapshot += _ =>
-        {
-            acked.TrySetResult();
-            return Task.FromResult(new AdsAckDecision { Ack = true });
-        };
+                var acked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                c.ValidateSnapshot += _ =>
+                {
+                    acked.TrySetResult();
+                    return Task.FromResult(new AdsAckDecision { Ack = true });
+                };
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        client.Start(cts.Token);
-        await AdsPhase.Wait(acked.Task, TimeSpan.FromSeconds(15), "bare-host ACK");
-        Assert.AreEqual(AdsConnectionState.Synced,
-            SpinWait.SpinUntil(() => client.State == AdsConnectionState.Synced, TimeSpan.FromSeconds(5))
-                ? AdsConnectionState.Synced
-                : client.State);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                c.Start(cts.Token);
+                phase = "wait-ack";
+                await AdsPhase.Wait(acked.Task, TimeSpan.FromSeconds(15), "bare-host ACK");
+                phase = "wait-synced";
+                Assert.AreEqual(AdsConnectionState.Synced,
+                    await AdsPhase.WaitUntil(() => c.State == AdsConnectionState.Synced, TimeSpan.FromSeconds(5))
+                        ? AdsConnectionState.Synced
+                        : c.State);
+                phase = "disposing";
+            },
+            TimeSpan.FromSeconds(25),
+            () => $"phase={phase}; address={server?.Address}; streams={server?.State.StreamCount}; clientState={client?.State}");
     }
 
     [TestMethod]
@@ -188,7 +204,7 @@ public class XdsControlPlaneHostTests
         var config = await applied.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.AreEqual("c1", config.Clusters.Single().Id);
         Assert.AreEqual(18080, config.Listeners.Single().Port);
-        Assert.IsTrue(SpinWait.SpinUntil(() => host.ConnectionState == AdsConnectionState.Synced, TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(await AdsPhase.WaitUntil(() => host.ConnectionState == AdsConnectionState.Synced, TimeSpan.FromSeconds(5)));
         Assert.AreSame(config, host.LastGoodConfig);
     }
 
@@ -240,7 +256,7 @@ public class XdsControlPlaneHostTests
         host.Start(cts.Token);
 
         Assert.IsTrue(
-            SpinWait.SpinUntil(() => !state.Nacks.IsEmpty, TimeSpan.FromSeconds(30)),
+            await AdsPhase.WaitUntil(() => !state.Nacks.IsEmpty, TimeSpan.FromSeconds(30)),
             "the control plane must receive a NACK for the invalid snapshot");
         await Task.Delay(1200);
         Assert.AreEqual(0, Volatile.Read(ref appliedCount));

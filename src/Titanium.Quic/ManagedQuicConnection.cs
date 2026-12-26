@@ -390,7 +390,14 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         _session.Close(errorCode);
-        await _session.FlushAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _session.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _session.NotifyStreams(resumeInline: false);
+        }
     }
 
     /// <summary>Scrubbed client-initiated bidirectional stream shells cached on this connection.</summary>

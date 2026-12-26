@@ -127,6 +127,182 @@ public sealed class QuicLossTests
     }
 
 
+    [TestMethod]
+    public void AnUnusedWindowDoesNotGrowOverManyRoundTrips()
+    {
+        foreach (ICongestionController controller in Controllers())
+        {
+            var loss = new QuicLossRecovery(controller);
+            DateTimeOffset clock = Now;
+            ulong number = 0;
+            for (int round = 0; round < 1000; round++)
+            {
+                long flight = Math.Min(controller.CongestionWindow, QuicFlow.OneRttFlightCap);
+                SendRound(loss, flight, clock, ref number, out DateTimeOffset ackedAt);
+                clock = ackedAt + TimeSpan.FromMilliseconds(10);
+            }
+
+            Assert.IsTrue(controller.CongestionWindow <= 512 * 1024, controller.GetType().Name + " window " + controller.CongestionWindow);
+            Assert.IsTrue(controller.CongestionWindow > 256 * 1024, controller.GetType().Name + " window did not grow at all");
+        }
+    }
+
+    [TestMethod]
+    public void AfterALossTheWindowDoesNotSnapBackInOneHundredMilliseconds()
+    {
+        foreach (ICongestionController controller in Controllers())
+        {
+            var loss = new QuicLossRecovery(controller);
+            DateTimeOffset clock = Now;
+            ulong number = 0;
+            for (int round = 0; round < 270; round++)
+            {
+                long flight = Math.Min(controller.CongestionWindow, QuicFlow.OneRttFlightCap);
+                SendRound(loss, flight, clock, ref number, out DateTimeOffset ackedAt);
+                clock = ackedAt + TimeSpan.FromMilliseconds(1);
+            }
+
+            long oldWindow = Math.Min(controller.CongestionWindow, 2L * QuicFlow.OneRttFlightCap);
+            Assert.IsTrue(oldWindow > 256 * 1024);
+            const int packet = 1024;
+            int count = QuicFlow.OneRttFlightCap / packet;
+            DateTimeOffset sentAt = clock;
+            ulong first = number;
+            for (int i = 0; i < count; i++)
+            {
+                loss.OnPacketSent(QuicPacketKind.OneRtt, number++, packet, sentAt, Payload());
+            }
+
+            const int hole = 5;
+            var ranges = new QuicAckRange[2];
+            ranges[0] = new QuicAckRange { Length = (ulong)(count - hole - 2) };
+            ranges[1] = new QuicAckRange { Gap = 0, Length = (ulong)(hole - 1) };
+            DateTimeOffset lossAt = sentAt + TimeSpan.FromMilliseconds(1);
+            Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, first + (ulong)(count - 1), TimeSpan.Zero, ranges, 2, lossAt));
+            Assert.AreEqual(1, loss.DeclaredLost);
+            Assert.IsTrue(controller.CongestionWindow < oldWindow);
+
+            clock = lossAt + TimeSpan.FromMilliseconds(1);
+            while (clock - lossAt < TimeSpan.FromMilliseconds(100))
+            {
+                long flight = Math.Min(controller.CongestionWindow, QuicFlow.OneRttFlightCap);
+                SendRound(loss, flight, clock, ref number, out DateTimeOffset ackedAt);
+                clock = ackedAt;
+            }
+
+            Assert.IsTrue(controller.CongestionWindow < oldWindow, controller.GetType().Name + " window " + controller.CongestionWindow + " old " + oldWindow);
+        }
+    }
+
+    [TestMethod]
+    public void AFilledWindowStillDoublesEachRoundTripInSlowStart()
+    {
+        foreach (ICongestionController controller in Controllers())
+        {
+            var loss = new QuicLossRecovery(controller);
+            DateTimeOffset clock = Now;
+            ulong number = 0;
+            long previous = controller.CongestionWindow;
+            for (int round = 0; round < 5; round++)
+            {
+                SendRound(loss, previous, clock, ref number, out DateTimeOffset ackedAt);
+                clock = ackedAt + TimeSpan.FromMilliseconds(10);
+                Assert.AreEqual(previous * 2, controller.CongestionWindow, controller.GetType().Name + " round " + round);
+                previous = controller.CongestionWindow;
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AnIdleConnectionSendingOneSmallPacketPerRoundTripDoesNotGrow()
+    {
+        foreach (ICongestionController controller in Controllers())
+        {
+            var loss = new QuicLossRecovery(controller);
+            DateTimeOffset clock = Now;
+            ulong number = 0;
+            for (int round = 0; round < 200; round++)
+            {
+                loss.OnPacketSent(QuicPacketKind.OneRtt, number, 100, clock, Payload());
+                var ranges = new QuicAckRange[1];
+                ranges[0] = new QuicAckRange { Length = 0 };
+                DateTimeOffset ackedAt = clock + TimeSpan.FromMilliseconds(10);
+                Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, number, TimeSpan.Zero, ranges, 1, ackedAt));
+                number++;
+                clock = ackedAt + TimeSpan.FromMilliseconds(10);
+            }
+
+            Assert.AreEqual(12000, controller.CongestionWindow, controller.GetType().Name);
+        }
+    }
+
+    [TestMethod]
+    public void SeveralAcknowledgementPiecesInOneRoundTripDoNotStopSlowStart()
+    {
+        foreach (ICongestionController controller in Controllers())
+        {
+            var loss = new QuicLossRecovery(controller);
+            DateTimeOffset clock = Now;
+            ulong number = 0;
+            SendRoundInPieces(loss, 12000, clock, ref number, out DateTimeOffset firstAcked);
+            Assert.AreEqual(24000, controller.CongestionWindow, controller.GetType().Name + " first round");
+            clock = firstAcked + TimeSpan.FromMilliseconds(20);
+            SendRoundInPieces(loss, 24000, clock, ref number, out _);
+            Assert.AreEqual(48000, controller.CongestionWindow, controller.GetType().Name + " second round");
+        }
+    }
+
+    private static ICongestionController[] Controllers() => [new QuicNewReno(), new QuicCubic()];
+
+    private static QuicPlaintextSpans Payload() => QuicPlaintextSpans.FromCopy([0x01], 1, pooled: false);
+
+    private static void SendRound(QuicLossRecovery loss, long bytes, DateTimeOffset sentAt, ref ulong number, out DateTimeOffset ackedAt)
+    {
+        const int packet = 1024;
+        long remaining = bytes;
+        var numbers = new System.Collections.Generic.List<ulong>();
+        while (remaining > 0)
+        {
+            int size = (int)Math.Min(remaining, packet);
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, size, sentAt, Payload());
+            numbers.Add(number);
+            number++;
+            remaining -= size;
+        }
+
+        Assert.IsTrue(numbers.Count > 0);
+        DateTimeOffset ackAt = sentAt + TimeSpan.FromMilliseconds(1);
+        foreach (ulong packetNumber in numbers)
+        {
+            var ranges = new QuicAckRange[1];
+            ranges[0] = new QuicAckRange { Length = 0 };
+            Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, packetNumber, TimeSpan.Zero, ranges, 1, ackAt));
+        }
+
+        ackedAt = ackAt;
+    }
+
+    private static void SendRoundInPieces(QuicLossRecovery loss, int bytes, DateTimeOffset sentAt, ref ulong number, out DateTimeOffset lastAck)
+    {
+        const int packet = 1200;
+        int count = bytes / packet;
+        ulong first = number;
+        for (int i = 0; i < count; i++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number++, packet, sentAt, Payload());
+        }
+
+        DateTimeOffset ackAt = sentAt + TimeSpan.FromMilliseconds(1);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, first, TimeSpan.Zero, Ranges(0), 1, ackAt));
+        ackAt += TimeSpan.FromMilliseconds(1);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, first + 4, TimeSpan.Zero, Ranges(3), 1, ackAt));
+        ackAt += TimeSpan.FromMilliseconds(1);
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, first + (ulong)(count - 1), TimeSpan.Zero, Ranges((ulong)(count - 6)), 1, ackAt));
+        lastAck = ackAt;
+    }
+
+    private static QuicAckRange[] Ranges(ulong length) => [new QuicAckRange { Length = length }];
+
     private static QuicPlaintextSpans Spans(byte[] payload) => QuicPlaintextSpans.FromCopy(payload, payload.Length, pooled: false);
     private static TimeSpan ProbeTimeout()
     {

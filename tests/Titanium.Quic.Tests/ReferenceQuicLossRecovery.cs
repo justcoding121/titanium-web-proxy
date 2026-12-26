@@ -52,6 +52,10 @@ internal sealed class ReferenceQuicLossRecovery
 
     private readonly ulong?[] _largestAcked = new ulong?[4];
 
+    private long _roundPeak;
+
+    private DateTimeOffset _roundStart = DateTimeOffset.MinValue;
+
     private TimeSpan _smoothed = InitialRtt;
 
     private TimeSpan _rttvar = TimeSpan.FromTicks(InitialRtt.Ticks / 2);
@@ -209,6 +213,17 @@ internal sealed class ReferenceQuicLossRecovery
             _controller.OnSent(bytes);
         }
 
+        if (_roundStart == DateTimeOffset.MinValue)
+        {
+            _roundStart = sent;
+        }
+
+        long flightBytes = _controller.BytesInFlight;
+        if (flightBytes > _roundPeak)
+        {
+            _roundPeak = flightBytes;
+        }
+
         Arm(sent);
     }
 
@@ -245,9 +260,19 @@ internal sealed class ReferenceQuicLossRecovery
         // Losses first, as in RFC 9002 A.7: the controller cuts its window from the bytes in flight, and those must still
         // hold what this acknowledgement covers. Taken afterwards, a cut leaves almost nothing of the window.
         DeclareLost(space, now);
+        bool roundEnded = acked.Any && acked.LastSent > _roundStart;
+        long flightBeforeAck = _controller.BytesInFlight;
+        long peak = _roundPeak;
         if (acked.Bytes > 0)
         {
-            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow);
+            bool used = _controller.CongestionWindow < 2 * peak;
+            _controller.OnAcked(acked.Bytes, acked.LastSent, now, grow && used);
+        }
+
+        if (roundEnded)
+        {
+            _roundStart = now;
+            _roundPeak = flightBeforeAck;
         }
 
         _ptoCount = 0;

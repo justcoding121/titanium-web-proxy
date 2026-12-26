@@ -99,8 +99,8 @@ public sealed class QuicPacingIntegrationTests
         Assert.IsTrue(client.CongestionWindow > client.MinimumWindow * 2,
             "the opening window is already wider than twice the minimum, got " + client.CongestionWindow);
 
-        Assert.IsTrue(QuicPacer.Required(client.SmoothedRtt, client.HasRoundTripSample, client.CongestionWindow,
-                client.MinimumWindow),
+        Assert.IsTrue(QuicPacer.Required(client.SmoothedRtt, client.MinRtt, client.HasRoundTripSample,
+                client.CongestionWindow, client.MinimumWindow),
             "this connection's own values make pacing apply");
 
         // The identical connection on a zero-delay loopback path stands the guard down, which is the zero-regression case.
@@ -112,7 +112,7 @@ public sealed class QuicPacingIntegrationTests
         DateTimeOffset loopTime = Now;
         Assert.IsTrue(Run(loopClient, loopServer, loopSim, LoopbackPath, ref loopTime,
             static (left, right) => left.HandshakeComplete && right.HandshakeComplete));
-        Assert.IsFalse(QuicPacer.Required(loopClient.SmoothedRtt, loopClient.HasRoundTripSample,
+        Assert.IsFalse(QuicPacer.Required(loopClient.SmoothedRtt, loopClient.MinRtt, loopClient.HasRoundTripSample,
                 loopClient.CongestionWindow, loopClient.MinimumWindow),
             "a loopback round trip under the floor never pays for pacing");
     }
@@ -171,6 +171,66 @@ public sealed class QuicPacingIntegrationTests
         Assert.IsFalse(client.PathMtuProbeInFlight);
     }
 
+    [TestMethod]
+    public void A256KiBBodyWithTwentyMillisecondLateTimersFinishesQuickly()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        // 25 ms each way is a 50 ms round trip; every connection timer fires 20 ms after its deadline.
+        var sim = new QuicSimulator { Delay = TimeSpan.FromMilliseconds(25) };
+        client.StartClient(WanPath, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        DateTimeOffset time = Now;
+        Assert.IsTrue(RunLate(client, server, sim, WanPath, ref time,
+            static (left, right) => left.HandshakeComplete && right.HandshakeComplete));
+
+        const int bytes = 256 * 1024;
+        Assert.AreEqual(bytes, client.SendStream(0, new byte[bytes]));
+        DateTimeOffset started = time;
+        Assert.IsTrue(RunLate(client, server, sim, WanPath, ref time,
+            static (_, right) => right.ReceivedStreamLength >= 256 * 1024));
+        TimeSpan elapsed = time - started;
+        // Simulated time, so this is exact: 271 ms. A pacer that drops the credit of a late wake-up needs 321 ms.
+        Assert.IsTrue(elapsed <= TimeSpan.FromMilliseconds(300),
+            "the 256 KiB body took " + elapsed.TotalMilliseconds + " ms, above 6 round trips of 50 ms");
+    }
+
+    [TestMethod]
+    public void ALocalPathStaysUnpacedWhenLoadRaisesTheSmoothedRoundTrip()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        var sim = new QuicSimulator { Delay = TimeSpan.FromTicks(1000) };
+        client.StartClient(WanPath, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        DateTimeOffset time = Now;
+        Assert.IsTrue(Run(client, server, sim, WanPath, ref time,
+            static (left, right) => left.HandshakeComplete && right.HandshakeComplete));
+
+        Assert.IsTrue(client.HasRoundTripSample);
+        Assert.IsTrue(client.MinRtt < TimeSpan.FromMilliseconds(1),
+            "the opening sample is a local path, got " + client.MinRtt.TotalMilliseconds + " ms");
+        Assert.IsTrue(client.SmoothedRtt < TimeSpan.FromMilliseconds(1));
+
+        // Delayed acknowledgements raise the smoothed round trip well above the LAN floor while the path stays local.
+        sim.Delay = TimeSpan.FromMilliseconds(20);
+        const int bytes = 256 * 1024;
+        Assert.AreEqual(bytes, client.SendStream(0, new byte[bytes]));
+        Assert.IsTrue(Run(client, server, sim, WanPath, ref time,
+            static (_, right) => right.ReceivedStreamLength >= bytes,
+            core => Assert.IsNull(core.PacerNextSendForTest,
+                "a local path judged by its minimum round trip never publishes a pacing deadline")));
+
+        Assert.IsTrue(client.MinRtt < TimeSpan.FromMilliseconds(1),
+            "the minimum round trip still describes the local path, got " + client.MinRtt.TotalMilliseconds + " ms");
+        Assert.IsTrue(client.SmoothedRtt >= QuicPacer.LanRoundTripFloor,
+            "the delayed acknowledgements raised the smoothed round trip above the floor, got " + client.SmoothedRtt.TotalMilliseconds + " ms");
+        Assert.IsTrue(client.CongestionWindow > client.MinimumWindow * 2);
+        Assert.IsNull(client.PacerNextSendForTest);
+    }
+
     /// <summary>The pacing deadline this connection published, when it is still ahead of <paramref name="now" />.</summary>
     private static DateTimeOffset? NextPacingDeadline(QuicConnectionCore core, DateTimeOffset now) =>
         core.NextTimeout() is DateTimeOffset due && due > now && due - now < TimeSpan.FromMilliseconds(500)
@@ -216,6 +276,55 @@ public sealed class QuicPacingIntegrationTests
         QuicSimulator sim,
         in PathInfo path,
         ref DateTimeOffset time,
+        Func<QuicConnectionCore, QuicConnectionCore, bool> done,
+        Action<QuicConnectionCore>? observe = null)
+    {
+        var limit = time + TimeSpan.FromSeconds(30);
+        var buffer = new byte[16384];
+        while (time <= limit)
+        {
+            if (client.IsClosed || server.IsClosed)
+            {
+                return false;
+            }
+
+            for (var round = 0; round < 8; round++)
+            {
+                while (client.PollTransmit(time, buffer, out _) is int clientCount && clientCount > 0)
+                {
+                    sim.Submit(toServer: true, buffer.AsSpan(0, clientCount), time);
+                }
+
+                while (server.PollTransmit(time, buffer, out _) is int serverCount && serverCount > 0)
+                {
+                    sim.Submit(toServer: false, buffer.AsSpan(0, serverCount), time);
+                }
+
+                sim.Deliver(server, toServer: true, time, path);
+                sim.Deliver(client, toServer: false, time, path);
+            }
+
+            observe?.Invoke(client);
+            if (done(client, server))
+            {
+                return true;
+            }
+
+            DateTimeOffset? jump = Soonest(Soonest(client.NextTimeout(), server.NextTimeout()), sim.NextDelivery());
+            time = jump is DateTimeOffset at && at > time ? at : time + TimeSpan.FromMilliseconds(5);
+            client.HandleTimeout(time);
+            server.HandleTimeout(time);
+        }
+
+        return false;
+    }
+
+    private static bool RunLate(
+        QuicConnectionCore client,
+        QuicConnectionCore server,
+        QuicSimulator sim,
+        in PathInfo path,
+        ref DateTimeOffset time,
         Func<QuicConnectionCore, QuicConnectionCore, bool> done)
     {
         var limit = time + TimeSpan.FromSeconds(30);
@@ -248,14 +357,18 @@ public sealed class QuicPacingIntegrationTests
                 return true;
             }
 
-            DateTimeOffset? jump = Soonest(Soonest(client.NextTimeout(), server.NextTimeout()), sim.NextDelivery());
-            time = jump is DateTimeOffset at && at > time ? at : time + TimeSpan.FromMilliseconds(5);
+            DateTimeOffset? jump = Soonest(
+                Soonest(Late(client.NextTimeout()), Late(server.NextTimeout())),
+                sim.NextDelivery());
+            time = jump is DateTimeOffset at && at > time ? at : time + TimeSpan.FromMilliseconds(1);
             client.HandleTimeout(time);
             server.HandleTimeout(time);
         }
 
         return false;
     }
+
+    private static DateTimeOffset? Late(DateTimeOffset? due) => due + TimeSpan.FromMilliseconds(20);
 
     private static DateTimeOffset? Soonest(DateTimeOffset? left, DateTimeOffset? right)
     {
