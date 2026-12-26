@@ -1010,7 +1010,7 @@ internal sealed class H3OneThreadHttpDriver
     {
         // Owned relay buffers stay rented until the peer acknowledges the frames, so unsent
         // stream bytes drop to zero after a flush while memory is still held.
-        return BodyQueued() >= BodyHighWater || _relayHeld >= BodyHeldHighWater;
+        return BodyQueued() >= BodyHighWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater;
     }
 
     private void PauseForRoom()
@@ -1035,7 +1035,7 @@ internal sealed class H3OneThreadHttpDriver
         _bytesSinceFlush = 0;
         int unsent = _stream.StreamSendUnsent;
         int pending = _stream.StreamSendPending;
-        if (unsent >= BodyLowWater || pending >= BodyLowWater || _relayHeld >= BodyHeldHighWater)
+        if (unsent >= BodyLowWater || pending >= BodyLowWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater)
         {
             _loop.AddPausedWriter(_resumeFromRoom);
             return;
@@ -1158,7 +1158,7 @@ internal sealed class H3OneThreadHttpDriver
         _relayHandedOff = false;
         Interlocked.Increment(ref RelayBuffersRentedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, buffer.Length);
-        _relayHeld += buffer.Length;
+        Interlocked.Add(ref _relayHeld, buffer.Length);
         return buffer;
     }
 
@@ -1166,7 +1166,7 @@ internal sealed class H3OneThreadHttpDriver
     {
         Interlocked.Increment(ref RelayBuffersReturnedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, -buffer.Length);
-        _relayHeld -= buffer.Length;
+        Interlocked.Add(ref _relayHeld, -buffer.Length);
         _connection.ServerForRunner.BufferPool.ReturnBuffer(buffer);
         if (ReferenceEquals(_relayBuf, buffer))
         {
