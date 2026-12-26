@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Titanium.Quic;
 
@@ -452,9 +453,7 @@ internal sealed partial class QuicConnectionCore
             return;
         }
 
-        PathState state = _paths[index];
-        state.Validated = true;
-        _paths[index] = state;
+        CollectionsMarshal.AsSpan(_paths)[index].Validated = true;
     }
 
     internal readonly struct TransmitTail
@@ -827,9 +826,7 @@ internal sealed partial class QuicConnectionCore
 
     private void NoteSent(in Staged staged, int pathIndex, out PathInfo path)
     {
-        PathState state = _paths[pathIndex];
-        state.Sent += staged.Length;
-        _paths[pathIndex] = state;
+        CollectionsMarshal.AsSpan(_paths)[pathIndex].Sent += staged.Length;
         path = staged.Path;
         if (staged.Exempt && !staged.Pmtu && !staged.Probe && QuicPathCounters.Enabled)
         {
@@ -1060,9 +1057,7 @@ internal sealed partial class QuicConnectionCore
             return;
         }
 
-        PathState state = _paths[index];
-        state.Received += length;
-        _paths[index] = state;
+        CollectionsMarshal.AsSpan(_paths)[index].Received += length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1074,7 +1069,7 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        PathState state = _paths[pathIndex];
+        ref readonly PathState state = ref CollectionsMarshal.AsSpan(_paths)[pathIndex];
         if (!_limitAmplification || state.Validated)
         {
             return true;
