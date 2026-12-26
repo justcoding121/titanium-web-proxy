@@ -151,19 +151,48 @@ internal sealed class QuicPacketProtector : IDisposable
 
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
-        Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
+        if (!QuicPathCounters.Enabled)
+        {
+            return SealFast(destination, headerLength, packetNumberOffset, packetNumber, nonce, plaintext, plaintextLength, batch);
+        }
+
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
-        bool probe = QuicPathCounters.Enabled;
-        long started = probe ? Stopwatch.GetTimestamp() : 0;
+        long started = Stopwatch.GetTimestamp();
+        Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
         if (!EncryptSpans(nonce, plaintext, plaintextLength, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength], batch))
         {
             destination[..(headerLength + plaintextLength + 16)].Clear();
             return 0;
         }
 
-        if (probe)
+        QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintextLength);
+
+        int total = headerLength + plaintextLength + 16;
+        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
         {
-            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintextLength);
+            return 0;
+        }
+
+        return total;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SealFast(
+        Span<byte> destination,
+        int headerLength,
+        int packetNumberOffset,
+        ulong packetNumber,
+        ReadOnlySpan<byte> nonce,
+        ReadOnlySpan<QuicPlaintextSpan> plaintext,
+        int plaintextLength,
+        in OpenSslAesGcm.EncryptBatch batch)
+    {
+        _ = packetNumber;
+        Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
+        if (!EncryptSpans(nonce, plaintext, plaintextLength, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength], batch))
+        {
+            destination[..(headerLength + plaintextLength + 16)].Clear();
+            return 0;
         }
 
         int total = headerLength + plaintextLength + 16;

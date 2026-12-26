@@ -4632,27 +4632,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private static int ShortPacketOverhead(int destinationIdLength) => 1 + destinationIdLength + 2 + 16;
 
     // The writer leaves the offset out at zero, and a full frame always carries a two-byte length.
-    private static int StreamFrameHeaderSize(ulong streamId, ulong offset) => 1 + VarIntSize(streamId) + (offset == 0 ? 0 : VarIntSize(offset)) + 2;
+    private static int StreamFrameHeaderSize(ulong streamId, ulong offset) =>
+        1 + QuicVarInt.Size(streamId) + (offset == 0 ? 0 : QuicVarInt.Size(offset)) + 2;
 
-    private static int VarIntSize(ulong value)
-    {
-        if (value < 64)
-        {
-            return 1;
-        }
-
-        if (value < 16384)
-        {
-            return 2;
-        }
-
-        if (value < 1073741824)
-        {
-            return 4;
-        }
-
-        return 8;
-    }
+    private static int VarIntSize(ulong value) => QuicVarInt.Size(value);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)

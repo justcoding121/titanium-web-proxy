@@ -4861,19 +4861,27 @@ internal sealed class QuicConnectionSession : IDisposable
         int count = 0;
         int budgetUsed = 0;
         int copyAt = 0;
-        while (count < MaxPacketsPerDrain)
+        _core.BeginSendBatch();
+        try
         {
-            DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
-            if (step == DrainStep.More)
+            while (count < MaxPacketsPerDrain)
             {
-                more = true;
-                break;
-            }
+                DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
+                if (step == DrainStep.More)
+                {
+                    more = true;
+                    break;
+                }
 
-            if (step == DrainStep.Stop)
-            {
-                break;
+                if (step == DrainStep.Stop)
+                {
+                    break;
+                }
             }
+        }
+        finally
+        {
+            _core.EndSendBatch();
         }
 
         if (count >= MaxPacketsPerDrain && _core.HasPendingTransmit())
