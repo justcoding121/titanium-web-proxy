@@ -191,11 +191,32 @@ public sealed class QuicCompactSentRecordTests
 
         Assert.IsTrue(ring.TryTake(73, out QuicCompactSentRecord taken));
         Assert.AreEqual(73UL, taken.Number);
+        send.ReleaseRange(taken.Offset, taken.Length);
         Assert.IsFalse(ring.TryGet(73, out _));
         Assert.AreEqual(36, ring.Count);
 
         ring.ReleaseAll();
         Assert.AreEqual(0, ring.Count);
+        send.Collect();
+        Assert.AreEqual(0, send.PooledBlockCount);
+    }
+
+    [TestMethod]
+    public void RingTryTakeLeavesTheRangeForTheRetransmission()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[64]);
+        send.Frame(64);
+        send.RetainRange(0, 4);
+        ring.Add(new QuicCompactSentRecord { Number = 1, StreamId = 0, Buffer = send, Offset = 0, Length = 4 });
+
+        Assert.IsTrue(ring.TryTake(1, out QuicCompactSentRecord taken));
+        Assert.AreEqual(1UL, taken.Number);
+        send.Collect();
+        Assert.AreEqual(1, send.PooledBlockCount, "TryTake hands the retained stream range to the retransmission");
+
+        send.ReleaseRange(taken.Offset, taken.Length);
         send.Collect();
         Assert.AreEqual(0, send.PooledBlockCount);
     }

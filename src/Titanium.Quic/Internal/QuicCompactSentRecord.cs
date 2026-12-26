@@ -144,7 +144,7 @@ internal sealed class QuicCompactSentRing
                 }
 
                 record = _slots[Index(pos)];
-                RemoveAt(pos);
+                RemoveAt(pos, release: false);
                 return true;
             }
 
@@ -162,7 +162,7 @@ internal sealed class QuicCompactSentRing
             }
 
             record = slot;
-            RemoveAt(pos);
+            RemoveAt(pos, release: false);
             return true;
         }
 
@@ -297,11 +297,15 @@ internal sealed class QuicCompactSentRing
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void RemoveAt(long position)
+    private void RemoveAt(long position, bool release = true)
     {
         int index = Index(position);
         QuicCompactSentRecord slot = _slots[index];
-        ReleaseSlot(in slot);
+        if (release)
+        {
+            ReleaseSlot(in slot);
+        }
+
         _slots[index] = new QuicCompactSentRecord { Number = slot.Number, Flags = QuicCompactSentRecord.FlagRemoved };
         _count--;
         if (_count == 0)
