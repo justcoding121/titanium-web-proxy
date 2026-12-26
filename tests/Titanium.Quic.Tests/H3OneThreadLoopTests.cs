@@ -2111,6 +2111,75 @@ public sealed partial class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task CrossShardDatagramAndFlushRouteToTheOwningLoop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop owner = ManagedQuicListener.LoopForTest(pair.Server)!;
+        ManagedQuicListener.Tracked tracked = (ManagedQuicListener.Tracked)listener.TrackedForTest(pair.Server)!;
+        using var foreignTransport = new IdleTestTransport();
+        var foreignShard = new ManagedQuicListener.UdpShard(foreignTransport, ManagedQuicListener.ReceiveReactorPool.Shared);
+        var foreign = new ManagedQuicListener.OneThreadLoop(listener, foreignShard, 0);
+        foreign.Start();
+        try
+        {
+            byte[] datagram = new byte[2 + tracked.LocalId.Length];
+            datagram[0] = 0x40;
+            tracked.LocalId.CopyTo(datagram, 1);
+            int postsBefore = owner.OffThreadPostsForTest;
+            int flushesBefore = session.LoopFlushCountForTest;
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            foreign.Post(() =>
+            {
+                foreign.AcceptDatagramForTest(datagram, new IPEndPoint(IPAddress.Loopback, 9));
+                foreign.FlushPosted(session);
+                done.TrySetResult(true);
+            });
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while ((owner.OffThreadPostsForTest == postsBefore || session.LoopFlushCountForTest == flushesBefore)
+                && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(5);
+            }
+
+            Assert.IsTrue(owner.OffThreadPostsForTest > postsBefore, "the cross-shard datagram was posted to the owning loop");
+            Assert.IsTrue(session.LoopFlushCountForTest > flushesBefore, "the cross-shard flush ran on the owning loop");
+            Assert.AreEqual(0, foreign.OwnedCountForTest, "the foreign loop does not own the connection");
+            await EchoOnce(pair);
+        }
+        finally
+        {
+            foreign.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task RoutedDatagramAfterLoopExitIsDropped()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener owner = InjectedOwner(certificate);
+        try
+        {
+            using var transport = new IdleTestTransport();
+            var shard = new ManagedQuicListener.UdpShard(transport, ManagedQuicListener.ReceiveReactorPool.Shared);
+            var loop = new ManagedQuicListener.OneThreadLoop(owner, shard, 0);
+            loop.Stop();
+            loop.RouteDatagram(new byte[] { 0x40, 0 }, new IPEndPoint(IPAddress.Loopback, 9));
+        }
+        finally
+        {
+            await owner.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task LoopTestHooksTimeOutWhenTheLoopCannotRunThem()
     {
         RequireLinuxLoop();

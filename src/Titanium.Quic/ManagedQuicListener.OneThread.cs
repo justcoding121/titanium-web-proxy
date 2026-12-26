@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1196,6 +1197,45 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        /// <summary>Test hook. Handles one datagram as if its shard had just received it on this loop.</summary>
+        internal void AcceptDatagramForTest(ReadOnlySpan<byte> datagram, IPEndPoint remote) =>
+            _ = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote).AsTask().GetAwaiter().GetResult();
+
+        internal void RouteDatagram(ReadOnlySpan<byte> datagram, IPEndPoint remote)
+        {
+            int length = datagram.Length;
+            byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+            datagram.CopyTo(copy);
+            Post(() => AcceptRoutedDatagram(copy, length, remote));
+        }
+
+        private void AcceptRoutedDatagram(byte[] datagram, int length, IPEndPoint remote)
+        {
+            Tracked? tracked = null;
+            try
+            {
+                if (IsCurrent)
+                {
+                    ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram.AsSpan(0, length), remote, routeToOwner: false);
+                    tracked = pending.IsCompletedSuccessfully
+                        ? pending.Result
+                        : pending.AsTask().GetAwaiter().GetResult();
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(datagram);
+            }
+
+            if (tracked is null)
+            {
+                return;
+            }
+
+            FinishOnLoop(tracked);
+            tracked.Session.FlushPeerAccept();
+        }
+
         private void AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
         {
             Tracked? tracked;
@@ -1358,6 +1398,12 @@ public sealed partial class ManagedQuicListener
         {
             if (!IsCurrent)
             {
+                return;
+            }
+
+            if (session.OneThreadLoop is OneThreadLoop owner && !ReferenceEquals(owner, this))
+            {
+                owner.QueuePendingFlush(session);
                 return;
             }
 

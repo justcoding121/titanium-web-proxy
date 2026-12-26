@@ -1290,7 +1290,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     // The one-thread loop already owns this datagram. Handshake and established packets stay on that thread.
     // The certificate callback is posted off the loop; the result is posted back.
-    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote)
+    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true)
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
@@ -1349,6 +1349,14 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 FaultNextHandshakeForTest = false;
                 tracked.Session.FaultNextHandleForTest = true;
             }
+        }
+
+        if (routeToOwner && tracked.Loop is OneThreadLoop owner && !owner.IsCurrent)
+        {
+            // A rebound source tuple can hash to another SO_REUSEPORT shard. The connection
+            // stays owned by the loop that accepted it, so hand the datagram to that loop.
+            owner.RouteDatagram(datagram, remote);
+            return new ValueTask<Tracked?>((Tracked?)null);
         }
 
         try
