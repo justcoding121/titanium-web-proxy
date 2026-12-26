@@ -266,7 +266,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // SO_REUSEPORT receive parallelism that fixed the upload path while bounding the dedicated reactor threads and the
     // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
     private const int MaxShardCount = 4;
-    private const int MaxOneThreadShardCount = 8;
+    private const int MaxOneThreadShardCount = 6;
 
     private static IUdpPacketTransport OpenListenerTransport(ManagedQuicListenerOptions options, IPEndPoint local)
     {
