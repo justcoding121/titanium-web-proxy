@@ -683,6 +683,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         CloseShardWake(shard);
+        MoveWakeToLivingShard(shard);
         ReportFault(error);
 
         TaskCompletionSource<ManagedQuicConnection>[]? waiters = null;
@@ -1940,6 +1941,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NoteNextTimeout(Tracked tracked, long dueTicks)
     {
+        bool earliest = false;
         lock (_deadlineGate)
         {
             if (dueTicks == 0)
@@ -1957,27 +1959,85 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 _cachedMin = dueTicks;
                 _minHolder = tracked;
                 _deadlineDirty = false;
+                earliest = true;
+            }
+            else if (dueTicks == _cachedMin)
+            {
+                // Another thread's recompute can read the published deadline before this call. It does not arm the timer.
+                earliest = true;
             }
             else if (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin)
             {
                 _deadlineDirty = true;
             }
-
         }
 
-        // A deadline that disappeared, or moved later, leaves the one-shot timer alone. It fires, sees the real earliest
-        // time, and either arms for that or stays off. An injected listener has no receive loop to miss the arm.
-        if (dueTicks != 0 && !_injected)
+        // Only the earliest deadline can move a one-shot timer earlier. A later deadline is already covered by the armed
+        // earliest (or sooner), and when that timer fires it recomputes the earliest across all connections. A deadline
+        // that disappeared or moved later also leaves the timer alone. An injected listener has no receive loop to miss
+        // the arm.
+        if (earliest && !_injected)
         {
-            UdpShard shard = tracked.Shard ?? _shards[0];
+            ArmWake(tracked.Shard ?? _shards[0], dueTicks);
+        }
+    }
+
+    // One armed timer covers the connections of every shard, so a deadline whose own shard is gone goes to a living one.
+    private void ArmWake(UdpShard preferred, long dueTicks)
+    {
+        if (Volatile.Read(ref preferred.WakeClosed) == 0)
+        {
+            QuicDeadlineWake wake = EnsureWake(preferred);
+            if (!ReferenceEquals(wake, ClosedWake))
+            {
+                wake.Note(dueTicks);
+                if (Volatile.Read(ref preferred.WakeClosed) != 0)
+                {
+                    Volatile.Read(ref preferred.Wake)?.Dispose();
+                }
+
+                return;
+            }
+        }
+
+        for (int i = 0; i < _shards.Length; i++)
+        {
+            UdpShard shard = _shards[i];
             if (Volatile.Read(ref shard.WakeClosed) == 0)
             {
-                EnsureWake(shard).Note(dueTicks);
-                if (Volatile.Read(ref shard.WakeClosed) != 0)
+                QuicDeadlineWake wake = EnsureWake(shard);
+                if (!ReferenceEquals(wake, ClosedWake))
                 {
-                    Volatile.Read(ref shard.Wake)?.Dispose();
+                    wake.Note(dueTicks);
+                    if (Volatile.Read(ref shard.WakeClosed) != 0)
+                    {
+                        Volatile.Read(ref shard.Wake)?.Dispose();
+                    }
+
+                    return;
                 }
             }
+        }
+    }
+
+    // The timer of a dead shard may have been the only one armed. Taking the deadline gate after the shard's wake closed
+    // orders this against NoteNextTimeout: a deadline noted before is read here, and one noted after sees the closed wake.
+    private void MoveWakeToLivingShard(UdpShard dead)
+    {
+        if (_injected)
+        {
+            return;
+        }
+
+        long dueTicks;
+        lock (_deadlineGate)
+        {
+            dueTicks = EarliestWakeTicks();
+        }
+
+        if (dueTicks != long.MaxValue)
+        {
+            ArmWake(dead, dueTicks);
         }
     }
 
@@ -2799,7 +2859,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         lock (_gate)
         {
             string key = Convert.ToHexString(id);
-            var tracked = new Tracked(session, null!, id, key, DateTimeOffset.MaxValue, this);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this);
+            NoteIdLength(id.Length, 1);
+            _connections[key] = tracked;
+            return tracked;
+        }
+    }
+
+    internal object AddConnectionForTest(byte[] id, QuicConnectionSession session, int shardIndex)
+    {
+        lock (_gate)
+        {
+            string key = Convert.ToHexString(id);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this, _shards[shardIndex]);
             NoteIdLength(id.Length, 1);
             _connections[key] = tracked;
             return tracked;

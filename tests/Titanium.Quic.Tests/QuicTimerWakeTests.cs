@@ -85,14 +85,27 @@ public sealed class QuicTimerWakeTests
         try
         {
             ManagedQuicStream writerStream = writerIsServer ? inbound : outbound;
+            int sentBeforeWrite = writerTransport.DatagramsSentTo(writerDestination);
             await writerStream.WriteAsync(new byte[] { 2 }, cancel.Token);
-            DateTimeOffset due = writer.NextTimeout() ?? throw new AssertFailedException("The write did not arm a deadline.");
+            DateTimeOffset writeLimit = DateTimeOffset.UtcNow.AddSeconds(2);
+            DateTimeOffset? next = writer.NextTimeout();
+            while ((writerTransport.DatagramsSentTo(writerDestination) <= sentBeforeWrite
+                    || next is not DateTimeOffset armed
+                    || armed >= DateTimeOffset.UtcNow.AddSeconds(10))
+                && DateTimeOffset.UtcNow < writeLimit)
+            {
+                await Task.Delay(20, cancel.Token);
+                next = writer.NextTimeout();
+            }
+
+            DateTimeOffset due = next ?? throw new AssertFailedException("The write did not arm a deadline.");
             if (idle > TimeSpan.Zero)
             {
                 Assert.IsTrue(due < DateTimeOffset.UtcNow.AddSeconds(10), "the armed deadline must be earlier than the idle wait the loop already started");
             }
 
             int sent = writerTransport.DatagramsSentTo(writerDestination);
+            Assert.IsTrue(sent > sentBeforeWrite, "the written datagram must leave before the probe is counted; before=" + sentBeforeWrite + " sent=" + sent);
             DateTimeOffset limit = due + TimeSpan.FromSeconds(2);
             if (limit > DateTimeOffset.UtcNow.AddSeconds(8))
             {
