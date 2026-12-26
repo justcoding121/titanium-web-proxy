@@ -21,9 +21,47 @@ internal sealed class QuicIdentity
 
     private readonly List<byte[]> _used = [];
 
+    private readonly List<byte[]> _ownedExtra = [];
+
     private byte[]? _lastMarkedId;
 
     private ulong _retirePriorTo;
+
+    private int _shardCount;
+
+    private int _shardIndex;
+
+    private byte _shardMask;
+
+    internal static byte StampShardByte(byte randomByte, int shardIndex, int shardCount, byte mask)
+    {
+        int buckets = 256 / shardCount;
+        int raw = (randomByte % buckets) * shardCount + shardIndex;
+        return (byte)(raw ^ mask);
+    }
+
+    internal void ConfigureShardRouting(int shardIndex, int shardCount, byte mask)
+    {
+        _shardIndex = shardIndex;
+        _shardCount = shardCount;
+        _shardMask = mask;
+    }
+
+    internal void StampIfConfigured(Span<byte> id)
+    {
+        if (_shardCount > 1 && id.Length > 0)
+        {
+            id[0] = StampShardByte(id[0], _shardIndex, _shardCount, _shardMask);
+        }
+    }
+
+    internal void AddOwnedExtra(ReadOnlySpan<byte> id)
+    {
+        if (!id.IsEmpty)
+        {
+            _ownedExtra.Add(id.ToArray());
+        }
+    }
 
     internal int IssuedActive
     {
@@ -111,6 +149,14 @@ internal sealed class QuicIdentity
             }
         }
 
+        foreach (byte[] extra in _ownedExtra)
+        {
+            if (extra.AsSpan().SequenceEqual(id))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -136,6 +182,19 @@ internal sealed class QuicIdentity
             }
         }
 
+        foreach (byte[] extra in _ownedExtra)
+        {
+            if (datagram.Length < extra.Length || !datagram[..extra.Length].SequenceEqual(extra))
+            {
+                continue;
+            }
+
+            if (match is null || extra.Length > match.Length)
+            {
+                match = extra;
+            }
+        }
+
         return match;
     }
 
@@ -144,6 +203,7 @@ internal sealed class QuicIdentity
         byte[] id = new byte[8];
         byte[] token = new byte[16];
         RandomNumberGenerator.Fill(id);
+        StampIfConfigured(id);
         RandomNumberGenerator.Fill(token);
         ulong sequence = (ulong)_issued.Count;
         _issued.Add(new Issued { Sequence = sequence, Id = id });
