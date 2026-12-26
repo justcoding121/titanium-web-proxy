@@ -4345,15 +4345,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int left = record.Length;
         if (left == 0)
         {
-            var fin = new QuicFrame
-            {
-                Kind = QuicFrameKind.Stream,
-                StreamId = record.StreamId,
-                Offset = (ulong)at,
-                HasLength = true,
-                Fin = record.Fin,
-            };
-            int header = QuicFrameWriter.WriteStreamHeader(in fin, frame);
+            int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, 0, record.Fin, frame);
             if (header == 0)
             {
                 return 0;
@@ -4370,25 +4362,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return 0;
             }
 
-            int chunk = Math.Min(left, buffer.UntilBlockEnd(at));
+            int untilEnd = buffer.PayloadView(at, out byte[] array, out int blockOffset);
+            int chunk = Math.Min(left, untilEnd);
             bool last = left == chunk;
-            var stream = new QuicFrame
-            {
-                Kind = QuicFrameKind.Stream,
-                StreamId = record.StreamId,
-                Offset = (ulong)at,
-                HasLength = true,
-                Fin = last && record.Fin,
-                Data = buffer.Read(at, chunk),
-            };
-            int header = QuicFrameWriter.WriteStreamHeader(in stream, frame.AsSpan(headerAt));
+            int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, chunk, last && record.Fin, frame.AsSpan(headerAt));
             if (header == 0)
             {
                 return 0;
             }
 
             _compactSealSpans[spanCount++] = new QuicPlaintextSpan(frame, headerAt, header, null, 0, null);
-            (byte[] array, int blockOffset) = buffer.PayloadSpan(at);
             _compactSealSpans[spanCount++] = new QuicPlaintextSpan(array, blockOffset, chunk, buffer, at, null);
             headerAt += header;
             at += chunk;

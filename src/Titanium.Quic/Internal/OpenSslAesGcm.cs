@@ -269,22 +269,23 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             int at = 0;
             for (int i = 0; i < plaintext.Length; i++)
             {
-                ReadOnlySpan<byte> span = plaintext[i].AsSpan();
-                if (span.Length == 0)
+                ref readonly QuicPlaintextSpan span = ref plaintext[i];
+                int length = span.Length;
+                if (length == 0)
                 {
                     continue;
                 }
 
-                fixed (byte* p = span)
+                fixed (byte* array = span.Array)
                 {
-                    if (EncryptUpdate(ctx, c + at, &outl, p, span.Length, normal) != 1 || outl != span.Length)
+                    if (EncryptUpdate(ctx, c + at, &outl, array + span.Offset, length, normal) != 1 || outl != length)
                     {
                         FailNative(ciphertext, tag);
                         return false;
                     }
                 }
 
-                at += span.Length;
+                at += length;
             }
 
             byte* dummy = stackalloc byte[16];

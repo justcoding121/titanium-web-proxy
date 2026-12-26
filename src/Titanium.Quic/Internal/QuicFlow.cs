@@ -2819,6 +2819,19 @@ internal sealed class QuicSendBuffer
         return (block.Data, block.DataOffset + (int)(at - block.Start));
     }
 
+    /// <summary>
+    /// One block search for a payload span: the pooled array, the offset of <paramref name="at"/>, and the bytes
+    /// remaining in that block.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int PayloadView(long at, out byte[] array, out int offset)
+    {
+        Block block = _blocks[BlockOf(at)];
+        array = block.Data;
+        offset = block.DataOffset + (int)(at - block.Start);
+        return (int)(block.Start + block.Length - at);
+    }
+
     internal int PooledBlockCount => _blocks.Count;
 
     internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
