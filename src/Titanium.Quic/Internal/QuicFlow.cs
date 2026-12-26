@@ -1688,7 +1688,7 @@ internal sealed class QuicFlow
     {
         for (int i = 0; i < _sending.Count; i++)
         {
-            if (_sending[i].Send.Ready > 0)
+            if (_sending[i].Send.Ready > 0 && !_sending[i].Send.Simulated)
             {
                 return true;
             }
@@ -1714,7 +1714,7 @@ internal sealed class QuicFlow
             stream.Send.Collect();
 
             int count = stream.Send.Ready;
-            if (count == 0)
+            if (count == 0 || stream.Send.Simulated)
             {
                 continue;
             }
@@ -2459,6 +2459,11 @@ internal sealed class QuicSendBuffer
 
     private long _end;
 
+    private bool _simulated;
+
+    /// <summary>True for offsets a test hook fabricated without backing bytes, so the framer must leave them alone.</summary>
+    internal bool Simulated => _simulated;
+
     /// <summary>Absolute offset of the next byte handed to a frame.</summary>
     internal long Framed => _framed;
 
@@ -2484,6 +2489,7 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Write(ReadOnlySpan<byte> data)
     {
+        _simulated = false;
         // Blocks the frames have finished with go back to the pool before this write asks for more,
         // so a steady stream reuses them instead of renting a fresh set on every write.
         Collect();
@@ -2534,6 +2540,7 @@ internal sealed class QuicSendBuffer
 
     internal void Adopt(byte[] rented, int offset, int length, Action<byte[]>? returner = null)
     {
+        _simulated = false;
         Collect();
         if (_blocks.Count > 0)
         {
@@ -2612,6 +2619,7 @@ internal sealed class QuicSendBuffer
     internal void FastForward(long offset)
     {
         Discard();
+        _simulated = false;
         _framed = offset;
         _credited = offset;
         _end = offset;
@@ -2621,6 +2629,7 @@ internal sealed class QuicSendBuffer
     internal void SetOffsetsForTest(long framed, long end)
     {
         Discard();
+        _simulated = true;
         _framed = framed;
         _credited = end;
         _end = end;
