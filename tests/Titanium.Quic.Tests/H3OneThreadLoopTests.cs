@@ -725,6 +725,7 @@ public sealed class H3OneThreadLoopTests
         using var watched = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         watched.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        sender.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         using var entered = new ManualResetEventSlim(false);
         int fd = (int)watched.Handle;
         loop.Post(() => loop.WatchOrigin(fd, events =>

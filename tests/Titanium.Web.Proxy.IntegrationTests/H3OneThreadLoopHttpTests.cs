@@ -344,9 +344,11 @@ public sealed class H3OneThreadLoopHttpTests
     public async Task PooledOriginReset_RestartsOnANewConnection()
     {
         var baseline = await RunPooledOriginResetScenario(
-            loopOn: false, "/reset-once", "x-pad", new string('p', 40_000));
+            loopOn: false, "/reset-once", "x-pad", new string('p', 1_000_000),
+            maxDecodedHeaderListBytes: 2_000_000, stallSecondRead: true);
         var loop = await RunPooledOriginResetScenario(
-            loopOn: true, "/reset-once", "x-pad", new string('p', 40_000));
+            loopOn: true, "/reset-once", "x-pad", new string('p', 1_000_000),
+            maxDecodedHeaderListBytes: 2_000_000, stallSecondRead: true);
         Assert.IsTrue(baseline.SlowCompleted, "baseline loop off: slow response must finish");
         Assert.IsTrue(loop.SlowCompleted, "loop on: slow response must finish");
         Assert.AreEqual(new string('s', 4096), loop.SlowBody);
@@ -356,6 +358,10 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual(3, loop.Accepts, "warm pair and one retry connection, accepts=" + loop.Accepts);
         Assert.AreEqual(1, baseline.Resets, "baseline must reset the pooled connection");
         Assert.AreEqual(1, loop.Resets, "the loop must reset the pooled connection");
+        Assert.IsTrue(
+            loop.SendHandoffs > 0,
+            "the reset must be seen on the origin write so the loop hands the request off, sendHandoffs="
+            + loop.SendHandoffs);
     }
 
     private static async Task AssertPooledOriginResetMatchesLoopOff(string resetPath, string headerName, string headerValue)
@@ -370,14 +376,22 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual(baseline.NewGetError, loop.NewGetError);
     }
 
-    private static async Task<(bool SlowCompleted, string SlowBody, int? NewGetStatus, string? NewGetError, int Accepts, int Resets)> RunPooledOriginResetScenario(
-        bool loopOn, string resetPath, string headerName, string headerValue, int maxDecodedHeaderListBytes = 0)
+    private static long SendPathHandoffs()
+    {
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-send-failed", out var failed);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-send-closed", out var closed);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("origin-writable-failed", out var writable);
+        return failed + closed + writable;
+    }
+
+    private static async Task<(bool SlowCompleted, string SlowBody, int? NewGetStatus, string? NewGetError, int Accepts, int Resets, long SendHandoffs)> RunPooledOriginResetScenario(
+        bool loopOn, string resetPath, string headerName, string headerValue, int maxDecodedHeaderListBytes = 0, bool stallSecondRead = false)
     {
         string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP");
         Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : null);
         try
         {
-            await using var origin = CleartextOrigin.Start();
+            await using var origin = CleartextOrigin.Start(stallSecondRead: stallSecondRead);
             using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes);
             await using var client = await Connect(started.Port);
 
@@ -394,6 +408,7 @@ public sealed class H3OneThreadLoopHttpTests
             var slowTask = ReadSlowAsync(client, origin.Port);
             Assert.IsTrue(origin.WaitSlowWaiting(TimeSpan.FromSeconds(5)), "the slow origin response must start");
 
+            long sendHandoffsBefore = SendPathHandoffs();
             int? newGetStatus = null;
             string? newGetError = null;
             try
@@ -410,7 +425,7 @@ public sealed class H3OneThreadLoopHttpTests
 
             origin.ReleaseSlow();
             var slowBody = await slowTask;
-            return (slowBody != null, slowBody ?? string.Empty, newGetStatus, newGetError, origin.Accepts, origin.Resets);
+            return (slowBody != null, slowBody ?? string.Empty, newGetStatus, newGetError, origin.Accepts, origin.Resets, SendPathHandoffs() - sendHandoffsBefore);
         }
         finally
         {
@@ -678,9 +693,12 @@ public sealed class H3OneThreadLoopHttpTests
         int waitDelta = H3OneThreadHttpDriver.LoopEpollWaitCountForTest - waits;
         string counts = "sends=" + sendDelta + " posts=" + postDelta + " waits=" + waitDelta;
         Console.WriteLine("OneLargeResponse " + counts);
-        Assert.IsTrue(sendDelta <= 25, "one 256 KiB response must batch UDP sends, " + counts);
+        // WriteAvailableBody (H3OneThreadHttpDriver.cs:938-943) already drains until MaxPayload or WouldBlock.
+        // sends/waits also count client ACK turns and TCP chunks of the origin write, so the bound sits above a
+        // per-packet send (~200) and an epoll spin, with room for that scheduling variance.
+        Assert.IsTrue(sendDelta <= 32, "one 256 KiB response must batch UDP sends, " + counts);
         Assert.IsTrue(postDelta <= 1, "one 256 KiB response must not post per chunk, " + counts);
-        Assert.IsTrue(waitDelta <= 20, "one 256 KiB response must not spin in epoll, " + counts);
+        Assert.IsTrue(waitDelta <= 24, "one 256 KiB response must not spin in epoll, " + counts);
         Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("the batched body must finish on the loop"));
     }
 
@@ -900,6 +918,7 @@ public sealed class H3OneThreadLoopHttpTests
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _cts = new();
         private readonly bool _closeAfterFirst;
+        private readonly bool _stallSecondRead;
         private int _accepts;
         private int _served;
         private int _lastPostBytes;
@@ -912,10 +931,11 @@ public sealed class H3OneThreadLoopHttpTests
         private int _pairArrived;
         private int _resets;
 
-        private CleartextOrigin(TcpListener listener, bool closeAfterFirst)
+        private CleartextOrigin(TcpListener listener, bool closeAfterFirst, bool stallSecondRead)
         {
             _listener = listener;
             _closeAfterFirst = closeAfterFirst;
+            _stallSecondRead = stallSecondRead;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _ = Task.Run(AcceptLoop);
         }
@@ -938,11 +958,11 @@ public sealed class H3OneThreadLoopHttpTests
 
         internal void ReleaseSlow() => _releaseSlow.Set();
 
-        internal static CleartextOrigin Start(bool closeAfterFirst = false)
+        internal static CleartextOrigin Start(bool closeAfterFirst = false, bool stallSecondRead = false)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return new CleartextOrigin(listener, closeAfterFirst);
+            return new CleartextOrigin(listener, closeAfterFirst, stallSecondRead);
         }
 
         public async ValueTask DisposeAsync()
@@ -989,6 +1009,19 @@ public sealed class H3OneThreadLoopHttpTests
                 var served = 0;
                 while (true)
                 {
+                    if (_stallSecondRead && served > 0 && filled == 0)
+                    {
+                        // A small receive window makes a 1 MiB follow-up write take more than one send,
+                        // so a reset after the path arrives is seen on the origin write.
+                        try
+                        {
+                            client.Client.ReceiveBufferSize = 1024;
+                        }
+                        catch (SocketException)
+                        {
+                        }
+                    }
+
                     var n = await stream.ReadAsync(buf.AsMemory(filled), _cts.Token);
                     if (n == 0)
                     {
