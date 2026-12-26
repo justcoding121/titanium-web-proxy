@@ -229,6 +229,24 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private int _offLoopFlushPosts;
 
+    // A loop-owned session never wakes the shared send reactor. The owning loop marks it dirty for the end of
+    // its turn; another thread posts a coalesced flush to the owning loop instead.
+    private bool TryRouteToOwnedLoop()
+    {
+        if (TryDeferFlushToLoop(wait: false, out _))
+        {
+            return true;
+        }
+
+        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        {
+            return false;
+        }
+
+        loop.MarkDirty(this);
+        return true;
+    }
+
     // On the owning loop, a turn stages every write and acknowledgement and sends once at the end.
     private bool TryDeferSendToTurnEnd()
     {
@@ -2684,12 +2702,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// </summary>
     internal void RequestFlush()
     {
-        if (TryDeferFlushToLoop(wait: false, out _))
-        {
-            return;
-        }
-
-        if (TryDeferSendToTurnEnd())
+        if (TryRouteToOwnedLoop())
         {
             return;
         }
@@ -3093,7 +3106,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return;
         }
 
-        if (TryDeferFlushToLoop(wait: false, out _))
+        if (TryRouteToOwnedLoop())
         {
             return;
         }
@@ -3103,6 +3116,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void WakeSendReactor()
     {
+        if (Volatile.Read(ref _oneThreadLoop) is not null)
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _sendWakeSignaled, 1) == 0)
         {
             SendReactorPool.Enqueue(this);
@@ -3152,7 +3170,9 @@ internal sealed class QuicConnectionSession : IDisposable
         finally
         {
             Volatile.Write(ref _sendClaimed, 0);
-            if (Volatile.Read(ref _sendWakeSignaled) != 0 && Volatile.Read(ref _disposedFlag) == 0)
+            if (Volatile.Read(ref _oneThreadLoop) is null
+                && Volatile.Read(ref _sendWakeSignaled) != 0
+                && Volatile.Read(ref _disposedFlag) == 0)
             {
                 SendReactorPool.Enqueue(this);
             }
@@ -3168,6 +3188,9 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>Test hook. How many times the send reactor woke and processed a signal.</summary>
     internal int ReactorRunsForTest => Volatile.Read(ref _reactorRuns);
+
+    /// <summary>Test hook. Hands the actor back to its scheduler as a reschedule does.</summary>
+    internal void RescheduleActorForTest() => RescheduleActor();
 
     /// <summary>Test hook. The managed id of the send reactor thread, or 0 before it starts.</summary>
     internal int ReactorThreadIdForTest => Volatile.Read(ref _reactorThreadId);
@@ -4548,7 +4571,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
         {
-            loop.Wake();
+            loop.NotifyDisposed();
         }
 
         _stop.Dispose();

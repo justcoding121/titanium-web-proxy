@@ -9,10 +9,9 @@ namespace Titanium.Quic;
 internal static class H3OneThreadGate
 {
     /// <summary>
-    /// The single place the default is later turned on. Leave false until the one-request and load
-    /// measurements in the product plan pass. Nothing else decides the shipping default.
+    /// The shipping default on Linux. Set <c>TITANIUM_H3_ONE_THREAD_LOOP=0</c> to opt out.
     /// </summary>
-    internal const bool DefaultEnabled = false;
+    internal const bool DefaultEnabled = true;
 
     internal const string EnableVariable = "TITANIUM_H3_ONE_THREAD_LOOP";
 
@@ -44,13 +43,25 @@ internal static class H3OneThreadGate
                 return forced > 0;
             }
 
+            string? setting = Environment.GetEnvironmentVariable(EnableVariable);
+            if (string.Equals(setting, "0", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
             return DefaultEnabled
-                || string.Equals(Environment.GetEnvironmentVariable(EnableVariable), "1", StringComparison.Ordinal);
+                || string.Equals(setting, "1", StringComparison.Ordinal);
         }
     }
 
     /// <summary>Test seam. Turns the loop on for this process without editing a workflow.</summary>
     internal static void EnableForTest() => Volatile.Write(ref _testOverride, 1);
+
+    /// <summary>Test seam. Turns the loop off for this process so legacy-path tests run the receive loops. Returns the previous override.</summary>
+    internal static int DisableForTest() => Interlocked.Exchange(ref _testOverride, -1);
+
+    /// <summary>Test seam. Restores a previously saved override value.</summary>
+    internal static void RestoreForTest(int previous) => Volatile.Write(ref _testOverride, previous);
 
     /// <summary>Test seam. Restores the shipping default.</summary>
     internal static void ResetForTest() => Volatile.Write(ref _testOverride, 0);

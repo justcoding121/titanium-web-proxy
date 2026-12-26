@@ -258,11 +258,11 @@ public sealed class QuicReceiveLoopTests
         var buffer = new byte[8];
         Assert.AreEqual(1, await inbound.ReadAsync(buffer, cancel.Token));
 
-        // The next read has nothing to copy and parks. Closing the connection moves the closed flag but wakes nobody;
-        // the listener's timeout tick is where the parked read observes the close.
+        // The next read has nothing to copy and parks. Closing the connection plus the listener's
+        // timeout tick must wake the parked read (whether CloseAsync's own flush or DriveAsync wakes it first).
         Task<int> parked = inbound.ReadAsync(buffer, cancel.Token).AsTask();
+        Assert.IsFalse(parked.IsCompleted, "the empty read must park before close");
         await server.CloseAsync(0, cancel.Token);
-        Assert.IsFalse(parked.IsCompleted, "the close alone did not wake the parked read");
         await listener.DriveAsync(cancel.Token);
         Task finished = await Task.WhenAny(parked, Task.Delay(TimeSpan.FromSeconds(5), cancel.Token));
         Assert.AreSame(parked, finished, "the listener tick did not wake the parked read");

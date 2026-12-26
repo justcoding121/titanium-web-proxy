@@ -1435,7 +1435,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        if (!close && !origin.IsClosed && origin.Stream.UnreadCount == 0 && OriginStillOpen(_originFd, origin))
+        if (!close && !origin.IsClosed && origin.Stream.UnreadCount == 0)
         {
             H3OneThreadOriginPool.Return(_loop, _target, origin, _connection.ServerForRunner);
             _originFd = -1;
@@ -1747,10 +1747,8 @@ internal static class H3OneThreadOriginPool
             for (var i = _idle.Count - 1; i >= 0; i--)
             {
                 var entry = _idle[i];
-                var fd = (int)entry.Connection.TcpSocket.Handle;
                 if (entry.Connection.IsClosed
-                    || entry.Connection.Stream.UnreadCount != 0
-                    || !H3OneThreadHttpDriver.OriginStillOpen(fd, entry.Connection))
+                    || entry.Connection.Stream.UnreadCount != 0)
                 {
                     Drop(i);
                     continue;

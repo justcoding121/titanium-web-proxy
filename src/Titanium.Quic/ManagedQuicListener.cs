@@ -266,6 +266,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // SO_REUSEPORT receive parallelism that fixed the upload path while bounding the dedicated reactor threads and the
     // per-shard socket buffers, which otherwise regressed the body-transfer arms and RSS.
     private const int MaxShardCount = 4;
+    private const int MaxOneThreadShardCount = 6;
 
     private static IUdpPacketTransport OpenListenerTransport(ManagedQuicListenerOptions options, IPEndPoint local)
     {
@@ -279,7 +280,15 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         return UdpTransports.Open(local, ListenerReceiveBufferBytes, options.UseIoUring, ListenerSendBufferBytes, reusePort: true);
     }
 
-    private static int ShardCount() => ShardCountForProcessorCount(Environment.ProcessorCount);
+    private static int ShardCount() => ShardCountForProcessorCount(EffectiveProcessorCount());
+
+    // Linux reports every host CPU through Environment.ProcessorCount even when the process is pinned with taskset.
+    // Reading sched_getaffinity keeps one-thread shards from oversubscribing the cores the process may actually use.
+    internal static int EffectiveProcessorCount()
+    {
+        int affinity = LinuxEpollNative.AffinityCpuCount();
+        return Math.Min(Environment.ProcessorCount, affinity);
+    }
 
     internal static int ShardCountForProcessorCount(int processorCount)
     {
@@ -288,7 +297,8 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             return 1;
         }
 
-        return Math.Clamp(processorCount, 1, MaxShardCount);
+        int maxShards = H3OneThreadGate.IsEnabled ? MaxOneThreadShardCount : MaxShardCount;
+        return Math.Clamp(processorCount, 1, maxShards);
     }
 
     /// <summary>Test hook. The number of UDP receive shards this process would open.</summary>
@@ -1280,7 +1290,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     // The one-thread loop already owns this datagram. Handshake and established packets stay on that thread.
     // The certificate callback is posted off the loop; the result is posted back.
-    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote)
+    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true)
     {
         if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
@@ -1329,16 +1339,42 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         if (created)
         {
             tracked.Session.SetRemote(remote);
+            if (NextHandshakeExceptionForTest is { } handshakeError)
+            {
+                NextHandshakeExceptionForTest = null;
+                tracked.Session.NextHandleExceptionForTest = handshakeError;
+            }
+            else if (FaultNextHandshakeForTest)
+            {
+                FaultNextHandshakeForTest = false;
+                tracked.Session.FaultNextHandleForTest = true;
+            }
         }
 
-        PathInfo path = tracked.Session.CurrentPath();
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-        if (tracked.Session.TakePendingHello(out string serverName))
+        if (routeToOwner && tracked.Loop is OneThreadLoop owner && !owner.IsCurrent)
         {
-            StartHelloOffLoop(tracked, serverName);
+            // A rebound source tuple can hash to another SO_REUSEPORT shard. The connection
+            // stays owned by the loop that accepted it, so hand the datagram to that loop.
+            owner.RouteDatagram(datagram, remote);
+            return new ValueTask<Tracked?>((Tracked?)null);
         }
 
-        return new ValueTask<Tracked?>(tracked);
+        try
+        {
+            PathInfo path = tracked.Session.CurrentPath();
+            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+            if (tracked.Session.TakePendingHello(out string serverName))
+            {
+                StartHelloOffLoop(tracked, serverName);
+            }
+
+            return new ValueTask<Tracked?>(tracked);
+        }
+        catch (Exception exception) when (ShouldContain(exception))
+        {
+            Contain(tracked, exception);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
     }
 
     private void StartHelloOffLoop(Tracked tracked, string serverName)
@@ -2304,6 +2340,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 _connections.TryRemove(key, out _);
                 NoteIdLength(tracked.LocalId.Length, -1);
                 tracked.MarkRemoved();
+                if (tracked.Loop is OneThreadLoop loop)
+                {
+                    loop.NotifyCleanup();
+                }
+
                 lock (_deadlineGate)
                 {
                     if (ReferenceEquals(_minHolder, tracked))

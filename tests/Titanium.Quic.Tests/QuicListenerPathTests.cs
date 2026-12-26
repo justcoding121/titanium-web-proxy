@@ -114,44 +114,55 @@ public sealed class QuicListenerPathTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task AStalledConnectionDoesNotStopTheNextDatagram()
     {
         // One connection's worker is held inside Handle for a datagram that arrives after the handshake. The listener must still
         // post its next receive promptly and route another connection's datagram while the first is stuck. Before the short-header
         // queue, every established datagram was handled on the listener thread, so the whole listener stopped behind one worker.
-        using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromSeconds(10));
-        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-
-        Task<ManagedQuicConnection> acceptStalled = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        await using ManagedQuicConnection stalledClient = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
-        await using ManagedQuicConnection stalledServer = await acceptStalled;
-        Task<ManagedQuicConnection> acceptOther = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        await using ManagedQuicConnection otherClient = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
-        await using ManagedQuicConnection otherServer = await acceptOther;
-
-        // Now hold the first connection's worker. A gate with no credit makes the next short-header datagram for it block.
-        using var hold = new SemaphoreSlim(0, 1);
-        stalledServer.SessionForTest.HoldForTest = hold;
-        ManagedQuicStream stalledStream = await stalledClient.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
-        await stalledStream.WriteAsync("held"u8.ToArray(), cancel.Token);
-
-        // The stalled connection's datagram is now parked in its own queue, off the listener. The listener must still take and
-        // answer an ordinary request on the other connection.
-        ManagedQuicStream otherStream = await otherClient.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
-        Task<byte[]> otherRead = ReceiveAsync(otherServer, 4, cancel.Token);
-        Task otherWrite = Task.Run(async () =>
+        // Disable the Linux one-thread loop for this test because HoldForTest blocks Handle() synchronously on the calling thread,
+        // which would freeze a shared one-thread shard loop if both connections hash to the same shard.
+        int previous = H3OneThreadGate.DisableForTest();
+        try
         {
-            await otherStream.WriteAsync("free"u8.ToArray(), cancel.Token);
-            await otherStream.CompleteWritesAsync(cancel.Token);
-        }, cancel.Token);
+            using X509Certificate2 certificate = Certificate();
+            await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromSeconds(10));
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 
-        byte[] received = await otherRead.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
-        await otherWrite;
-        CollectionAssert.AreEqual("free"u8.ToArray(), received);
+            Task<ManagedQuicConnection> acceptStalled = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+            await using ManagedQuicConnection stalledClient = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+            await using ManagedQuicConnection stalledServer = await acceptStalled;
+            Task<ManagedQuicConnection> acceptOther = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+            await using ManagedQuicConnection otherClient = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+            await using ManagedQuicConnection otherServer = await acceptOther;
 
-        // Release the stalled worker so the test's connections can be disposed normally.
-        hold.Release();
+            // Now hold the first connection's worker. A gate with no credit makes the next short-header datagram for it block.
+            using var hold = new SemaphoreSlim(0, 1);
+            stalledServer.SessionForTest.HoldForTest = hold;
+            ManagedQuicStream stalledStream = await stalledClient.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            await stalledStream.WriteAsync("held"u8.ToArray(), cancel.Token);
+
+            // The stalled connection's datagram is now parked in its own queue, off the listener. The listener must still take and
+            // answer an ordinary request on the other connection.
+            ManagedQuicStream otherStream = await otherClient.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            Task<byte[]> otherRead = ReceiveAsync(otherServer, 4, cancel.Token);
+            Task otherWrite = Task.Run(async () =>
+            {
+                await otherStream.WriteAsync("free"u8.ToArray(), cancel.Token);
+                await otherStream.CompleteWritesAsync(cancel.Token);
+            }, cancel.Token);
+
+            byte[] received = await otherRead.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+            await otherWrite;
+            CollectionAssert.AreEqual("free"u8.ToArray(), received);
+
+            // Release the stalled worker so the test's connections can be disposed normally.
+            hold.Release();
+        }
+        finally
+        {
+            H3OneThreadGate.RestoreForTest(previous);
+        }
     }
 
     [TestMethod]

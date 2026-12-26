@@ -146,6 +146,7 @@ public sealed class QuicUdpOffloadTests
             "recvfrom",
             "recvmmsg",
             "recvmsg_x",
+            "sched_getaffinity",
             "send",
             "sendmmsg",
             "sendmsg_x",

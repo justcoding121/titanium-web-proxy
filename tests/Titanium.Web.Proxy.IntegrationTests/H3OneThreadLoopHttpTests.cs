@@ -493,7 +493,7 @@ public sealed class H3OneThreadLoopHttpTests
         bool loopOn, string resetPath, string headerName, string headerValue, int maxDecodedHeaderListBytes = 0, bool stallSecondRead = false)
     {
         string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP");
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : null);
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : "0");
         try
         {
             await using var origin = CleartextOrigin.Start(stallSecondRead: stallSecondRead);
@@ -702,6 +702,12 @@ public sealed class H3OneThreadLoopHttpTests
         var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
         Assert.IsNotNull(first);
         Assert.IsTrue(first!.Length > 0, "the first origin bytes must reach the client");
+        var holdDeadline = DateTime.UtcNow.AddSeconds(2);
+        while (!origin.HoldRestWaiting && DateTime.UtcNow < holdDeadline)
+        {
+            await Task.Delay(5);
+        }
+
         Assert.IsTrue(origin.HoldRestWaiting, "the origin must still be holding the rest of the body");
         origin.ReleaseHoldRest();
         var total = first.Length;
@@ -1287,6 +1293,8 @@ public sealed class H3OneThreadLoopHttpTests
                 (":path", "/get"),
             };
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
             stream.CompleteWrites();
             try
@@ -1323,6 +1331,8 @@ public sealed class H3OneThreadLoopHttpTests
                 (":path", "/get"),
             };
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
             stream.CompleteWrites();
             try
@@ -1357,6 +1367,8 @@ public sealed class H3OneThreadLoopHttpTests
                 (":path", "/get"),
             };
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            // Let HEADERS arrive alone so the driver enters WaitForRequestEnd() before DATA lands.
+            await Task.Delay(30);
             await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Data, "xyz"u8.ToArray(), CancellationToken.None);
             stream.CompleteWrites();
             try
@@ -2366,7 +2378,7 @@ public sealed class H3OneThreadLoopHttpTests
                 var read = await stream.ReadAsync(buf);
                 Assert.AreEqual(0, read, "a truncated HEADERS frame must not produce a response");
             }
-            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException)
+            catch (Exception ex) when (ex is QuicException or IOException or InvalidOperationException or AuthenticationException)
             {
             }
         }
