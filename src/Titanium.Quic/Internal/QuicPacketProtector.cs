@@ -22,6 +22,7 @@ internal sealed class QuicPacketProtector : IDisposable
     private readonly ChaCha20Poly1305? _chacha;
     private readonly QuicHeaderProtection _header;
     private readonly byte[] _iv = new byte[12];
+    private readonly byte[] _nonceScratch = new byte[12];
     private bool _disposed;
 
     private QuicPacketProtector(QuicProtection protection, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
@@ -127,7 +128,12 @@ internal sealed class QuicPacketProtector : IDisposable
     internal OpenSslAesGcm.EncryptBatch BeginEncryptBatch()
         => _openssl is not null ? _openssl.BeginEncryptBatch() : default;
 
+    /// <summary>True when a leased OpenSSL batch can seal a compact STREAM packet without a span list.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool CanSealCompact(in OpenSslAesGcm.EncryptBatch batch) => _openssl is not null && batch.IsActive;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal int Seal(
         Span<byte> destination,
         int headerLength,
@@ -149,7 +155,7 @@ internal sealed class QuicPacketProtector : IDisposable
             return 0;
         }
 
-        Span<byte> nonce = stackalloc byte[12];
+        Span<byte> nonce = _nonceScratch;
         Nonce(packetNumber, nonce);
         if (!QuicPathCounters.Enabled)
         {
@@ -177,6 +183,7 @@ internal sealed class QuicPacketProtector : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private int SealFast(
         Span<byte> destination,
         int headerLength,
@@ -190,6 +197,67 @@ internal sealed class QuicPacketProtector : IDisposable
         _ = packetNumber;
         Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
         if (!EncryptSpans(nonce, plaintext, plaintextLength, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength], batch))
+        {
+            destination[..(headerLength + plaintextLength + 16)].Clear();
+            return 0;
+        }
+
+        int total = headerLength + plaintextLength + 16;
+        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
+        {
+            return 0;
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// Seals one compact 1-RTT STREAM packet from packed STREAM headers and the send-buffer payload, without a span list.
+    /// Falls back to the span-list seal when the OpenSSL batch is not active.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    internal int SealCompactOneRtt(
+        Span<byte> destination,
+        int headerLength,
+        ulong packetNumber,
+        byte[] streamHeaders,
+        int streamHeaderLength,
+        ulong streamId,
+        QuicSendBuffer send,
+        long offset,
+        int payloadLength,
+        in OpenSslAesGcm.EncryptBatch batch)
+    {
+        int plaintextLength = streamHeaderLength + payloadLength;
+        if (_disposed || headerLength < 1 || destination.Length < headerLength + plaintextLength + 16)
+        {
+            return 0;
+        }
+
+        const int packetNumberLength = 2;
+        int packetNumberOffset = headerLength - packetNumberLength;
+        if (packetNumberOffset < 1)
+        {
+            return 0;
+        }
+
+        Span<byte> nonce = _nonceScratch;
+        Nonce(packetNumber, nonce);
+        Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
+        Span<byte> ciphertext = destination.Slice(headerLength, plaintextLength);
+        ReadOnlySpan<byte> aad = destination[..headerLength];
+        bool sealedOk;
+        if (_openssl is not null && batch.IsActive)
+        {
+            sealedOk = batch.TryEncryptCompact(nonce, streamHeaders, streamHeaderLength, streamId, send, offset, payloadLength, ciphertext, tag, aad);
+        }
+        else
+        {
+            return 0;
+        }
+
+        if (!sealedOk)
         {
             destination[..(headerLength + plaintextLength + 16)].Clear();
             return 0;
@@ -540,16 +608,21 @@ internal sealed class QuicPacketProtector : IDisposable
         _managed?.Dispose();
         _header.Dispose();
         CryptographicOperations.ZeroMemory(_iv);
+        CryptographicOperations.ZeroMemory(_nonceScratch);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Nonce(ulong packetNumber, Span<byte> nonce)
     {
         _iv.AsSpan().CopyTo(nonce);
-        for (int i = 0; i < 8; i++)
-        {
-            nonce[11 - i] ^= (byte)(packetNumber >> (8 * i));
-        }
+        nonce[4] ^= (byte)(packetNumber >> 56);
+        nonce[5] ^= (byte)(packetNumber >> 48);
+        nonce[6] ^= (byte)(packetNumber >> 40);
+        nonce[7] ^= (byte)(packetNumber >> 32);
+        nonce[8] ^= (byte)(packetNumber >> 24);
+        nonce[9] ^= (byte)(packetNumber >> 16);
+        nonce[10] ^= (byte)(packetNumber >> 8);
+        nonce[11] ^= (byte)packetNumber;
     }
 }
 

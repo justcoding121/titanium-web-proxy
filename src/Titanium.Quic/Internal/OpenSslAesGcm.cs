@@ -28,6 +28,8 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
 
     private int _seals;
 
+    private readonly byte[] _finalScratch = new byte[16];
+
     private OpenSslAesGcm(EvpCipherCtxHandle ctx) => _ctx = ctx;
 
     /// <summary>Successful seals on this instance. Written only while this seal owns the context.</summary>
@@ -200,6 +202,8 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal bool TryEncryptSpansLeased(
         nint ctx,
         ReadOnlySpan<byte> nonce,
@@ -209,7 +213,12 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         Span<byte> tag,
         ReadOnlySpan<byte> header)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Fail(ciphertext, tag);
+            return false;
+        }
+
         if (Failed)
         {
             Fail(ciphertext, tag);
@@ -239,6 +248,50 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         }
     }
 
+    /// <summary>
+    /// Seals one compact STREAM payload: STREAM headers already packed into <paramref name="headerBuffer"/>, then the
+    /// stream bytes named by the send buffer. Avoids building a span list for the 1-RTT compact path.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    internal bool TryEncryptCompactLeased(
+        nint ctx,
+        ReadOnlySpan<byte> nonce,
+        byte[] headerBuffer,
+        int headerLength,
+        ulong streamId,
+        QuicSendBuffer send,
+        long offset,
+        int payloadLength,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header)
+    {
+        int plaintextLength = headerLength + payloadLength;
+        if (Volatile.Read(ref _disposed) != 0 || Failed)
+        {
+            Fail(ciphertext, tag);
+            return false;
+        }
+
+        if (nonce.Length != 12 || tag.Length != 16 || ciphertext.Length < plaintextLength)
+        {
+            Poison(ciphertext, tag);
+            return false;
+        }
+
+        try
+        {
+            return EncryptCompactWithContext(ctx, nonce, headerBuffer, headerLength, streamId, send, offset, payloadLength, ciphertext, tag, header);
+        }
+        catch (Exception)
+        {
+            Poison(ciphertext, tag);
+            return false;
+        }
+    }
+
+    [SkipLocalsInit]
     private bool EncryptWithContext(
         nint ctx,
         ReadOnlySpan<byte> nonce,
@@ -253,6 +306,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         fixed (byte* a = header)
         fixed (byte* c = ciphertext)
         fixed (byte* t = tag)
+        fixed (byte* dummy = _finalScratch)
         {
             if (EncryptInitNonce(ctx, n, normal) != 1)
             {
@@ -288,9 +342,117 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                 at += length;
             }
 
-            byte* dummy = stackalloc byte[16];
             int fin;
             if (EncryptFinal(ctx, dummy, &fin, normal) != 1 || fin != 0)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            if (CtrlGetTag(ctx, t, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+        }
+
+        _seals++;
+        return true;
+    }
+
+    [SkipLocalsInit]
+    private bool EncryptCompactWithContext(
+        nint ctx,
+        ReadOnlySpan<byte> nonce,
+        byte[] headerBuffer,
+        int headerLength,
+        ulong streamId,
+        QuicSendBuffer send,
+        long offset,
+        int payloadLength,
+        Span<byte> ciphertext,
+        Span<byte> tag,
+        ReadOnlySpan<byte> header)
+    {
+        bool normal = OpenSslAesGcmLibrary.UseNormalPointersForTest;
+        int outl;
+        fixed (byte* n = nonce)
+        fixed (byte* a = header)
+        fixed (byte* headers = headerBuffer)
+        fixed (byte* c = ciphertext)
+        fixed (byte* t = tag)
+        fixed (byte* dummy = _finalScratch)
+        {
+            if (EncryptInitNonce(ctx, n, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            if (header.Length > 0 && EncryptUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
+            {
+                FailNative(ciphertext, tag);
+                return false;
+            }
+
+            int at = 0;
+            int headerAt = 0;
+            if (payloadLength == 0)
+            {
+                if (headerLength <= 0
+                    || EncryptUpdate(ctx, c, &outl, headers, headerLength, normal) != 1
+                    || outl != headerLength)
+                {
+                    FailNative(ciphertext, tag);
+                    return false;
+                }
+            }
+            else
+            {
+                long streamAt = offset;
+                int left = payloadLength;
+                while (left > 0)
+                {
+                    int untilEnd = send.PayloadView(streamAt, out byte[] array, out int blockOffset);
+                    int chunk = left < untilEnd ? left : untilEnd;
+                    if (chunk <= 0)
+                    {
+                        FailNative(ciphertext, tag);
+                        return false;
+                    }
+
+                    int frameHeader = QuicFrameWriter.StreamHeaderSize(streamId, (ulong)streamAt, chunk);
+                    if (frameHeader <= 0 || headerAt + frameHeader > headerLength)
+                    {
+                        FailNative(ciphertext, tag);
+                        return false;
+                    }
+
+                    if (EncryptUpdate(ctx, c + at, &outl, headers + headerAt, frameHeader, normal) != 1 || outl != frameHeader)
+                    {
+                        FailNative(ciphertext, tag);
+                        return false;
+                    }
+
+                    at += frameHeader;
+                    headerAt += frameHeader;
+                    fixed (byte* payload = array)
+                    {
+                        if (EncryptUpdate(ctx, c + at, &outl, payload + blockOffset, chunk, normal) != 1 || outl != chunk)
+                        {
+                            FailNative(ciphertext, tag);
+                            return false;
+                        }
+                    }
+
+                    at += chunk;
+                    streamAt += chunk;
+                    left -= chunk;
+                }
+            }
+
+            int finished;
+            if (EncryptFinal(ctx, dummy, &finished, normal) != 1 || finished != 0)
             {
                 FailNative(ciphertext, tag);
                 return false;
@@ -349,6 +511,25 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             return owner is not null
                 && owner.TryEncryptSpansLeased(_ctx, nonce, plaintext, plaintextLength, ciphertext, tag, header);
         }
+
+        internal readonly bool TryEncryptCompact(
+            ReadOnlySpan<byte> nonce,
+            byte[] headerBuffer,
+            int headerLength,
+            ulong streamId,
+            QuicSendBuffer send,
+            long offset,
+            int payloadLength,
+            Span<byte> ciphertext,
+            Span<byte> tag,
+            ReadOnlySpan<byte> header)
+        {
+            OpenSslAesGcm? owner = _owner;
+            return owner is not null
+                && owner.TryEncryptCompactLeased(_ctx, nonce, headerBuffer, headerLength, streamId, send, offset, payloadLength, ciphertext, tag, header);
+        }
+
+        internal readonly bool IsActive => _owner is not null;
 
         public void Dispose()
         {

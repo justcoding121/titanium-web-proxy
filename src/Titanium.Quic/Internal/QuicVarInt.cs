@@ -8,32 +8,60 @@ internal static class QuicVarInt
 {
     internal const ulong MaxValue = (1UL << 62) - 1;
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int Encode(ulong value, Span<byte> destination)
     {
-        int length = Length(value);
-        if (destination.Length < length)
+        if (value <= 63)
         {
-            return 0;
+            if (destination.Length < 1)
+            {
+                return 0;
+            }
+
+            destination[0] = (byte)value;
+            return 1;
         }
 
-        switch (length)
+        if (value <= 16_383)
         {
-            case 1:
-                destination[0] = (byte)value;
-                break;
-            case 2:
-                Write(destination, (ushort)(value | 0x4000));
-                break;
-            case 4:
-                Write(destination, (uint)value | 0x8000_0000);
-                break;
-            default:
-                Write(destination, value | 0xC000_0000_0000_0000);
-                break;
+            if (destination.Length < 2)
+            {
+                return 0;
+            }
+
+            destination[0] = (byte)((value >> 8) | 0x40);
+            destination[1] = (byte)value;
+            return 2;
         }
 
-        return length;
+        if (value <= 1_073_741_823)
+        {
+            if (destination.Length < 4)
+            {
+                return 0;
+            }
+
+            destination[0] = (byte)((value >> 24) | 0x80);
+            destination[1] = (byte)(value >> 16);
+            destination[2] = (byte)(value >> 8);
+            destination[3] = (byte)value;
+            return 4;
+        }
+
+        if (value > MaxValue || destination.Length < 8)
+        {
+            return value > MaxValue ? ThrowLength(value) : 0;
+        }
+
+        destination[0] = (byte)((value >> 56) | 0xC0);
+        destination[1] = (byte)(value >> 48);
+        destination[2] = (byte)(value >> 40);
+        destination[3] = (byte)(value >> 32);
+        destination[4] = (byte)(value >> 24);
+        destination[5] = (byte)(value >> 16);
+        destination[6] = (byte)(value >> 8);
+        destination[7] = (byte)value;
+        return 8;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -93,30 +121,4 @@ internal static class QuicVarInt
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int ThrowLength(ulong value) => throw new ArgumentOutOfRangeException(nameof(value));
-
-    private static void Write(Span<byte> destination, ushort value)
-    {
-        destination[0] = (byte)(value >> 8);
-        destination[1] = (byte)value;
-    }
-
-    private static void Write(Span<byte> destination, uint value)
-    {
-        destination[0] = (byte)(value >> 24);
-        destination[1] = (byte)(value >> 16);
-        destination[2] = (byte)(value >> 8);
-        destination[3] = (byte)value;
-    }
-
-    private static void Write(Span<byte> destination, ulong value)
-    {
-        destination[0] = (byte)(value >> 56);
-        destination[1] = (byte)(value >> 48);
-        destination[2] = (byte)(value >> 40);
-        destination[3] = (byte)(value >> 32);
-        destination[4] = (byte)(value >> 24);
-        destination[5] = (byte)(value >> 16);
-        destination[6] = (byte)(value >> 8);
-        destination[7] = (byte)value;
-    }
 }

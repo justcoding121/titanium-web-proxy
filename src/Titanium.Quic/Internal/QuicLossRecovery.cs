@@ -295,9 +295,10 @@ internal sealed class QuicLossRecovery
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void OnCompactPacketSent(ulong number, int bytes, DateTimeOffset sent, QuicCompactSentRecord record, SentTail tail)
+    [SkipLocalsInit]
+    internal void OnCompactPacketSent(ulong number, int bytes, DateTimeOffset sent, QuicCompactSentRecord record, bool pmtu, bool unreliable)
     {
-        bool pmtu = tail.Pmtu;
+        _ = unreliable;
         int space = 2;
         _sent[space].Add(number);
         if (bytes == 0)
