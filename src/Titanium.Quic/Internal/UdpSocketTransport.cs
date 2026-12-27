@@ -1650,6 +1650,38 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         return EndpointFor(raw[..(_family == AddressFamily.InterNetworkV6 ? 16 : 4)], port);
     }
 
+    /// <summary>True when datagram <paramref name="index"/> came from <paramref name="known"/>, without allocating an endpoint.</summary>
+    internal bool QueuedRemoteEquals(int index, IPEndPoint known)
+    {
+        Span<byte> raw = stackalloc byte[16];
+        int port = ReadQueuedRemote(index, raw);
+        if (port != known.Port)
+        {
+            return false;
+        }
+
+        int length = _family == AddressFamily.InterNetworkV6 ? 16 : 4;
+        Span<byte> expected = stackalloc byte[16];
+        if (!known.Address.TryWriteBytes(expected, out int written) || written != length)
+        {
+            return false;
+        }
+
+        return raw[..length].SequenceEqual(expected[..length]);
+    }
+
+    private int ReadQueuedRemote(int index, Span<byte> raw)
+    {
+        if (_plainBatch is not null)
+        {
+            return _plainBatch.RemoteAddress(index, raw);
+        }
+
+        LinuxUdp.ReceiveBatch? batch = _batch;
+        ObjectDisposedException.ThrowIf(batch is null, typeof(UdpSocketTransport));
+        return _gro ? batch.TakenRemoteAddress(index, raw) : batch.RemoteAddress(index, raw);
+    }
+
     /// <summary>Sets an outgoing ECN codepoint when the socket accepts it. Received ECN is not visible through this receive API.</summary>
     internal bool TrySetEcn(byte codepoint)
     {

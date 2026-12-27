@@ -65,6 +65,10 @@ public sealed class ManagedQuicStream : Stream
     // The peer reset the stream. The next read that has no bytes left throws, instead of looking like a clean end.
     private int _peerReset;
 
+    private int _peerStopped;
+
+    private int _seenPeerAbortEpoch;
+
     private long _peerResetError;
 
     private const string PeerResetMessage = "The stream was aborted by the peer.";
@@ -2790,7 +2794,30 @@ public sealed class ManagedQuicStream : Stream
             => _core.OnCompleted(continuation, state, token, flags);
     }
 
-    internal bool PeerStoppedSending => _session.TryGetPeerStop((ulong)Id, out _);
+    internal bool PeerStoppedSending
+    {
+        get
+        {
+            if (Volatile.Read(ref _peerStopped) != 0)
+            {
+                return true;
+            }
+
+            int epoch = _session.PeerAbortEpoch;
+            if (epoch == _seenPeerAbortEpoch)
+            {
+                return false;
+            }
+
+            if (_session.TryGetPeerStop((ulong)Id, out _))
+            {
+                Volatile.Write(ref _peerStopped, 1);
+                return true;
+            }
+
+            return false;
+        }
+    }
 
     internal int StreamSendPending => _session.StreamSendPending((ulong)Id);
 
@@ -2808,10 +2835,17 @@ public sealed class ManagedQuicStream : Stream
                 return true;
             }
 
+            int epoch = _session.PeerAbortEpoch;
+            if (epoch == _seenPeerAbortEpoch)
+            {
+                return false;
+            }
+
             if (_session.TryGetPeerReset((ulong)Id, _offset, out long error))
             {
                 _peerResetError = error;
                 Volatile.Write(ref _peerReset, 1);
+                _seenPeerAbortEpoch = epoch;
                 return true;
             }
 
@@ -2825,9 +2859,11 @@ public sealed class ManagedQuicStream : Stream
                 }
 
                 Volatile.Write(ref _peerReset, 1);
+                _seenPeerAbortEpoch = epoch;
                 return true;
             }
 
+            _seenPeerAbortEpoch = epoch;
             return false;
         }
     }

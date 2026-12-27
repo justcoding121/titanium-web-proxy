@@ -264,7 +264,7 @@ public sealed partial class ManagedQuicListener
         private int _pausedWriterCount;
         private bool _unscopedProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
-        private readonly Dictionary<Tracked, int> _turnCount = new();
+        private readonly List<Tracked> _turnTouched = [];
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
@@ -299,6 +299,9 @@ public sealed partial class ManagedQuicListener
         private bool _deferSends;
         private bool _moreUdp;
         private bool _workLeft;
+
+        /// <summary>The clock sample of the current turn. Owned writes reuse it instead of calling GetUtcNow per chunk.</summary>
+        internal DateTimeOffset TurnNow { get; private set; }
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -1115,6 +1118,7 @@ public sealed partial class ManagedQuicListener
                     }
 
                     Volatile.Write(ref _wakePending, 0);
+                    TurnNow = TimeProvider.System.GetUtcNow();
                     _deferSends = true;
                     _workLeft = false;
                     _moreUdp = false;
@@ -1387,29 +1391,39 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _turnCount.Clear();
+            _turnTouched.Clear();
+            DateTimeOffset now = TurnNow == default ? TimeProvider.System.GetUtcNow() : TurnNow;
+            TurnNow = now;
             int taken = 0;
-            while (taken < OneThreadDatagramsPerTurn)
+            Tracked? open = null;
+            try
             {
-                int queued = udp.ReceiveQueued(OneThreadDatagramsPerTurn - taken);
-                if (queued <= 0)
+                while (taken < OneThreadDatagramsPerTurn)
                 {
-                    break;
-                }
-
-                Interlocked.Add(ref _recv, queued);
-                taken += queued;
-                try
-                {
-                    for (int i = 0; i < queued; i++)
+                    int queued = udp.ReceiveQueued(OneThreadDatagramsPerTurn - taken);
+                    if (queued <= 0)
                     {
-                        AcceptOne(udp.QueuedDatagram(i), udp.QueuedRemote(i));
+                        break;
+                    }
+
+                    Interlocked.Add(ref _recv, queued);
+                    taken += queued;
+                    try
+                    {
+                        for (int i = 0; i < queued; i++)
+                        {
+                            AcceptDrainDatagram(udp, i, now, ref open);
+                        }
+                    }
+                    finally
+                    {
+                        udp.ReleaseQueued();
                     }
                 }
-                finally
-                {
-                    udp.ReleaseQueued();
-                }
+            }
+            finally
+            {
+                EndDrainBatch(ref open);
             }
 
             if (taken >= OneThreadDatagramsPerTurn)
@@ -1417,11 +1431,94 @@ public sealed partial class ManagedQuicListener
                 _moreUdp = true;
             }
 
-            foreach (Tracked tracked in _turnCount.Keys)
+            for (int i = 0; i < _turnTouched.Count; i++)
             {
+                Tracked tracked = _turnTouched[i];
+                tracked.TurnNoted = false;
                 FinishOnLoop(tracked);
                 // HTTP runs on this loop. Accept resumes here so DispatchBidirectional stays on the loop thread.
                 tracked.Session.FlushPeerAccept();
+            }
+
+            _turnTouched.Clear();
+        }
+
+        private void AcceptDrainDatagram(UdpSocketTransport udp, int index, DateTimeOffset now, ref Tracked? open)
+        {
+            ReadOnlySpan<byte> datagram = udp.QueuedDatagram(index);
+            Tracked? known = null;
+            bool shortHeader = !datagram.IsEmpty && (datagram[0] & 0x80) == 0;
+            if (shortHeader)
+            {
+                _owner.TryMatchShort(datagram, out known);
+            }
+
+            IPEndPoint remote;
+            if (known is not null && udp.QueuedRemoteEquals(index, known.Session.RemoteEndPoint))
+            {
+                remote = known.Session.RemoteEndPoint;
+            }
+            else
+            {
+                remote = udp.QueuedRemote(index);
+            }
+
+            bool batch = known is not null
+                && known.Connection.HandshakeCompleted
+                && !known.Session.HasPendingHello
+                && (known.Loop is not OneThreadLoop owner || owner.IsCurrent);
+
+            if (open is not null && (!batch || !ReferenceEquals(open, known)))
+            {
+                EndDrainBatch(ref open);
+            }
+
+            if (batch && open is null)
+            {
+                known!.Session.BeginReceiveBatch(now);
+                open = known;
+            }
+
+            Tracked? tracked;
+            try
+            {
+                ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote, now: now, receiveBatch: open is not null);
+                tracked = pending.IsCompletedSuccessfully
+                    ? pending.Result
+                    : pending.AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+                EndDrainBatch(ref open);
+                return;
+            }
+
+            if (tracked is null)
+            {
+                return;
+            }
+
+            if (!tracked.TurnNoted)
+            {
+                tracked.TurnNoted = true;
+                _turnTouched.Add(tracked);
+            }
+        }
+
+        private static void EndDrainBatch(ref Tracked? open)
+        {
+            if (open is null)
+            {
+                return;
+            }
+
+            try
+            {
+                open.Session.EndReceiveBatch();
+            }
+            finally
+            {
+                open = null;
             }
         }
 
@@ -1492,8 +1589,11 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _turnCount.TryGetValue(tracked, out int seen);
-            _turnCount[tracked] = seen + 1;
+            if (!tracked.TurnNoted)
+            {
+                tracked.TurnNoted = true;
+                _turnTouched.Add(tracked);
+            }
         }
 
         private void FinishOnLoop(Tracked tracked)

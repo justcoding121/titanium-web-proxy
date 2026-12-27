@@ -1246,7 +1246,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
     private ValueTask<Tracked?> AcceptDatagramAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
-        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial, out int knownCidLength))
         {
             byte[] reply = ArrayPool<byte>.Shared.Rent(64);
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
@@ -1319,6 +1319,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.FaultNextHandleForTest = true;
             }
         }
+        else if (!remote.Equals(tracked.Session.RemoteEndPoint))
+        {
+            // RFC 9000 section 9: a new source address is a candidate path. Record it so replies follow the peer.
+            tracked.Session.SetRemote(remote);
+        }
 
         // A long-header datagram, or the one that finishes the handshake, stays on the listener: the certificate callback and the
         // handshake deadline are the listener's. An established short-header datagram goes to the connection's own queue so one
@@ -1326,17 +1331,18 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         // listener has no receive loop to keep responsive, and its caller expects the replies before the handle call returns.
         if (_injected || TrackHandshakeOnListener(tracked))
         {
-            return HandleHereAsync(tracked, datagram, cancellationToken);
+            return HandleHereAsync(tracked, datagram, cancellationToken, knownCidLength);
         }
 
+        _ = knownCidLength;
         return AcceptShortHeaderAsync(tracked, datagram, cancellationToken);
     }
 
     // The one-thread loop already owns this datagram. Handshake and established packets stay on that thread.
     // The certificate callback is posted off the loop; the result is posted back.
-    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true, int ownerShardOverride = -1)
+    private ValueTask<Tracked?> AcceptDatagramOnLoopAsync(UdpShard shard, ReadOnlySpan<byte> datagram, IPEndPoint remote, bool routeToOwner = true, int ownerShardOverride = -1, DateTimeOffset now = default, bool receiveBatch = false)
     {
-        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial, out int knownCidLength))
         {
             byte[] reply = ArrayPool<byte>.Shared.Rent(64);
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
@@ -1427,9 +1433,24 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         try
         {
+            if (!remote.Equals(tracked.Session.RemoteEndPoint))
+            {
+                // RFC 9000 section 9: a new source address is a candidate path. Record it so replies follow the peer.
+                tracked.Session.SetRemote(remote);
+            }
+
             PathInfo path = tracked.Session.CurrentPath();
-            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-            if (tracked.Session.TakePendingHello(out string serverName))
+            DateTimeOffset stamp = now == default ? TimeProvider.System.GetUtcNow() : now;
+            if (receiveBatch)
+            {
+                tracked.Session.HandleReceiveBatchDatagram(datagram, path, stamp, knownCidLength);
+            }
+            else
+            {
+                tracked.Session.Handle(datagram, path, stamp, holdAcknowledgement: true, knownCidLength);
+            }
+
+            if (tracked.Session.HasPendingHello && tracked.Session.TakePendingHello(out string serverName))
             {
                 StartHelloOffLoop(tracked, serverName);
             }
@@ -1501,13 +1522,13 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // the certificate callback.
     private static bool TrackHandshakeOnListener(Tracked tracked) =>
         !tracked.Connection.HandshakeCompleted || tracked.Session.HasPendingHello;
-    private ValueTask<Tracked?> HandleHereAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
+    private ValueTask<Tracked?> HandleHereAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken, int knownCidLength = 0)
     {
         try
         {
             PathInfo path = tracked.Session.CurrentPath();
-            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-            if (tracked.Session.TakePendingHello(out string serverName))
+            tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true, knownCidLength);
+            if (tracked.Session.HasPendingHello && tracked.Session.TakePendingHello(out string serverName))
             {
                 return AcceptHelloAsync(tracked, serverName, cancellationToken);
             }
@@ -2776,10 +2797,14 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryDestination(ReadOnlySpan<byte> datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial)
+        => TryDestination(datagram, out id, out known, out initial, out _);
+
+    private bool TryDestination(ReadOnlySpan<byte> datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial, out int knownCidLength)
     {
         id = default;
         known = null;
         initial = false;
+        knownCidLength = 0;
         if (datagram.IsEmpty)
         {
             return false;
@@ -2787,7 +2812,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         if ((datagram[0] & 0x80) == 0)
         {
-            if (!TryMatchShort(datagram, out Tracked? match) || match is null)
+            if (!TryMatchShort(datagram, out Tracked? match, out knownCidLength) || match is null)
             {
                 return false;
             }
@@ -2813,8 +2838,12 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // is a concurrent dictionary, so the per-datagram lookup takes no listener-wide lock.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+        => TryMatchShort(datagram, out known, out _);
+
+    private bool TryMatchShort(ReadOnlySpan<byte> datagram, out Tracked? known, out int matchedLength)
     {
         known = null;
+        matchedLength = 0;
         int max = Math.Min(datagram.Length - 2, QuicDatagramReader.MaxConnectionIdLength);
         if (max < 1)
         {
@@ -2836,6 +2865,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 || lookup.TryGetValue(hex[..written], out tracked))
             {
                 known = tracked;
+                matchedLength = length;
                 return true;
             }
         }
@@ -3269,6 +3299,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         internal UdpShard? Shard { get; }
 
         internal byte[] LocalId { get; }
+
+        /// <summary>True after this turn already recorded the connection in the drain list.</summary>
+        internal bool TurnNoted;
 
         internal string Key { get; }
 

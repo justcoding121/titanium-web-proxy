@@ -140,6 +140,7 @@ public sealed class QuicConnectionSessionTests
         session.SetRemote(new IPEndPoint(IPAddress.Loopback, 11));
         Assert.AreEqual(11, session.RemoteEndPoint.Port);
         Assert.IsFalse(session.TakePendingHello(out string serverName));
+        Assert.IsFalse(session.HasPendingHello);
         Assert.IsTrue(string.IsNullOrEmpty(serverName));
         using X509Certificate2 certificate = Certificate();
         Assert.IsFalse(session.CompleteHello(certificate));

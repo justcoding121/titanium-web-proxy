@@ -129,6 +129,12 @@ internal sealed class QuicConnectionSession : IDisposable
     // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
     private object? _oneThreadLoop;
 
+    private int _pendingHello;
+
+    private int _peerAbortEpoch;
+
+    private bool _receiveBatchHeld;
+
     // 1 while a no-wait flush is already posted to the owning loop. Extra writers coalesce onto that one flag.
     private int _loopFlushPending;
 
@@ -656,7 +662,7 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
+    internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false, int knownCidLength = 0)
     {
         if (Volatile.Read(ref _faults) is { } faults)
         {
@@ -687,7 +693,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 _core.HoldAcknowledgement();
             }
 
-            AcceptLocked(datagram, path, now);
+            AcceptLocked(datagram, path, now, knownCidLength);
 
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
             PublishNextTimeoutLocked();
@@ -698,18 +704,95 @@ internal sealed class QuicConnectionSession : IDisposable
         ResumeSendPauses();
     }
 
+    /// <summary>Takes the connection gate once for a run of datagrams that share one clock sample.</summary>
+    internal void BeginReceiveBatch(DateTimeOffset now)
+    {
+        Monitor.Enter(_gate);
+        _receiveBatchHeld = true;
+        if (_disposed)
+        {
+            return;
+        }
+
+        _core.HoldAcknowledgement();
+        _core.BeginReceiveBatch();
+        _ = now;
+    }
+
+    /// <summary>Accepts one datagram while <see cref="BeginReceiveBatch"/> holds the gate.</summary>
+    internal void HandleReceiveBatchDatagram(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, int knownCidLength)
+    {
+        if (!_receiveBatchHeld || _disposed)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _faults) is { } faults)
+        {
+            faults.Hold?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
+            if (faults.NextHandleException is { } handleError)
+            {
+                faults.NextHandleException = null;
+                throw handleError;
+            }
+
+            if (faults.FaultNextHandle)
+            {
+                faults.FaultNextHandle = false;
+                throw new InvalidOperationException("injected handle fault");
+            }
+        }
+
+        AcceptLocked(datagram, path, now, knownCidLength);
+    }
+
+    /// <summary>Releases the acknowledgement, publishes the deadline, and drops the gate taken by <see cref="BeginReceiveBatch"/>.</summary>
+    internal void EndReceiveBatch()
+    {
+        if (!_receiveBatchHeld)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_disposed)
+            {
+                _core.EndReceiveBatch();
+                _core.ReleaseAcknowledgement();
+                PublishNextTimeoutLocked();
+            }
+        }
+        finally
+        {
+            _receiveBatchHeld = false;
+            Monitor.Exit(_gate);
+            ResumeSendPauses();
+        }
+    }
+
     // The caller holds _gate.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void AcceptLocked(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now)
+    private void AcceptLocked(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, int knownCidLength = 0)
     {
         CatchUpCoreBidi();
-        _core.HandleDatagram(now, datagram, path);
+        _core.HandleDatagram(now, datagram, path, knownCidLength);
         ObserveHandshake();
         PublishPeerStreams();
+        NoteVolatilePeerStateLocked();
         ReleaseStreamCreditWaitersIfRaised();
         if (!_pathProbeDone)
         {
             AdvancePathMtu();
+        }
+    }
+
+    private void NoteVolatilePeerStateLocked()
+    {
+        Volatile.Write(ref _pendingHello, _core.PendingHello ? 1 : 0);
+        if (_core.TakePeerAbortNoted())
+        {
+            Interlocked.Increment(ref _peerAbortEpoch);
         }
     }
 
@@ -1264,21 +1347,17 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             serverName = _core.PendingServerName;
-            return _core.PendingHello;
+            bool pending = _core.PendingHello;
+            Volatile.Write(ref _pendingHello, pending ? 1 : 0);
+            return pending;
         }
     }
 
     /// <summary>True while the core has a client hello waiting for the certificate callback.</summary>
-    internal bool HasPendingHello
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _core.PendingHello;
-            }
-        }
-    }
+    internal bool HasPendingHello => Volatile.Read(ref _pendingHello) != 0;
+
+    /// <summary>Generation of peer STOP_SENDING or RESET_STREAM. Readers skip the gate while this is unchanged.</summary>
+    internal int PeerAbortEpoch => Volatile.Read(ref _peerAbortEpoch);
 
     internal bool EarlyDataAccepted => _core.EarlyDataAccepted;
 
@@ -1302,6 +1381,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             bool completed = _core.CompleteHello(certificate, applicationProtocols);
+            Volatile.Write(ref _pendingHello, _core.PendingHello ? 1 : 0);
             ObserveHandshake();
             // The server flight can arm a loss deadline after the last datagram publish. The receive loop
             // reads the published value, so a deadline that stays only on the core never wakes a silent peer.
@@ -2542,7 +2622,7 @@ internal sealed class QuicConnectionSession : IDisposable
                             return false;
                         }
 
-                        _core.ObserveTime(TimeProvider.System.GetUtcNow());
+                        _core.ObserveTime(WorkNow());
                         int queued;
                         if (owned is null)
                         {
@@ -5329,6 +5409,21 @@ internal sealed class QuicConnectionSession : IDisposable
     internal static PathInfo PathOf(IPEndPoint local, IPEndPoint remote)
     {
         return new PathInfo(local.Address.GetAddressBytes(), local.Port, remote.Address.GetAddressBytes(), remote.Port);
+    }
+
+    // One-thread turns sample the clock once. Owned writes reuse that sample instead of calling GetUtcNow per chunk.
+    private DateTimeOffset WorkNow()
+    {
+        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        {
+            DateTimeOffset turn = loop.TurnNow;
+            if (turn != default)
+            {
+                return turn;
+            }
+        }
+
+        return TimeProvider.System.GetUtcNow();
     }
 
     internal long DefaultStreamErrorCode { get; set; }
