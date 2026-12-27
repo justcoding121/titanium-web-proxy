@@ -62,6 +62,18 @@ public sealed class QuicCompactSealFastPathTests
         AssertCompactRoundTrip(sealer, opener, streamId: 64, offset: 16_384, payload: Pattern(64), fin: false, packetNumber: 0x0201);
         AssertCompactRoundTrip(sealer, opener, streamId: 0, offset: 0, payload: [], fin: true, packetNumber: 3);
         AssertCompactRoundTrip(sealer, opener, streamId: 8, offset: 1_024, payload: Pattern(40), fin: true, packetNumber: 4, keyPhase: true);
+        AssertCompactRoundTrip(sealer, opener, streamId: 12, offset: 0, payload: Pattern(3_000), fin: false, packetNumber: 5);
+    }
+
+    [TestMethod]
+    public void CompactSealStillOpensWhenTheNormalNativePointersAreForced()
+    {
+        SkipUnlessOpenSsl();
+        using QuicPacketProtector sealer = CreateProtector();
+        using QuicPacketProtector opener = CreateProtector();
+        OpenSslAesGcmLibrary.UseNormalPointersForTest = true;
+        Assert.IsTrue(sealer.UsesOpenSslAead);
+        AssertCompactRoundTrip(sealer, opener, streamId: 0, offset: 0, payload: Pattern(48), fin: false, packetNumber: 1);
     }
 
     [TestMethod]

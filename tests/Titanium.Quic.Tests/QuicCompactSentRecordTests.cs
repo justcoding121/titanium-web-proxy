@@ -25,6 +25,35 @@ public sealed class QuicCompactSentRecordTests
     }
 
     [TestMethod]
+    public void RingAddKeepsEveryCompactField()
+    {
+        var ring = new QuicCompactSentRing();
+        var send = new QuicSendBuffer();
+        send.Write(new byte[32]);
+        send.Frame(32);
+        send.RetainRange(4, 8);
+        ring.Add(new QuicCompactSentRecord
+        {
+            Number = 7,
+            StreamId = 4,
+            Buffer = send,
+            Offset = 4,
+            Length = 8,
+            Flags = QuicCompactSentRecord.FlagFin,
+        });
+
+        Assert.IsTrue(ring.TryGet(7, out QuicCompactSentRecord stored));
+        Assert.AreEqual(7UL, stored.Number);
+        Assert.AreEqual(4UL, stored.StreamId);
+        Assert.AreSame(send, stored.Buffer);
+        Assert.AreEqual(4L, stored.Offset);
+        Assert.AreEqual(8, stored.Length);
+        Assert.IsTrue(stored.Fin);
+        ring.ReleaseAll();
+        send.Collect();
+    }
+
+    [TestMethod]
     public void RingGrowsDoublesAndWrapsWithoutLosingRecords()
     {
         var ring = new QuicCompactSentRing();

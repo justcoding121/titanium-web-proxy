@@ -61,7 +61,7 @@ internal sealed class QuicCompactSentRing
 
     internal int Capacity => _slots.Length;
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Add(in QuicCompactSentRecord record)
     {
         if (_count == 0)
@@ -80,7 +80,13 @@ internal sealed class QuicCompactSentRing
             _ascending = false;
         }
 
-        _slots[Index(_end)] = record;
+        ref QuicCompactSentRecord slot = ref _slots[Index(_end)];
+        slot.Number = record.Number;
+        slot.StreamId = record.StreamId;
+        slot.Buffer = record.Buffer;
+        slot.Offset = record.Offset;
+        slot.Length = record.Length;
+        slot.Flags = record.Flags;
         _end++;
         _count++;
     }

@@ -360,6 +360,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     private bool EncryptCompactWithContext(
         nint ctx,
@@ -376,6 +377,8 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
     {
         bool normal = OpenSslAesGcmLibrary.UseNormalPointersForTest;
         int outl;
+        // Compact 1-RTT packets stay under the fast-update ceiling, so the production path calls the
+        // SuppressGCTransition pointers directly. SET_IVLEN is already fixed when the context is created.
         fixed (byte* n = nonce)
         fixed (byte* a = header)
         fixed (byte* headers = headerBuffer)
@@ -383,13 +386,13 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         fixed (byte* t = tag)
         fixed (byte* dummy = _finalScratch)
         {
-            if (EncryptInitNonce(ctx, n, normal) != 1)
+            if ((normal ? OpenSslAesGcmLibrary.EncryptInit(ctx, 0, 0, null, n) : OpenSslAesGcmLibrary.EncryptInitNonce(ctx, 0, 0, null, n)) != 1)
             {
                 FailNative(ciphertext, tag);
                 return false;
             }
 
-            if (header.Length > 0 && EncryptUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
+            if (header.Length > 0 && CompactUpdate(ctx, null, &outl, a, header.Length, normal) != 1)
             {
                 FailNative(ciphertext, tag);
                 return false;
@@ -400,7 +403,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             if (payloadLength == 0)
             {
                 if (headerLength <= 0
-                    || EncryptUpdate(ctx, c, &outl, headers, headerLength, normal) != 1
+                    || CompactUpdate(ctx, c, &outl, headers, headerLength, normal) != 1
                     || outl != headerLength)
                 {
                     FailNative(ciphertext, tag);
@@ -428,7 +431,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                         return false;
                     }
 
-                    if (EncryptUpdate(ctx, c + at, &outl, headers + headerAt, frameHeader, normal) != 1 || outl != frameHeader)
+                    if (CompactUpdate(ctx, c + at, &outl, headers + headerAt, frameHeader, normal) != 1 || outl != frameHeader)
                     {
                         FailNative(ciphertext, tag);
                         return false;
@@ -438,7 +441,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
                     headerAt += frameHeader;
                     fixed (byte* payload = array)
                     {
-                        if (EncryptUpdate(ctx, c + at, &outl, payload + blockOffset, chunk, normal) != 1 || outl != chunk)
+                        if (CompactUpdate(ctx, c + at, &outl, payload + blockOffset, chunk, normal) != 1 || outl != chunk)
                         {
                             FailNative(ciphertext, tag);
                             return false;
@@ -452,13 +455,19 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
             }
 
             int finished;
-            if (EncryptFinal(ctx, dummy, &finished, normal) != 1 || finished != 0)
+            int finalOk = normal
+                ? OpenSslAesGcmLibrary.EncryptFinal(ctx, dummy, &finished)
+                : OpenSslAesGcmLibrary.EncryptFinalFast(ctx, dummy, &finished);
+            if (finalOk != 1 || finished != 0)
             {
                 FailNative(ciphertext, tag);
                 return false;
             }
 
-            if (CtrlGetTag(ctx, t, normal) != 1)
+            int tagOk = normal
+                ? OpenSslAesGcmLibrary.Ctrl(ctx, OpenSslAesGcmLibrary.CtrlAeadGetTag, 16, t)
+                : OpenSslAesGcmLibrary.CtrlFast(ctx, OpenSslAesGcmLibrary.CtrlAeadGetTag, 16, t);
+            if (tagOk != 1)
             {
                 FailNative(ciphertext, tag);
                 return false;
@@ -467,6 +476,17 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
 
         _seals++;
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CompactUpdate(nint ctx, byte* output, int* outLength, byte* input, int length, bool normal)
+    {
+        if (normal || length > MaxFastUpdateLength)
+        {
+            return OpenSslAesGcmLibrary.EncryptUpdate(ctx, output, outLength, input, length);
+        }
+
+        return OpenSslAesGcmLibrary.EncryptUpdateFast(ctx, output, outLength, input, length);
     }
 
     private void EndEncryptBatch(bool added)

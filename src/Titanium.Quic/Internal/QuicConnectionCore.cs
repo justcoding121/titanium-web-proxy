@@ -47,6 +47,7 @@ internal readonly struct PathInfo : IEquatable<PathInfo>
         _remoteLow = Pack(remoteAddress, 8);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Equals(PathInfo other)
     {
         return _localPort == other._localPort
@@ -577,27 +578,97 @@ internal sealed partial class QuicConnectionCore
             return false;
         }
 
-        AddStaged(new Staged
-        {
-            Buffer = sealedBuffer,
-            Offset = offset,
-            Length = length,
-            Path = path,
-            Track = true,
-            Kind = kind,
-            Number = number,
-            Payload = payload,
-            Compact = sealedPacket.Compact,
-            Record = sealedPacket.Record,
-            Probe = probe,
-            Pmtu = pmtu,
-            Exempt = exempt,
-            Unreliable = unreliable,
-            Shared = shared,
-            DestinationId = sealedPacket.DestinationId,
-            KeyPhase = sealedPacket.KeyPhase,
-        });
+        QuicCompactSentRecord record = sealedPacket.Record;
+        StageSealedSlot(path, sealedBuffer, offset, length, kind, number, payload, sealedPacket.Compact, in record, probe, pmtu, exempt, unreliable, shared, sealedPacket.DestinationId, sealedPacket.KeyPhase);
         return true;
+    }
+
+    /// <summary>
+    /// Stages one compact 1-RTT STREAM packet. The compact send path already holds every field, so this skips the
+    /// intermediate <see cref="SealedPacket"/> copy.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    internal bool TryStageCompactSealed(
+        in PathInfo path,
+        byte[] sealedBuffer,
+        int offset,
+        int length,
+        ulong number,
+        in QuicCompactSentRecord record,
+        bool pmtu,
+        bool shared,
+        byte[] destinationId,
+        bool keyPhase)
+    {
+        if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
+        {
+            return false;
+        }
+
+        StageSealedSlot(path, sealedBuffer, offset, length, QuicPacketKind.OneRtt, number, payload: null, compact: true, in record, probe: false, pmtu, exempt: false, unreliable: false, shared, destinationId, keyPhase);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private void StageSealedSlot(
+        in PathInfo path,
+        byte[] sealedBuffer,
+        int offset,
+        int length,
+        QuicPacketKind kind,
+        ulong number,
+        QuicPlaintextSpans? payload,
+        bool compact,
+        in QuicCompactSentRecord record,
+        bool probe,
+        bool pmtu,
+        bool exempt,
+        bool unreliable,
+        bool shared,
+        byte[]? destinationId,
+        bool keyPhase)
+    {
+        if (_stagedCount == _staged.Length)
+        {
+            GrowStaged();
+        }
+
+        ref Staged slot = ref _staged[StagedSlot(_stagedCount)];
+        slot.Buffer = sealedBuffer;
+        slot.Offset = offset;
+        slot.Length = length;
+        slot.Path = path;
+        slot.PathIndex = IndexOf(path);
+        slot.Track = true;
+        slot.Probe = probe;
+        slot.Kind = kind;
+        slot.Number = number;
+        slot.Payload = payload;
+        slot.Compact = compact;
+        slot.Record = record;
+        slot.Pmtu = pmtu;
+        slot.Exempt = exempt;
+        slot.Unreliable = unreliable;
+        slot.Shared = shared;
+        slot.DestinationId = destinationId;
+        slot.KeyPhase = keyPhase;
+        _stagedCount++;
+        bool counts = !probe && !exempt;
+        if (!counts)
+        {
+            _stagedExemptCount++;
+        }
+        else if (!pmtu)
+        {
+            _stagedCountedBytes += length;
+        }
+
+        if (shared)
+        {
+            _stagedSharedCount++;
+        }
     }
 
     /// <summary>Returns every staged, unsent packet's buffers to the pool.</summary>
@@ -778,7 +849,7 @@ internal sealed partial class QuicConnectionCore
         }
 
         ref readonly Staged staged = ref _staged[chosen];
-        if (!Fits(in staged.Path, staged.Length, out _))
+        if (!FitsAt(ResolvePathIndex(in staged), staged.Length))
         {
             return false;
         }
@@ -810,7 +881,8 @@ internal sealed partial class QuicConnectionCore
         }
 
         ref readonly Staged staged = ref _staged[chosen];
-        if (staged.Length > budget || !Fits(in staged.Path, staged.Length, out int pathIndex))
+        int pathIndex = ResolvePathIndex(in staged);
+        if (staged.Length > budget || !FitsAt(pathIndex, staged.Length))
         {
             return 0;
         }
@@ -1005,13 +1077,14 @@ internal sealed partial class QuicConnectionCore
             return 0;
         }
 
-        if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
+        int pathIndex = ResolvePathIndex(in staged);
+        if (destinationLength < staged.Length || !FitsAt(pathIndex, staged.Length))
         {
             return 0;
         }
 
         // DATAGRAM packets may exceed the unprobed 1200-byte ceiling. The sender already checked the datagram budget.
-        if (!staged.Pmtu && !staged.Unreliable && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
+        if (!staged.Pmtu && !staged.Unreliable && pathIndex >= 0 && _paths[pathIndex].Validated && staged.Length > _mtu.Ceiling)
         {
             return 0;
         }
@@ -1096,6 +1169,13 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AddReceived(in PathInfo path, int length)
     {
+        // Steady-state 1-RTT datagrams stay on the one path already stored at index 0.
+        if (_paths.Count == 1 && _paths[0].Path.Equals(path))
+        {
+            CollectionsMarshal.AsSpan(_paths)[0].Received += length;
+            return;
+        }
+
         int index = IndexOf(path);
         if (index < 0)
         {
@@ -1106,11 +1186,22 @@ internal sealed partial class QuicConnectionCore
         CollectionsMarshal.AsSpan(_paths)[index].Received += length;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool Fits(in PathInfo path, int length, out int pathIndex)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ResolvePathIndex(in Staged staged)
     {
-        pathIndex = IndexOf(path);
-        if (pathIndex < 0)
+        int index = staged.PathIndex;
+        if ((uint)index < (uint)_paths.Count)
+        {
+            return index;
+        }
+
+        return IndexOf(staged.Path);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool FitsAt(int pathIndex, int length)
+    {
+        if ((uint)pathIndex >= (uint)_paths.Count)
         {
             return false;
         }
@@ -1125,7 +1216,7 @@ internal sealed partial class QuicConnectionCore
         return state.Sent <= budget - length;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int IndexOf(in PathInfo path)
     {
         // Steady state is one validated path. The search is that one comparison.
@@ -1133,6 +1224,11 @@ internal sealed partial class QuicConnectionCore
         if (count == 1)
         {
             return _paths[0].Path.Equals(path) ? 0 : -1;
+        }
+
+        if (_hasPath && count > 0 && _paths[0].Path.Equals(path))
+        {
+            return 0;
         }
 
         for (int i = 0; i < count; i++)
@@ -1174,6 +1270,7 @@ internal sealed partial class QuicConnectionCore
         slot.Offset = staged.Offset;
         slot.Length = staged.Length;
         slot.Path = staged.Path;
+        slot.PathIndex = IndexOf(staged.Path);
         slot.Track = staged.Track;
         slot.Probe = staged.Probe;
         slot.Kind = staged.Kind;
@@ -1315,6 +1412,8 @@ internal sealed partial class QuicConnectionCore
         internal int Length;
 
         internal PathInfo Path;
+
+        internal int PathIndex;
 
         internal bool Track;
 

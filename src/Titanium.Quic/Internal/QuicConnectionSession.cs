@@ -3019,6 +3019,8 @@ internal sealed class QuicConnectionSession : IDisposable
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private ValueTask StartFlushExclusive(bool wait)
     {
         ExclusiveFlush flush = default;
