@@ -2932,7 +2932,7 @@ internal sealed class QuicSendBuffer
     internal int PayloadView(long at, out byte[] array, out int offset)
     {
         Block? active = _active;
-        if (active is not null && at >= _activeStart && at < _activeLimit)
+        if (active is not null && at >= _activeStart && at < _activeEnd)
         {
             array = active.Data;
             offset = active.DataOffset + (int)(at - _activeStart);
@@ -2963,7 +2963,7 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int UntilBlockEnd(long at)
     {
-        if (_active is not null && at >= _activeStart && at < _activeLimit)
+        if (_active is not null && at >= _activeStart && at < _activeEnd)
         {
             return (int)(_activeEnd - at);
         }

@@ -288,4 +288,24 @@ public sealed class QuicSendBufferAdoptSealTests
             send.Discard();
         }
     }
+
+    [TestMethod]
+    public void UntilBlockEndGrowsWhenTheActiveTailReceivesMoreBytes()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            send.Write(new byte[100]);
+            Assert.AreEqual(100, send.UntilBlockEnd(0));
+            Assert.AreEqual(40, send.UntilBlockEnd(60));
+            send.Write(new byte[50]);
+            Assert.AreEqual(150, send.UntilBlockEnd(0), "a later write into the same block must refresh the cached end");
+            Assert.AreEqual(90, send.UntilBlockEnd(60));
+            Assert.AreEqual(150, send.PayloadView(0, out _, out _));
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
 }

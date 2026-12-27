@@ -643,8 +643,13 @@ internal sealed partial class QuicConnectionCore
 
         slot.Offset = offset;
         slot.Length = length;
-        slot.Path = path;
-        slot.PathIndex = IndexOf(path);
+        int pathIndex = IndexOf(in path);
+        if (slot.PathIndex != pathIndex || !slot.Path.Equals(path))
+        {
+            slot.Path = path;
+            slot.PathIndex = pathIndex;
+        }
+
         slot.Track = true;
         slot.Probe = probe;
         slot.Kind = kind;

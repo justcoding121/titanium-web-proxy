@@ -381,6 +381,18 @@ public class H3Commit9DTests
     }
 
     [TestMethod]
+    public void OneThreadDriverReturnsToThePoolAndTheSameThreadTakesItAgain()
+    {
+        Assert.IsTrue(H3OneThreadHttpDriver.TryTakeForTest(out var first));
+        first.ReturnToPoolForTest();
+        first.ReturnToPoolForTest();
+        Assert.IsTrue(H3OneThreadHttpDriver.TryTakeForTest(out var second));
+        Assert.AreSame(first, second, "the shard that parked the driver must hand the same instance back");
+        second.ReturnToPoolForTest();
+        Assert.IsTrue(H3OneThreadHttpDriver.DriverPooled >= 1);
+    }
+
+    [TestMethod]
     public void OriginStillOpen_RejectsAClosedStreamAndANegativeDescriptor()
     {
         using var proxy = new ProxyServer(false, false, false);
