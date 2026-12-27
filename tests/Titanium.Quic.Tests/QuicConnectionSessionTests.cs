@@ -680,7 +680,6 @@ public sealed class QuicConnectionSessionTests
         using var session = NewStartedSession(core, transport);
         await session.FlushAsync();
         session.Reset(0, 7, 0);
-        Assert.AreEqual(1, session.PendingTransmitFlagForTest, "a reset marks the session as having something to send");
         int flushes = session.LoopFlushCountForTest;
         await session.FlushOnLoop();
         Assert.AreEqual(flushes + 1, session.LoopFlushCountForTest, "a loop flush after a reset still enters the send turn");

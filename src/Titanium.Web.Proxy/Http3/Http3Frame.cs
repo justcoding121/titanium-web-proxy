@@ -488,7 +488,7 @@ internal sealed class Http3Frame
         if (stream is Http3QuicStream quic)
             return completeWrites
                 ? quic.WriteAsync(buffer, completeWrites: true, cancellationToken)
-                : quic.WriteAsync(buffer, cancellationToken);
+                : quic.WriteCore(buffer, cancellationToken);
         return stream.WriteAsync(buffer, cancellationToken);
     }
 
@@ -496,7 +496,7 @@ internal sealed class Http3Frame
     private static ValueTask<int> ReadBytesAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
         if (stream is Http3QuicStream quic)
-            return quic.ReadAsync(buffer, cancellationToken);
+            return quic.ReadCore(buffer, cancellationToken);
         return stream.ReadAsync(buffer, cancellationToken);
     }
 

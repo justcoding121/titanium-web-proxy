@@ -144,10 +144,6 @@ internal sealed class QuicConnectionSession : IDisposable
     // 1 while the core is holding the 1-RTT acknowledgement. ReleaseAcknowledgement reads this without the gate.
     private int _ackHeld;
 
-    // 1 when a drain may have a datagram to send. Starts set so the first handshake flush is never skipped.
-    // Stage paths set this without walking the send queue; a drain or idle turn publishes the accurate value.
-    private int _pendingTransmit = 1;
-
     // Count of peer streams waiting to be accepted. FlushPeerAccept skips the gate when this is zero.
     private int _pendingPeerCount;
 
@@ -174,9 +170,6 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>Test hook. Same as <see cref="HasPendingTransmit"/> unless a test hides the staged packet.</summary>
     internal bool HasPendingTransmitForTest => !HidePendingTransmitForTest && HasPendingTransmit;
-
-    /// <summary>Test hook. The lock-free pending-transmit flag used by the owning-loop flush skip.</summary>
-    internal int PendingTransmitFlagForTest => Volatile.Read(ref _pendingTransmit);
 
     internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
 
@@ -219,24 +212,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         Interlocked.Increment(ref _loopFlushCalls);
         Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
-        if (pending is not null)
-        {
-            return pending;
-        }
-
-        // The owning loop already serialized this session. An idle actor with nothing dirty, held, or staged
-        // does not need another exclusive-turn round trip. The pending flag is set by every stage path and
-        // cleared only after a drain publishes the accurate core state, so a reset or finish cannot be skipped.
-        if (Volatile.Read(ref _disposedFlag) != 0
-            || (Volatile.Read(ref _actorState) == ActorIdle
-                && !HasDirty
-                && Volatile.Read(ref _pendingTransmit) == 0
-                && Volatile.Read(ref _ackHeld) == 0))
-        {
-            return Task.CompletedTask;
-        }
-
-        return StartFlush(wait: true).AsTask();
+        return pending ?? StartFlush(wait: true).AsTask();
     }
 
     private bool IsOwnedLoopCurrent()
@@ -1411,16 +1387,6 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         _core.ReleaseAcknowledgement();
         Volatile.Write(ref _ackHeld, 0);
-        NotePendingTransmitLocked();
-    }
-
-    // The caller holds _gate.
-    private void NotePendingTransmitLocked() => Volatile.Write(ref _pendingTransmit, 1);
-
-    // The caller holds _gate.
-    private void PublishPendingTransmitLocked()
-    {
-        Volatile.Write(ref _pendingTransmit, !_disposed && _core.HasPendingTransmit() ? 1 : 0);
     }
 
     // The caller holds _gate.
@@ -1472,7 +1438,6 @@ internal sealed class QuicConnectionSession : IDisposable
             ObserveHandshake();
             // The server flight can arm a loss deadline after the last datagram publish. The receive loop
             // reads the published value, so a deadline that stays only on the core never wakes a silent peer.
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
             return completed;
         }
@@ -1532,7 +1497,6 @@ internal sealed class QuicConnectionSession : IDisposable
             // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
             notify = _core.IsClosed;
             flush = _core.HasPendingTransmit();
-            Volatile.Write(ref _pendingTransmit, !_disposed && flush ? 1 : 0);
             if (due)
             {
                 // Nothing moved the deadline when no timer was due, so the published value is still current.
@@ -1711,7 +1675,6 @@ internal sealed class QuicConnectionSession : IDisposable
             Volatile.Write(ref _alive, 0);
             FailPeerWaiter();
             ReleaseStreamCreditWaiters();
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
         }
 
@@ -2367,7 +2330,6 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.SendKeepAlive();
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
         }
     }
@@ -2424,7 +2386,6 @@ internal sealed class QuicConnectionSession : IDisposable
             switch (_core.TrySendDatagram(payload))
             {
                 case DatagramSendStatus.Sent:
-                    NotePendingTransmitLocked();
                     PublishNextTimeoutLocked();
                     return;
                 case DatagramSendStatus.NotNegotiated:
@@ -2481,7 +2442,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
         }
     }
@@ -2562,7 +2522,6 @@ internal sealed class QuicConnectionSession : IDisposable
                     ThrowWriteRefused(streamId);
                 }
 
-                NotePendingTransmitLocked();
             }
         }
         finally
@@ -2617,7 +2576,6 @@ internal sealed class QuicConnectionSession : IDisposable
                     ThrowWriteRefused(streamId);
                 }
 
-                NotePendingTransmitLocked();
                 PublishNextTimeoutLocked();
             }
         }
@@ -2739,7 +2697,6 @@ internal sealed class QuicConnectionSession : IDisposable
                             ThrowWriteRefused(streamId);
                         }
 
-                        NotePendingTransmitLocked();
                         PublishNextTimeoutLocked();
                         written += (ulong)length;
                         if (completeWrites)
@@ -3204,7 +3161,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (!HasDirty && !_core.HasPendingTransmit())
             {
-                PublishPendingTransmitLocked();
                 return false;
             }
 
@@ -3590,7 +3546,6 @@ internal sealed class QuicConnectionSession : IDisposable
             ThrowWriteRefused(streamId);
         }
 
-        NotePendingTransmitLocked();
         PublishNextTimeoutLocked();
     }
 
@@ -3599,7 +3554,6 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         _core.FinishStream(streamId);
-        NotePendingTransmitLocked();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -5233,7 +5187,6 @@ internal sealed class QuicConnectionSession : IDisposable
             more = true;
 
         // A send in this drain can arm a loss deadline, and the receive loop reads the deadline without the gate.
-        PublishPendingTransmitLocked();
         PublishNextTimeoutLocked();
         return count;
     }
@@ -5693,7 +5646,6 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.ResetStream(streamId, errorCode, finalSize);
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
         }
     }
@@ -5703,7 +5655,6 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.StopSending(streamId, errorCode);
-            NotePendingTransmitLocked();
             PublishNextTimeoutLocked();
         }
     }

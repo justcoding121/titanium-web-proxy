@@ -311,7 +311,7 @@ internal sealed class Http3QuicStream : Stream
         if (!buffer.IsEmpty)
             ResponseStarted = true;
         if (!completeWrites)
-            return WriteAsync(buffer, cancellationToken);
+            return WriteCore(buffer, cancellationToken);
         if (_sink is not null)
             return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
@@ -348,7 +348,11 @@ internal sealed class Http3QuicStream : Stream
 
     public override void SetLength(long value) => throw new NotSupportedException();
 
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        ReadCore(buffer, cancellationToken);
+
+    /// <summary>Direct read that stays off the <see cref="Stream"/> dispatch stub.</summary>
+    internal ValueTask<int> ReadCore(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (_unreadCount > 0)
         {
@@ -368,7 +372,11 @@ internal sealed class Http3QuicStream : Stream
         return _managed!.ReadAsync(buffer, cancellationToken);
     }
 
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+        WriteCore(buffer, cancellationToken);
+
+    /// <summary>Direct write that stays off the <see cref="Stream"/> dispatch stub.</summary>
+    internal ValueTask WriteCore(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (!buffer.IsEmpty)
             ResponseStarted = true;
