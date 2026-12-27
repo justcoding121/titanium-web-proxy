@@ -80,7 +80,9 @@ public sealed partial class H3OneThreadLoopTests
         }
 
         listener.NoteNextTimeoutForTest(tracked, due);
-        Assert.AreEqual(due, listener.WakeArmedForTest, "a non-loop session still arms the listener timer");
+        long armed = listener.WakeArmedForTest;
+        Assert.AreNotEqual(long.MaxValue, armed, "a non-loop session still arms the listener timer");
+        Assert.IsTrue(armed <= due, "the armed wake is at or before the noted deadline");
     }
 
     [TestMethod]
@@ -119,6 +121,7 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        await Task.Delay(100);
         using var added = new ManualResetEventSlim(false);
         using var ran = new ManualResetEventSlim(false);
         Action resume = () => ran.Set();

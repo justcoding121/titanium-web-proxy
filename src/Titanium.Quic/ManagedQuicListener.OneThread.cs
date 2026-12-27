@@ -1031,6 +1031,12 @@ public sealed partial class ManagedQuicListener
                         FlushDirty();
                     }
 
+                    if (_pausedWriters.Count == 0)
+                    {
+                        // A late flush is progress for writers already paused. With none paused, drop the bit so the next pause waits for later progress.
+                        _sendProgressDirty = false;
+                    }
+
                     DisarmWritableIfIdle();
                     _deferSends = false;
                     _workLeft = _moreUdp || !_posts.IsEmpty || _dirty.Count > 0 || _workLeft;

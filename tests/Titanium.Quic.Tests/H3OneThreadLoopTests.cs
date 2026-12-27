@@ -936,7 +936,7 @@ public sealed partial class H3OneThreadLoopTests
         int beforeSecond = secondSession.LastFlushTurnForTest;
         int firstFlushesBefore = firstSession.LoopFlushCountForTest;
         int secondFlushesBefore = secondSession.LoopFlushCountForTest;
-        loop.Post(() => loop.AddPausedWriter(() =>
+        loop.Post(() =>
         {
             firstSession.IncompleteFlushForTest = firstFlush.Task;
             secondSession.IncompleteFlushForTest = secondFlush.Task;
@@ -945,7 +945,7 @@ public sealed partial class H3OneThreadLoopTests
             secondSession.ClearLoopDirty();
             loop.MarkDirty(firstSession);
             loop.MarkDirty(secondSession);
-        }));
+        });
         hold.Set();
         DateTime flushDeadline = DateTime.UtcNow.AddSeconds(5);
         while ((firstSession.LastFlushTurnForTest == beforeFirst || secondSession.LastFlushTurnForTest == beforeSecond)
