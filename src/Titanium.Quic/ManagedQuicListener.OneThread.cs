@@ -1965,7 +1965,7 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
-            if (!session.HasPendingTransmitFast)
+            if (!session.HasPendingTransmit)
             {
                 _pendingSends.Remove(session);
                 return;
