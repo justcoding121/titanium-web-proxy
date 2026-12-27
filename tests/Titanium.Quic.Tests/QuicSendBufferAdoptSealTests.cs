@@ -267,4 +267,25 @@ public sealed class QuicSendBufferAdoptSealTests
             send.Discard();
         }
     }
+
+    [TestMethod]
+    public void RetainAndReleaseRangeStayOnOneBlockWhenTheSpanDoesNotCrossABoundary()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            byte[] payload = new byte[QuicSendBuffer.BlockSize + 40];
+            send.Write(payload);
+            send.RetainRange(10, 20);
+            send.RetainRange(QuicSendBuffer.BlockSize, 8);
+            Assert.IsTrue(send.HasReferences);
+            send.ReleaseRange(10, 20);
+            send.ReleaseRange(QuicSendBuffer.BlockSize, 8);
+            Assert.IsFalse(send.HasReferences);
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
 }

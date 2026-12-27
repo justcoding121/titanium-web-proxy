@@ -2797,6 +2797,15 @@ internal sealed class QuicSendBuffer
             return;
         }
 
+        Block first = BlockAt(offset);
+        int firstUsed = (int)(offset - first.Start);
+        int firstTake = Math.Min(Math.Max(first.Length - firstUsed, 0), length);
+        if (firstTake == length)
+        {
+            first.Refs++;
+            return;
+        }
+
         long at = offset;
         int left = length;
         int index = BlockOf(at);
@@ -2828,6 +2837,15 @@ internal sealed class QuicSendBuffer
         if (length <= 0)
         {
             Release(offset > 0 ? offset - 1 : offset, 0);
+            return;
+        }
+
+        Block first = BlockAt(offset);
+        int firstUsed = (int)(offset - first.Start);
+        int firstTake = Math.Min(Math.Max(first.Length - firstUsed, 0), length);
+        if (firstTake == length)
+        {
+            DropRef(_activeIndex);
             return;
         }
 
