@@ -121,7 +121,12 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
-        await Task.Delay(100);
+        DateTime settle = DateTime.UtcNow.AddSeconds(5);
+        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
+        {
+            await Task.Delay(10);
+        }
+
         using var added = new ManualResetEventSlim(false);
         using var ran = new ManualResetEventSlim(false);
         Action resume = () => ran.Set();
@@ -131,7 +136,12 @@ public sealed partial class H3OneThreadLoopTests
             added.Set();
         });
         Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
-        Assert.IsFalse(ran.Wait(TimeSpan.FromMilliseconds(150)), "a turn without send progress does not resume paused writers");
+        Assert.IsFalse(
+            ran.Wait(TimeSpan.FromMilliseconds(150)),
+            "a turn without send progress does not resume paused writers, paused=" + loop.PausedWriterCountForTest
+                + " pending=" + loop.PendingSendCountForTest
+                + " waitMs=" + loop.LastWaitTimeoutMsForTest
+                + " turns=" + loop.TurnCountForTest);
         await EchoOnce(pair);
         Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "an ACK/send progress turn resumes paused writers");
     }
