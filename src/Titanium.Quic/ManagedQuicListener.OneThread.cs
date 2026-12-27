@@ -1741,7 +1741,6 @@ public sealed partial class ManagedQuicListener
             }
 
             Volatile.Write(ref _cleanupDirty, 0);
-            _sendProgressDirty = true;
             _scratchOwned.Clear();
             lock (_owned)
             {
@@ -1771,6 +1770,7 @@ public sealed partial class ManagedQuicListener
                     {
                         Interlocked.Increment(ref _timeoutWalks);
                         tracked.Session.Timeout(now, out bool flush, out bool notify);
+                        _sendProgressDirty = true;
                         if (flush)
                         {
                             MarkDirty(tracked.Session);
