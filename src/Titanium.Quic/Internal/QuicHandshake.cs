@@ -570,8 +570,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryGetLocalReset(ulong streamId, out long applicationError) =>
         _flow.TryGetLocalReset(streamId, out applicationError);
 
-    internal void NotePeerStopForTest(ulong streamId, long applicationError) =>
+    internal void NotePeerStopForTest(ulong streamId, long applicationError)
+    {
         _flow.ForcePeerStopForTest(streamId, applicationError);
+        _peerAbortNoted = true;
+    }
 
     /// <summary>Takes the streams that became readable since the last drain. See `QuicFlow.DrainWake`.</summary>
     internal void DrainReadable(List<ulong> destination) => _flow.DrainWake(destination);

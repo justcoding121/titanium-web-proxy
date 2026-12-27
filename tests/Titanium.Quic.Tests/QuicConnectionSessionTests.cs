@@ -724,6 +724,36 @@ public sealed class QuicConnectionSessionTests
         Assert.IsFalse(session.HasPendingTransmitFast);
     }
 
+    [TestMethod]
+    public void ForcedPeerStopPublishesTheAbortEpoch()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        int epoch = session.PeerAbortEpoch;
+        core.NotePeerStopForTest(0, 7);
+        Assert.AreEqual(epoch, session.PeerAbortEpoch);
+        session.RefreshPeerAbortEpochForTest();
+        int published = session.PeerAbortEpoch;
+        Assert.AreNotEqual(epoch, published);
+        session.RefreshPeerAbortEpochForTest();
+        Assert.AreEqual(published, session.PeerAbortEpoch);
+    }
+
+    [TestMethod]
+    public async Task PendingTransmitFastPathStaysFalseWhenTheLockedCheckIsFalse()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushOnLoop();
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        session.NotifyStreamSendRoom();
+        Assert.IsFalse(session.HasPendingTransmitFast);
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

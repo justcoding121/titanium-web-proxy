@@ -281,6 +281,7 @@ public sealed partial class ManagedQuicListener
         private int _stop;
         private int _exited;
         private int _posted;
+        private int _postWaiters;
         private int _started;
         private long _lastWaitTimeoutMs = -1;
         private int _wakeCount;
@@ -845,7 +846,9 @@ public sealed partial class ManagedQuicListener
                     && Volatile.Read(ref _stop) == 0
                     && Volatile.Read(ref _exited) == 0)
                 {
+                    _postWaiters++;
                     Monitor.Wait(_postGate);
+                    _postWaiters--;
                 }
 
                 if (Volatile.Read(ref _exited) != 0)
@@ -1337,9 +1340,12 @@ public sealed partial class ManagedQuicListener
             while (_posts.TryDequeue(out Action? work))
             {
                 Interlocked.Decrement(ref _posted);
-                lock (_postGate)
+                if (Volatile.Read(ref _postWaiters) != 0)
                 {
-                    Monitor.PulseAll(_postGate);
+                    lock (_postGate)
+                    {
+                        Monitor.PulseAll(_postGate);
+                    }
                 }
 
                 try
@@ -1965,6 +1971,18 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
+            // A true snapshot is enough to keep the session on the pending list. A false snapshot still takes the
+            // locked check: a stale false would drop a send that is still staged.
+            if (session.HasPendingTransmitFast)
+            {
+                if (!_pendingSends.Contains(session))
+                {
+                    _pendingSends.Add(session);
+                }
+
+                return;
+            }
+
             if (!session.HasPendingTransmit)
             {
                 _pendingSends.Remove(session);

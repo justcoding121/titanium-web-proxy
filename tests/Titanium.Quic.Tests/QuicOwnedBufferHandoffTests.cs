@@ -203,6 +203,7 @@ public sealed class QuicOwnedBufferHandoffTests
         using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         core.NotePeerStopForTest(0, 42);
+        session.RefreshPeerAbortEpochForTest();
 
         var returned = new List<byte[]>();
         byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -210,6 +211,26 @@ public sealed class QuicOwnedBufferHandoffTests
             await stream.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add));
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
+    }
+
+    [TestMethod]
+    public async Task WriteCoreThrowsWhenThePeerStoppedSending()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        int epoch = session.PeerAbortEpoch;
+        core.NotePeerStopForTest(0, 42);
+        session.RefreshPeerAbortEpochForTest();
+        Assert.AreNotEqual(epoch, session.PeerAbortEpoch);
+        Assert.IsTrue(stream.PeerStoppedSending);
+
+        QuicException error = await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+            await stream.WriteCore(new byte[] { 1 }, completeWrites: false));
+        Assert.AreEqual(QuicError.OperationAborted, error.QuicError);
+        Assert.AreEqual(42, error.ApplicationErrorCode);
     }
 
     [TestMethod]

@@ -427,14 +427,7 @@ public sealed class ManagedQuicStream : Stream
     internal ValueTask WriteCore(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
-        {
-            // STOP_SENDING already closed this send side. A later write, including one that also ends the stream,
-            // reports that abort. Treating it as a finished completion would drop the bytes and return success.
-            _abortError = peerStop;
-            Volatile.Write(ref _writeAborted, 1);
-            throw StreamAbortedException(peerStop);
-        }
+        ThrowIfPeerStoppedWrite();
 
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
         {
@@ -498,12 +491,14 @@ public sealed class ManagedQuicStream : Stream
             return ValueTask.FromException(new OperationCanceledException(cancellationToken));
         }
 
-        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        try
         {
-            _abortError = peerStop;
-            Volatile.Write(ref _writeAborted, 1);
+            ThrowIfPeerStoppedWrite();
+        }
+        catch (QuicException)
+        {
             returnBuffer(buffer);
-            throw StreamAbortedException(peerStop);
+            throw;
         }
 
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0 || Volatile.Read(ref _finAfterPause) != 0)
@@ -767,7 +762,7 @@ public sealed class ManagedQuicStream : Stream
     {
         if (Volatile.Read(ref _sendPaused) != 0)
         {
-            if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+            if (TryObservePeerStop(out long peerStop))
             {
                 FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
             }
@@ -1980,7 +1975,7 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
-        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        if (TryObservePeerStop(out long peerStop))
         {
             FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
             return;
@@ -2014,7 +2009,7 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
-        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        if (TryObservePeerStop(out long peerStop))
         {
             FailSendPause(new QuicException(QuicError.OperationAborted, peerStop, StreamAborted));
             return;
@@ -2807,30 +2802,49 @@ public sealed class ManagedQuicStream : Stream
             => _core.OnCompleted(continuation, state, token, flags);
     }
 
-    internal bool PeerStoppedSending
+    internal bool PeerStoppedSending => TryObservePeerStop(out _);
+
+    // STOP_SENDING is rare. While the abort generation is unchanged, a write or a paused-writer check stays off the
+    // connection gate. A moved generation still takes the gate once and caches the stop on this stream.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryObservePeerStop(out long peerStop)
     {
-        get
+        peerStop = 0;
+        if (Volatile.Read(ref _peerStopped) != 0)
         {
-            if (Volatile.Read(ref _peerStopped) != 0)
-            {
-                return true;
-            }
+            peerStop = _abortError;
+            return true;
+        }
 
-            int epoch = _session.PeerAbortEpoch;
-            if (epoch == _seenPeerStopEpoch)
-            {
-                return false;
-            }
-
-            if (_session.TryGetPeerStop((ulong)Id, out _))
-            {
-                Volatile.Write(ref _peerStopped, 1);
-                return true;
-            }
-
-            _seenPeerStopEpoch = epoch;
+        int epoch = _session.PeerAbortEpoch;
+        if (epoch == _seenPeerStopEpoch)
+        {
             return false;
         }
+
+        if (_session.TryGetPeerStop((ulong)Id, out peerStop))
+        {
+            _abortError = peerStop;
+            Volatile.Write(ref _peerStopped, 1);
+            return true;
+        }
+
+        _seenPeerStopEpoch = epoch;
+        return false;
+    }
+
+    private void ThrowIfPeerStoppedWrite()
+    {
+        if (!TryObservePeerStop(out long peerStop))
+        {
+            return;
+        }
+
+        // STOP_SENDING already closed this send side. A later write, including one that also ends the stream,
+        // reports that abort. Treating it as a finished completion would drop the bytes and return success.
+        _abortError = peerStop;
+        Volatile.Write(ref _writeAborted, 1);
+        throw StreamAbortedException(peerStop);
     }
 
     internal int StreamSendPending => _session.StreamSendPending((ulong)Id);

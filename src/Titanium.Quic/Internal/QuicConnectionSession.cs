@@ -1432,6 +1432,15 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Generation of peer STOP_SENDING or RESET_STREAM. Readers skip the gate while this is unchanged.</summary>
     internal int PeerAbortEpoch => Volatile.Read(ref _peerAbortEpoch);
 
+    /// <summary>Test hook. Publishes a peer-abort generation after a forced STOP_SENDING.</summary>
+    internal void RefreshPeerAbortEpochForTest()
+    {
+        lock (_gate)
+        {
+            NoteVolatilePeerStateLocked();
+        }
+    }
+
     internal bool EarlyDataAccepted => _core.EarlyDataAccepted;
 
     internal bool EarlyDataLacksForwardSecrecy => _core.EarlyDataLacksForwardSecrecy;
@@ -2722,6 +2731,7 @@ internal sealed class QuicConnectionSession : IDisposable
                         }
 
                         PublishNextTimeoutLocked();
+                        PublishPendingTransmitLocked();
                         written += (ulong)length;
                         if (completeWrites)
                         {
