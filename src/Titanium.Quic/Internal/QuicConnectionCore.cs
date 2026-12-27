@@ -877,14 +877,7 @@ internal sealed partial class QuicConnectionCore
         }
 
         byte[]? destinationId = staged.DestinationId;
-        if (destinationId is not null)
-        {
-            _ids.MarkUsed(destinationId);
-        }
-        else
-        {
-            _ids.MarkUsed(DestinationId());
-        }
+        _ids.MarkUsed(destinationId ?? DestinationId());
         if (staged.Track && staged.Compact)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;

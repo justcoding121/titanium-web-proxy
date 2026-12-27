@@ -93,7 +93,7 @@ internal sealed class QuicHeaderProtection : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ref byte sample)
     {
-        return Apply(packet, packetNumberOffset, MemoryMarshal.CreateReadOnlySpan(ref sample, 16), remove: false);
+        return Apply(packet, packetNumberOffset, ref sample, remove: false);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -136,6 +136,31 @@ internal sealed class QuicHeaderProtection : IDisposable
             return false;
         }
 
+        return XorHeader(packet, packetNumberOffset, mask, remove);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private bool Apply(Span<byte> packet, int packetNumberOffset, ref byte sample, bool remove)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (packet.IsEmpty || packetNumberOffset < 1 || packetNumberOffset >= packet.Length)
+        {
+            return false;
+        }
+
+        Span<byte> mask = _mask;
+        if (!Mask(ref sample, mask))
+        {
+            return false;
+        }
+
+        return XorHeader(packet, packetNumberOffset, mask, remove);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool XorHeader(Span<byte> packet, int packetNumberOffset, Span<byte> mask, bool remove)
+    {
         bool longHeader = (packet[0] & 0x80) != 0;
         byte first = (byte)(mask[0] & (longHeader ? 0x0f : 0x1f));
         if (!remove)
@@ -179,12 +204,30 @@ internal sealed class QuicHeaderProtection : IDisposable
 
         if (_block is not null)
         {
-            _block.EncryptPrefix(sample, mask);
+            _block.Encrypt(sample, mask);
             return true;
         }
 
         int written = _aes!.EncryptEcb(sample, mask, PaddingMode.None);
         return written >= 5;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private bool Mask(ref byte sample, Span<byte> mask)
+    {
+        if (_cipher == QuicHeaderCipher.ChaCha20)
+        {
+            return Mask(MemoryMarshal.CreateReadOnlySpan(ref sample, 16), mask);
+        }
+
+        if (_block is not null)
+        {
+            _block.Encrypt(ref sample, mask);
+            return true;
+        }
+
+        return Mask(MemoryMarshal.CreateReadOnlySpan(ref sample, 16), mask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

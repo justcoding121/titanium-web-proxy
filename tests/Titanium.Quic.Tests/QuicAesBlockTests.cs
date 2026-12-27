@@ -26,6 +26,9 @@ public sealed class QuicAesBlockTests
         byte[] cipher = new byte[16];
         block.Encrypt(plain, cipher);
         CollectionAssert.AreEqual(expected, cipher);
+        byte[] prefix = new byte[5];
+        block.EncryptPrefix(plain, prefix);
+        CollectionAssert.AreEqual(expected[..5], prefix);
     }
 
     [TestMethod]
@@ -254,7 +257,11 @@ public sealed class QuicAesBlockTests
         Assert.IsTrue(protection.Remove(longHeader, 18, sample));
         CollectionAssert.AreEqual(longOriginal, longHeader);
 
-        Assert.IsTrue(protection.Protect(shortOriginal, 9, ref shortOriginal[13]));
-        Assert.AreNotEqual(0x41, shortOriginal[0]);
+        byte[] fromRef = (byte[])shortOriginal.Clone();
+        byte[] fromSpan = (byte[])shortOriginal.Clone();
+        Assert.IsTrue(protection.Protect(fromRef, 9, ref fromRef[13]));
+        Assert.IsTrue(protection.Protect(fromSpan, 9, fromSpan.AsSpan(13, 16)));
+        CollectionAssert.AreEqual(fromSpan, fromRef);
+        Assert.AreNotEqual(0x41, fromRef[0]);
     }
 }

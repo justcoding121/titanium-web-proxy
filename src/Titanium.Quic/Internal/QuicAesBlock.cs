@@ -82,11 +82,26 @@ internal sealed class QuicAesBlock
         // The feature check is constant for the process. Each side is a fixed instruction sequence.
         if (X86Aes.IsSupported)
         {
-            EncryptX86(ref input, output);
+            if (_rounds == Rounds256)
+            {
+                EncryptX86Aes256(ref input, output);
+            }
+            else
+            {
+                EncryptX86Aes128(ref input, output);
+            }
+
             return;
         }
 
-        EncryptArm(ref input, output);
+        if (_rounds == Rounds256)
+        {
+            EncryptArmAes256(ref input, output);
+        }
+        else
+        {
+            EncryptArmAes128(ref input, output);
+        }
     }
 
     /// <summary>Writes the first five mask bytes of AES-ECB(sample). Header protection uses only those bytes.</summary>
@@ -101,7 +116,6 @@ internal sealed class QuicAesBlock
         prefix[2] = block[2];
         prefix[3] = block[3];
         prefix[4] = block[4];
-        block.Clear();
     }
 
     internal void Clear()
@@ -164,7 +178,7 @@ internal sealed class QuicAesBlock
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void EncryptX86(ref byte input, Span<byte> output)
+    private void EncryptX86Aes128(ref byte input, Span<byte> output)
     {
         ref Vector128<byte> keys = ref MemoryMarshal.GetArrayDataReference(_round);
         Vector128<byte> state = X86Sse2.Xor(Vector128.LoadUnsafe(ref input), keys);
@@ -177,21 +191,35 @@ internal sealed class QuicAesBlock
         state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 7));
         state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 8));
         state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 9));
-        if (_rounds == Rounds256)
-        {
-            state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 10));
-            state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 11));
-            state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 12));
-            state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 13));
-        }
+        state = X86Aes.EncryptLast(state, Unsafe.Add(ref keys, Rounds128));
+        state.CopyTo(output);
+    }
 
-        state = X86Aes.EncryptLast(state, Unsafe.Add(ref keys, _rounds));
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void EncryptX86Aes256(ref byte input, Span<byte> output)
+    {
+        ref Vector128<byte> keys = ref MemoryMarshal.GetArrayDataReference(_round);
+        Vector128<byte> state = X86Sse2.Xor(Vector128.LoadUnsafe(ref input), keys);
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 1));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 2));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 3));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 4));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 5));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 6));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 7));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 8));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 9));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 10));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 11));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 12));
+        state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, 13));
+        state = X86Aes.EncryptLast(state, Unsafe.Add(ref keys, Rounds256));
         state.CopyTo(output);
     }
 
     /// <summary>AESE, AESMC, one EOR. Unrolled so the sequence does not depend on the block.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void EncryptArm(ref byte input, Span<byte> output)
+    private void EncryptArmAes128(ref byte input, Span<byte> output)
     {
         Vector128<byte>[] round = _round;
         Vector128<byte> state = ArmAes.Encrypt(Vector128.LoadUnsafe(ref input), round[0]);
@@ -213,19 +241,42 @@ internal sealed class QuicAesBlock
         state = ArmAes.Encrypt(state, round[8]);
         state = ArmAes.MixColumns(state);
         state = ArmAes.Encrypt(state, round[9]);
-        if (_rounds == Rounds256)
-        {
-            state = ArmAes.MixColumns(state);
-            state = ArmAes.Encrypt(state, round[10]);
-            state = ArmAes.MixColumns(state);
-            state = ArmAes.Encrypt(state, round[11]);
-            state = ArmAes.MixColumns(state);
-            state = ArmAes.Encrypt(state, round[12]);
-            state = ArmAes.MixColumns(state);
-            state = ArmAes.Encrypt(state, round[13]);
-        }
+        state = ArmAdvSimd.Xor(state, round[Rounds128]);
+        state.CopyTo(output);
+    }
 
-        state = ArmAdvSimd.Xor(state, round[_rounds]);
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void EncryptArmAes256(ref byte input, Span<byte> output)
+    {
+        Vector128<byte>[] round = _round;
+        Vector128<byte> state = ArmAes.Encrypt(Vector128.LoadUnsafe(ref input), round[0]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[1]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[2]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[3]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[4]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[5]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[6]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[7]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[8]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[9]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[10]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[11]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[12]);
+        state = ArmAes.MixColumns(state);
+        state = ArmAes.Encrypt(state, round[13]);
+        state = ArmAdvSimd.Xor(state, round[Rounds256]);
         state.CopyTo(output);
     }
 
