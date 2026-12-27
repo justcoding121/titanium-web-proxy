@@ -1161,6 +1161,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void AddStaged(in Staged staged)
     {
         if (_stagedCount == _staged.Length)
@@ -1168,7 +1169,24 @@ internal sealed partial class QuicConnectionCore
             GrowStaged();
         }
 
-        _staged[StagedSlot(_stagedCount)] = staged;
+        ref Staged slot = ref _staged[StagedSlot(_stagedCount)];
+        slot.Buffer = staged.Buffer;
+        slot.Offset = staged.Offset;
+        slot.Length = staged.Length;
+        slot.Path = staged.Path;
+        slot.Track = staged.Track;
+        slot.Probe = staged.Probe;
+        slot.Kind = staged.Kind;
+        slot.Number = staged.Number;
+        slot.Payload = staged.Payload;
+        slot.Compact = staged.Compact;
+        slot.Record = staged.Record;
+        slot.Pmtu = staged.Pmtu;
+        slot.Exempt = staged.Exempt;
+        slot.Unreliable = staged.Unreliable;
+        slot.Shared = staged.Shared;
+        slot.DestinationId = staged.DestinationId;
+        slot.KeyPhase = staged.KeyPhase;
         _stagedCount++;
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (!counts)

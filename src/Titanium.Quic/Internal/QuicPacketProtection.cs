@@ -86,7 +86,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         _aes.Key = headerProtectionKey.ToArray();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)
     {
         return Apply(packet, packetNumberOffset, sample, remove: false);

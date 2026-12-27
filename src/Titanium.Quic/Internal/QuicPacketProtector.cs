@@ -783,6 +783,7 @@ internal static class QuicPackets
         => SealShort(destination, destinationId, packetNumber, payload, protector, keyPhase, default);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal static int SealShort(
         Span<byte> destination,
         ReadOnlySpan<byte> destinationId,
@@ -805,17 +806,11 @@ internal static class QuicPackets
             return 0;
         }
 
-        destination[0] = (byte)(0x40 | (packetNumberLength - 1));
-        if (keyPhase)
-        {
-            destination[0] |= 0x04;
-        }
+        destination[0] = keyPhase ? (byte)0x45 : (byte)0x41;
         destinationId.CopyTo(destination[1..]);
         int at = 1 + destinationId.Length;
-        for (int i = 0; i < packetNumberLength; i++)
-        {
-            destination[at + packetNumberLength - 1 - i] = (byte)(packetNumber >> (8 * i));
-        }
+        destination[at] = (byte)(packetNumber >> 8);
+        destination[at + 1] = (byte)packetNumber;
 
         return protector.Seal(destination, headerLength, packetNumber, payload, payloadLength, batch);
     }

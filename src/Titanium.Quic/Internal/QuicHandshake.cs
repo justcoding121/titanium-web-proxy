@@ -2669,7 +2669,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] packet = buffer.Packet!;
         Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
-        byte[] destinationId = DestinationId();
+        byte[] destinationId = _batchDestinationId ?? DestinationId();
         int written = kind == QuicPacketKind.OneRtt
             ? QuicPackets.SealShort(sealDest, destinationId, number, payload, protector, keyPhase, batch)
             : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(destinationId, _localId, _initialToken), number, payload, protector, minimumDatagram);
@@ -3917,6 +3917,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private int _stageSeals;
 
+    private byte[]? _batchDestinationId;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     private void StageReady()
@@ -3939,6 +3941,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // the loop sealed one packet per STREAM frame, which is where the three or four tiny datagrams per HTTP/3 exchange came
         // from at concurrency 64 on one origin connection.
         byte[] batchDestinationId = DestinationId();
+        _batchDestinationId = batchDestinationId;
         int frameRoom = _mtu.Ceiling - ShortPacketOverhead(batchDestinationId.Length);
         if (frameRoom <= StreamFrameHeaderMaximum)
         {
@@ -4013,6 +4016,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
+            _batchDestinationId = null;
             cursor.Batch.Dispose();
 
             // Every sealed packet's span list was adopted (or released) by SealAndStageSpans. Only the current, unsealed
@@ -4153,6 +4157,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return FinishStagedPacket(ref cursor);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
         if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
@@ -4392,14 +4398,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
-        CryptographicOperations.ZeroMemory(cursor.Frame.AsSpan(0, Math.Min(headerBytes, cursor.Frame.Length)));
+        if (headerBytes > cursor.Dirty)
+        {
+            cursor.Dirty = headerBytes;
+        }
 
         cursor.Compact = false;
         cursor.CompactBuffer = null;
         cursor.CompactHeld = false;
         cursor.PacketAt = 0;
         cursor.FrameAt = 0;
-        cursor.Dirty = 0;
         return sealedLength;
     }
 
@@ -4492,7 +4500,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] packet = buffer.Packet!;
         Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
-        destinationId ??= DestinationId();
+        destinationId ??= _batchDestinationId ?? DestinationId();
         const int packetNumberLength = 2;
         int headerLength = 1 + destinationId.Length + packetNumberLength;
         int plaintextLength = streamHeaderLength + record.Length;
