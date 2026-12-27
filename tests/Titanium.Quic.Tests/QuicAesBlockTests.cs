@@ -234,25 +234,36 @@ public sealed class QuicAesBlockTests
 
     private static void AssertRoundTrip(QuicHeaderCipher cipher, int keyLength)
     {
-        byte[] key = new byte[keyLength];
-        RandomNumberGenerator.Fill(key);
+        byte[] key = keyLength == 16
+            ? Convert.FromHexString("9f50449e04a0e810283a1e9933adedd2")
+            : Convert.FromHexString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
         using var protection = new QuicHeaderProtection(cipher, key);
         using var aes = Aes.Create();
         aes.Key = key;
 
+        byte[] sample = Convert.FromHexString("d1b1c98dd7689fb8ec11d242b123dc9b");
+        byte[] mask = aes.EncryptEcb(sample, PaddingMode.None);
+        Assert.AreNotEqual(0, mask[0] & 0x1f, "the short-header first-byte mask is non-zero");
+        Assert.AreNotEqual(0, mask[1], "the first packet-number mask byte is non-zero");
+        Assert.AreNotEqual(0, mask[2], "the second packet-number mask byte is non-zero");
+
         byte[] shortHeader = new byte[1 + 8 + 2 + 16 + 16];
-        RandomNumberGenerator.Fill(shortHeader);
+        for (int i = 0; i < shortHeader.Length; i++)
+        {
+            shortHeader[i] = (byte)(i * 17);
+        }
+
         shortHeader[0] = 0x41;
+        sample.CopyTo(shortHeader.AsSpan(13, 16));
         byte[] shortOriginal = (byte[])shortHeader.Clone();
         Assert.IsTrue(protection.Protect(shortHeader, 9, shortHeader.AsSpan(13, 16)));
+        AssertMaskedShortHeader(shortOriginal, shortHeader, mask);
         Assert.IsTrue(protection.Remove(shortHeader, 9, shortHeader.AsSpan(13, 16)));
         CollectionAssert.AreEqual(shortOriginal, shortHeader);
 
         byte[] longHeader = Convert.FromHexString("c300000001088394c8f03e5157080000449e00000002");
-        byte[] sample = Convert.FromHexString("d1b1c98dd7689fb8ec11d242b123dc9b");
         byte[] longOriginal = (byte[])longHeader.Clone();
         Assert.IsTrue(protection.Protect(longHeader, 18, sample));
-        byte[] mask = aes.EncryptEcb(sample, PaddingMode.None);
         Assert.AreEqual((byte)(longOriginal[0] ^ (mask[0] & 0x0f)), longHeader[0]);
         Assert.IsTrue(protection.Remove(longHeader, 18, sample));
         CollectionAssert.AreEqual(longOriginal, longHeader);
@@ -262,6 +273,21 @@ public sealed class QuicAesBlockTests
         Assert.IsTrue(protection.Protect(fromRef, 9, ref fromRef[13]));
         Assert.IsTrue(protection.Protect(fromSpan, 9, fromSpan.AsSpan(13, 16)));
         CollectionAssert.AreEqual(fromSpan, fromRef);
-        Assert.AreNotEqual(0x41, fromRef[0]);
+        AssertMaskedShortHeader(shortOriginal, fromRef, mask);
+    }
+
+    private static void AssertMaskedShortHeader(byte[] original, byte[] masked, byte[] mask)
+    {
+        Assert.AreEqual((byte)(original[0] ^ (mask[0] & 0x1f)), masked[0]);
+        int length = (original[0] & 0x03) + 1;
+        bool headerOrPacketNumberChanged = original[0] != masked[0];
+        for (int n = 0; n < length; n++)
+        {
+            Assert.AreEqual((byte)(original[9 + n] ^ mask[1 + n]), masked[9 + n]);
+            headerOrPacketNumberChanged |= original[9 + n] != masked[9 + n];
+        }
+
+        Assert.IsTrue(headerOrPacketNumberChanged, "header protection changes the first byte or a packet-number byte");
+        CollectionAssert.AreEqual(original[13..], masked[13..]);
     }
 }

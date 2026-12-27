@@ -71,9 +71,16 @@ public sealed class QuicCompactSealFastPathTests
         SkipUnlessOpenSsl();
         using QuicPacketProtector sealer = CreateProtector();
         using QuicPacketProtector opener = CreateProtector();
-        OpenSslAesGcmLibrary.UseNormalPointersForTest = true;
-        Assert.IsTrue(sealer.UsesOpenSslAead);
-        AssertCompactRoundTrip(sealer, opener, streamId: 0, offset: 0, payload: Pattern(48), fin: false, packetNumber: 1);
+        try
+        {
+            OpenSslAesGcmLibrary.UseNormalPointersForTest = true;
+            Assert.IsTrue(sealer.UsesOpenSslAead);
+            AssertCompactRoundTrip(sealer, opener, streamId: 0, offset: 0, payload: Pattern(48), fin: false, packetNumber: 1);
+        }
+        finally
+        {
+            OpenSslAesGcmLibrary.UseNormalPointersForTest = false;
+        }
     }
 
     [TestMethod]
