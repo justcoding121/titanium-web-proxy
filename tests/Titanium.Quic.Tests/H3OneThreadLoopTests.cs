@@ -2518,6 +2518,78 @@ public sealed partial class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task OneTurnFlushesTwoReadyStreamsOnceAndBothResponsesArrive()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> acceptA = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        Task<ManagedQuicStream> acceptB = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream clientA = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        ManagedQuicStream clientB = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await clientA.WriteAsync(new byte[] { 1 }, completeWrites: false, cancel.Token);
+        await clientB.WriteAsync(new byte[] { 2 }, completeWrites: false, cancel.Token);
+        ManagedQuicStream serverA = await acceptA;
+        ManagedQuicStream serverB = await acceptB;
+        byte[] sink = new byte[1];
+        Assert.AreEqual(1, await serverA.ReadAsync(sink, cancel.Token));
+        Assert.AreEqual(1, await serverB.ReadAsync(sink, cancel.Token));
+
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        int flushesBefore = session.LoopFlushCountForTest;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() =>
+        {
+            try
+            {
+                serverA.WriteAsync(new byte[] { 0x0A, 0x0B }, completeWrites: false, cancel.Token).GetAwaiter().GetResult();
+                serverA.WriteAsync(new byte[] { 0x0C }, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
+                serverB.WriteAsync(new byte[] { 0x1A, 0x1B }, completeWrites: false, cancel.Token).GetAwaiter().GetResult();
+                serverB.WriteAsync(new byte[] { 0x1C }, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
+                done.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                done.TrySetException(error);
+            }
+        });
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        byte[] gotA = new byte[3];
+        byte[] gotB = new byte[3];
+        Assert.AreEqual(3, await ReadExact(clientA, gotA, cancel.Token));
+        Assert.AreEqual(3, await ReadExact(clientB, gotB, cancel.Token));
+        CollectionAssert.AreEqual(new byte[] { 0x0A, 0x0B, 0x0C }, gotA);
+        CollectionAssert.AreEqual(new byte[] { 0x1A, 0x1B, 0x1C }, gotB);
+
+        int flushed = session.LoopFlushCountForTest - flushesBefore;
+        Assert.IsTrue(flushed >= 1, "the turn flushed the dirty session");
+        Assert.IsTrue(flushed <= 3, "two streams written in one turn flushed " + flushed + " times");
+        Assert.IsTrue(listener.OneThreadActiveForTest);
+    }
+
+    private static async Task<int> ReadExact(ManagedQuicStream stream, byte[] destination, CancellationToken cancellationToken)
+    {
+        int read = 0;
+        while (read < destination.Length)
+        {
+            int n = await stream.ReadAsync(destination.AsMemory(read), cancellationToken);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            read += n;
+        }
+
+        return read;
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task DescriptorStartFailuresReturnWithoutLeakingDescriptors()
     {
         RequireLinuxLoop();

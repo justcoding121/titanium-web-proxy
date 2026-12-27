@@ -103,6 +103,70 @@ public sealed class QuicPacketPackingTests
     }
 
     [TestMethod]
+    public void HeldStagingPacksHeadersAndDataFromSeveralStreamsIntoOnePacket()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Drain(client, server);
+
+        // Each stream writes a HEADERS-sized frame and then a DATA+FIN frame, which is the HTTP/3 response shape.
+        // Staging after the first write would seal a tiny packet before the DATA bytes were queued.
+        client.HoldStaging = true;
+        byte[] headers = [0x01, 0x10, 0x00, 0x00, 0xD9, 0x54, 0x01, 0x37];
+        byte[] body = [0x00, 0x04, 0x74, 0x65, 0x73, 0x74];
+        for (ulong streamId = 0; streamId < 16; streamId += 4)
+        {
+            Assert.AreEqual(headers.Length, client.SendStream(streamId, headers));
+            Assert.AreEqual(body.Length, client.SendStream(streamId, body, completeWrites: true));
+        }
+
+        Assert.AreEqual(0, client.StagedCountForTest, "a held turn sealed a packet before the flush");
+        Assert.IsTrue(client.HasPendingTransmit(), "queued stream bytes must still count as pending");
+
+        client.HoldStaging = false;
+        client.StageAllReadyForTest();
+
+        var sizes = new List<int>();
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 8; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count == 0)
+            {
+                break;
+            }
+
+            sizes.Add(count);
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        Assert.AreEqual(1, sizes.Count, "four streams with HEADERS+DATA staged " + sizes.Count + " packets");
+        Assert.IsTrue(sizes[0] <= client.PathMtu, "the packed packet is " + sizes[0] + " bytes");
+        Assert.IsFalse(server.IsClosed);
+        Assert.IsFalse(client.IsClosed);
+    }
+
+    [TestMethod]
+    public void ImmediateStagingStillSealsEachWriteWhenTheTurnIsNotHeld()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        Connect(client, server, certificate);
+        Drain(client, server);
+
+        Assert.AreEqual(4, client.SendStream(0, [1, 2, 3, 4]));
+        Assert.IsTrue(client.StagedCountForTest >= 1, "an unheld write still stages immediately");
+        byte[] buffer = new byte[16384];
+        int first = client.PollTransmit(Now, buffer, out PathInfo path);
+        Assert.IsTrue(first > 0);
+        server.HandleDatagram(Now, buffer.AsSpan(0, first), path);
+        Assert.IsFalse(server.IsClosed);
+    }
+
+    [TestMethod]
     public void APendingAcknowledgementRidesTheStreamPacket()
     {
         using X509Certificate2 certificate = Certificate();

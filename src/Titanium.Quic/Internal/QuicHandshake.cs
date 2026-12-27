@@ -94,6 +94,27 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private int _stageScratchBusy;
 
+    // While the owning one-thread loop is inside a turn, stream writes queue bytes and leave packing to the
+    // end-of-turn flush. Staging after every write sealed one tiny packet per STREAM frame (HEADERS, then DATA)
+    // before the rest of the turn's streams had queued anything.
+    private bool _holdStaging;
+
+    /// <summary>True while writes queue stream bytes without sealing packets. The owning loop sets this for the turn.</summary>
+    internal bool HoldStaging
+    {
+        get => _holdStaging;
+        set => _holdStaging = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void StageReadyUnlessHeld()
+    {
+        if (!_holdStaging)
+        {
+            StageReady();
+        }
+    }
+
     // Scratch spans for sealing one compact STREAM packet. Allocated once per connection; never grown past 16.
     private readonly QuicPlaintextSpan[] _compactSealSpans = new QuicPlaintextSpan[16];
 
@@ -433,8 +454,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int queued = _flow.Queue(streamId, data, out _, finish: completeWrites);
 
         // StageReady packs every stream that is ready into each packet, so bytes another stream queued before this call share the
-        // packet this call stages instead of sealing one of their own.
-        StageReady();
+        // packet this call stages instead of sealing one of their own. A held turn skips this and packs once at flush.
+        StageReadyUnlessHeld();
         return queued;
     }
 
@@ -499,7 +520,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             throw new InvalidOperationException("owned send failed after acceptance");
         }
 
-        StageReady();
+        StageReadyUnlessHeld();
         return queued;
     }
 
@@ -1531,7 +1552,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             case QuicFrameKind.MaxData:
                 _flow.RaiseSend(frame.Limit, null, null);
                 NoteFlowControlRoom();
-                StageReady();
+                StageReadyUnlessHeld();
                 return true;
             case QuicFrameKind.MaxStreamData:
                 return ApplyMaxStreamDataFrame(in frame);
@@ -1603,7 +1624,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _loss.Pending.Clear();
-        StageReady();
+        StageReadyUnlessHeld();
         return true;
     }
 
@@ -1717,7 +1738,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         NoteFlowControlRoom();
-        StageReady();
+        StageReadyUnlessHeld();
         return true;
     }
 
