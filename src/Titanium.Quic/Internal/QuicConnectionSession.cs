@@ -144,9 +144,6 @@ internal sealed class QuicConnectionSession : IDisposable
     // 1 while the core is holding the 1-RTT acknowledgement. ReleaseAcknowledgement reads this without the gate.
     private int _ackHeld;
 
-    // 1 when a drain would have a datagram to send. Starts set so the first handshake flush is never skipped.
-    private int _pendingTransmit = 1;
-
     // Count of peer streams waiting to be accepted. FlushPeerAccept skips the gate when this is zero.
     private int _pendingPeerCount;
 
@@ -1355,7 +1352,6 @@ internal sealed class QuicConnectionSession : IDisposable
             if (!_disposed)
             {
                 ReleaseAckLocked();
-                PublishPendingTransmitLocked();
             }
         }
     }
@@ -1391,12 +1387,6 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         _core.ReleaseAcknowledgement();
         Volatile.Write(ref _ackHeld, 0);
-    }
-
-    // The caller holds _gate.
-    private void PublishPendingTransmitLocked()
-    {
-        Volatile.Write(ref _pendingTransmit, !_disposed && _core.HasPendingTransmit() ? 1 : 0);
     }
 
     // The caller holds _gate.
@@ -1507,7 +1497,6 @@ internal sealed class QuicConnectionSession : IDisposable
             // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
             notify = _core.IsClosed;
             flush = _core.HasPendingTransmit();
-            PublishPendingTransmitLocked();
             if (due)
             {
                 // Nothing moved the deadline when no timer was due, so the published value is still current.
@@ -1567,7 +1556,6 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
     {
-        PublishPendingTransmitLocked();
         DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
         long ticks = due is DateTimeOffset value ? value.UtcTicks : 0;
         if (ticks == Volatile.Read(ref _nextTimeoutTicks))
@@ -3172,7 +3160,6 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (!HasDirty && !_core.HasPendingTransmit())
             {
-                PublishPendingTransmitLocked();
                 return false;
             }
 
@@ -4533,7 +4520,6 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     ReleaseAckLocked();
                     _core.CollectAcknowledgedSends();
-                    PublishPendingTransmitLocked();
                 }
 
                 if (_core.IsClosed)
