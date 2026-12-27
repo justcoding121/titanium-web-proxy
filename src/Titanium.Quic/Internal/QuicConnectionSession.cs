@@ -133,7 +133,8 @@ internal sealed class QuicConnectionSession : IDisposable
     private QuicDeadlineWake? _wake;
 
     // The one-thread loop that owns this connection, or null on today's path. Other threads post; they never send.
-    private object? _oneThreadLoop;
+    // The concrete type keeps the per-flush owner check off a cast from object.
+    private ManagedQuicListener.OneThreadLoop? _oneThreadLoop;
 
     private int _pendingHello;
 
@@ -158,7 +159,9 @@ internal sealed class QuicConnectionSession : IDisposable
     private int _sendRoomWaitCount;
 
     /// <summary>The one-thread loop that owns this session, or null.</summary>
-    internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
+    internal object? OneThreadLoop => OwnedLoop;
+
+    private ManagedQuicListener.OneThreadLoop? OwnedLoop => Volatile.Read(ref _oneThreadLoop);
 
     /// <summary>True when the core still has a packet staged.</summary>
     internal bool HasPendingTransmit
@@ -182,7 +185,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Test hook. Same as <see cref="HasPendingTransmit"/> unless a test hides the staged packet.</summary>
     internal bool HasPendingTransmitForTest => !HidePendingTransmitForTest && HasPendingTransmit;
 
-    internal void AttachOneThreadLoop(object loop) => Volatile.Write(ref _oneThreadLoop, loop);
+    internal void AttachOneThreadLoop(ManagedQuicListener.OneThreadLoop loop) => Volatile.Write(ref _oneThreadLoop, loop);
 
     /// <summary>Marks a coalesced no-wait flush. Returns true when this caller is the one that must wake the loop.</summary>
     internal bool TryMarkLoopFlushPending() => Interlocked.CompareExchange(ref _loopFlushPending, 1, 0) == 0;
@@ -216,7 +219,7 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Runs a flush on the owning loop. The caller is that loop.</summary>
     internal Task FlushOnLoop()
     {
-        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is { } loop)
         {
             Volatile.Write(ref _lastFlushTurn, loop.TurnCountForTest);
         }
@@ -228,7 +231,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool IsOwnedLoopCurrent()
     {
-        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is not { } loop)
         {
             return true;
         }
@@ -241,7 +244,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private bool TryDeferFlushToLoop(bool wait, out ValueTask posted)
     {
         posted = default;
-        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is not { } loop)
         {
             return false;
         }
@@ -267,7 +270,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return true;
         }
 
-        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is not { } loop)
         {
             return false;
         }
@@ -279,7 +282,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // On the owning loop, a turn stages every write and acknowledgement and sends once at the end.
     private bool TryDeferSendToTurnEnd()
     {
-        if (Volatile.Read(ref _oneThreadLoop) is not ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is not { } loop)
         {
             return false;
         }
@@ -3185,7 +3188,7 @@ internal sealed class QuicConnectionSession : IDisposable
         // The owning loop is the only sender. An idle actor does not need the RunningMore compare-exchange that
         // multiplexed writers use to join an in-flight turn.
         bool loopOwnedIdle = state == ActorIdle
-            && Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop
+            && OwnedLoop is { } loop
             && loop.IsCurrent;
         if (!loopOwnedIdle && state == ActorRunning)
         {
@@ -3313,7 +3316,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private void WakeSendReactor()
     {
-        if (Volatile.Read(ref _oneThreadLoop) is not null)
+        if (OwnedLoop is not null)
         {
             return;
         }
@@ -3367,7 +3370,7 @@ internal sealed class QuicConnectionSession : IDisposable
         finally
         {
             Volatile.Write(ref _sendClaimed, 0);
-            if (Volatile.Read(ref _oneThreadLoop) is null
+            if (OwnedLoop is null
                 && Volatile.Read(ref _sendWakeSignaled) != 0
                 && Volatile.Read(ref _disposedFlag) == 0)
             {
@@ -3642,34 +3645,39 @@ internal sealed class QuicConnectionSession : IDisposable
         if (count == 0)
         {
             // A writer can queue between the drain and the idle transition. Fold that into this pass before giving the actor up.
-            WriteSignal[]? writeSignals = null;
-            try
+            // The snapshots published at the end of the drain stay off the gate when nothing arrived.
+            int pendingState = Volatile.Read(ref _actorState);
+            if (pendingState == ActorRunningMore || HasDirty || HasPendingTransmitFast)
             {
-                lock (_gate)
+                WriteSignal[]? writeSignals = null;
+                try
                 {
-                    try
+                    lock (_gate)
                     {
-                        int state = Volatile.Read(ref _actorState);
-                        if (!_disposed && (state == ActorRunningMore || HasDirty || _core.HasPendingTransmit()))
+                        try
                         {
-                            if (state == ActorRunningMore)
+                            int state = Volatile.Read(ref _actorState);
+                            if (!_disposed && (state == ActorRunningMore || HasDirty || _core.HasPendingTransmit()))
                             {
-                                Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
-                            }
+                                if (state == ActorRunningMore)
+                                {
+                                    Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
+                                }
 
-                            count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                                count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                            }
+                        }
+                        finally
+                        {
+                            writeSignals = TakeWriteSignalsLocked();
                         }
                     }
-                    finally
-                    {
-                        writeSignals = TakeWriteSignalsLocked();
-                    }
                 }
-            }
-            finally
-            {
-                DispatchWriteSignals(writeSignals);
-                ResumeSendPauses();
+                finally
+                {
+                    DispatchWriteSignals(writeSignals);
+                    ResumeSendPauses();
+                }
             }
         }
 
@@ -3756,7 +3764,8 @@ internal sealed class QuicConnectionSession : IDisposable
 #endif
         if (!TakeNext(ref buffer, slices, ref cursor.Count, ref cursor.More, ref cursor.FlightHeld, ref cursor.High))
         {
-            ReturnDrainBuffers(buffer, slices, cursor.High);
+            // TakeNext already released the drained owned buffers under the gate.
+            ReturnDrainBuffers(buffer, slices, cursor.High, releaseOwned: false);
             return false;
         }
 
@@ -3860,7 +3869,8 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         if (!TakeNext(ref pump.Buffer, slices, ref pump.Count, ref pump.More, ref pump.FlightHeld, ref pump.High))
         {
-            ReturnDrainBuffers(pump.Buffer, slices, pump.High);
+            // TakeNext already released the drained owned buffers under the gate.
+            ReturnDrainBuffers(pump.Buffer, slices, pump.High, releaseOwned: false);
             pending = default;
             return false;
         }
@@ -4274,15 +4284,18 @@ internal sealed class QuicConnectionSession : IDisposable
             TaskScheduler.Default);
     }
 
-    private void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
+    private void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count, bool releaseOwned = true)
     {
         // The slots this flush wrote are overwritten before the next flush reads them, and the array is only ever read
         // up to the count a flush wrote, so stale entries beyond that count are never observed. The drain buffer is
         // pooled per connection, so the references it held are already kept alive by the connection.
         _ = count;
-        lock (_gate)
+        if (releaseOwned)
         {
-            _core.ReleaseDrainedOwned();
+            lock (_gate)
+            {
+                _core.ReleaseDrainedOwned();
+            }
         }
 
         ReturnSlices(slices);
@@ -4911,12 +4924,18 @@ internal sealed class QuicConnectionSession : IDisposable
         _stop.Cancel();
         _peerStopRegistration.Dispose();
         DisposeTransport();
+        ReadOnlyMemory<byte>[]? cachedSlices = Interlocked.Exchange(ref _sliceCache, null);
+        if (cachedSlices is not null)
+        {
+            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(cachedSlices);
+        }
+
         lock (_gate)
         {
             _core.Dispose();
         }
 
-        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is { } loop)
         {
             loop.NotifyDisposed();
         }
@@ -5104,37 +5123,21 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private const int DrainSlices = 64;
 
-    private const int SlicePoolCap = 8;
-
-    private readonly Stack<ReadOnlyMemory<byte>[]> _slicePool = new();
-
-    private readonly object _sliceGate = new();
+    // One cached slice array per session. Exclusive turns already serialize drains, so the cache stays off a monitor.
+    private ReadOnlyMemory<byte>[]? _sliceCache;
 
     private ReadOnlyMemory<byte>[] RentSlices()
     {
-        lock (_sliceGate)
-        {
-            if (_slicePool.Count > 0)
-            {
-                return _slicePool.Pop();
-            }
-        }
-
-        return ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        ReadOnlyMemory<byte>[]? cached = Interlocked.Exchange(ref _sliceCache, null);
+        return cached ?? ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
     }
 
     private void ReturnSlices(ReadOnlyMemory<byte>[] slices)
     {
-        if (slices.Length == DrainSlices)
+        if (slices.Length == DrainSlices
+            && Interlocked.CompareExchange(ref _sliceCache, slices, null) is null)
         {
-            lock (_sliceGate)
-            {
-                if (_slicePool.Count < SlicePoolCap)
-                {
-                    _slicePool.Push(slices);
-                    return;
-                }
-            }
+            return;
         }
 
         ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
@@ -5670,7 +5673,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // One-thread turns sample the clock once. Owned writes reuse that sample instead of calling GetUtcNow per chunk.
     private DateTimeOffset WorkNow()
     {
-        if (Volatile.Read(ref _oneThreadLoop) is ManagedQuicListener.OneThreadLoop loop)
+        if (OwnedLoop is { } loop)
         {
             DateTimeOffset turn = loop.TurnNow;
             if (turn != default)
@@ -5724,7 +5727,7 @@ internal sealed class QuicConnectionSession : IDisposable
     internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken, bool? resumeInline = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        bool inline = resumeInline ?? Volatile.Read(ref _oneThreadLoop) is null;
+        bool inline = resumeInline ?? OwnedLoop is null;
         lock (_gate)
         {
             if (_disposed || _core.IsClosed)

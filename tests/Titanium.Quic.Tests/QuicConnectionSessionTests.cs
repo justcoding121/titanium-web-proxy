@@ -756,6 +756,29 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
     }
 
+    [TestMethod]
+    public async Task LoopFlushReusesTheSliceCacheAndSkipsASecondIdleGate()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        session.Ping();
+        await session.FlushOnLoop();
+        int sends = transport.Sends + transport.Batches;
+        Assert.IsTrue(sends > 0, "a ping stages a packet the loop flush must send");
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        await session.FlushOnLoop();
+        Assert.AreEqual(sends, transport.Sends + transport.Batches, "a second idle loop flush does not send again");
+        int flushes = session.LoopFlushCountForTest;
+        session.Reset(0, 7, 0);
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 1, session.LoopFlushCountForTest, "the slice cache still serves the next staged reset");
+        Assert.IsTrue(transport.Sends + transport.Batches >= sends);
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

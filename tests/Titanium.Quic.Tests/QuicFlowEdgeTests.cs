@@ -23,7 +23,7 @@ public sealed class QuicFlowEdgeTests
         int sent = flow.Queue(0, [1, 2, 3, 4, 5], out blocked);
         Assert.AreEqual(2, sent);
         Assert.IsTrue(blocked);
-        IReadOnlyList<Outgoing> ready = flow.TakeReady();
+        List<Outgoing> ready = flow.TakeReady();
         Assert.AreEqual(1, ready.Count);
         Assert.AreEqual(0L, ready[0].Offset);
         CollectionAssert.AreEqual(new byte[] { 1, 2 }, ready[0].ToArray());

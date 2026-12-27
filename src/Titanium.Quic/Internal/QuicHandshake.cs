@@ -3838,7 +3838,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        IReadOnlyList<Outgoing> ready = _flow.TakeReady();
+        List<Outgoing> ready = _flow.TakeReady();
         if (ready.Count == 0)
         {
             return false;
@@ -3951,7 +3951,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        IReadOnlyList<Outgoing> ready = _flow.TakeReady();
+        List<Outgoing> ready = _flow.TakeReady();
 
         // The acknowledgement is encoded once and rides at the front of the first packet this call stages. One outstanding
         // ack-eliciting packet is enough: the two-packet threshold still decides when an idle connection sends an ACK-only
@@ -4140,7 +4140,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
-    private bool PackReady(IReadOnlyList<Outgoing> ready, ref StageCursor cursor)
+    private bool PackReady(List<Outgoing> ready, ref StageCursor cursor)
     {
         cursor.Headroom = cursor.StagingRoom - cursor.Held - WindowSlack;
         for (int i = 0; i < ready.Count; i++)
@@ -4162,7 +4162,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
-    private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
+    private bool PackChunk(List<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
         if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
         {
@@ -4226,7 +4226,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
-    private bool BeginFreshPacket(IReadOnlyList<Outgoing> ready, int index, long at, ref StageCursor cursor)
+    private bool BeginFreshPacket(List<Outgoing> ready, int index, long at, ref StageCursor cursor)
     {
         // A fresh packet: the pending acknowledgement, then as many queued control frames as fit. The control
         // bytes leave the queue only when this packet is sealed. A packet that ends up carrying nothing but an
@@ -4881,7 +4881,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private static int VarIntSize(ulong value) => QuicVarInt.Size(value);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)
+    private static bool LastOutgoing(List<Outgoing> ready, int index)
     {
         ulong streamId = ready[index].StreamId;
         for (int i = index + 1; i < ready.Count; i++)
@@ -4896,7 +4896,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ReturnUnsent(IReadOnlyList<Outgoing> ready, int index, long at)
+    private void ReturnUnsent(List<Outgoing> ready, int index, long at)
     {
         // A refused packet only moves the stream's hand-out cursor back, so the bytes it would
         // have carried are still in the pooled blocks and are framed by the next attempt.

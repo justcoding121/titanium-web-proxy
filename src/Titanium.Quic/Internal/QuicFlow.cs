@@ -1711,10 +1711,11 @@ internal sealed class QuicFlow
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal IReadOnlyList<Outgoing> TakeReady()
+    internal List<Outgoing> TakeReady()
     {
         // One list per flow, cleared on each call: the result is valid until the next call, and the one caller
         // (StageReady) finishes with it before then. A new list and its growing array per call was an allocation per datagram.
+        // The concrete list keeps Count and the indexer off the IReadOnlyList dispatch stub on the pack path.
         List<Outgoing> ready = _readyScratch;
         ready.Clear();
         PruneSending();
