@@ -86,6 +86,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
 
+    // How many distinct destination-id lengths currently have at least one live connection.
+    // A last-hit match can skip the longer-id scan when this is 1.
+    private int _liveIdLengths;
+
     /// <summary>Test hook. The next new server connection throws on its first handled datagram.</summary>
     internal bool FaultNextHandshakeForTest { get; set; }
 
@@ -2892,14 +2896,34 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        int updated = _idLengthCounts[length] + delta;
-        Volatile.Write(ref _idLengthCounts[length], updated < 0 ? 0 : updated);
+        int previous = _idLengthCounts[length];
+        int updated = previous + delta;
+        if (updated < 0)
+        {
+            updated = 0;
+        }
+
+        Volatile.Write(ref _idLengthCounts[length], updated);
+        if (previous == 0 && updated > 0)
+        {
+            Volatile.Write(ref _liveIdLengths, _liveIdLengths + 1);
+        }
+        else if (previous > 0 && updated == 0)
+        {
+            int kinds = _liveIdLengths - 1;
+            Volatile.Write(ref _liveIdLengths, kinds < 0 ? 0 : kinds);
+        }
     }
 
     // True when a live connection uses a destination id longer than <paramref name="length"/>. A last-hit
     // short-header match must then fall through so a longer id is not stolen by a shorter prefix.
     internal bool HasLiveIdLongerThan(int length)
     {
+        if (Volatile.Read(ref _liveIdLengths) <= 1)
+        {
+            return false;
+        }
+
         int max = QuicDatagramReader.MaxConnectionIdLength;
         for (int candidate = length + 1; candidate <= max; candidate++)
         {

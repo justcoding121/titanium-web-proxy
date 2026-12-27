@@ -797,6 +797,31 @@ public sealed class QuicFlowEdgeTests
     }
 
     [TestMethod]
+    public void HasReadyFollowsTheSingleSenderAndTheFinishFlag()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(100, 100, 100, 100, 4, 4), client: true);
+        flow.SetPeer(Parameters(100, 100, 100, 100, 4, 4));
+
+        Assert.IsFalse(flow.HasReady());
+        Assert.AreEqual(4, flow.Queue(0, [1, 2, 3, 4], out _, finish: true));
+        Assert.IsTrue(flow.HasReady());
+        List<Outgoing> ready = flow.TakeReady();
+        Assert.AreEqual(1, ready.Count);
+        Assert.IsTrue(ready[0].FinishPending);
+        Assert.IsFalse(flow.HasReady());
+
+        Assert.AreEqual(2, flow.Queue(4, [5, 6], out _));
+        Assert.AreEqual(2, flow.Queue(8, [7, 8], out _));
+        Assert.IsTrue(flow.HasReady());
+        ready = flow.TakeReady();
+        Assert.AreEqual(2, ready.Count);
+        Assert.IsFalse(ready[0].FinishPending);
+        Assert.IsFalse(ready[1].FinishPending);
+        Assert.IsFalse(flow.HasReady());
+    }
+
+    [TestMethod]
     public void AnOversizedPieceIsNotRetained()
     {
         var sink = new CaptureSink();

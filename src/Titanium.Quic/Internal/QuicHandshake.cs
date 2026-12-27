@@ -4148,9 +4148,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Outgoing outgoing = ready[i];
             long at = outgoing.Offset;
             long end = outgoing.Offset + outgoing.Length;
+            bool lastOutgoing = LastOutgoing(ready, i);
             while (at < end)
             {
-                if (!PackChunk(ready, i, outgoing, ref at, end, ref cursor))
+                if (!PackChunk(ready, i, outgoing, ref at, end, lastOutgoing, ref cursor))
                 {
                     return false;
                 }
@@ -4162,7 +4163,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
-    private bool PackChunk(List<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
+    private bool PackChunk(List<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, bool lastOutgoing, ref StageCursor cursor)
     {
         if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
         {
@@ -4189,21 +4190,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         long room = limit - header;
         room = room < 63 ? room + 1 : room;
         int chunk = (int)Math.Min(Math.Min(room, end - at), blockEnd);
-        bool lastByte = at + chunk == end && LastOutgoing(ready, index) && _flow.FinishPending(outgoing.StreamId);
-        if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, ref cursor))
+        int chunkHeader = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, chunk);
+        bool lastByte = at + chunk == end && lastOutgoing && outgoing.FinishPending;
+        if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, chunkHeader, ref cursor))
         {
             ReturnUnsent(ready, index, at);
             return false;
         }
 
         cursor.ReadyBytes -= chunk;
-        long headerBefore = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, segment);
         if (chunk == segment)
         {
-            cursor.ReadyHeaders -= headerBefore;
+            cursor.ReadyHeaders -= chunkHeader;
         }
         else
         {
+            long headerBefore = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, segment);
             cursor.ReadyHeaders += QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)(at + chunk), segment - chunk) - headerBefore;
         }
 
@@ -4717,7 +4719,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
-    private bool TryWriteStreamChunk(Outgoing outgoing, long at, int chunk, bool lastByte, ref StageCursor cursor)
+    private bool TryWriteStreamChunk(Outgoing outgoing, long at, int chunk, bool lastByte, int compactHeader, ref StageCursor cursor)
     {
         // A second stream, or a ninth chunk, leaves the compact path before this frame header is written, so the
         // upgrade can rebuild the headers already in the scratch buffer without overwriting the new one.
@@ -4731,7 +4733,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (cursor.Compact)
         {
             // FillCompactSealSpans encodes the STREAM header once when the packet is sealed.
-            headerLen = QuicFrameWriter.StreamHeaderSize(outgoing.StreamId, (ulong)at, chunk);
+            headerLen = compactHeader;
             if (headerLen > cursor.FrameRoom - cursor.FrameAt)
             {
                 headerLen = 0;
@@ -4875,14 +4877,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private static int ShortPacketOverhead(int destinationIdLength) => 1 + destinationIdLength + 2 + 16;
 
     // The writer leaves the offset out at zero, and a full frame always carries a two-byte length.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int StreamFrameHeaderSize(ulong streamId, ulong offset) =>
         1 + QuicVarInt.Size(streamId) + (offset == 0 ? 0 : QuicVarInt.Size(offset)) + 2;
 
     private static int VarIntSize(ulong value) => QuicVarInt.Size(value);
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool LastOutgoing(List<Outgoing> ready, int index)
     {
+        if (ready.Count == 1)
+        {
+            return true;
+        }
+
         ulong streamId = ready[index].StreamId;
         for (int i = index + 1; i < ready.Count; i++)
         {

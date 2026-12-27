@@ -1699,6 +1699,14 @@ internal sealed class QuicFlow
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HasReady()
     {
+        // One live sender is the common HTTP/3 response path. Checking that stream skips the list walk
+        // HasPendingTransmit pays on every exclusive turn.
+        if (_sending.Count == 1)
+        {
+            StreamFlow only = _sending[0];
+            return only.Send.Ready > 0 && !only.Send.Simulated;
+        }
+
         for (int i = 0; i < _sending.Count; i++)
         {
             if (_sending[i].Send.Ready > 0 && !_sending[i].Send.Simulated)
@@ -1735,7 +1743,7 @@ internal sealed class QuicFlow
 
             long offset = stream.Send.Framed;
             stream.Send.Frame(count);
-            ready.Add(new Outgoing(stream.Id, stream.Send, offset, count));
+            ready.Add(new Outgoing(stream.Id, stream.Send, offset, count, stream.FinishRequested && stream.Send.Pending == 0));
         }
 
         return ready;
@@ -2416,15 +2424,19 @@ internal readonly struct Outgoing
 
     private readonly int _length;
 
-    internal Outgoing(ulong streamId, QuicSendBuffer buffer, long offset, int length)
+    internal Outgoing(ulong streamId, QuicSendBuffer buffer, long offset, int length, bool finishPending = false)
     {
         StreamId = streamId;
         _buffer = buffer;
         Offset = offset;
         _length = length;
+        FinishPending = finishPending;
     }
 
     internal ulong StreamId { get; }
+
+    /// <summary>True when this slice is the last unsent bytes and the stream asked to finish.</summary>
+    internal bool FinishPending { get; }
 
     /// <summary>Absolute stream offset of the first byte this slice covers.</summary>
     internal long Offset { get; }
