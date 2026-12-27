@@ -248,6 +248,9 @@ internal sealed partial class QuicConnectionCore
 
     private int _stagedCount;
 
+    /// <summary>Test hook. How many packets are staged and not yet emitted.</summary>
+    internal int StagedCountForTest => _stagedCount;
+
     private const int StagedRingInitial = 128;
 
     private const int StagedRingShrinkAbove = 256;

@@ -248,6 +248,9 @@ internal sealed class QuicConnectionSession : IDisposable
             Volatile.Write(ref _lastFlushTurn, loop.TurnCountForTest);
         }
 
+        // The turn queued every ready stream. Packing happens here, once, so HEADERS, DATA, FIN, and a
+        // piggybacked acknowledgement share packets up to the path datagram.
+        _core.HoldStaging = false;
         Interlocked.Increment(ref _loopFlushCalls);
         Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
         return pending ?? StartFlush(wait: true).AsTask();
@@ -319,6 +322,13 @@ internal sealed class QuicConnectionSession : IDisposable
         loop.MarkDirty(this);
         return true;
     }
+
+    /// <summary>True while this session's owning loop is inside a turn that flushes once at the end.</summary>
+    private bool LoopDefersStaging =>
+        OwnedLoop is { } loop && loop.IsCurrent && loop.DeferSends;
+
+    // Writes and inbound frames queue during the turn. The flush at the end of the same epoll_wait packs them.
+    private void NoteLoopStagingHold() => _core.HoldStaging = LoopDefersStaging;
 
     /// <summary>Test hook. How many flushes were posted to the loop from another thread.</summary>
     internal int OffLoopFlushPostsForTest => Volatile.Read(ref _offLoopFlushPosts);
@@ -745,6 +755,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 HoldAckLocked();
             }
 
+            NoteLoopStagingHold();
             AcceptLocked(datagram, path, now, knownCidLength);
 
             // A listener drives this path one datagram at a time, and a send here can arm a loss deadline.
@@ -767,6 +778,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
 
         HoldAckLocked();
+        NoteLoopStagingHold();
         _core.BeginReceiveBatch();
         _ = now;
     }
@@ -2526,6 +2538,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            NoteLoopStagingHold();
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
             PublishNextTimeoutLocked();
@@ -2590,6 +2603,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     throw ConnectionClosedException();
                 }
 
+                NoteLoopStagingHold();
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
                 int queued;
                 if (owned is null)
@@ -2645,6 +2659,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     throw ConnectionClosedException();
                 }
 
+                NoteLoopStagingHold();
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
                 int queued;
                 if (owned is null)
@@ -2766,6 +2781,7 @@ internal sealed class QuicConnectionSession : IDisposable
                             return false;
                         }
 
+                        NoteLoopStagingHold();
                         _core.ObserveTime(WorkNow());
                         int queued;
                         if (owned is null)
@@ -3628,6 +3644,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     internal void QueueOutgoingHeld(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites)
     {
+        NoteLoopStagingHold();
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         int queued = _core.QueueOutgoing(streamId, data, completeWrites);
         if (data.Length > 0 && queued != data.Length && !_core.StreamSendBlocked)
@@ -3641,6 +3658,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     internal void FinishHeld(ulong streamId)
     {
+        NoteLoopStagingHold();
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         _core.FinishStream(streamId);
     }
