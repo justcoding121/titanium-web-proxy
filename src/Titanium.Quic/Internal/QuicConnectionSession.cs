@@ -155,6 +155,18 @@ internal sealed class QuicConnectionSession : IDisposable
     // The owning loop reads this after a flush so NotePendingSend does not take the gate a second time.
     private int _pendingTransmit;
 
+    // Bumped under the gate whenever send backlog can move. GetStreamSendBacklog reuses the last locked read
+    // while this generation is unchanged, so a slow writer does not take the gate on every high-water check.
+    private int _sendEpoch;
+
+    private int _cachedSendEpoch;
+
+    private ulong _cachedBacklogStream;
+
+    private int _cachedUnsent;
+
+    private int _cachedPending;
+
     // Count of writers parked in WaitForStreamSendRoom. NotifyStreamSendRoom skips the gate when this is zero.
     private int _sendRoomWaitCount;
 
@@ -1267,6 +1279,19 @@ internal sealed class QuicConnectionSession : IDisposable
     /// <summary>Returns unsent and pending stream send bytes under one gate acquisition.</summary>
     internal void GetStreamSendBacklog(ulong streamId, out int unsent, out int pending)
     {
+        int epoch = Volatile.Read(ref _sendEpoch);
+        if (epoch == Volatile.Read(ref _cachedSendEpoch)
+            && streamId == _cachedBacklogStream
+            && Volatile.Read(ref _disposedFlag) == 0)
+        {
+            unsent = _cachedUnsent;
+            pending = _cachedPending;
+            if (epoch == Volatile.Read(ref _sendEpoch))
+            {
+                return;
+            }
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -1277,6 +1302,10 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _core.GetStreamSendBacklog(streamId, out unsent, out pending);
+            _cachedBacklogStream = streamId;
+            _cachedUnsent = unsent;
+            _cachedPending = pending;
+            Volatile.Write(ref _cachedSendEpoch, Volatile.Read(ref _sendEpoch));
         }
     }
 
@@ -1288,6 +1317,7 @@ internal sealed class QuicConnectionSession : IDisposable
             if (!_disposed)
             {
                 _core.CollectAcknowledgedSends();
+                BumpSendEpochLocked();
             }
         }
     }
@@ -1587,8 +1617,14 @@ internal sealed class QuicConnectionSession : IDisposable
     internal long NextTimeoutTicksFast() => Volatile.Read(ref _nextTimeoutTicks);
 
     // The caller holds _gate.
-    private void PublishPendingTransmitLocked() =>
+    private void PublishPendingTransmitLocked()
+    {
         Volatile.Write(ref _pendingTransmit, !_disposed && _core.HasPendingTransmit() ? 1 : 0);
+        BumpSendEpochLocked();
+    }
+
+    // The caller holds _gate.
+    private void BumpSendEpochLocked() => Interlocked.Increment(ref _sendEpoch);
 
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
@@ -2560,6 +2596,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     ThrowWriteRefused(streamId);
                 }
 
+                BumpSendEpochLocked();
             }
         }
         finally
@@ -4574,6 +4611,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     ReleaseAckLocked();
                     _core.CollectAcknowledgedSends();
+                    BumpSendEpochLocked();
                 }
 
                 if (_core.IsClosed)

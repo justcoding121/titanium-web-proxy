@@ -2896,6 +2896,22 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         Volatile.Write(ref _idLengthCounts[length], updated < 0 ? 0 : updated);
     }
 
+    // True when a live connection uses a destination id longer than <paramref name="length"/>. A last-hit
+    // short-header match must then fall through so a longer id is not stolen by a shorter prefix.
+    internal bool HasLiveIdLongerThan(int length)
+    {
+        int max = QuicDatagramReader.MaxConnectionIdLength;
+        for (int candidate = length + 1; candidate <= max; candidate++)
+        {
+            if (Volatile.Read(ref _idLengthCounts[candidate]) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // Test hooks for the lock-free short-header lookup. They exercise the same connection map and lookup path the
     // receive loop uses, without a live handshake.
     internal object AddConnectionForTest(byte[] id)

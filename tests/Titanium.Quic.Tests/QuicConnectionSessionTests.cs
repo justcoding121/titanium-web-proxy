@@ -779,6 +779,30 @@ public sealed class QuicConnectionSessionTests
         session.FlushPeerAccept();
     }
 
+    [TestMethod]
+    public void StreamSendBacklogCacheMatchesTheLockedReadUntilTheNextPublish()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        session.GetStreamSendBacklog(0, out int unsent, out int pending);
+        session.GetStreamSendBacklog(0, out int unsentAgain, out int pendingAgain);
+        Assert.AreEqual(unsent, unsentAgain);
+        Assert.AreEqual(pending, pendingAgain);
+        session.Ping();
+        session.GetStreamSendBacklog(0, out _, out _);
+        session.Reset(0, 7, 0);
+        session.GetStreamSendBacklog(0, out int afterResetUnsent, out int afterResetPending);
+        session.CollectAcknowledgedSends();
+        session.GetStreamSendBacklog(0, out int afterCollectUnsent, out int afterCollectPending);
+        Assert.AreEqual(afterResetUnsent, afterCollectUnsent);
+        Assert.AreEqual(afterResetPending, afterCollectPending);
+        session.Dispose();
+        session.GetStreamSendBacklog(0, out int disposedUnsent, out int disposedPending);
+        Assert.AreEqual(0, disposedUnsent);
+        Assert.AreEqual(0, disposedPending);
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

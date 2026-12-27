@@ -265,6 +265,10 @@ public sealed partial class ManagedQuicListener
         private bool _unscopedProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly List<Tracked> _turnTouched = [];
+        // Last short-header match on this loop. A burst from one connection skips the dictionary lookup.
+        private Tracked? _lastShort;
+        private readonly byte[] _lastCid = new byte[QuicDatagramReader.MaxConnectionIdLength];
+        private int _lastCidLen;
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
@@ -731,6 +735,11 @@ public sealed partial class ManagedQuicListener
             }
 
             ReleasePausedWriters(tracked.Session);
+            if (ReferenceEquals(_lastShort, tracked))
+            {
+                _lastShort = null;
+                _lastCidLen = 0;
+            }
         }
 
         internal void Start()
@@ -1459,7 +1468,11 @@ public sealed partial class ManagedQuicListener
             bool shortHeader = !datagram.IsEmpty && (datagram[0] & 0x80) == 0;
             if (shortHeader)
             {
-                _owner.TryMatchShort(datagram, out known);
+                if (!TryMatchLastShort(datagram, out known))
+                {
+                    _owner.TryMatchShort(datagram, out known, out int matchedLength);
+                    RememberLastShort(datagram, known, matchedLength);
+                }
             }
 
             IPEndPoint remote;
@@ -1512,6 +1525,38 @@ public sealed partial class ManagedQuicListener
                 tracked.TurnNoted = true;
                 _turnTouched.Add(tracked);
             }
+        }
+
+        private bool TryMatchLastShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+        {
+            known = null;
+            Tracked? last = _lastShort;
+            int cidLen = _lastCidLen;
+            if (last is null
+                || last.Removed
+                || last.Session.DisposedFast
+                || cidLen <= 0
+                || datagram.Length < 2 + cidLen
+                || _owner.HasLiveIdLongerThan(cidLen)
+                || !datagram.Slice(1, cidLen).SequenceEqual(_lastCid.AsSpan(0, cidLen)))
+            {
+                return false;
+            }
+
+            known = last;
+            return true;
+        }
+
+        private void RememberLastShort(ReadOnlySpan<byte> datagram, Tracked? known, int matchedLength)
+        {
+            if (known is null || matchedLength <= 0 || datagram.Length < 1 + matchedLength)
+            {
+                return;
+            }
+
+            datagram.Slice(1, matchedLength).CopyTo(_lastCid);
+            _lastCidLen = matchedLength;
+            _lastShort = known;
         }
 
         private static void EndDrainBatch(ref Tracked? open)

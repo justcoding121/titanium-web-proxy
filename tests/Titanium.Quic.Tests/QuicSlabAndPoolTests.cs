@@ -873,6 +873,34 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    public async Task LongerLiveConnectionIdBlocksAShorterLastHit()
+    {
+        await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
+            new ManagedQuicListenerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                AllowManagedStackUnderFips = true,
+                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions(),
+                }),
+            },
+            new IPEndPoint(IPAddress.Loopback, 443),
+            (_, _, _) => ValueTask.CompletedTask);
+
+        byte[] shortId = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        byte[] longId = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+        object shortTracked = listener.AddConnectionForTest(shortId);
+        Assert.IsFalse(listener.HasLiveIdLongerThan(shortId.Length));
+        object longTracked = listener.AddConnectionForTest(longId);
+        Assert.IsTrue(listener.HasLiveIdLongerThan(shortId.Length));
+        Assert.IsFalse(listener.HasLiveIdLongerThan(longId.Length));
+        Assert.IsTrue(listener.RemoveConnectionForTest(longId, longTracked));
+        Assert.IsFalse(listener.HasLiveIdLongerThan(shortId.Length));
+        Assert.IsTrue(listener.RemoveConnectionForTest(shortId, shortTracked));
+    }
+
+    [TestMethod]
     public async Task PublishClaimIsAtomicAcrossConcurrentShards()
     {
         await using ManagedQuicListener listener = ManagedQuicListener.CreateInjected(
