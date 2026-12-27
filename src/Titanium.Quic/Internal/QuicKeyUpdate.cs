@@ -81,6 +81,9 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     internal bool Ready => _sendInstalled && _recvInstalled && _send is not null && _recv is not null;
 
+    /// <summary>True while previous receive keys are still live after a key update.</summary>
+    internal bool PreviousReceiveKeysLive => _previousRecv is not null;
+
     internal bool SendPhase => _sendPhase;
 
     internal QuicPacketProtector Send => _send!;
@@ -252,10 +255,16 @@ internal sealed class QuicKeyUpdate : IDisposable
         Span<byte> plaintext,
         DateTimeOffset now,
         TimeSpan probeTimeout,
-        out ReceiveOpen opened)
+        out ReceiveOpen opened,
+        QuicLossRecovery? loss = null)
     {
         opened = default;
-        DiscardPrevious(now);
+        // Previous keys stay until the discard deadline. With none live, skip the clock check.
+        if (_previousRecv is not null)
+        {
+            DiscardPrevious(now);
+        }
+
         if (_recv!.OpenFrom(packet, packetNumberOffset, largest, out ulong packetNumber, plaintext, out int plaintextLength, out byte firstByte))
         {
             NoteCurrentReceive(packetNumber, now, probeTimeout);
@@ -267,13 +276,13 @@ internal sealed class QuicKeyUpdate : IDisposable
         if (copy <= 128)
         {
             Span<byte> header = stackalloc byte[128];
-            return TryReceiveShort(packet, packetNumberOffset, largest, header[..copy], plaintext, now, probeTimeout, out opened);
+            return TryReceiveShort(packet, packetNumberOffset, largest, header[..copy], plaintext, now, probeTimeout, loss, out opened);
         }
 
         byte[] rented = ArrayPool<byte>.Shared.Rent(copy);
         try
         {
-            return TryReceiveShort(packet, packetNumberOffset, largest, rented.AsSpan(0, copy), plaintext, now, probeTimeout, out opened);
+            return TryReceiveShort(packet, packetNumberOffset, largest, rented.AsSpan(0, copy), plaintext, now, probeTimeout, loss, out opened);
         }
         finally
         {
@@ -290,6 +299,7 @@ internal sealed class QuicKeyUpdate : IDisposable
         Span<byte> plaintext,
         DateTimeOffset now,
         TimeSpan probeTimeout,
+        QuicLossRecovery? loss,
         out ReceiveOpen opened)
     {
         opened = default;
@@ -312,6 +322,10 @@ internal sealed class QuicKeyUpdate : IDisposable
         {
             previous = _previousRecv is not null && (!_recvUsed || packetNumber < _firstRecv);
             chosen = previous ? _previousRecv : _nextRecv;
+            if (probeTimeout == default && loss is not null)
+            {
+                probeTimeout = loss.CurrentProbeTimeout();
+            }
         }
 
         if (chosen is null || !chosen.DecryptBody(packet, header, headerLength, packetNumber, plaintext, out plaintextLength))

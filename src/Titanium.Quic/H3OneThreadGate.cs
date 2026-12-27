@@ -27,6 +27,20 @@ internal static class H3OneThreadGate
     [ThreadStatic]
     internal static object? CurrentLoop;
 
+    /// <summary>The clock sample of the current one-thread turn, or default when the caller is off the loop.</summary>
+    internal static DateTimeOffset TurnNow
+    {
+        get
+        {
+            if (OnLoop && CurrentLoop is ManagedQuicListener.OneThreadLoop loop)
+            {
+                return loop.TurnNow;
+            }
+
+            return default;
+        }
+    }
+
     /// <summary>How many one-thread loops the listener started. Zero when the switch is off.</summary>
     internal static int LoopCount;
 

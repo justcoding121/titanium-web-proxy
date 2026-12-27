@@ -375,6 +375,18 @@ public sealed class QuicListenerPathTests
         relay.Rebind();
         Assert.AreNotEqual(before, relay.ServerSideEndPoint);
 
+        // RFC 9000 section 9: the new source address is observed and replies follow the peer.
+        DateTime migratedUntil = DateTime.UtcNow.AddSeconds(5);
+        while (!server.RemoteEndPoint.Equals(relay.ServerSideEndPoint) && DateTime.UtcNow < migratedUntil)
+        {
+            await outbound.WriteAsync(request, cancel.Token);
+            await ReadExactlyAsync(inbound, echo, cancel.Token);
+            await inbound.WriteAsync(echo, cancel.Token);
+            await ReadExactlyAsync(outbound, echo, cancel.Token);
+        }
+
+        Assert.AreEqual(relay.ServerSideEndPoint, server.RemoteEndPoint, "the listener records the rebound source address");
+
         // Both directions keep working from the new source address, for small exchanges and for a transfer.
         for (int i = 0; i < 10; i++)
         {

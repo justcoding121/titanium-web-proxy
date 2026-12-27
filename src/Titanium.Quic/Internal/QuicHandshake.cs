@@ -125,6 +125,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool _hasPath;
 
+    // Listener short-header match already knows the destination CID length. Zero falls back to LongestOwnedPrefix.
+    private int _locateCidLength;
+
+    private bool _deferIdleArm;
+
+    private bool _batchPeerPacket;
+
+    private bool _peerAbortNoted;
+
     private bool _client;
 
     private bool _limitAmplification = true;
@@ -1250,13 +1259,23 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool TryLocateShort(ReadOnlySpan<byte> datagram, out PacketLocation located)
     {
         located = default;
-        byte[]? owned = _ids.LongestOwnedPrefix(datagram[1..]);
-        if (owned is null)
+        int cidLength = _locateCidLength;
+        if (cidLength <= 0)
+        {
+            byte[]? owned = _ids.LongestOwnedPrefix(datagram[1..]);
+            if (owned is null)
+            {
+                return false;
+            }
+
+            cidLength = owned.Length;
+        }
+        else if (datagram.Length <= 1 + cidLength)
         {
             return false;
         }
 
-        int packetNumberOffset = 1 + owned.Length;
+        int packetNumberOffset = 1 + cidLength;
         if (datagram.Length <= packetNumberOffset)
         {
             return false;
@@ -1362,7 +1381,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte firstByte = 0;
         if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
         {
-            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, _now, _loss.CurrentProbeTimeout(), out QuicKeyUpdate.ReceiveOpen opened))
+            // Probe timeout is only consumed when previous keys are live or a phase change promotes the next keys.
+            TimeSpan probeTimeout = _keys.PreviousReceiveKeysLive ? _loss.CurrentProbeTimeout() : default;
+            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, _now, probeTimeout, out QuicKeyUpdate.ReceiveOpen opened, _loss))
             {
                 _openError = opened.Error;
                 packetNumber = 0;
@@ -1639,6 +1660,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         GrantUnreadCredit();
+        _peerAbortNoted = true;
         return true;
     }
 
@@ -1679,6 +1701,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ResetStream(frame.StreamId, appError, finalSize);
         }
 
+        _peerAbortNoted = true;
         return true;
     }
 
@@ -3710,7 +3733,40 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private void NotePeerPacket()
     {
         _sentSinceReceive = false;
+        if (_deferIdleArm)
+        {
+            _batchPeerPacket = true;
+            return;
+        }
+
         ArmIdle(_now);
+    }
+
+    /// <summary>Holds idle and keep-alive re-arm until the receive batch ends.</summary>
+    internal void BeginReceiveBatch()
+    {
+        _deferIdleArm = true;
+        _batchPeerPacket = false;
+    }
+
+    /// <summary>Re-arms idle and keep-alive once for the packets accepted in this batch.</summary>
+    internal void EndReceiveBatch()
+    {
+        _deferIdleArm = false;
+        if (_batchPeerPacket)
+        {
+            ArmIdle(_now);
+            _batchPeerPacket = false;
+        }
+
+        ArmKeepAlive();
+    }
+
+    internal bool TakePeerAbortNoted()
+    {
+        bool noted = _peerAbortNoted;
+        _peerAbortNoted = false;
+        return noted;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

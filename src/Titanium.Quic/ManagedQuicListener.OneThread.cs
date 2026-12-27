@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -252,16 +253,24 @@ public sealed partial class ManagedQuicListener
         private readonly List<QuicConnectionSession> _scratchDirty = [];
         private readonly List<QuicConnectionSession> _scratchPendingSends = [];
         private readonly List<Tracked> _scratchOwned = [];
-        private readonly HashSet<Action> _pausedWriters = [];
+        // Session-scoped paused writers. Lists stay with the session until it leaves the loop so a pause
+        // does not allocate on every turn. Unscoped writers keep the Action-only test overload.
+        private readonly Dictionary<QuicConnectionSession, List<Action>> _pausedBySession = [];
+        private readonly HashSet<Action> _unscopedPausedWriters = [];
         private readonly List<Action> _scratchPausedWriters = [];
-        private bool _sendProgressDirty;
+        private readonly List<List<Action>> _pausedListPool = [];
+        private readonly List<QuicConnectionSession> _progressSessions = [];
+        private readonly List<QuicConnectionSession> _scratchProgress = [];
+        private int _pausedWriterCount;
+        private bool _unscopedProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
-        private readonly Dictionary<Tracked, int> _turnCount = new();
+        private readonly List<Tracked> _turnTouched = [];
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
         private Tracked? _minHolder;
         private int _deadlineDirty = 1;
+        private int _deadlineGateAcquires;
         private int _cleanupDirty;
         private readonly byte[] _events = new byte[LinuxEpollNative.WaitSlots * 16];
         private readonly TaskCompletionSource<bool> _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -290,6 +299,9 @@ public sealed partial class ManagedQuicListener
         private bool _deferSends;
         private bool _moreUdp;
         private bool _workLeft;
+
+        /// <summary>The clock sample of the current turn. Owned writes reuse it instead of calling GetUtcNow per chunk.</summary>
+        internal DateTimeOffset TurnNow { get; private set; }
 
         internal OneThreadLoop(ManagedQuicListener owner, UdpShard shard, int index)
         {
@@ -339,7 +351,10 @@ public sealed partial class ManagedQuicListener
         }
 
         /// <summary>Registers a body writer that paused for send room. Resume is a direct call on this thread.</summary>
-        internal void AddPausedWriter(Action resume)
+        internal void AddPausedWriter(Action resume) => AddPausedWriter(session: null, resume);
+
+        /// <summary>Registers a paused writer owned by <paramref name="session"/>. Only that session's send progress resumes it.</summary>
+        internal void AddPausedWriter(QuicConnectionSession? session, Action resume)
         {
             ArgumentNullException.ThrowIfNull(resume);
             if (!IsCurrent)
@@ -347,18 +362,173 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _pausedWriters.Add(resume);
+            if (session is null)
+            {
+                if (_unscopedPausedWriters.Add(resume))
+                {
+                    _pausedWriterCount++;
+                }
+
+                return;
+            }
+
+            if (!_pausedBySession.TryGetValue(session, out List<Action>? writers))
+            {
+                writers = RentPausedList();
+                _pausedBySession[session] = writers;
+            }
+
+            if (!writers.Contains(resume))
+            {
+                writers.Add(resume);
+                _pausedWriterCount++;
+            }
         }
 
         /// <summary>Drops a paused writer that finished or failed.</summary>
-        internal void RemovePausedWriter(Action resume)
+        internal void RemovePausedWriter(Action resume) => RemovePausedWriter(session: null, resume);
+
+        /// <summary>Drops a session-owned paused writer that finished or failed.</summary>
+        internal void RemovePausedWriter(QuicConnectionSession? session, Action resume)
         {
             if (!IsCurrent)
             {
                 return;
             }
 
-            _pausedWriters.Remove(resume);
+            if (session is null)
+            {
+                if (_unscopedPausedWriters.Remove(resume))
+                {
+                    _pausedWriterCount--;
+                }
+
+                RemovePausedWriterFromSessions(resume);
+                return;
+            }
+
+            if (!_pausedBySession.TryGetValue(session, out List<Action>? writers))
+            {
+                return;
+            }
+
+            if (writers.Remove(resume))
+            {
+                _pausedWriterCount--;
+            }
+        }
+
+        private List<Action> RentPausedList()
+        {
+            int last = _pausedListPool.Count - 1;
+            if (last < 0)
+            {
+                return [];
+            }
+
+            List<Action> list = _pausedListPool[last];
+            _pausedListPool.RemoveAt(last);
+            return list;
+        }
+
+        private void ReturnPausedList(List<Action> writers)
+        {
+            writers.Clear();
+            _pausedListPool.Add(writers);
+        }
+
+        private void RemovePausedWriterFromSessions(Action resume)
+        {
+            foreach (KeyValuePair<QuicConnectionSession, List<Action>> entry in _pausedBySession)
+            {
+                if (entry.Value.Remove(resume))
+                {
+                    _pausedWriterCount--;
+                    return;
+                }
+            }
+        }
+
+        private void NoteSendProgress(QuicConnectionSession session)
+        {
+            if (_unscopedPausedWriters.Count > 0)
+            {
+                _unscopedProgressDirty = true;
+            }
+            if (!_pausedBySession.ContainsKey(session))
+            {
+                return;
+            }
+
+            for (int i = 0; i < _progressSessions.Count; i++)
+            {
+                if (ReferenceEquals(_progressSessions[i], session))
+                {
+                    return;
+                }
+            }
+
+            _progressSessions.Add(session);
+        }
+
+        private bool HasSendProgress => _unscopedProgressDirty || _progressSessions.Count > 0;
+
+        private void ClearSendProgress()
+        {
+            _unscopedProgressDirty = false;
+            _progressSessions.Clear();
+        }
+
+        private void DropProgress(QuicConnectionSession session)
+        {
+            for (int i = _progressSessions.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(_progressSessions[i], session))
+                {
+                    _progressSessions.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>Wakes paused writers for a session that is leaving so they cannot starve.</summary>
+        private void ReleasePausedWriters(QuicConnectionSession session)
+        {
+            if (!_pausedBySession.TryGetValue(session, out List<Action>? writers))
+            {
+                DropProgress(session);
+                return;
+            }
+
+            _pausedBySession.Remove(session);
+            DropProgress(session);
+            if (writers.Count == 0)
+            {
+                ReturnPausedList(writers);
+                return;
+            }
+
+            _scratchPausedWriters.Clear();
+            _scratchPausedWriters.AddRange(writers);
+            _pausedWriterCount -= writers.Count;
+            ReturnPausedList(writers);
+            try
+            {
+                for (int i = 0; i < _scratchPausedWriters.Count; i++)
+                {
+                    try
+                    {
+                        _scratchPausedWriters[i]();
+                    }
+                    catch (Exception)
+                    {
+                        // A paused writer that faults closes its own stream.
+                    }
+                }
+            }
+            finally
+            {
+                _scratchPausedWriters.Clear();
+            }
         }
 
         internal int OwnedCountForTest
@@ -376,7 +546,12 @@ public sealed partial class ManagedQuicListener
 
         internal int ShardIndex => _index;
 
-        internal int PausedWriterCountForTest => _pausedWriters.Count;
+        internal int PausedWriterCountForTest => _pausedWriterCount;
+
+        internal int DeadlineGateAcquireCountForTest => Volatile.Read(ref _deadlineGateAcquires);
+
+        /// <summary>Test hook. The wait the next turn would compute.</summary>
+        internal int TimeoutMsForTest() => TimeoutMs();
 
         internal int PendingSendCountForTest => _pendingSends.Count;
 
@@ -385,7 +560,7 @@ public sealed partial class ManagedQuicListener
         {
             lock (_deadlineGate)
             {
-                _deadlineDirty = 1;
+                Volatile.Write(ref _deadlineDirty, 1);
             }
 
             return EarliestDeadline();
@@ -508,26 +683,28 @@ public sealed partial class ManagedQuicListener
         {
             lock (_deadlineGate)
             {
+                Interlocked.Increment(ref _deadlineGateAcquires);
                 if (!tracked.OnLoop)
                 {
                     return false;
                 }
 
-                if (dueTicks == 0 || (ReferenceEquals(_minHolder, tracked) && dueTicks > _cachedMin))
+                long cachedMin = _cachedMin;
+                if (dueTicks == 0 || (ReferenceEquals(_minHolder, tracked) && dueTicks > cachedMin))
                 {
                     // The loop wakes at the old, earlier deadline and recomputes. It needs no extra wake for that.
-                    _deadlineDirty = 1;
+                    Volatile.Write(ref _deadlineDirty, 1);
                     return false;
                 }
 
-                if (dueTicks >= _cachedMin)
+                if (dueTicks >= cachedMin)
                 {
                     return false;
                 }
 
-                _cachedMin = dueTicks;
+                Volatile.Write(ref _cachedMin, dueTicks);
                 _minHolder = tracked;
-                _deadlineDirty = 0;
+                Volatile.Write(ref _deadlineDirty, 0);
                 return true;
             }
         }
@@ -538,6 +715,7 @@ public sealed partial class ManagedQuicListener
         {
             lock (_deadlineGate)
             {
+                Interlocked.Increment(ref _deadlineGateAcquires);
                 lock (_owned)
                 {
                     _owned.Remove(tracked);
@@ -547,9 +725,11 @@ public sealed partial class ManagedQuicListener
                 if (ReferenceEquals(_minHolder, tracked))
                 {
                     _minHolder = null;
-                    _deadlineDirty = 1;
+                    Volatile.Write(ref _deadlineDirty, 1);
                 }
             }
+
+            ReleasePausedWriters(tracked.Session);
         }
 
         internal void Start()
@@ -868,6 +1048,7 @@ public sealed partial class ManagedQuicListener
             _udp = -1;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void Run()
         {
             H3OneThreadGate.OnLoop = true;
@@ -940,6 +1121,7 @@ public sealed partial class ManagedQuicListener
                     }
 
                     Volatile.Write(ref _wakePending, 0);
+                    TurnNow = TimeProvider.System.GetUtcNow();
                     _deferSends = true;
                     _workLeft = false;
                     _moreUdp = false;
@@ -981,11 +1163,6 @@ public sealed partial class ManagedQuicListener
                     }
 
                     RunTimeouts();
-                    if (_originReady.Count > 0)
-                    {
-                        _sendProgressDirty = true;
-                    }
-
                     for (int i = 0; i < _originReady.Count; i++)
                     {
                         (Action<uint> ready, uint events) = _originReady[i];
@@ -1003,19 +1180,18 @@ public sealed partial class ManagedQuicListener
                     FlushPendingSends();
                     for (int again = 0; again < OneThreadFlushAgainLimit; again++)
                     {
-                        if (_pausedWriters.Count == 0)
+                        if (_pausedWriterCount == 0)
                         {
-                            // Drop a leftover progress bit so a writer that pauses later waits for a new ACK, flush, origin read, or timeout.
-                            _sendProgressDirty = false;
+                            // Drop leftover progress so a writer that pauses later waits for a new ACK, flush, or timeout.
+                            ClearSendProgress();
                             break;
                         }
 
-                        if (!_sendProgressDirty)
+                        if (!HasSendProgress)
                         {
                             break;
                         }
 
-                        _sendProgressDirty = false;
                         if (!ResumePausedWriters())
                         {
                             break;
@@ -1031,10 +1207,10 @@ public sealed partial class ManagedQuicListener
                         FlushDirty();
                     }
 
-                    if (_pausedWriters.Count == 0)
+                    if (_pausedWriterCount == 0)
                     {
                         // A late flush is progress for writers already paused. With none paused, drop the bit so the next pause waits for later progress.
-                        _sendProgressDirty = false;
+                        ClearSendProgress();
                     }
 
                     DisarmWritableIfIdle();
@@ -1059,8 +1235,18 @@ public sealed partial class ManagedQuicListener
 
         private int TimeoutMs()
         {
+            // Session deadlines use TimeProvider.System UTC ticks. Stay in that domain.
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
-            long earliest = EarliestDeadline();
+            long earliest;
+            if (Volatile.Read(ref _deadlineDirty) == 0)
+            {
+                earliest = Volatile.Read(ref _cachedMin);
+            }
+            else
+            {
+                earliest = EarliestDeadline();
+            }
+
             if (earliest == long.MaxValue)
             {
                 return -1;
@@ -1085,9 +1271,10 @@ public sealed partial class ManagedQuicListener
         {
             lock (_deadlineGate)
             {
-                if (_deadlineDirty == 0)
+                Interlocked.Increment(ref _deadlineGateAcquires);
+                if (Volatile.Read(ref _deadlineDirty) == 0)
                 {
-                    return _cachedMin;
+                    return Volatile.Read(ref _cachedMin);
                 }
 
                 long earliest = long.MaxValue;
@@ -1123,10 +1310,10 @@ public sealed partial class ManagedQuicListener
                     }
                 }
 
-                _cachedMin = earliest;
+                Volatile.Write(ref _cachedMin, earliest);
                 _minHolder = holder;
-                _deadlineDirty = 0;
-                return _cachedMin;
+                Volatile.Write(ref _deadlineDirty, 0);
+                return earliest;
             }
         }
 
@@ -1199,6 +1386,7 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void DrainUdp()
         {
             if (_shard.Transport is not UdpSocketTransport udp)
@@ -1206,29 +1394,39 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _turnCount.Clear();
+            _turnTouched.Clear();
+            DateTimeOffset now = TurnNow == default ? TimeProvider.System.GetUtcNow() : TurnNow;
+            TurnNow = now;
             int taken = 0;
-            while (taken < OneThreadDatagramsPerTurn)
+            Tracked? open = null;
+            try
             {
-                int queued = udp.ReceiveQueued(OneThreadDatagramsPerTurn - taken);
-                if (queued <= 0)
+                while (taken < OneThreadDatagramsPerTurn)
                 {
-                    break;
-                }
-
-                Interlocked.Add(ref _recv, queued);
-                taken += queued;
-                try
-                {
-                    for (int i = 0; i < queued; i++)
+                    int queued = udp.ReceiveQueued(OneThreadDatagramsPerTurn - taken);
+                    if (queued <= 0)
                     {
-                        AcceptOne(udp.QueuedDatagram(i), udp.QueuedRemote(i));
+                        break;
+                    }
+
+                    Interlocked.Add(ref _recv, queued);
+                    taken += queued;
+                    try
+                    {
+                        for (int i = 0; i < queued; i++)
+                        {
+                            AcceptDrainDatagram(udp, i, now, ref open);
+                        }
+                    }
+                    finally
+                    {
+                        udp.ReleaseQueued();
                     }
                 }
-                finally
-                {
-                    udp.ReleaseQueued();
-                }
+            }
+            finally
+            {
+                EndDrainBatch(ref open);
             }
 
             if (taken >= OneThreadDatagramsPerTurn)
@@ -1236,11 +1434,94 @@ public sealed partial class ManagedQuicListener
                 _moreUdp = true;
             }
 
-            foreach (Tracked tracked in _turnCount.Keys)
+            for (int i = 0; i < _turnTouched.Count; i++)
             {
+                Tracked tracked = _turnTouched[i];
+                tracked.TurnNoted = false;
                 FinishOnLoop(tracked);
                 // HTTP runs on this loop. Accept resumes here so DispatchBidirectional stays on the loop thread.
                 tracked.Session.FlushPeerAccept();
+            }
+
+            _turnTouched.Clear();
+        }
+
+        private void AcceptDrainDatagram(UdpSocketTransport udp, int index, DateTimeOffset now, ref Tracked? open)
+        {
+            ReadOnlySpan<byte> datagram = udp.QueuedDatagram(index);
+            Tracked? known = null;
+            bool shortHeader = !datagram.IsEmpty && (datagram[0] & 0x80) == 0;
+            if (shortHeader)
+            {
+                _owner.TryMatchShort(datagram, out known);
+            }
+
+            IPEndPoint remote;
+            if (known is not null && udp.QueuedRemoteEquals(index, known.Session.RemoteEndPoint))
+            {
+                remote = known.Session.RemoteEndPoint;
+            }
+            else
+            {
+                remote = udp.QueuedRemote(index);
+            }
+
+            bool batch = known is not null
+                && known.Connection.HandshakeCompleted
+                && !known.Session.HasPendingHello
+                && (known.Loop is not OneThreadLoop owner || owner.IsCurrent);
+
+            if (open is not null && (!batch || !ReferenceEquals(open, known)))
+            {
+                EndDrainBatch(ref open);
+            }
+
+            if (batch && open is null)
+            {
+                known!.Session.BeginReceiveBatch(now);
+                open = known;
+            }
+
+            Tracked? tracked;
+            try
+            {
+                ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote, now: now, receiveBatch: open is not null);
+                tracked = pending.IsCompletedSuccessfully
+                    ? pending.Result
+                    : pending.AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception)
+            {
+                EndDrainBatch(ref open);
+                return;
+            }
+
+            if (tracked is null)
+            {
+                return;
+            }
+
+            if (!tracked.TurnNoted)
+            {
+                tracked.TurnNoted = true;
+                _turnTouched.Add(tracked);
+            }
+        }
+
+        private static void EndDrainBatch(ref Tracked? open)
+        {
+            if (open is null)
+            {
+                return;
+            }
+
+            try
+            {
+                open.Session.EndReceiveBatch();
+            }
+            finally
+            {
+                open = null;
             }
         }
 
@@ -1311,8 +1592,11 @@ public sealed partial class ManagedQuicListener
                 return;
             }
 
-            _turnCount.TryGetValue(tracked, out int seen);
-            _turnCount[tracked] = seen + 1;
+            if (!tracked.TurnNoted)
+            {
+                tracked.TurnNoted = true;
+                _turnTouched.Add(tracked);
+            }
         }
 
         private void FinishOnLoop(Tracked tracked)
@@ -1341,7 +1625,7 @@ public sealed partial class ManagedQuicListener
                 tracked.Session.ReleaseAcknowledgement();
                 tracked.Session.CollectAcknowledgedSends();
                 tracked.Session.NotifyStreams();
-                _sendProgressDirty = true;
+                NoteSendProgress(tracked.Session);
                 if (_owner.Expire(tracked))
                 {
                     MarkDirty(tracked.Session);
@@ -1358,6 +1642,7 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void FlushDirty()
         {
             if (_dirty.Count == 0)
@@ -1376,6 +1661,7 @@ public sealed partial class ManagedQuicListener
                     session.ClearLoopDirty();
                     if (session.DisposedFast)
                     {
+                        ReleasePausedWriters(session);
                         continue;
                     }
 
@@ -1402,16 +1688,54 @@ public sealed partial class ManagedQuicListener
 
         private bool ResumePausedWriters()
         {
-            if (_pausedWriters.Count == 0)
+            if (_pausedWriterCount == 0)
             {
+                ClearSendProgress();
                 return false;
             }
 
-            _scratchPausedWriters.Clear();
-            _scratchPausedWriters.AddRange(_pausedWriters);
-            _pausedWriters.Clear();
             int dirtyBefore = _dirty.Count;
-            int before = _scratchPausedWriters.Count;
+            int before = _pausedWriterCount;
+            bool ran = false;
+
+            if (_unscopedProgressDirty && _unscopedPausedWriters.Count > 0)
+            {
+                ran |= ResumeWriterList(_unscopedPausedWriters);
+            }
+
+            _scratchProgress.Clear();
+            _scratchProgress.AddRange(_progressSessions);
+
+            ClearSendProgress();
+            try
+            {
+                for (int i = 0; i < _scratchProgress.Count; i++)
+                {
+                    QuicConnectionSession session = _scratchProgress[i];
+                    if (_pausedBySession.TryGetValue(session, out List<Action>? writers) && writers.Count > 0)
+                    {
+                        ran |= ResumeSessionWriters(writers);
+                    }
+                }
+            }
+            finally
+            {
+                _scratchProgress.Clear();
+            }
+
+            return ran && (_dirty.Count > dirtyBefore || _pausedWriterCount < before);
+        }
+
+        private bool ResumeWriterList(HashSet<Action> writers)
+        {
+            _scratchPausedWriters.Clear();
+            foreach (Action resume in writers)
+            {
+                _scratchPausedWriters.Add(resume);
+            }
+
+            writers.Clear();
+            _pausedWriterCount -= _scratchPausedWriters.Count;
             try
             {
                 for (int i = 0; i < _scratchPausedWriters.Count; i++)
@@ -1426,7 +1750,35 @@ public sealed partial class ManagedQuicListener
                     }
                 }
 
-                return _dirty.Count > dirtyBefore || _pausedWriters.Count < before;
+                return _scratchPausedWriters.Count > 0;
+            }
+            finally
+            {
+                _scratchPausedWriters.Clear();
+            }
+        }
+
+        private bool ResumeSessionWriters(List<Action> writers)
+        {
+            _scratchPausedWriters.Clear();
+            _scratchPausedWriters.AddRange(writers);
+            writers.Clear();
+            _pausedWriterCount -= _scratchPausedWriters.Count;
+            try
+            {
+                for (int i = 0; i < _scratchPausedWriters.Count; i++)
+                {
+                    try
+                    {
+                        _scratchPausedWriters[i]();
+                    }
+                    catch (Exception)
+                    {
+                        // A paused writer that faults closes its own stream.
+                    }
+                }
+
+                return _scratchPausedWriters.Count > 0;
             }
             finally
             {
@@ -1450,6 +1802,7 @@ public sealed partial class ManagedQuicListener
             return null;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void FlushOwned(QuicConnectionSession session)
         {
             if (!IsCurrent)
@@ -1464,7 +1817,7 @@ public sealed partial class ManagedQuicListener
             }
 
             AssertOnLoop();
-            _sendProgressDirty = true;
+            NoteSendProgress(session);
             try
             {
                 Task flush = session.FlushOnLoop();
@@ -1734,7 +2087,8 @@ public sealed partial class ManagedQuicListener
             long nowTicks = now.UtcTicks;
             lock (_deadlineGate)
             {
-                if (_deadlineDirty == 0 && _cachedMin > nowTicks && Volatile.Read(ref _cleanupDirty) == 0)
+                Interlocked.Increment(ref _deadlineGateAcquires);
+                if (Volatile.Read(ref _deadlineDirty) == 0 && Volatile.Read(ref _cachedMin) > nowTicks && Volatile.Read(ref _cleanupDirty) == 0)
                 {
                     return;
                 }
@@ -1770,7 +2124,7 @@ public sealed partial class ManagedQuicListener
                     {
                         Interlocked.Increment(ref _timeoutWalks);
                         tracked.Session.Timeout(now, out bool flush, out bool notify);
-                        _sendProgressDirty = true;
+                        NoteSendProgress(tracked.Session);
                         if (flush)
                         {
                             MarkDirty(tracked.Session);

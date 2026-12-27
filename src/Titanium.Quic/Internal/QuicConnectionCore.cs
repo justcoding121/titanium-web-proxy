@@ -342,7 +342,7 @@ internal sealed partial class QuicConnectionCore
         }
     }
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void HandleDatagram(DateTimeOffset now, ReadOnlySpan<byte> datagram, in PathInfo path)
+    internal void HandleDatagram(DateTimeOffset now, ReadOnlySpan<byte> datagram, in PathInfo path, int knownCidLength = 0)
     {
         _now = now;
         ConfirmServerHandshake();
@@ -351,9 +351,17 @@ internal sealed partial class QuicConnectionCore
         _path = path;
         _hasPath = true;
         bool handshakeCompleteBefore = HandshakeComplete;
-        if (_engine is not null && !IsClosed)
+        _locateCidLength = knownCidLength;
+        try
         {
-            AcceptDatagram(datagram);
+            if (_engine is not null && !IsClosed)
+            {
+                AcceptDatagram(datagram);
+            }
+        }
+        finally
+        {
+            _locateCidLength = 0;
         }
 
         // The packet that completes the handshake restarts the idle clock from this moment, so a deadline armed
@@ -364,7 +372,10 @@ internal sealed partial class QuicConnectionCore
             ArmIdle(_now);
         }
 
-        ArmKeepAlive();
+        if (!_deferIdleArm)
+        {
+            ArmKeepAlive();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
