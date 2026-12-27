@@ -68,7 +68,7 @@ internal sealed class WasmHttpContext(WasmVm vm, int id, int rootId, WasmPlugin 
 
     /// <summary>
     /// Loads a body piece. A piece the guest asked to hold (Pause before the end of the body) is prepended, so the guest
-    /// sees everything since its last Continue, as with Envoy. Returns false when that exceeds the buffered-body limit.
+    /// sees everything since its last Continue, as with the proxy-wasm ABI. Returns false when that exceeds the buffered-body limit.
     /// </summary>
     public bool BeginBody(ScriptPhases phase, ReadOnlyMemory<byte> chunk, bool end)
     {

@@ -76,7 +76,7 @@ jobs:
           sleep 3
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19901/healthz)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19901/readyz)" = "200"
-          curl -fsS http://127.0.0.1:18080/ | grep -qi nginx
+          curl -fsS http://127.0.0.1:18080/ | grep -qi 'Welcome to'
           kill %1 %2 2>/dev/null || true
 
   titanium:
@@ -139,7 +139,7 @@ jobs:
           curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:19901/metrics | head -n 5
           curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:19901/version
           # A request through the proxy reaches the backend.
-          curl -fsS http://127.0.0.1:18080/ | grep -qi 'nginx'
+          curl -fsS http://127.0.0.1:18080/ | grep -qi 'Welcome to'
           kill %1 %2 || true
 
       - name: ConfigMap update is reloaded in place (no restart)
@@ -326,8 +326,8 @@ jobs:
           pf=$!
           ok=0
           for i in $(seq 1 30); do
-            if curl -fsS -H 'Host: app.test' http://127.0.0.1:28080/ | grep -qi nginx \
-              && curl -fsS -H 'Host: shop.test' http://127.0.0.1:28080/ | grep -qi nginx; then
+            if curl -fsS -H 'Host: app.test' http://127.0.0.1:28080/ | grep -qi 'Welcome to' \
+              && curl -fsS -H 'Host: shop.test' http://127.0.0.1:28080/ | grep -qi 'Welcome to'; then
               ok=1
               break
             fi

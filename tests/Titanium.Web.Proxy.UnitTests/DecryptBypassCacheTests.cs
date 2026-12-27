@@ -417,7 +417,7 @@ public class DecryptFailureBypassProxyApiTests
             ("Content-Type", "text/html; charset=utf-8"),
             ("x-app-info", "captcha-pwa,cbe7b0dc85c3f8d162018fd56de8394fa4b7cb72"),
             ("x-hcom-origin-id", "wildcard-challenge-handler"),
-            ("Server", "istio-envoy"),
+            ("Server", "istio-proxy"),
             ("x-akamai-reference-id", "0.258def75.1791568459.f0ef67"),
             ("Set-Cookie", "_abck=AFE1F267~-1~YAAQ; Domain=.expedia.com; Path=/; Secure"),
             ("Set-Cookie", "bm_sz=9393E7C0~YAAQ; Domain=.expedia.com; Path=/"));
@@ -462,7 +462,7 @@ public class DecryptFailureBypassProxyApiTests
     {
         Assert.IsFalse(DecryptFailureLearning.LooksLikeBotChallenge(ResponseWith()));
         Assert.IsFalse(DecryptFailureLearning.LooksLikeBotChallenge(
-            ResponseWith(("Content-Type", "application/json"), ("Server", "nginx"))));
+            ResponseWith(("Content-Type", "application/json"), ("Server", "origin"))));
         // API rate limit.
         Assert.IsFalse(DecryptFailureLearning.LooksLikeBotChallenge(
             ResponseWith(("Retry-After", "30"), ("X-RateLimit-Remaining", "0"))));

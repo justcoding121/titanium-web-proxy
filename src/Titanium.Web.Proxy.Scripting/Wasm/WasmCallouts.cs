@@ -307,7 +307,7 @@ internal sealed class WasmCallouts : IDisposable
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or InvalidDataException)
         {
-            // Like Envoy: a failed callout is answered with no headers, no body and no trailers.
+            // Per the proxy-wasm ABI: a failed callout is answered with no headers, no body and no trailers.
             _pool.Log(ProxyLogLevel.Debug, $"http_call {token} to {request.RequestUri} failed: {ex.Message}");
         }
         finally

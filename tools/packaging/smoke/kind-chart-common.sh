@@ -119,7 +119,7 @@ kind_chart_assert_titanium_probes() {
   test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19901/healthz)" = "200"
   test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19901/readyz)" = "200"
   test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19901/metrics)" = "401"
-  curl -fsS http://127.0.0.1:18080/ | grep -qi nginx
+  curl -fsS http://127.0.0.1:18080/ | grep -qi 'Welcome to'
   kill "$pf1" "$pf2" 2>/dev/null || true
 }
 
@@ -169,7 +169,7 @@ YAML
   local pf=$!
   local ok=0
   for _ in $(seq 1 30); do
-    if curl -fsS -H 'Host: app.test' http://127.0.0.1:28080/ | grep -qi nginx; then
+    if curl -fsS -H 'Host: app.test' http://127.0.0.1:28080/ | grep -qi 'Welcome to'; then
       ok=1
       break
     fi

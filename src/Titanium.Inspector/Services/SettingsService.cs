@@ -109,7 +109,7 @@ public sealed class InspectorSettings
     /// <summary>Enable system proxy after auto-start (or first start when requested).</summary>
     public bool AutoSystemProxyOnStart { get; set; } = true;
 
-    /// <summary>When false, HTTPS stays opaque CONNECT tunnels (Fiddler-like default).</summary>
+    /// <summary>When false, HTTPS stays opaque CONNECT tunnels (debugging-proxy default).</summary>
     public bool DecryptHttps { get; set; }
 
     /// <summary>App color theme: follow OS (Automatic), Light, or Dark.</summary>

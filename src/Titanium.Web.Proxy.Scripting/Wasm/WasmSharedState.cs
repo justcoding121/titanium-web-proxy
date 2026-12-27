@@ -1,7 +1,7 @@
 namespace Titanium.Web.Proxy.Scripting.Wasm;
 
 /// <summary>
-/// Shared data and shared queues for one <c>vm_id</c>, as Envoy scopes them. Every VM of every pool with that
+/// Shared data and shared queues for one <c>vm_id</c>, as the proxy-wasm ABI scopes them. Every VM of every pool with that
 /// <c>vm_id</c> sees the same key-value store and the same queues; plugins with no <c>vm_id</c> share the empty one.
 /// A scope lives while a pool uses it.
 /// </summary>

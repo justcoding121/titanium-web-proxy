@@ -78,7 +78,7 @@ public class TcpConnectionFactoryAuthCoverageTests
             PrivateStatic)!;
         var headers = new HeaderCollection();
         headers.AddHeader("Proxy-Authenticate", "NTLM");
-        headers.AddHeader("Server", "squid");
+        headers.AddHeader("Server", "upstream-proxy");
         var status = new ResponseStatusInfo
         {
             StatusCode = 407,
@@ -94,7 +94,7 @@ public class TcpConnectionFactoryAuthCoverageTests
         Assert.AreEqual("custom fail", ex.Message);
         Assert.AreEqual("body-preview", ex.BodyPreview);
         Assert.AreEqual("NTLM", ex.Headers["Proxy-Authenticate"]);
-        Assert.AreEqual("squid", ex.Headers["Server"]);
+        Assert.AreEqual("upstream-proxy", ex.Headers["Server"]);
 
         var defaultEx = (UpstreamProxyConnectException)method.Invoke(null,
             [status, headers, null, null])!;

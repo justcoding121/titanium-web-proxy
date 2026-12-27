@@ -5,7 +5,7 @@ namespace Titanium.Web.Proxy.Scripting.Wasm;
 /// <summary>
 /// The proxy-wasm stream (network filter) context of one passthrough connection, pinned to one VM for the life of the
 /// connection. Each data piece is loaded as the downstream or upstream buffer; a Pause holds it (it is prepended to the
-/// next piece in that direction, as Envoy buffers on StopIteration), unless the guest has a callout in flight, in which
+/// next piece in that direction, as the proxy-wasm ABI buffers on StopIteration), unless the guest has a callout in flight, in which
 /// case the piece waits until the guest continues the stream.
 /// </summary>
 internal sealed class WasmStreamContext(WasmVm vm, int id, int rootId, WasmPlugin plugin, StreamConnectionContext connection)

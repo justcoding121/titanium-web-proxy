@@ -7,7 +7,7 @@ using Titanium.Inspector.ViewModels;
 namespace Titanium.E2E.Tests;
 
 [TestClass]
-public class InspectorFiddlerFlowE2ETests
+public class InspectorDebuggingProxyFlowE2ETests
 {
     private string _settingsPath = null!;
     private SettingsService _settings = null!;
@@ -19,7 +19,7 @@ public class InspectorFiddlerFlowE2ETests
     [TestInitialize]
     public void Init()
     {
-        _settingsPath = Path.Combine(Path.GetTempPath(), "twp-fiddler-" + Guid.NewGuid().ToString("N") + ".json");
+        _settingsPath = Path.Combine(Path.GetTempPath(), "twp-inspector-flow-" + Guid.NewGuid().ToString("N") + ".json");
         _settings = new SettingsService(_settingsPath);
         _settings.Current.AutoStartCapture = false;
         _settings.Current.AutoSystemProxyOnStart = false;
@@ -64,7 +64,7 @@ public class InspectorFiddlerFlowE2ETests
 
     [TestMethod]
     [TestCategory("E2E-UI")]
-    public void Settings_Defaults_MatchFiddlerLikeLaunch()
+    public void Settings_Defaults_MatchDebuggingProxyLaunch()
     {
         var path = Path.Combine(Path.GetTempPath(), "twp-defaults-" + Guid.NewGuid().ToString("N") + ".json");
         try
