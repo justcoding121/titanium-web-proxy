@@ -144,10 +144,10 @@ internal sealed class Http3Frame
         byte[] scratch = TakeHeaderScratch();
         try
         {
-            var frameType = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+            var frameType = await ReadVarIntAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
             if (frameType is null) return null;
 
-            var payloadLength = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false)
+            var payloadLength = await ReadVarIntAsync(stream, scratch, cancellationToken).ConfigureAwait(false)
                 ?? throw new Http3ConnectionException(Http3ErrorCode.FrameError, "Unexpected end of stream reading frame length.");
             if (payloadLength > long.MaxValue)
                 throw new Http3ConnectionException(Http3ErrorCode.FrameError, "HTTP/3 frame length does not fit.");
@@ -213,7 +213,7 @@ internal sealed class Http3Frame
                 var filled = 0;
                 while (filled < n)
                 {
-                    var read = await stream.ReadAsync(buffer.AsMemory(filled, n - filled), cancellationToken)
+                    var read = await ReadBytesAsync(stream, buffer.AsMemory(filled, n - filled), cancellationToken)
                         .ConfigureAwait(false);
                     if (read == 0)
                         throw new Http3ConnectionException(Http3ErrorCode.FrameError,
@@ -266,7 +266,7 @@ internal sealed class Http3Frame
                     capacity = bigger.Length;
                 }
 
-                var read = await stream.ReadAsync(rented.AsMemory(offset, Math.Min(capacity, length) - offset),
+                var read = await ReadBytesAsync(stream, rented.AsMemory(offset, Math.Min(capacity, length) - offset),
                     cancellationToken).ConfigureAwait(false);
                 if (read == 0)
                     throw new Http3ConnectionException(Http3ErrorCode.FrameError,
@@ -426,7 +426,7 @@ internal sealed class Http3Frame
         try
         {
             var headerLen = FrameCodec.WriteHeader(headerBytes, frameType, (ulong)payload.Length);
-            await stream.WriteAsync(headerBytes.AsMemory(0, headerLen), cancellationToken)
+            await WriteBytesAsync(stream, headerBytes.AsMemory(0, headerLen), completeWrites: false, cancellationToken)
                 .ConfigureAwait(false);
             await WriteBufferAsync(stream, payload, completeWrites, cancellationToken)
                 .ConfigureAwait(false);
@@ -485,9 +485,61 @@ internal sealed class Http3Frame
         bool completeWrites,
         CancellationToken cancellationToken)
     {
-        if (completeWrites && stream is Http3QuicStream quic)
-            return quic.WriteAsync(buffer, completeWrites: true, cancellationToken);
+        if (stream is Http3QuicStream quic)
+            return completeWrites
+                ? quic.WriteAsync(buffer, completeWrites: true, cancellationToken)
+                : quic.WriteCore(buffer, cancellationToken);
         return stream.WriteAsync(buffer, cancellationToken);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ValueTask<int> ReadBytesAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (stream is Http3QuicStream quic)
+            return quic.ReadCore(buffer, cancellationToken);
+        return stream.ReadAsync(buffer, cancellationToken);
+    }
+
+    private static ValueTask WriteBytesAsync(
+        Stream stream,
+        ReadOnlyMemory<byte> buffer,
+        bool completeWrites,
+        CancellationToken cancellationToken) =>
+        WriteBufferAsync(stream, buffer, completeWrites, cancellationToken);
+
+    /// <summary>
+    ///     Reads one QUIC varint. A managed HTTP/3 stream is sealed, so the header bytes are taken with a direct
+    ///     <see cref="Http3QuicStream.ReadAsync(Memory{byte}, CancellationToken)"/> instead of the <see cref="Stream"/> stub.
+    /// </summary>
+    private static async ValueTask<ulong?> ReadVarIntAsync(Stream stream, byte[] scratch, CancellationToken cancellationToken)
+    {
+        if (stream is not Http3QuicStream)
+            return await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+
+        var first = await ReadBytesAsync(stream, scratch.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
+        if (first == 0)
+            return null;
+
+        int remaining = ((scratch[0] & 0xC0) >> 6) switch
+        {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            _ => 7
+        };
+
+        var filled = 1;
+        while (filled < 1 + remaining)
+        {
+            var read = await ReadBytesAsync(stream, scratch.AsMemory(filled, 1 + remaining - filled), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0)
+                return null;
+            filled += read;
+        }
+
+        Http3VarInt.TryRead(scratch.AsSpan(0, filled), out var value, out _);
+        return value;
     }
 #pragma warning restore CA1416
 }

@@ -265,6 +265,15 @@ public sealed partial class ManagedQuicListener
         private bool _unscopedProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly List<Tracked> _turnTouched = [];
+        // Last short-header match on this loop. A burst from one connection skips the dictionary lookup.
+        private Tracked? _lastShort;
+        private readonly byte[] _lastCid = new byte[QuicDatagramReader.MaxConnectionIdLength];
+        private int _lastCidLen;
+        // Direct-mapped short-header cache. Interleaved connections at concurrency 32 miss a single last-hit slot.
+        private const int ShortCacheSlots = 64;
+        private readonly Tracked?[] _shortTracked = new Tracked?[ShortCacheSlots];
+        private readonly byte[] _shortCids = new byte[ShortCacheSlots * QuicDatagramReader.MaxConnectionIdLength];
+        private readonly byte[] _shortLens = new byte[ShortCacheSlots];
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
@@ -281,6 +290,7 @@ public sealed partial class ManagedQuicListener
         private int _stop;
         private int _exited;
         private int _posted;
+        private int _postWaiters;
         private int _started;
         private long _lastWaitTimeoutMs = -1;
         private int _wakeCount;
@@ -382,6 +392,7 @@ public sealed partial class ManagedQuicListener
             {
                 writers.Add(resume);
                 _pausedWriterCount++;
+                session.NoteLoopPausedWriter(1);
             }
         }
 
@@ -415,6 +426,7 @@ public sealed partial class ManagedQuicListener
             if (writers.Remove(resume))
             {
                 _pausedWriterCount--;
+                session.NoteLoopPausedWriter(-1);
             }
         }
 
@@ -444,6 +456,7 @@ public sealed partial class ManagedQuicListener
                 if (entry.Value.Remove(resume))
                 {
                     _pausedWriterCount--;
+                    entry.Key.NoteLoopPausedWriter(-1);
                     return;
                 }
             }
@@ -455,7 +468,7 @@ public sealed partial class ManagedQuicListener
             {
                 _unscopedProgressDirty = true;
             }
-            if (!_pausedBySession.ContainsKey(session))
+            if (!session.HasLoopPausedWriters)
             {
                 return;
             }
@@ -501,6 +514,7 @@ public sealed partial class ManagedQuicListener
 
             _pausedBySession.Remove(session);
             DropProgress(session);
+            session.NoteLoopPausedWriter(-writers.Count);
             if (writers.Count == 0)
             {
                 ReturnPausedList(writers);
@@ -730,6 +744,20 @@ public sealed partial class ManagedQuicListener
             }
 
             ReleasePausedWriters(tracked.Session);
+            if (ReferenceEquals(_lastShort, tracked))
+            {
+                _lastShort = null;
+                _lastCidLen = 0;
+            }
+
+            for (int i = 0; i < ShortCacheSlots; i++)
+            {
+                if (ReferenceEquals(_shortTracked[i], tracked))
+                {
+                    _shortTracked[i] = null;
+                    _shortLens[i] = 0;
+                }
+            }
         }
 
         internal void Start()
@@ -845,7 +873,9 @@ public sealed partial class ManagedQuicListener
                     && Volatile.Read(ref _stop) == 0
                     && Volatile.Read(ref _exited) == 0)
                 {
+                    _postWaiters++;
                     Monitor.Wait(_postGate);
+                    _postWaiters--;
                 }
 
                 if (Volatile.Read(ref _exited) != 0)
@@ -1337,9 +1367,12 @@ public sealed partial class ManagedQuicListener
             while (_posts.TryDequeue(out Action? work))
             {
                 Interlocked.Decrement(ref _posted);
-                lock (_postGate)
+                if (Volatile.Read(ref _postWaiters) != 0)
                 {
-                    Monitor.PulseAll(_postGate);
+                    lock (_postGate)
+                    {
+                        Monitor.PulseAll(_postGate);
+                    }
                 }
 
                 try
@@ -1451,9 +1484,12 @@ public sealed partial class ManagedQuicListener
             ReadOnlySpan<byte> datagram = udp.QueuedDatagram(index);
             Tracked? known = null;
             bool shortHeader = !datagram.IsEmpty && (datagram[0] & 0x80) == 0;
-            if (shortHeader)
+            if (shortHeader
+                && !TryMatchLastShort(datagram, out known)
+                && !TryMatchCachedShort(datagram, out known))
             {
-                _owner.TryMatchShort(datagram, out known);
+                _owner.TryMatchShort(datagram, out known, out int matchedLength);
+                RememberLastShort(datagram, known, matchedLength);
             }
 
             IPEndPoint remote;
@@ -1506,6 +1542,77 @@ public sealed partial class ManagedQuicListener
                 tracked.TurnNoted = true;
                 _turnTouched.Add(tracked);
             }
+        }
+
+        private bool TryMatchLastShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+        {
+            known = null;
+            Tracked? last = _lastShort;
+            int cidLen = _lastCidLen;
+            if (last is null
+                || last.Removed
+                || last.Session.DisposedFast
+                || cidLen <= 0
+                || datagram.Length < 2 + cidLen
+                || _owner.HasLiveIdLongerThan(cidLen)
+                || !datagram.Slice(1, cidLen).SequenceEqual(_lastCid.AsSpan(0, cidLen)))
+            {
+                return false;
+            }
+
+            known = last;
+            return true;
+        }
+
+        private void RememberLastShort(ReadOnlySpan<byte> datagram, Tracked? known, int matchedLength)
+        {
+            if (known is null || matchedLength <= 0 || datagram.Length < 1 + matchedLength)
+            {
+                return;
+            }
+
+            datagram.Slice(1, matchedLength).CopyTo(_lastCid);
+            _lastCidLen = matchedLength;
+            _lastShort = known;
+            int slot = ShortCacheSlot(datagram);
+            datagram.Slice(1, matchedLength).CopyTo(_shortCids.AsSpan(slot * QuicDatagramReader.MaxConnectionIdLength));
+            _shortLens[slot] = (byte)matchedLength;
+            _shortTracked[slot] = known;
+        }
+
+        private bool TryMatchCachedShort(ReadOnlySpan<byte> datagram, out Tracked? known)
+        {
+            known = null;
+            int slot = ShortCacheSlot(datagram);
+            Tracked? cached = _shortTracked[slot];
+            int cidLen = _shortLens[slot];
+            if (cached is null
+                || cached.Removed
+                || cached.Session.DisposedFast
+                || cidLen <= 0
+                || datagram.Length < 2 + cidLen
+                || _owner.HasLiveIdLongerThan(cidLen)
+                || !datagram.Slice(1, cidLen).SequenceEqual(_shortCids.AsSpan(slot * QuicDatagramReader.MaxConnectionIdLength, cidLen)))
+            {
+                return false;
+            }
+
+            known = cached;
+            _lastShort = cached;
+            _lastCidLen = cidLen;
+            _shortCids.AsSpan(slot * QuicDatagramReader.MaxConnectionIdLength, cidLen).CopyTo(_lastCid);
+            return true;
+        }
+
+        private static int ShortCacheSlot(ReadOnlySpan<byte> datagram)
+        {
+            int mix = datagram.Length > 1 ? datagram[1] : 0;
+            if (datagram.Length > 2)
+            {
+                mix ^= datagram[2] << 1;
+            }
+
+            return mix & (ShortCacheSlots - 1);
         }
 
         private static void EndDrainBatch(ref Tracked? open)
@@ -1622,9 +1729,7 @@ public sealed partial class ManagedQuicListener
                     throw new InvalidOperationException("test fault");
                 }
 
-                tracked.Session.ReleaseAcknowledgement();
-                tracked.Session.CollectAcknowledgedSends();
-                tracked.Session.NotifyStreams();
+                tracked.Session.FinishReceiveOnLoop();
                 NoteSendProgress(tracked.Session);
                 if (_owner.Expire(tracked))
                 {
@@ -1667,6 +1772,8 @@ public sealed partial class ManagedQuicListener
 
                     try
                     {
+                        // FinishReceiveOnLoop already released a hold from this turn. A second call is a no-op
+                        // when nothing is held, and still covers a session that was only marked dirty by a write.
                         session.ReleaseAcknowledgement();
                         FlushOwned(session);
                     }
@@ -1965,7 +2072,10 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
-            if (!session.HasPendingTransmit)
+            // The snapshot is published under the gate on every path that can stage or retire a packet, including
+            // the flush that just ran. An off-loop writer posts another flush, so a brief stale false cannot strand
+            // a send: the posted flush runs on the next turn.
+            if (!session.HasPendingTransmitFast)
             {
                 _pendingSends.Remove(session);
                 return;

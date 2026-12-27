@@ -216,7 +216,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        var read = _stream.ReadAsync(mem, _token);
+        var read = _stream.ReadCore(mem, _token);
         if (read.IsCompletedSuccessfully)
         {
             OnFrameRead(read.GetAwaiter().GetResult());
@@ -264,7 +264,7 @@ internal sealed class H3OneThreadHttpDriver
     private void WaitForRequestEnd()
     {
         var scratch = ArrayPool<byte>.Shared.Rent(16);
-        var read = _stream.ReadAsync(scratch.AsMemory(0, 16), _token);
+        var read = _stream.ReadCore(scratch.AsMemory(0, 16), _token);
         if (read.IsCompletedSuccessfully)
         {
             try

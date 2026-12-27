@@ -644,6 +644,187 @@ public sealed class QuicConnectionSessionTests
         }
     }
 
+    [TestMethod]
+    public void ReleaseAcknowledgementIsQuietWhenNothingIsHeld()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        session.ReleaseAcknowledgement();
+        session.ReleaseAcknowledgement();
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+        Assert.AreEqual(0, transport.Sends + transport.Batches, "releasing an unheld acknowledgement does not send");
+        Assert.IsFalse(session.HasPendingTransmit, "an idle session has nothing staged after a quiet release");
+        Assert.AreEqual(0, session.PendingPeerCount, "a quiet flush leaves no peer stream queued");
+        Assert.IsFalse(session.IsClosed, "a quiet release does not close the session");
+    }
+
+    [TestMethod]
+    public async Task FlushOnLoopDoesNotSendWhenNothingIsStaged()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushAsync();
+        int sends = transport.Sends + transport.Batches;
+        await session.FlushOnLoop();
+        Assert.AreEqual(sends, transport.Sends + transport.Batches, "an idle loop flush with nothing staged does not send");
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+    }
+
+    [TestMethod]
+    public async Task FlushOnLoopStillRunsAfterAResetWhenThePendingFlagIsClear()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushAsync();
+        session.Reset(0, 7, 0);
+        int flushes = session.LoopFlushCountForTest;
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 1, session.LoopFlushCountForTest, "a loop flush after a reset still enters the send turn");
+        session.Finish(0);
+        await session.FlushOnLoop();
+        session.StopSending(0, 7);
+        await session.FlushOnLoop();
+        session.Ping();
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 4, session.LoopFlushCountForTest);
+    }
+
+    [TestMethod]
+    public void ConcreteUdpTransportStillSendsThroughTheSession()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        session.ReleaseAcknowledgement();
+        Assert.AreEqual(transport.LocalEndpoint, session.LocalEndPoint);
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        session.NotifyStreamSendRoom();
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+    }
+
+    [TestMethod]
+    public async Task PendingTransmitFastPathMatchesTheLockedCheckAfterALoopFlush()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushOnLoop();
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
+        await session.FlushOnLoop();
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+        session.NotifyStreamSendRoom();
+        session.Dispose();
+        Assert.IsFalse(session.HasPendingTransmitFast);
+    }
+
+    [TestMethod]
+    public void ForcedPeerStopPublishesTheAbortEpoch()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        int epoch = session.PeerAbortEpoch;
+        core.NotePeerStopForTest(0, 7);
+        Assert.AreEqual(epoch, session.PeerAbortEpoch);
+        session.RefreshPeerAbortEpochForTest();
+        int published = session.PeerAbortEpoch;
+        Assert.AreNotEqual(epoch, published);
+        session.RefreshPeerAbortEpochForTest();
+        Assert.AreEqual(published, session.PeerAbortEpoch);
+    }
+
+    [TestMethod]
+    public async Task PendingTransmitFastPathStaysFalseWhenTheLockedCheckIsFalse()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushOnLoop();
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        session.NotifyStreamSendRoom();
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        session.Timeout(DateTimeOffset.UtcNow, out _, out _);
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
+        await session.FlushOnLoop();
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+    }
+
+    [TestMethod]
+    public async Task LoopFlushReusesTheSliceCacheAndSkipsASecondIdleGate()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        session.Ping();
+        await session.FlushOnLoop();
+        int sends = transport.Sends + transport.Batches;
+        Assert.IsTrue(sends > 0, "a ping stages a packet the loop flush must send");
+        Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        await session.FlushOnLoop();
+        Assert.AreEqual(sends, transport.Sends + transport.Batches, "a second idle loop flush does not send again");
+        int flushes = session.LoopFlushCountForTest;
+        session.Reset(0, 7, 0);
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 1, session.LoopFlushCountForTest, "the slice cache still serves the next staged reset");
+        Assert.IsTrue(transport.Sends + transport.Batches >= sends);
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+    }
+
+    [TestMethod]
+    public void StreamSendBacklogCacheMatchesTheLockedReadUntilTheNextPublish()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        session.GetStreamSendBacklog(0, out int unsent, out int pending);
+        session.GetStreamSendBacklog(0, out int unsentAgain, out int pendingAgain);
+        Assert.AreEqual(unsent, unsentAgain);
+        Assert.AreEqual(pending, pendingAgain);
+        session.Ping();
+        session.GetStreamSendBacklog(0, out _, out _);
+        session.Reset(0, 7, 0);
+        session.GetStreamSendBacklog(0, out int afterResetUnsent, out int afterResetPending);
+        session.CollectAcknowledgedSends();
+        session.GetStreamSendBacklog(0, out int afterCollectUnsent, out int afterCollectPending);
+        Assert.AreEqual(afterResetUnsent, afterCollectUnsent);
+        Assert.AreEqual(afterResetPending, afterCollectPending);
+        session.Dispose();
+        session.GetStreamSendBacklog(0, out int disposedUnsent, out int disposedPending);
+        Assert.AreEqual(0, disposedUnsent);
+        Assert.AreEqual(0, disposedPending);
+    }
+
+    [TestMethod]
+    public void LoopPausedWriterCountTracksAddsAndClears()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(1);
+        Assert.IsTrue(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(-1);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(-3);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

@@ -260,7 +260,7 @@ internal sealed class H3FlatRequestRunner
             return;
         }
 
-        var read = _stream.ReadAsync(mem, _token);
+        var read = _stream.ReadCore(mem, _token);
         if (read.IsCompletedSuccessfully)
         {
             OnFrameRead(read.GetAwaiter().GetResult());
@@ -461,7 +461,7 @@ internal sealed class H3FlatRequestRunner
     {
         var scratch = ArrayPool<byte>.Shared.Rent(16);
         _endScratch = scratch;
-        var read = _stream.ReadAsync(scratch.AsMemory(0, 16), _token);
+        var read = _stream.ReadCore(scratch.AsMemory(0, 16), _token);
         if (read.IsCompletedSuccessfully)
         {
             OnRequestEndRead(read.GetAwaiter().GetResult());
@@ -1023,7 +1023,7 @@ internal sealed class H3FlatRequestRunner
     private async ValueTask WriteRelayDataAsync(byte[] buffer, int payloadLength, CancellationToken ct)
     {
         var start = H3DataWire.PrefixDataHeader(buffer, payloadLength);
-        await _stream.WriteAsync(buffer.AsMemory(start, H3DataWire.HeaderReserve - start + payloadLength), ct)
+        await _stream.WriteCore(buffer.AsMemory(start, H3DataWire.HeaderReserve - start + payloadLength), ct)
             .ConfigureAwait(false);
     }
 
@@ -1179,7 +1179,7 @@ internal sealed class H3FlatRequestRunner
             }
 
             var mem = _buf.AsMemory(_filled, _buf.Length - _filled);
-            var n = await _stream.ReadAsync(mem, token).ConfigureAwait(false);
+            var n = await _stream.ReadCore(mem, token).ConfigureAwait(false);
             if (n == 0)
             {
                 if (_filled == 0)
@@ -1217,7 +1217,7 @@ internal sealed class H3FlatRequestRunner
                 var filled = 0;
                 while (filled < want)
                 {
-                    var n = await _stream.ReadAsync(buffer.AsMemory(filled, want - filled), token).ConfigureAwait(false);
+                    var n = await _stream.ReadCore(buffer.AsMemory(filled, want - filled), token).ConfigureAwait(false);
                     if (n == 0)
                         throw new Http3ConnectionException(Http3ErrorCode.FrameError,
                             $"Unexpected end of stream reading frame payload (expected {length}).");
@@ -1255,7 +1255,7 @@ internal sealed class H3FlatRequestRunner
             while (remaining > 0)
             {
                 var want = (int)Math.Min(scratch.Length, remaining);
-                var n = await _stream.ReadAsync(scratch.AsMemory(0, want), token).ConfigureAwait(false);
+                var n = await _stream.ReadCore(scratch.AsMemory(0, want), token).ConfigureAwait(false);
                 if (n == 0)
                     throw new Http3ConnectionException(Http3ErrorCode.FrameError,
                         $"Unexpected end of stream reading frame payload (expected {length}).");
@@ -1365,7 +1365,7 @@ internal sealed class H3FlatRequestRunner
                     var mem = Writable();
                     if (mem.Length == 0)
                         break;
-                    var n = await _stream.ReadAsync(mem, token).ConfigureAwait(false);
+                    var n = await _stream.ReadCore(mem, token).ConfigureAwait(false);
                     if (n == 0)
                         break;
                     _filled += n;
@@ -1458,7 +1458,7 @@ internal sealed class H3FlatRequestRunner
                 var mem = Writable();
                 if (mem.Length == 0)
                     return;
-                var n = await _stream.ReadAsync(mem, _token).ConfigureAwait(false);
+                var n = await _stream.ReadCore(mem, _token).ConfigureAwait(false);
                 if (n == 0)
                     return;
                 _filled += n;
@@ -1932,7 +1932,7 @@ internal sealed class H3FlatRequestRunner
             {
                 if (_filled == 0)
                 {
-                    var n = await _stream.ReadAsync(_buf.AsMemory(0, _buf.Length), token).ConfigureAwait(false);
+                    var n = await _stream.ReadCore(_buf.AsMemory(0, _buf.Length), token).ConfigureAwait(false);
                     if (n == 0)
                         throw new Http3StreamException(Http3ErrorCode.MessageError, "Small request body ended early.");
                     _filled = n;

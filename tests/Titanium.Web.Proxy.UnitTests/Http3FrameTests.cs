@@ -14,6 +14,20 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class Http3FrameTests
 {
     [TestMethod]
+    public async Task FrameRoundTripUsesTheHttp3QuicStreamFastPath()
+    {
+        await using var inner = new MemoryStream();
+        await using var quic = new Titanium.Web.Proxy.Network.Quic.Http3QuicStream(inner, requiresExplicitFlush: false);
+        var payload = new byte[] { 1, 2, 3, 4, 5 };
+        await Http3Frame.WriteAsync(quic, Http3FrameType.Data, payload, CancellationToken.None);
+        inner.Position = 0;
+        Http3Frame? frame = await Http3Frame.ReadAsync(quic, maxPayloadBytes: 64, CancellationToken.None);
+        Assert.IsNotNull(frame);
+        CollectionAssert.AreEqual(payload, frame!.Payload.ToArray());
+        frame.ReturnPayload();
+    }
+
+    [TestMethod]
     public void PayloadLimitForFrameType_HeadersUsesFieldSectionLimit()
     {
         Assert.AreEqual(65536,

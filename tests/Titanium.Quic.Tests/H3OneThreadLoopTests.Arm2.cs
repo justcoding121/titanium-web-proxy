@@ -208,16 +208,29 @@ public sealed partial class H3OneThreadLoopTests
 
         using var added = new ManualResetEventSlim(false);
         using var ran = new ManualResetEventSlim(false);
+        using var hold = new ManualResetEventSlim(false);
         Action resume = () => ran.Set();
         QuicConnectionSession session = pair.Server.SessionForTest;
         loop.Post(() =>
         {
             loop.AddPausedWriter(session, resume);
             added.Set();
+            // Park before UDP, timeout, or flush can count as send progress and resume the writer.
+            hold.Wait(TimeSpan.FromSeconds(10));
         });
-        Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
-        Assert.IsFalse(ran.Wait(TimeSpan.FromMilliseconds(150)), "the writer stays paused until the session closes or makes send progress");
-        session.Dispose();
+        try
+        {
+            Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
+            Assert.IsFalse(ran.IsSet, "the writer stays paused until the session closes or makes send progress");
+            Assert.AreEqual(1, loop.PausedWriterCountForTest, "the paused writer is still registered on the loop");
+            session.Dispose();
+            Assert.IsFalse(ran.IsSet, "closing the session resumes the writer on the loop, not on the disposing thread");
+        }
+        finally
+        {
+            hold.Set();
+        }
+
         Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "closing the owning session resumes its paused writer");
     }
 
