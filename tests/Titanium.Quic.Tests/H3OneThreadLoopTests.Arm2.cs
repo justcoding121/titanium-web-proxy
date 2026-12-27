@@ -66,23 +66,31 @@ public sealed partial class H3OneThreadLoopTests
     public async Task NonLoopDeadlineStillArmsListenerWake()
     {
         RequireLinuxLoop();
-        H3OneThreadGate.DisableForTest();
-        using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate);
-        await using Pair pair = await Connect(listener);
-        await EchoOnce(pair);
-        object? tracked = listener.TrackedForTest(pair.Server);
-        Assert.IsNotNull(tracked, "the live connection has a tracked entry");
-        long due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
-        while (due <= DateTimeOffset.UtcNow.UtcTicks)
+        int previous = H3OneThreadGate.DisableForTest();
+        try
         {
-            due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
-        }
+            using X509Certificate2 certificate = Certificate();
+            await using ManagedQuicListener listener = await Listen(certificate);
+            await using Pair pair = await Connect(listener);
+            await EchoOnce(pair);
+            object? tracked = listener.TrackedForTest(pair.Server);
+            Assert.IsNotNull(tracked, "the live connection has a tracked entry");
+            long due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
+            while (due <= DateTimeOffset.UtcNow.UtcTicks)
+            {
+                due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
+            }
 
-        listener.NoteNextTimeoutForTest(tracked, due);
-        long armed = listener.WakeArmedForTest;
-        Assert.AreNotEqual(long.MaxValue, armed, "a non-loop session still arms the listener timer");
-        Assert.IsTrue(armed <= due, "the armed wake is at or before the noted deadline");
+            listener.NoteNextTimeoutForTest(tracked, due);
+            long armed = listener.WakeArmedForTest;
+            Assert.AreNotEqual(long.MaxValue, armed, "a non-loop session still arms the listener timer");
+            Assert.IsTrue(armed <= due, "the armed wake is at or before the noted deadline");
+        }
+        finally
+        {
+            H3OneThreadGate.RestoreForTest(previous);
+            H3OneThreadGate.ResetForTest();
+        }
     }
 
     [TestMethod]

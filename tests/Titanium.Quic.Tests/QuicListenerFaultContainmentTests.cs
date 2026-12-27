@@ -1370,6 +1370,7 @@ public sealed class QuicListenerFaultContainmentTests
         finally
         {
             H3OneThreadGate.RestoreForTest(previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 

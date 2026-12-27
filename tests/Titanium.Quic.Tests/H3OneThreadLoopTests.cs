@@ -62,6 +62,7 @@ public sealed partial class H3OneThreadLoopTests
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
@@ -72,6 +73,7 @@ public sealed partial class H3OneThreadLoopTests
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
         Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+        H3OneThreadGate.ResetForTest();
         try
         {
             using X509Certificate2 certificate = Certificate();
@@ -85,6 +87,7 @@ public sealed partial class H3OneThreadLoopTests
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
@@ -95,6 +98,7 @@ public sealed partial class H3OneThreadLoopTests
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
         Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+        H3OneThreadGate.ResetForTest();
         try
         {
             int before = ManagedQuicListener.ShardCountForTest;
@@ -110,6 +114,7 @@ public sealed partial class H3OneThreadLoopTests
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 

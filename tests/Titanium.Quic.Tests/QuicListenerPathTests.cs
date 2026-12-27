@@ -162,6 +162,7 @@ public sealed class QuicListenerPathTests
         finally
         {
             H3OneThreadGate.RestoreForTest(previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
