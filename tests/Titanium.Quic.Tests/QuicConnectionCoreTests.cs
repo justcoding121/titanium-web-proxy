@@ -70,6 +70,38 @@ public sealed class QuicConnectionCoreTests
     }
 
     [TestMethod]
+    public void ASteadyStatePathRejectsADifferentPeerAddress()
+    {
+        var other = new PathInfo([10, 0, 0, 1], 443, [10, 0, 0, 3], 50001);
+        var core = new QuicConnectionCore();
+        core.HandleDatagram(Now, Datagram([0x01], 400), Path);
+        Assert.IsTrue(TransmitStage.Send(core, other, new byte[200]));
+        var buffer = new byte[200];
+        Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(0L, core.BytesSent(other));
+        Assert.AreEqual(0L, core.BytesSent(Path));
+
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200]));
+        Assert.AreEqual(200, core.PollTransmit(Now, buffer, out PathInfo sent));
+        Assert.AreEqual(Path, sent);
+        Assert.AreEqual(200L, core.BytesSent(Path));
+    }
+
+    [TestMethod]
+    public void CompactStagingRejectsAnEmptyOrOversizePacket()
+    {
+        var core = new QuicConnectionCore();
+        var record = new QuicCompactSentRecord();
+        byte[] destinationId = [0x51, 0x51, 0x51, 0x51];
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 0, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 9, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 4, 8, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
+        Assert.IsTrue(core.TryStageCompactSealed(Path, new byte[8], 0, 8, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
+        Assert.AreEqual(1, core.StagedLiveForTest);
+        Assert.AreEqual(0, core.PollTransmit(Now, new byte[16], out _));
+    }
+
+    [TestMethod]
     public void AReceivedDatagramDoesNotArmALossTimer()
     {
         var core = new QuicConnectionCore();

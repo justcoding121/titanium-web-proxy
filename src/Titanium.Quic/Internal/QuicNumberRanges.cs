@@ -18,6 +18,23 @@ internal sealed class QuicNumberRanges
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Add(ulong number)
     {
+        int count = _ranges.Count;
+        if (count > 0)
+        {
+            Range newest = _ranges[0];
+            ulong largest = newest.Largest;
+            if (number == largest)
+            {
+                return;
+            }
+
+            if (largest != ulong.MaxValue && number == largest + 1)
+            {
+                _ranges[0] = new Range(newest.Smallest, number);
+                return;
+            }
+        }
+
         for (int i = 0; i < _ranges.Count; i++)
         {
             Range range = _ranges[i];

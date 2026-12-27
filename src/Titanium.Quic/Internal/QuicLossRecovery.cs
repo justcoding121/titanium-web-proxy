@@ -264,7 +264,7 @@ internal sealed class QuicLossRecovery
             _flightAscending[space] = false;
         }
 
-        flight.Add(new Flight
+        AppendFlight(flight, new Flight
         {
             Number = number,
             Sent = sent,
@@ -321,7 +321,7 @@ internal sealed class QuicLossRecovery
             _flightAscending[space] = false;
         }
 
-        flight.Add(new Flight
+        AppendFlight(flight, new Flight
         {
             Number = number,
             Sent = sent,
@@ -915,6 +915,20 @@ internal sealed class QuicLossRecovery
             _batchArmDirty = false;
             Arm(_batchArmNow);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AppendFlight(List<Flight> flight, Flight entry)
+    {
+        int count = flight.Count;
+        if ((uint)count < (uint)flight.Capacity)
+        {
+            CollectionsMarshal.SetCount(flight, count + 1);
+            CollectionsMarshal.AsSpan(flight)[count] = entry;
+            return;
+        }
+
+        flight.Add(entry);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

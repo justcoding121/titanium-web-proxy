@@ -4552,10 +4552,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
             CommitFlight(buffer.FlightAt, written);
         }
 
-        if (!StageSealed(QuicPacketKind.OneRtt, number, null, extras, ref buffer, written, destinationId, keyPhase, compact: true, record: record))
+        packet = buffer.Packet!;
+        if (!TryStageCompactSealed(extras.Path ?? _path, packet, buffer.FlightAt, written, number, in record, extras.Pmtu, buffer.Shared, destinationId, keyPhase))
         {
+            RewindShared(buffer);
             return 0;
         }
+
+        buffer = new SealBuffer(null, buffer.Shared, buffer.FlightAt);
 
         AdvancePacketNumber(QuicPacketKind.OneRtt, number);
         _stageSeals++;

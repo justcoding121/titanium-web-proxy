@@ -61,7 +61,7 @@ internal sealed class QuicCompactSentRing
 
     internal int Capacity => _slots.Length;
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Add(in QuicCompactSentRecord record)
     {
         if (_count == 0)
