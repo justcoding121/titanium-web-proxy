@@ -1580,9 +1580,6 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
     {
-        // Keep the lock-free pending-transmit snapshot current on every gate-held mutation that already
-        // publishes a deadline. NotePendingSend reads the snapshot after a loop flush.
-        PublishPendingTransmitLocked();
         DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
         long ticks = due is DateTimeOffset value ? value.UtcTicks : 0;
         if (ticks == Volatile.Read(ref _nextTimeoutTicks))
