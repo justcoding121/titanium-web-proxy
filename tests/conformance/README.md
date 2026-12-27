@@ -11,7 +11,7 @@ What is checked, where it runs, and where the known gaps are written down. The w
 | Config upgrade compatibility | golden configs from older releases still load and validate | `tests/Titanium.Web.Proxy.Configuration.Tests/Compat`, `ConfigCompatibilityTests` | every PR (paths-filtered) |
 | HTTP/2 conformance | h2spec against a prior-knowledge h2c listener | `conformance.yml` job `h2spec`, allow-list `h2spec-known.txt` | nightly + dispatch |
 | WebSocket conformance | Autobahn|Testsuite client cases through a reverse listener | `conformance.yml` job `autobahn`, allow-list `autobahn-known.txt` | nightly + dispatch |
-| Real peer | reverse listener in front of a stock nginx container; compares the proxy with the peer | `conformance.yml` job `real-peer` | nightly + dispatch |
+| Real peer | reverse listener in front of a stock HTTP origin container; compares the proxy with the peer | `conformance.yml` job `real-peer` | nightly + dispatch |
 | Soak | 60 minutes of constant reverse-proxy load with error, memory and fd gates | `soak.yml` (RpsLoadProbe) | nightly + dispatch |
 | Managed handshake soak | 30 minutes of TLS handshakes and 30 minutes of QUIC connections. The job sets `TITANIUM_SOAK_SECONDS=1800`; both tests return Inconclusive when it is unset. | `soak.yml` job `managed-handshake-soak` | nightly + dispatch; not started |
 | tlsfuzzer | `test-tls13-conversation.py` against the loopback TLS probe | `conformance.yml` job `tlsfuzzer` | nightly + dispatch |
@@ -66,7 +66,7 @@ artifacts/titanium/titanium run -c tests/conformance/configs/h2spec.yaml     # o
 h2spec -h 127.0.0.1 -p 9101 -j report.xml
 ```
 
-`configs/autobahn.yaml` (listener 9102 to a fuzzingserver on 9001) and `configs/real-peer.yaml` (listener 9202 to nginx on
+`configs/autobahn.yaml` (listener 9102 to a fuzzingserver on 9001) and `configs/real-peer.yaml` (listener 9202 to the origin on
 9201) work the same way. The Autobahn client is a single file: `dotnet run tests/conformance/autobahn/AutobahnClient.cs
 -- ws://127.0.0.1:9102 titanium`.
 

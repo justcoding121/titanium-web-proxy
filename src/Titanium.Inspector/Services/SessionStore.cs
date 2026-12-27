@@ -220,7 +220,7 @@ public sealed class SessionStore : IDisposable
         }
 
         // Inspector's own verification traffic is captured for the decrypt check but is not user
-        // traffic, so it never reaches the grid. Fiddler hides its background checks the same way.
+        // traffic, so it never reaches the grid. A debugging proxy hides its background checks the same way.
         if (snapshot.IsInternalProbe)
         {
             return;

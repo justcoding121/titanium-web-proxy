@@ -496,7 +496,7 @@ public sealed class WasmPoolClosedException() : Exception("the shared WASM VM po
 
 /// <summary>
 /// Pools shared by <c>vm_id</c>. Plugins with the same <c>vm_id</c>, module bytes, engine and limits run in the same VMs,
-/// each with its own root context, as Envoy shares a VM between filters. Anything else gets a pool of its own.
+/// each with its own root context, as the proxy-wasm ABI shares a VM between filters. Anything else gets a pool of its own.
 /// </summary>
 internal static class WasmVmPools
 {

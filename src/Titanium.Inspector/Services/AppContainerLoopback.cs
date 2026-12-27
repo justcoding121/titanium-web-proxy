@@ -13,7 +13,7 @@ public sealed class AppContainerInfo
 }
 
 /// <summary>
-/// Windows AppContainer loopback exemption (Fiddler WinConfig-style) via FirewallAPI.
+/// Windows AppContainer loopback exemption (debugging-proxy WinConfig-style) via FirewallAPI.
 /// </summary>
 public static partial class AppContainerLoopback
 {

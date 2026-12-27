@@ -73,7 +73,7 @@ public sealed class SessionSnapshot : INotifyPropertyChanged
     /// </summary>
     /// <remarks>
     ///     Kept out of the session grid so a background health check never looks like user traffic,
-    ///     the way Fiddler hides its own checks. The session is still captured internally, because
+    ///     the way a debugging proxy hides its own checks. The session is still captured internally, because
     ///     the verify step needs to observe that the proxy really decrypted the connection.
     /// </remarks>
     public bool IsInternalProbe { get; set; }

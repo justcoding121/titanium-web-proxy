@@ -6,13 +6,13 @@
 #   - dotnet-trace dotnet-sampled-thread-time (managed stacks)
 #   - dotnet-trace gc-verbose  -> GCAllocationTick -> bytes allocated per request by type
 #   - dotnet-counters System.Runtime (alloc rate, GC counts, lock contentions, thread-pool queue)
-# Native peers (nginx / HAProxy) get the perf window only: that is the native floor for the same wire.
+# Native peer proxies get the perf window only: that is the native floor for the same wire.
 # summarize-profile.py turns the captures into a markdown table (job summary + artifact).
 #
 #   gh workflow run rps-profile.yml --ref <branch> \
 #     -f arms='reverse-http1-tls,bare-reverse-http1-tls,nginx-reverse-http1-tls,haproxy-reverse-http1-tls'
 #
-# Peers use the distro nginx / HAProxy builds (H1 + TLS terminate only); use rps-saturation.yml for
+# Peers use the distro native reverse-proxy builds (H1 + TLS terminate only); use rps-saturation.yml for
 # publishable peer numbers.
 
 name: RPS profile (Linux)
@@ -69,7 +69,7 @@ jobs:
         with:
           require: "false"
 
-      - name: Install profiling tools, nginx, HAProxy and libmsquic
+      - name: Install profiling tools, native peer proxies and libmsquic
         run: |
           set -euo pipefail
           sudo find /etc/apt -type f \( -iname '*chrome*' -o -iname '*google*chrome*' \) -print -delete || true

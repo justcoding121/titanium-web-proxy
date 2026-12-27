@@ -2,8 +2,8 @@
 # Maintainers run this, then paste median numbers into wiki/Performance.md.
 # Not a per-PR gate; not comparable to dedicated-server blog posts.
 #
-# Prefer --repeats >= 3 for publishable numbers (runner noise). Linux nginx
-# is the authoritative nginx baseline; nginx/Windows is same-OS only.
+# Prefer --repeats >= 3 for publishable numbers (runner noise). The Linux native
+# reverse-proxy peer is the authoritative baseline; the Windows native peer is same-OS only.
 #
 # Matrix uses public-repo GitHub-hosted runners: ubuntu-26.04 / windows-latest
 # (4 vCPU / 16 GiB) and macos-15 (Apple Silicon M1, 3-core / 7 GiB). macOS is Apple
@@ -457,9 +457,9 @@ jobs:
             exit 1
           fi
 
-      # Ubuntu 24.04 distro nginx is 1.24 without HTTP/3. Official nginx.org mainline
-      # packages are built with --with-http_v3_module so the H3 terminate arm can run.
-      - name: Install nginx (HTTP/3-capable)
+      # Ubuntu 24.04 distro native reverse-proxy packages are 1.24 without HTTP/3. Official
+      # mainline packages are built with --with-http_v3_module so the H3 terminate arm can run.
+      - name: Install native HTTP/3 reverse peer (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
@@ -470,7 +470,7 @@ jobs:
           if [ -f /etc/apt/sources.list ]; then
             sudo sed -i '/dl\.google\.com\/linux\/chrome/d' /etc/apt/sources.list || true
           fi
-          # Tolerate residual third-party mirror failures; nginx.org install below is the real gate.
+          # Tolerate residual third-party mirror failures; the mainline peer install below is the real gate.
           sudo apt-get update || true
           sudo apt-get install -y ca-certificates curl gnupg
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
@@ -485,16 +485,16 @@ jobs:
           sudo find /etc/apt -type f \( -iname '*chrome*' -o -iname '*google*chrome*' \) -print -delete || true
           sudo apt-get update || true
           sudo apt-get install -y nginx
-          # Stop the distro/package default site so our temp-prefix nginx owns the ports we pick.
+          # Stop the distro/package default site so our temp-prefix native peer owns the ports we pick.
           sudo systemctl stop nginx || true
           nginx -v
           if ! nginx -V 2>&1 | grep -q http_v3_module; then
-            echo "nginx was installed but lacks --with-http_v3_module; HTTP/3 native reverse arms will be skipped." >&2
+            echo "native reverse peer was installed but lacks --with-http_v3_module; HTTP/3 native reverse arms will be skipped." >&2
             nginx -V
           fi
 
-      # nginx/Windows is same-OS only (no QUIC / http_v3). Pin the zip used by the laptop lab.
-      - name: Install nginx (Windows zip)
+      # Native reverse peer on Windows is same-OS only (no QUIC / http_v3). Pin the zip used by the laptop lab.
+      - name: Install native reverse peer (Windows zip)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -509,15 +509,15 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           $nginxDir = Join-Path $dest "nginx-$ver"
           if (-not (Test-Path (Join-Path $nginxDir 'nginx.exe'))) {
-            throw "nginx.exe not found under $nginxDir"
+            throw "native reverse-peer executable not found under $nginxDir"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $nginxDir
           & (Join-Path $nginxDir 'nginx.exe') -v
 
-      # Homebrew nginx bottles include --with-http_v3_module (OpenSSL 3). Fail hard if missing.
+      # Homebrew native reverse-peer bottles include --with-http_v3_module (OpenSSL 3). Fail hard if missing.
       # macos-15 (Apple Silicon): Homebrew bottles arm64; still skip brew update/upgrade of
       # openssl (the already-installed bottle works and keeps the job fast and reproducible).
-      - name: Install nginx (HTTP/3-capable, macOS)
+      - name: Install native HTTP/3 reverse peer (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -529,34 +529,34 @@ jobs:
           brew list --versions pcre2 || brew install pcre2
           if ! brew list --versions nginx >/dev/null 2>&1; then
             if ! brew install nginx; then
-              echo "brew install nginx failed (likely missing bottle); building from source…" >&2
+              echo "brew install of the native reverse peer failed (likely missing bottle); building from source…" >&2
               brew install --build-from-source nginx
             fi
           fi
-          # Prefer brew nginx; if a bottle somehow lacks http_v3, rebuild from source with the flag.
+          # Prefer the brew native reverse peer; if a bottle somehow lacks http_v3, rebuild from source with the flag.
           if ! nginx -V 2>&1 | grep -q http_v3_module; then
-            echo "brew nginx lacks http_v3_module; rebuilding from source with --with-http_v3_module" >&2
+            echo "brew native reverse peer lacks http_v3_module; rebuilding from source with --with-http_v3_module" >&2
             brew reinstall --build-from-source nginx
           fi
           brew services stop nginx 2>/dev/null || true
-          # Kill any leftover master so our temp-prefix nginx owns the ports we pick.
+          # Kill any leftover master so our temp-prefix native peer owns the ports we pick.
           pkill -x nginx 2>/dev/null || true
           NGINX_BIN="$(brew --prefix nginx)/bin"
           echo "$NGINX_BIN" >> "$GITHUB_PATH"
           export PATH="$NGINX_BIN:$PATH"
           nginx -v
           if ! nginx -V 2>&1 | grep -q http_v3_module; then
-            echo "nginx was installed but lacks --with-http_v3_module; failing job." >&2
+            echo "native reverse peer was installed but lacks --with-http_v3_module; failing job." >&2
             nginx -V
             exit 1
           fi
           nginx -V 2>&1 | tr ' ' '\n' | grep http_v3 || true
 
-      # Ubuntu distro HAProxy is not USE_QUIC. GHA Linux builds 3.2 against QuicTLS
+      # Ubuntu distro native QUIC reverse peer is not USE_QUIC. GHA Linux builds 3.2 against QuicTLS
       # (openssl-3.1.7+quic) so MsQuic clients can complete the handshake — OpenSSL
       # USE_QUIC_OPENSSL_COMPAT + limited-quic starts but fails QUIC_STATUS_TLS_ERROR.
       # macOS uses Homebrew (typically native USE_QUIC) with a 3.2 osx source fallback.
-      - name: Cache HAProxy QUIC prefix
+      - name: Cache native QUIC reverse-peer prefix
         if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
@@ -565,7 +565,7 @@ jobs:
             ${{ runner.temp }}/quictls
           key: haproxy-3.2.23-quictls-3.1.7-linux-x64
 
-      - name: Install HAProxy with QUIC (Linux)
+      - name: Install native QUIC reverse peer (Linux)
         if: runner.os == 'Linux'
         env:
           HAPROXY_VERSION: '3.2.23'
@@ -576,13 +576,13 @@ jobs:
           sudo find /etc/apt -type f \( -iname '*chrome*' -o -iname '*google*chrome*' \) -print -delete || true
           sudo apt-get update || true
           sudo apt-get install -y gcc make perl libpcre2-dev zlib1g-dev git
-          # Stop any distro service so our temp-prefix HAProxy owns the ports we pick.
+          # Stop any distro service so our temp-prefix native QUIC reverse peer owns the ports we pick.
           sudo apt-get install -y haproxy || true
           sudo systemctl stop haproxy || true
           dest="${RUNNER_TEMP}/haproxy-quic"
           qtls="${RUNNER_TEMP}/quictls"
           mkdir -p "$dest" "$qtls"
-          # Do not use grep -q under pipefail: early close SIGPIPEs haproxy -vv.
+          # Do not use grep -q under pipefail: early close SIGPIPEs the native QUIC reverse peer -vv.
           have_quic() { case "$("$1" -vv 2>&1 || true)" in *USE_QUIC*) return 0 ;; *) return 1 ;; esac; }
           have_native_quic() {
             # OpenSSL-compat builds list USE_QUIC_OPENSSL_COMPAT and need limited-quic;
@@ -593,7 +593,7 @@ jobs:
             case "$vv" in *USE_QUIC*) return 0 ;; *) return 1 ;; esac
           }
           if [ -x "$dest/sbin/haproxy" ] && have_native_quic "$dest/sbin/haproxy"; then
-            echo "Using existing QuicTLS-linked HAProxy at $dest"
+            echo "Using existing QuicTLS-linked native reverse peer at $dest"
           else
             if [ ! -x "$qtls/bin/openssl" ]; then
               echo "Building QuicTLS ${QUICTLS_REF}…"
@@ -641,19 +641,19 @@ jobs:
           haproxy -v
           haproxy -vv 2>&1 | head -n 40 || true
           if ! have_native_quic haproxy; then
-            echo "HAProxy lacks native USE_QUIC (QuicTLS); HTTP/3 HAProxy arms cannot run reliably with MsQuic." >&2
+            echo "native reverse peer lacks USE_QUIC (QuicTLS); HTTP/3 native reverse-peer arms cannot run reliably with MsQuic." >&2
             exit 1
           fi
-          echo "HAProxy native USE_QUIC (QuicTLS) present"
+          echo "native reverse peer USE_QUIC (QuicTLS) present"
 
-      - name: Cache HAProxy QUIC prefix (macOS)
+      - name: Cache native QUIC reverse-peer prefix (macOS)
         if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/haproxy-quic
           key: haproxy-3.2.23-quic-osx-arm64
 
-      - name: Install HAProxy with QUIC (macOS)
+      - name: Install native QUIC reverse peer (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -663,7 +663,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! brew list --versions haproxy >/dev/null 2>&1; then
-            brew install haproxy || echo "brew install haproxy failed; will build ${HAPROXY_VERSION} from source with USE_QUIC" >&2
+            brew install haproxy || echo "brew install of the native QUIC reverse peer failed; will build ${HAPROXY_VERSION} from source with USE_QUIC" >&2
           fi
           brew services stop haproxy 2>/dev/null || true
           pkill -x haproxy 2>/dev/null || true
@@ -683,11 +683,11 @@ jobs:
           }
 
           if ! have_quic; then
-            echo "Homebrew HAProxy lacks USE_QUIC; building ${HAPROXY_VERSION} with USE_QUIC (TARGET=osx)…" >&2
+            echo "Homebrew native QUIC reverse peer lacks USE_QUIC; building ${HAPROXY_VERSION} with USE_QUIC (TARGET=osx)…" >&2
             dest="${RUNNER_TEMP}/haproxy-quic"
             mkdir -p "$dest/sbin"
             if [ -x "$dest/sbin/haproxy" ] && case "$("$dest/sbin/haproxy" -vv 2>&1 || true)" in *USE_QUIC*) true ;; *) false ;; esac; then
-              echo "Using cached HAProxy QUIC build at $dest"
+              echo "Using cached native QUIC reverse-peer build at $dest"
             else
               brew list --versions openssl@3 || brew install openssl@3
               brew list --versions pcre2 || brew install pcre2
@@ -735,18 +735,18 @@ jobs:
 
           haproxy -v
           if ! have_quic; then
-            echo "HAProxy was installed but lacks USE_QUIC; HTTP/3 HAProxy arms cannot run." >&2
+            echo "native QUIC reverse peer was installed but lacks USE_QUIC; HTTP/3 native reverse-peer arms cannot run." >&2
             haproxy -vv 2>&1 | head -n 40 || true
             exit 1
           fi
-          echo "HAProxy USE_QUIC present"
+          echo "native QUIC reverse peer USE_QUIC present"
 
-      # Envoy Apache 2.0 — Linux static binary from GitHub releases; macOS via Homebrew
+      # Native HTTP/3 reverse peer (Apache 2.0) — Linux static binary from GitHub releases; macOS via Homebrew
       # (HTTP/3 compiled in). Official GitHub assets are Linux-only; if Homebrew has no
       # arm64 bottle, fall back to the pinned Kuma/CNCF darwin-arm64 build of the same
-      # 1.36.7 tag (do not bazel-build Envoy on the runner).
+      # 1.36.7 tag (do not bazel-build the peer on the runner).
       # Windows support discontinued — skip (cells are Not possible).
-      - name: Install Envoy (Linux)
+      - name: Install native HTTP/3 reverse peer binary (Linux)
         if: runner.os == 'Linux'
         env:
           ENVOY_VERSION: '1.36.7'
@@ -762,9 +762,9 @@ jobs:
           echo "$dest" >> "$GITHUB_PATH"
           export PATH="$dest:$PATH"
           envoy --version
-          echo "Envoy official binaries include HTTP/3; H3 arms run when QuicListener is supported."
+          echo "Official native reverse-peer binaries include HTTP/3; H3 arms run when QuicListener is supported."
 
-      - name: Install Envoy (macOS)
+      - name: Install native HTTP/3 reverse peer binary (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -808,7 +808,7 @@ jobs:
             elif brew_has_envoy_bottle envoyproxy/tap/envoy; then
               brew install envoyproxy/tap/envoy
             else
-              echo "No Homebrew Envoy bottle for this Mac; skipping brew install (would compile from source)." >&2
+              echo "No Homebrew bottle for the native reverse peer on this Mac; skipping brew install (would compile from source)." >&2
             fi
           fi
 
@@ -824,14 +824,14 @@ jobs:
           fi
 
           if ! command -v envoy >/dev/null 2>&1; then
-            echo "Downloading pinned darwin-arm64 Envoy ${ENVOY_VERSION} (Kuma/CNCF builds; official GitHub assets are Linux-only)…" >&2
+            echo "Downloading pinned darwin-arm64 native reverse peer ${ENVOY_VERSION} (Kuma/CNCF builds; official GitHub assets are Linux-only)…" >&2
             dest="${RUNNER_TEMP}/envoy"
             mkdir -p "$dest"
             tarball="${RUNNER_TEMP}/envoy-darwin-arm64.tar.gz"
             if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
               "https://github.com/kumahq/envoy-builds/releases/download/v${ENVOY_VERSION}/envoy-darwin-arm64-v${ENVOY_VERSION}.tar.gz" \
               -o "$tarball"; then
-              echo "darwin-arm64 Envoy download failed — Envoy arms will be skipped." >&2
+              echo "darwin-arm64 native reverse-peer download failed — those arms will be skipped." >&2
               exit 0
             fi
             tar -xzf "$tarball" -C "$dest"
@@ -842,7 +842,7 @@ jobs:
               bin="$(find "$dest" -type f -name envoy | awk 'NR==1 { print; exit }')"
             fi
             if [ -z "${bin}" ] || [ ! -f "$bin" ]; then
-              echo "darwin-arm64 Envoy tarball had no envoy binary — Envoy arms will be skipped." >&2
+              echo "darwin-arm64 native reverse-peer tarball had no peer binary — those arms will be skipped." >&2
               exit 0
             fi
             chmod +x "$bin"
@@ -851,11 +851,11 @@ jobs:
           fi
 
           if ! command -v envoy >/dev/null 2>&1; then
-            echo "envoy not on PATH after install attempt — Envoy arms will be skipped." >&2
+            echo "native reverse peer not on PATH after install attempt — those arms will be skipped." >&2
             exit 0
           fi
           envoy --version
-          echo "Envoy present (Homebrew or pinned darwin-arm64); H3 arms run when QuicListener is supported."
+          echo "Native reverse peer present (Homebrew or pinned darwin-arm64); H3 arms run when QuicListener is supported."
 
       - name: Ensure MsQuic
         uses: ./.github/actions/ensure-msquic
@@ -945,7 +945,7 @@ jobs:
           $hap = Join-Path $env:RUNNER_TEMP 'haproxy-quic/sbin/haproxy'
           $hapArgs = @()
           if ((Test-Path -LiteralPath $hap)) {
-            Write-Host "Pinning HAProxy QUIC binary: $hap"
+            Write-Host "Pinning native QUIC reverse-peer binary: $hap"
             $hapArgs = @('-HaproxyPath', $hap)
           }
           $containsArgs = @()
@@ -1112,7 +1112,7 @@ jobs:
           # Same floors on all OS: MITM Lite÷Reverse >= 0.25, Full÷Reverse >= 0.25, reverse TWP÷closest peer >= 0.40.
           pwsh tools/RpsLoadProbe/validate-compare-product-gates.ps1 -CsvPath $csv.FullName
 
-      - name: Validate heavier YARP gates (bodies)
+      - name: Validate heavier peer gates (bodies)
         id: gate-bodies
         if: env.RPS_MODE == 'compare-bodies'
         shell: pwsh
@@ -1123,12 +1123,12 @@ jobs:
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $csv) {
             if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
-            throw 'No CSV found for heavier YARP gate validation'
+            throw 'No CSV found for heavier peer gate validation'
           }
           pwsh tools/RpsLoadProbe/validate-heavier-yarp-gates.ps1 -CsvPath $csv.FullName -NameSuffix body64k
           pwsh tools/RpsLoadProbe/validate-heavier-yarp-gates.ps1 -CsvPath $csv.FullName -NameSuffix body256k
 
-      - name: Validate heavier YARP gates (post)
+      - name: Validate heavier peer gates (post)
         id: gate-post
         if: env.RPS_MODE == 'compare-post'
         shell: pwsh
@@ -1139,7 +1139,7 @@ jobs:
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $csv) {
             if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
-            throw 'No CSV found for heavier YARP gate validation'
+            throw 'No CSV found for heavier peer gate validation'
           }
           pwsh tools/RpsLoadProbe/validate-heavier-yarp-gates.ps1 -CsvPath $csv.FullName -NameSuffix post64k
 
@@ -1173,7 +1173,7 @@ jobs:
           }
           pwsh tools/RpsLoadProbe/validate-lossy-arch-gates.ps1 -CsvPath $csv.FullName -Suite arch
 
-      - name: Validate gRPC YARP gates
+      - name: Validate gRPC peer gates
         id: gate-grpc
         if: env.RPS_MODE == 'compare-grpc'
         shell: pwsh
@@ -1184,7 +1184,7 @@ jobs:
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $csv) {
             if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
-            throw 'No CSV found for gRPC YARP gate validation'
+            throw 'No CSV found for gRPC peer gate validation'
           }
           pwsh tools/RpsLoadProbe/validate-grpc-yarp-gates.ps1 -CsvPath $csv.FullName
 

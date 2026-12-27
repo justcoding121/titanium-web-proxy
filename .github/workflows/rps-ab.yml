@@ -17,7 +17,7 @@
 # other side on that default. Publish the pair as a Platform/Managed ratio.
 #
 # Only product code (everything outside tools/RpsLoadProbe) differs between the two sides.
-# Peers (nginx / HAProxy / Envoy) are not installed here; keep arm_contains on Titanium (twp-) or bare- arms.
+# Peer proxies are not installed here; keep arm_contains on Titanium (twp-) or bare- arms.
 
 name: RPS paired A/B
 

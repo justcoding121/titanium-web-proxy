@@ -21,7 +21,7 @@ internal static class DecryptHttpsProbe
     /// <summary>
     ///     Header that marks the traffic this probe generates. The Inspector tags its verify request
     ///     with it so the resulting session can be captured for the check without appearing in the
-    ///     user's session grid, exactly like Fiddler's own background checks.
+    ///     user's session grid, exactly like a debugging proxy's own background checks.
     /// </summary>
     public const string ProbeHeaderName = "x-titanium-inspector-probe";
 

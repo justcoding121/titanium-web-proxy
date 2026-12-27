@@ -5,7 +5,7 @@ using System.Text;
 namespace Titanium.Web.Proxy.Scripting.Wasm;
 
 /// <summary>
-/// The attribute set <c>proxy_get_property</c> reads, named as Envoy names them. Strings are raw UTF-8, integers are
+/// The attribute set <c>proxy_get_property</c> reads, named as the proxy-wasm ABI names them. Strings are raw UTF-8, integers are
 /// 8-byte little-endian, booleans one byte, and times and durations are nanoseconds. Attributes Titanium has no value for
 /// but that SDKs commonly read (metadata, node, certificate details) answer empty rather than NotFound.
 /// </summary>

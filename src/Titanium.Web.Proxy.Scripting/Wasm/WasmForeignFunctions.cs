@@ -10,7 +10,7 @@ public delegate byte[] WasmForeignFunction(ReadOnlySpan<byte> arguments);
 
 /// <summary>
 /// The functions WASM plugins can reach through <c>proxy_call_foreign_function</c>, shared by every plugin in the process.
-/// <c>compress</c> and <c>uncompress</c> (zlib, as in Envoy) are built in. A function runs on the guest's call with its VM
+/// <c>compress</c> and <c>uncompress</c> (zlib, as in the proxy-wasm ABI) are built in. A function runs on the guest's call with its VM
 /// locked, so it must be quick and must not block; an exception it throws returns InternalFailure to the guest.
 /// </summary>
 public static class WasmForeignFunctions

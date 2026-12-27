@@ -222,7 +222,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peer: [nginx]
+        peer: [origin]
     steps:
       - uses: actions/checkout@v7
 

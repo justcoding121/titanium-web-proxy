@@ -1,4 +1,4 @@
-# Reverse listener in front of a stock nginx container (the real-peer origin). conformance.yml maps nginx to 9201.
+# Reverse listener in front of a stock HTTP origin container (the real-peer origin). conformance.yml maps the origin to 9201.
 schemaVersion: "7.1"
 listeners:
   - host: "127.0.0.1"
