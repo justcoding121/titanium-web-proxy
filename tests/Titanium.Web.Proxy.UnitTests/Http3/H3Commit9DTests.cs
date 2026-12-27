@@ -390,6 +390,7 @@ public class H3Commit9DTests
         Assert.AreSame(first, second, "the shard that parked the driver must hand the same instance back");
         second.ReturnToPoolForTest();
         Assert.IsTrue(H3OneThreadHttpDriver.DriverPooled >= 1);
+        Assert.IsTrue(H3OneThreadHttpDriver.PoolCapacity >= 128);
     }
 
     [TestMethod]
