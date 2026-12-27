@@ -3603,6 +3603,8 @@ internal sealed class QuicConnectionSession : IDisposable
         internal int High;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool AdvanceSendPump(ReadOnlyMemory<byte>[] slices, ref byte[]? buffer, ref SendCursor cursor, bool wait, out ValueTask returned)
     {
         returned = default;

@@ -591,6 +591,7 @@ internal static class QuicFrameWriter
         return at + frame.Data.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int StreamHeaderSize(ulong streamId, ulong offset, int dataLength) =>
         1 + QuicVarInt.Size(streamId) + (offset == 0 ? 0 : QuicVarInt.Size(offset)) + QuicVarInt.Size((ulong)dataLength);
 
@@ -665,15 +666,22 @@ internal static class QuicFrameWriter
             type |= 0x04;
         }
 
-        int at = Put(type, streamId, destination);
+        int at = QuicVarInt.Encode(type, destination);
         if (at == 0)
         {
             return 0;
         }
 
+        int used = QuicVarInt.Encode(streamId, destination[at..]);
+        if (used == 0)
+        {
+            return 0;
+        }
+
+        at += used;
         if (offset != 0)
         {
-            int used = Put(offset, destination[at..]);
+            used = QuicVarInt.Encode(offset, destination[at..]);
             if (used == 0)
             {
                 return 0;

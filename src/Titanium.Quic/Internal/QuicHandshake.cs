@@ -2621,6 +2621,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return new SealBuffer(packet, false, 0);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private int SealReserved(
         QuicPacketKind kind,
         QuicPacketProtector protector,
@@ -2667,7 +2669,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] packet = buffer.Packet!;
         Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
-        byte[] destinationId = DestinationId();
+        byte[] destinationId = _batchDestinationId ?? DestinationId();
         int written = kind == QuicPacketKind.OneRtt
             ? QuicPackets.SealShort(sealDest, destinationId, number, payload, protector, keyPhase, batch)
             : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(destinationId, _localId, _initialToken), number, payload, protector, minimumDatagram);
@@ -2796,6 +2798,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool StageSealed(
         QuicPacketKind kind,
         ulong number,
@@ -3913,6 +3917,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private int _stageSeals;
 
+    private byte[]? _batchDestinationId;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     private void StageReady()
@@ -3934,7 +3940,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // streams' STREAM frames, the pending acknowledgement and any queued control frames travel in one packet. Before this
         // the loop sealed one packet per STREAM frame, which is where the three or four tiny datagrams per HTTP/3 exchange came
         // from at concurrency 64 on one origin connection.
-        int frameRoom = _mtu.Ceiling - ShortPacketOverhead(DestinationId().Length);
+        byte[] batchDestinationId = DestinationId();
+        _batchDestinationId = batchDestinationId;
+        int frameRoom = _mtu.Ceiling - ShortPacketOverhead(batchDestinationId.Length);
         if (frameRoom <= StreamFrameHeaderMaximum)
         {
             return;
@@ -3986,6 +3994,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             PreparedProtector = batchProtector,
             PreparedKeyPhase = batchKeyPhase,
+            PreparedDestinationId = batchDestinationId,
             StagingRoom = batchStagingRoom,
             ReadyBytes = readyBytes,
             ReadyHeaders = readyHeaders,
@@ -4007,6 +4016,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
+            _batchDestinationId = null;
             cursor.Batch.Dispose();
 
             // Every sealed packet's span list was adopted (or released) by SealAndStageSpans. Only the current, unsealed
@@ -4082,6 +4092,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal QuicPlaintextSpans? Spans;
         internal QuicPacketProtector? PreparedProtector;
         internal bool PreparedKeyPhase;
+        internal byte[]? PreparedDestinationId;
         internal long StagingRoom;
         internal bool Compact;
         internal ulong CompactStream;
@@ -4110,6 +4121,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Spans = null;
             PreparedProtector = null;
             PreparedKeyPhase = false;
+            PreparedDestinationId = null;
             StagingRoom = 0;
             Compact = false;
             CompactStream = 0;
@@ -4123,6 +4135,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool PackReady(IReadOnlyList<Outgoing> ready, ref StageCursor cursor)
     {
         cursor.Headroom = cursor.StagingRoom - cursor.Held - WindowSlack;
@@ -4143,6 +4157,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return FinishStagedPacket(ref cursor);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
         if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
@@ -4300,6 +4316,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return sealedLength;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private int SealCompactCursor(ref StageCursor cursor)
     {
         QuicSendBuffer? send = cursor.CompactBuffer;
@@ -4317,8 +4335,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Flags = cursor.CompactFin ? QuicCompactSentRecord.FlagFin : (byte)0,
         };
         HoldCompact(ref cursor);
-        int spanCount = FillCompactSealSpans(in record, cursor.Frame);
-        if (spanCount <= 0)
+        int headerBytes = WriteCompactStreamHeaders(in record, cursor.Frame);
+        if (headerBytes <= 0)
         {
             DropCompactHold(ref cursor);
             return 0;
@@ -4326,21 +4344,45 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         bool prepared = cursor.PreparedProtector is not null;
         QuicPacketProtector protector = cursor.PreparedProtector ?? _applicationSend!;
-        SealBuffer buffer = ReserveSealBuffer(QuicPacketKind.OneRtt, cursor.PacketAt, 0, new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase));
+        var extras = new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase);
+        SealBuffer buffer = ReserveSealBuffer(QuicPacketKind.OneRtt, cursor.PacketAt, 0, extras);
         int sealedLength;
         try
         {
-            sealedLength = SealReserved(
-                QuicPacketKind.OneRtt,
-                protector,
-                _compactSealSpans.AsSpan(0, spanCount),
-                0,
-                new SealExtras(countCongestion: true, prepared: prepared, keyPhase: cursor.PreparedKeyPhase),
-                ref buffer,
-                retransmit: null,
-                batch: cursor.Batch,
-                compact: true,
-                record: record);
+            if (protector.CanSealCompact(cursor.Batch))
+            {
+                sealedLength = SealReservedCompact(
+                    protector,
+                    cursor.Frame,
+                    headerBytes,
+                    extras,
+                    ref buffer,
+                    record,
+                    cursor.Batch,
+                    cursor.PreparedDestinationId);
+            }
+            else
+            {
+                int spanCount = FillCompactSealSpans(in record, cursor.Frame);
+                if (spanCount <= 0)
+                {
+                    DropCompactHold(ref cursor);
+                    RewindShared(buffer);
+                    return 0;
+                }
+
+                sealedLength = SealReserved(
+                    QuicPacketKind.OneRtt,
+                    protector,
+                    _compactSealSpans.AsSpan(0, spanCount),
+                    0,
+                    extras,
+                    ref buffer,
+                    retransmit: null,
+                    batch: cursor.Batch,
+                    compact: true,
+                    record: record);
+            }
         }
         finally
         {
@@ -4356,9 +4398,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return 0;
         }
 
-        if (cursor.Dirty > 0)
+        if (headerBytes > cursor.Dirty)
         {
-            CryptographicOperations.ZeroMemory(cursor.Frame.AsSpan(0, Math.Min(cursor.Dirty, cursor.Frame.Length)));
+            cursor.Dirty = headerBytes;
         }
 
         cursor.Compact = false;
@@ -4366,8 +4408,158 @@ internal sealed partial class QuicConnectionCore : IDisposable
         cursor.CompactHeld = false;
         cursor.PacketAt = 0;
         cursor.FrameAt = 0;
-        cursor.Dirty = 0;
         return sealedLength;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private static int WriteCompactStreamHeaders(in QuicCompactSentRecord record, byte[] frame)
+    {
+        QuicSendBuffer buffer = record.Buffer!;
+        int headerAt = 0;
+        long at = record.Offset;
+        int left = record.Length;
+        if (left == 0)
+        {
+            return QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, 0, record.Fin, frame);
+        }
+
+        while (left > 0)
+        {
+            int untilEnd = buffer.PayloadView(at, out _, out _);
+            int chunk = Math.Min(left, untilEnd);
+            bool last = left == chunk;
+            int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, chunk, last && record.Fin, frame.AsSpan(headerAt));
+            if (header == 0)
+            {
+                return 0;
+            }
+
+            headerAt += header;
+            at += chunk;
+            left -= chunk;
+        }
+
+        return headerAt;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
+    private int SealReservedCompact(
+        QuicPacketProtector protector,
+        byte[] streamHeaders,
+        int streamHeaderLength,
+        SealExtras extras,
+        ref SealBuffer buffer,
+        QuicCompactSentRecord record,
+        in OpenSslAesGcm.EncryptBatch batch,
+        byte[]? destinationId)
+    {
+        ulong number = _pnApplication;
+        bool keyPhase;
+        if (extras.Prepared)
+        {
+            keyPhase = extras.KeyPhase;
+            if (_keys is { Ready: true } && !_keys.CanSealOneMore()
+                && !TryPrepareOneRttSend(QuicPacketKind.OneRtt, ref protector, buffer, out keyPhase))
+            {
+                return 0;
+            }
+
+            if (_applicationSend is not null)
+            {
+                protector = _applicationSend;
+            }
+        }
+        else if (!TryPrepareOneRttSend(QuicPacketKind.OneRtt, ref protector, buffer, out keyPhase))
+        {
+            return 0;
+        }
+
+        if (!protector.CanSealCompact(batch))
+        {
+            int spanCount = FillCompactSealSpans(in record, streamHeaders);
+            if (spanCount <= 0)
+            {
+                RewindShared(buffer);
+                return 0;
+            }
+
+            return SealReserved(
+                QuicPacketKind.OneRtt,
+                protector,
+                _compactSealSpans.AsSpan(0, spanCount),
+                0,
+                extras,
+                ref buffer,
+                retransmit: null,
+                batch: batch,
+                compact: true,
+                record: record);
+        }
+
+        byte[] packet = buffer.Packet!;
+        Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
+        destinationId ??= _batchDestinationId ?? DestinationId();
+        const int packetNumberLength = 2;
+        int headerLength = 1 + destinationId.Length + packetNumberLength;
+        int plaintextLength = streamHeaderLength + record.Length;
+        if (sealDest.Length < headerLength + plaintextLength + 16)
+        {
+            RewindShared(buffer);
+            return 0;
+        }
+
+        sealDest[0] = (byte)(0x40 | (packetNumberLength - 1));
+        if (keyPhase)
+        {
+            sealDest[0] |= 0x04;
+        }
+
+        destinationId.CopyTo(sealDest[1..]);
+        int at = 1 + destinationId.Length;
+        sealDest[at] = (byte)(number >> 8);
+        sealDest[at + 1] = (byte)number;
+
+        int written = protector.SealCompactOneRtt(
+            sealDest,
+            headerLength,
+            number,
+            streamHeaders,
+            streamHeaderLength,
+            record.StreamId,
+            record.Buffer!,
+            record.Offset,
+            record.Length,
+            batch);
+        if (written == 0)
+        {
+            if (buffer.Shared)
+            {
+                RewindFlight(buffer.FlightAt);
+            }
+
+            if (protector.SealFailed)
+            {
+                MarkClosed(0x01, send: true);
+            }
+
+            return 0;
+        }
+
+        if (buffer.Shared)
+        {
+            CommitFlight(buffer.FlightAt, written);
+        }
+
+        if (!StageSealed(QuicPacketKind.OneRtt, number, null, extras, ref buffer, written, destinationId, keyPhase, compact: true, record: record))
+        {
+            return 0;
+        }
+
+        AdvancePacketNumber(QuicPacketKind.OneRtt, number);
+        _stageSeals++;
+        return written;
     }
 
     // Holds every block the compact packet still names. Collect and stream retirement return a block only when
@@ -4395,6 +4587,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         cursor.CompactHeld = false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private int FillCompactSealSpans(in QuicCompactSentRecord record, byte[] frame)
     {
         QuicSendBuffer buffer = record.Buffer!;

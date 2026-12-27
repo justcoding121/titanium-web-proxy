@@ -559,6 +559,8 @@ internal sealed partial class QuicConnectionCore
     /// On true the core owns the buffer (and the payload copy when it is pooled) and returns them after the send or when the connection closes.
     /// On false the caller still owns both.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal bool TryStageSealed(in PathInfo path, byte[] sealedBuffer, int length, in SealedPacket sealedPacket)
     {
         QuicPacketKind kind = sealedPacket.Kind;
@@ -863,6 +865,8 @@ internal sealed partial class QuicConnectionCore
         _drainedOwned.Clear();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void NoteSent(in Staged staged, int pathIndex, out PathInfo path)
     {
         CollectionsMarshal.AsSpan(_paths)[pathIndex].Sent += staged.Length;
@@ -872,11 +876,12 @@ internal sealed partial class QuicConnectionCore
             QuicPathCounters.AckOnly();
         }
 
-        _ids.MarkUsed(staged.DestinationId ?? DestinationId());
+        byte[]? destinationId = staged.DestinationId;
+        _ids.MarkUsed(destinationId ?? DestinationId());
         if (staged.Track && staged.Compact)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnCompactPacketSent(staged.Number, accounted, _now, staged.Record, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
+            _loss.OnCompactPacketSent(staged.Number, accounted, _now, staged.Record, staged.Pmtu, staged.Unreliable);
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;
@@ -887,6 +892,8 @@ internal sealed partial class QuicConnectionCore
                 NoteAckElicitingSend();
                 _pacer.OnSent(staged.Length, _now);
             }
+
+            return;
         }
         else if (staged.Track && staged.Payload is not null)
         {
@@ -1154,6 +1161,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void AddStaged(in Staged staged)
     {
         if (_stagedCount == _staged.Length)
@@ -1161,7 +1169,24 @@ internal sealed partial class QuicConnectionCore
             GrowStaged();
         }
 
-        _staged[StagedSlot(_stagedCount)] = staged;
+        ref Staged slot = ref _staged[StagedSlot(_stagedCount)];
+        slot.Buffer = staged.Buffer;
+        slot.Offset = staged.Offset;
+        slot.Length = staged.Length;
+        slot.Path = staged.Path;
+        slot.Track = staged.Track;
+        slot.Probe = staged.Probe;
+        slot.Kind = staged.Kind;
+        slot.Number = staged.Number;
+        slot.Payload = staged.Payload;
+        slot.Compact = staged.Compact;
+        slot.Record = staged.Record;
+        slot.Pmtu = staged.Pmtu;
+        slot.Exempt = staged.Exempt;
+        slot.Unreliable = staged.Unreliable;
+        slot.Shared = staged.Shared;
+        slot.DestinationId = staged.DestinationId;
+        slot.KeyPhase = staged.KeyPhase;
         _stagedCount++;
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
         if (!counts)

@@ -52,6 +52,7 @@ internal sealed class QuicAesBlock
 
     /// <summary>Encrypts one 16-byte block.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal void Encrypt(ReadOnlySpan<byte> input, Span<byte> output)
     {
         // The feature check is constant for the process. Each side is a fixed instruction sequence.

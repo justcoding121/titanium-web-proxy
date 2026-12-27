@@ -49,6 +49,7 @@ internal sealed class QuicHeaderProtection : IDisposable
     private readonly QuicHeaderCipher _cipher;
     private readonly Aes? _aes;
     private readonly QuicAesBlock? _block;
+    private readonly byte[] _mask = new byte[16];
     private byte[]? _chachaKey;
     private bool _disposed;
 
@@ -85,7 +86,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         _aes.Key = headerProtectionKey.ToArray();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)
     {
         return Apply(packet, packetNumberOffset, sample, remove: false);
@@ -107,6 +108,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         _disposed = true;
         _aes?.Dispose();
         _block?.Clear();
+        CryptographicOperations.ZeroMemory(_mask);
         if (_chachaKey is not null)
         {
             CryptographicOperations.ZeroMemory(_chachaKey);
@@ -115,6 +117,7 @@ internal sealed class QuicHeaderProtection : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool Apply(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample, bool remove)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -123,7 +126,7 @@ internal sealed class QuicHeaderProtection : IDisposable
             return false;
         }
 
-        Span<byte> mask = stackalloc byte[16];
+        Span<byte> mask = _mask;
         if (!Mask(sample, mask))
         {
             return false;
@@ -157,6 +160,7 @@ internal sealed class QuicHeaderProtection : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private bool Mask(ReadOnlySpan<byte> sample, Span<byte> mask)
     {
         if (_cipher == QuicHeaderCipher.ChaCha20)
