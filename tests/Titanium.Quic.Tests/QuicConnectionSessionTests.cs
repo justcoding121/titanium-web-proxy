@@ -659,7 +659,7 @@ public sealed class QuicConnectionSessionTests
     }
 
     [TestMethod]
-    public async Task FlushOnLoopSkipsAnIdleSessionWithNothingStaged()
+    public async Task FlushOnLoopDoesNotSendWhenNothingIsStaged()
     {
         using var core = new QuicConnectionCore();
         var transport = new FakeTransport();
@@ -670,6 +670,26 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(sends, transport.Sends + transport.Batches, "an idle loop flush with nothing staged does not send");
         session.FinishReceiveOnLoop();
         session.FlushPeerAccept();
+    }
+
+    [TestMethod]
+    public async Task FlushOnLoopStillRunsAfterAResetWhenThePendingFlagIsClear()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushAsync();
+        session.Reset(0, 7, 0);
+        int flushes = session.LoopFlushCountForTest;
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 1, session.LoopFlushCountForTest, "a loop flush after a reset still enters the send turn");
+        session.Finish(0);
+        await session.FlushOnLoop();
+        session.StopSending(0, 7);
+        await session.FlushOnLoop();
+        session.Ping();
+        await session.FlushOnLoop();
+        Assert.AreEqual(flushes + 4, session.LoopFlushCountForTest);
     }
 
     [TestMethod]

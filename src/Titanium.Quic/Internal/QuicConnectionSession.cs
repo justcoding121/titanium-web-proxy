@@ -215,23 +215,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         Interlocked.Increment(ref _loopFlushCalls);
         Task? pending = Interlocked.Exchange(ref IncompleteFlushForTest, null);
-        if (pending is not null)
-        {
-            return pending;
-        }
-
-        // The owning loop already serialized this session. An idle actor with nothing staged, dirty, or held
-        // does not need another exclusive-turn round trip.
-        if (Volatile.Read(ref _disposedFlag) != 0
-            || (Volatile.Read(ref _actorState) == ActorIdle
-                && !HasDirty
-                && Volatile.Read(ref _pendingTransmit) == 0
-                && Volatile.Read(ref _ackHeld) == 0))
-        {
-            return Task.CompletedTask;
-        }
-
-        return StartFlush(wait: true).AsTask();
+        return pending ?? StartFlush(wait: true).AsTask();
     }
 
     private bool IsOwnedLoopCurrent()
@@ -2358,6 +2342,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.SendKeepAlive();
+            PublishNextTimeoutLocked();
         }
     }
 
@@ -2413,6 +2398,7 @@ internal sealed class QuicConnectionSession : IDisposable
             switch (_core.TrySendDatagram(payload))
             {
                 case DatagramSendStatus.Sent:
+                    PublishNextTimeoutLocked();
                     return;
                 case DatagramSendStatus.NotNegotiated:
                     throw new InvalidOperationException("The peer did not enable QUIC datagrams.");
@@ -2468,6 +2454,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
+            PublishNextTimeoutLocked();
         }
     }
 
@@ -5672,6 +5659,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.ResetStream(streamId, errorCode, finalSize);
+            PublishNextTimeoutLocked();
         }
     }
 
@@ -5680,6 +5668,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.StopSending(streamId, errorCode);
+            PublishNextTimeoutLocked();
         }
     }
 
