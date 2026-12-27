@@ -2487,6 +2487,18 @@ internal sealed class QuicSendBuffer
 
     private bool _simulated;
 
+    // Sequential STREAM packing stays inside one block for many chunks. Remembering that block lets
+    // UntilBlockEnd, PayloadView, and Read skip the binary search and the extra list load.
+    private Block? _active;
+
+    private int _activeIndex;
+
+    private long _activeStart;
+
+    private long _activeLimit;
+
+    private long _activeEnd;
+
     /// <summary>True for offsets a test hook fabricated without backing bytes, so the framer must leave them alone.</summary>
     internal bool Simulated => _simulated;
 
@@ -2546,7 +2558,11 @@ internal sealed class QuicSendBuffer
             int take = Math.Min(block.Capacity - used, data.Length);
             data[..take].CopyTo(block.Data.AsSpan(block.DataOffset + used, take));
             block.Length = used + take;
-            _blocks[index] = block;
+            if (ReferenceEquals(_active, block))
+            {
+                _activeEnd = block.Start + block.Length;
+            }
+
             data = data[take..];
             at += take;
         }
@@ -2583,7 +2599,10 @@ internal sealed class QuicSendBuffer
                 // Seal the tail at the bytes it actually holds so the new block starts exactly at End
                 // without overlapping the tail's unused capacity.
                 tail.Capacity = (int)(_end - tail.Start);
-                _blocks[^1] = tail;
+                if (ReferenceEquals(_active, tail))
+                {
+                    _activeLimit = tail.Start + tail.Capacity;
+                }
             }
         }
 
@@ -2649,6 +2668,7 @@ internal sealed class QuicSendBuffer
         _framed = offset;
         _credited = offset;
         _end = offset;
+        InvalidateActive();
     }
 
     /// <summary>Test hook. Sets the send cursors without allocating the bytes they name.</summary>
@@ -2700,6 +2720,7 @@ internal sealed class QuicSendBuffer
 
             ReturnBlock(_blocks[0].Data, _blocks[0].Returner);
             _blocks.RemoveAt(0);
+            InvalidateActive();
         }
     }
 
@@ -2711,9 +2732,43 @@ internal sealed class QuicSendBuffer
     /// </summary>
     internal Block Retain(long offset, int length)
     {
-        int index = BlockOf(offset);
-        Block block = _blocks[index];
+        Block block = BlockAt(offset);
         block.Refs++;
+        return block;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Remember(int index, Block block)
+    {
+        _active = block;
+        _activeIndex = index;
+        _activeStart = block.Start;
+        _activeLimit = block.Start + block.Capacity;
+        _activeEnd = block.Start + block.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InvalidateActive()
+    {
+        _active = null;
+        _activeIndex = 0;
+        _activeStart = 0;
+        _activeLimit = 0;
+        _activeEnd = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Block BlockAt(long at)
+    {
+        Block? active = _active;
+        if (active is not null && at >= _activeStart && at < _activeLimit)
+        {
+            return active;
+        }
+
+        int index = BlockOf(at);
+        Block block = _blocks[index];
+        Remember(index, block);
         return block;
     }
 
@@ -2723,8 +2778,7 @@ internal sealed class QuicSendBuffer
     /// </summary>
     internal (byte[] Array, int Offset, Block Block) RetainPayload(long offset, int length)
     {
-        int index = BlockOf(offset);
-        Block block = _blocks[index];
+        Block block = BlockAt(offset);
         block.Refs++;
         return (block.Data, block.DataOffset + (int)(offset - block.Start), block);
     }
@@ -2750,7 +2804,6 @@ internal sealed class QuicSendBuffer
         {
             Block block = _blocks[index];
             block.Refs++;
-            _blocks[index] = block;
             int used = (int)(at - block.Start);
             int take = Math.Min(Math.Max(block.Length - used, 0), left);
             if (take <= 0)
@@ -2810,10 +2863,8 @@ internal sealed class QuicSendBuffer
         {
             ReturnBlock(block.Data, block.Returner);
             _blocks.RemoveAt(index);
-            return;
+            InvalidateActive();
         }
-
-        _blocks[index] = block;
     }
 
     /// <summary>Drops one span-list reference from the block that holds <paramref name="offset"/>.</summary>
@@ -2827,6 +2878,7 @@ internal sealed class QuicSendBuffer
         {
             ReturnBlock(block.Data, block.Returner);
             _blocks.Remove(block);
+            InvalidateActive();
         }
     }
 
@@ -2850,7 +2902,7 @@ internal sealed class QuicSendBuffer
     /// <summary>The pooled array and its offset that hold the byte at <paramref name="at"/>, for a span list that references the block without copying.</summary>
     internal (byte[] Array, int Offset) PayloadSpan(long at)
     {
-        Block block = _blocks[BlockOf(at)];
+        Block block = BlockAt(at);
         return (block.Data, block.DataOffset + (int)(at - block.Start));
     }
 
@@ -2861,7 +2913,15 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int PayloadView(long at, out byte[] array, out int offset)
     {
-        Block block = _blocks[BlockOf(at)];
+        Block? active = _active;
+        if (active is not null && at >= _activeStart && at < _activeLimit)
+        {
+            array = active.Data;
+            offset = active.DataOffset + (int)(at - _activeStart);
+            return (int)(_activeEnd - at);
+        }
+
+        Block block = BlockAt(at);
         array = block.Data;
         offset = block.DataOffset + (int)(at - block.Start);
         return (int)(block.Start + block.Length - at);
@@ -2879,12 +2939,19 @@ internal sealed class QuicSendBuffer
         _framed = 0;
         _credited = 0;
         _end = 0;
+        InvalidateActive();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int UntilBlockEnd(long at)
     {
-        Block block = _blocks[BlockOf(at)];
-        return (int)(block.Start + block.Length - at);
+        if (_active is not null && at >= _activeStart && at < _activeLimit)
+        {
+            return (int)(_activeEnd - at);
+        }
+
+        BlockAt(at);
+        return (int)(_activeEnd - at);
     }
 
     internal long HeaderBytes(ulong streamId, long offset, int length)
@@ -2894,7 +2961,7 @@ internal sealed class QuicSendBuffer
         long end = offset + length;
         while (at < end)
         {
-            Block block = _blocks[BlockOf(at)];
+            Block block = BlockAt(at);
             long blockEnd = block.Start + block.Length;
             long next = Math.Min(end, blockEnd);
             headers += QuicFrameWriter.StreamHeaderSize(streamId, (ulong)at, (int)(next - at));
@@ -2907,7 +2974,7 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal ReadOnlySpan<byte> Read(long at, int count)
     {
-        Block block = _blocks[BlockOf(at)];
+        Block block = BlockAt(at);
         return block.Data.AsSpan(block.DataOffset + (int)(at - block.Start), count);
     }
 
@@ -2957,13 +3024,14 @@ internal sealed class QuicSendBuffer
             {
                 // An in-flight span list still views this block. Keep it until Release drops the last reference.
                 block.Discarded = true;
-                _blocks[i] = block;
                 continue;
             }
 
             ReturnBlock(block.Data, block.Returner);
             _blocks.RemoveAt(i);
         }
+
+        InvalidateActive();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2972,7 +3040,7 @@ internal sealed class QuicSendBuffer
         int written = 0;
         while (written < destination.Length)
         {
-            Block block = _blocks[BlockOf(at + written)];
+            Block block = BlockAt(at + written);
             int used = (int)(at + written - block.Start);
             int take = Math.Min(block.Length - used, destination.Length - written);
             block.Data.AsSpan(block.DataOffset + used, take).CopyTo(destination[written..]);
@@ -2980,10 +3048,53 @@ internal sealed class QuicSendBuffer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int BlockOf(long at)
     {
+        int count = _blocks.Count;
+        if (count <= 1)
+        {
+            return 0;
+        }
+
+        int hint = _activeIndex;
+        if (_active is not null && (uint)hint < (uint)count)
+        {
+            if (at >= _activeStart && at < _activeLimit)
+            {
+                return hint;
+            }
+
+            if (at >= _activeLimit)
+            {
+                int next = hint + 1;
+                if ((uint)next < (uint)count)
+                {
+                    Block n = _blocks[next];
+                    if (at >= n.Start && at < n.Start + n.Capacity)
+                    {
+                        Remember(next, n);
+                        return next;
+                    }
+                }
+            }
+            else
+            {
+                int prev = hint - 1;
+                if (prev >= 0)
+                {
+                    Block p = _blocks[prev];
+                    if (at >= p.Start && at < p.Start + p.Capacity)
+                    {
+                        Remember(prev, p);
+                        return prev;
+                    }
+                }
+            }
+        }
+
         int lo = 0;
-        int hi = _blocks.Count - 1;
+        int hi = count - 1;
         while (lo < hi)
         {
             int mid = (lo + hi) >> 1;
@@ -2997,6 +3108,7 @@ internal sealed class QuicSendBuffer
             }
         }
 
+        Remember(lo, _blocks[lo]);
         return lo;
     }
 

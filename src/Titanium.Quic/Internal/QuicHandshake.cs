@@ -4431,7 +4431,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         while (left > 0)
         {
-            int untilEnd = buffer.PayloadView(at, out _, out _);
+            int untilEnd = buffer.UntilBlockEnd(at);
             int chunk = Math.Min(left, untilEnd);
             bool last = left == chunk;
             int header = QuicFrameWriter.WriteStreamHeader(record.StreamId, (ulong)at, chunk, last && record.Fin, frame.AsSpan(headerAt));

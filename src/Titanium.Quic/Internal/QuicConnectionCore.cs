@@ -636,7 +636,11 @@ internal sealed partial class QuicConnectionCore
         }
 
         ref Staged slot = ref _staged[StagedSlot(_stagedCount)];
-        slot.Buffer = sealedBuffer;
+        if (!ReferenceEquals(slot.Buffer, sealedBuffer))
+        {
+            slot.Buffer = sealedBuffer;
+        }
+
         slot.Offset = offset;
         slot.Length = length;
         slot.Path = path;
@@ -645,14 +649,31 @@ internal sealed partial class QuicConnectionCore
         slot.Probe = probe;
         slot.Kind = kind;
         slot.Number = number;
-        slot.Payload = payload;
+        if (!ReferenceEquals(slot.Payload, payload))
+        {
+            slot.Payload = payload;
+        }
+
         slot.Compact = compact;
-        slot.Record = record;
+        slot.Record.Number = record.Number;
+        slot.Record.StreamId = record.StreamId;
+        if (!ReferenceEquals(slot.Record.Buffer, record.Buffer))
+        {
+            slot.Record.Buffer = record.Buffer;
+        }
+
+        slot.Record.Offset = record.Offset;
+        slot.Record.Length = record.Length;
+        slot.Record.Flags = record.Flags;
         slot.Pmtu = pmtu;
         slot.Exempt = exempt;
         slot.Unreliable = unreliable;
         slot.Shared = shared;
-        slot.DestinationId = destinationId;
+        if (!ReferenceEquals(slot.DestinationId, destinationId))
+        {
+            slot.DestinationId = destinationId;
+        }
+
         slot.KeyPhase = keyPhase;
         _stagedCount++;
         bool counts = !probe && !exempt;
@@ -1056,6 +1077,18 @@ internal sealed partial class QuicConnectionCore
             return -1;
         }
 
+        // Steady 1-RTT STREAM drains have no ACK-only packets in the ring, so the head is the next data packet.
+        // A head that does not fit the remaining drain budget still falls through: a later, smaller packet may fit.
+        if (data && _stagedExemptCount == 0 && _stagedCount > 0)
+        {
+            int head = _stagedHead;
+            int decision = InspectStaged(in _staged[head], destinationLength, data: true);
+            if (decision != 0)
+            {
+                return decision < 0 ? -1 : head;
+            }
+        }
+
         for (int i = 0; i < _stagedCount; i++)
         {
             int physical = StagedSlot(i);
@@ -1069,6 +1102,7 @@ internal sealed partial class QuicConnectionCore
         return -1;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int InspectStaged(in Staged staged, int destinationLength, bool data)
     {
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
@@ -1266,7 +1300,11 @@ internal sealed partial class QuicConnectionCore
         }
 
         ref Staged slot = ref _staged[StagedSlot(_stagedCount)];
-        slot.Buffer = staged.Buffer;
+        if (!ReferenceEquals(slot.Buffer, staged.Buffer))
+        {
+            slot.Buffer = staged.Buffer;
+        }
+
         slot.Offset = staged.Offset;
         slot.Length = staged.Length;
         slot.Path = staged.Path;
@@ -1275,14 +1313,31 @@ internal sealed partial class QuicConnectionCore
         slot.Probe = staged.Probe;
         slot.Kind = staged.Kind;
         slot.Number = staged.Number;
-        slot.Payload = staged.Payload;
+        if (!ReferenceEquals(slot.Payload, staged.Payload))
+        {
+            slot.Payload = staged.Payload;
+        }
+
         slot.Compact = staged.Compact;
-        slot.Record = staged.Record;
+        slot.Record.Number = staged.Record.Number;
+        slot.Record.StreamId = staged.Record.StreamId;
+        if (!ReferenceEquals(slot.Record.Buffer, staged.Record.Buffer))
+        {
+            slot.Record.Buffer = staged.Record.Buffer;
+        }
+
+        slot.Record.Offset = staged.Record.Offset;
+        slot.Record.Length = staged.Record.Length;
+        slot.Record.Flags = staged.Record.Flags;
         slot.Pmtu = staged.Pmtu;
         slot.Exempt = staged.Exempt;
         slot.Unreliable = staged.Unreliable;
         slot.Shared = staged.Shared;
-        slot.DestinationId = staged.DestinationId;
+        if (!ReferenceEquals(slot.DestinationId, staged.DestinationId))
+        {
+            slot.DestinationId = staged.DestinationId;
+        }
+
         slot.KeyPhase = staged.KeyPhase;
         _stagedCount++;
         bool counts = staged.Track && !staged.Probe && !staged.Exempt;
@@ -1335,7 +1390,7 @@ internal sealed partial class QuicConnectionCore
         int logical = (chosen - _stagedHead) & (_staged.Length - 1);
         if (logical == 0)
         {
-            _staged[_stagedHead] = default;
+            ClearStagedSlot(_stagedHead);
             _stagedHead = (_stagedHead + 1) & (_staged.Length - 1);
         }
         else
@@ -1345,7 +1400,7 @@ internal sealed partial class QuicConnectionCore
                 _staged[StagedSlot(i)] = _staged[StagedSlot(i + 1)];
             }
 
-            _staged[StagedSlot(_stagedCount - 1)] = default;
+            ClearStagedSlot(StagedSlot(_stagedCount - 1));
         }
 
         _stagedCount--;
@@ -1357,6 +1412,33 @@ internal sealed partial class QuicConnectionCore
                 _staged = new Staged[StagedRingInitial];
             }
         }
+    }
+
+    // Drop only the references a later occupant must not inherit. Shared flight buffers and the
+    // connection destination id stay put so the next compact packet can skip those write barriers.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ClearStagedSlot(int physical)
+    {
+        ref Staged slot = ref _staged[physical];
+        if (!slot.Shared && slot.Buffer is not null)
+        {
+            slot.Buffer = null!;
+        }
+
+        if (slot.Payload is not null)
+        {
+            slot.Payload = null;
+        }
+
+        if (slot.Record.Buffer is not null)
+        {
+            slot.Record.Buffer = null;
+        }
+
+        slot.Length = 0;
+        slot.Number = 0;
+        slot.Track = false;
+        slot.Compact = false;
     }
 
     private static readonly byte[] StagedMarkerForTest = new byte[1];

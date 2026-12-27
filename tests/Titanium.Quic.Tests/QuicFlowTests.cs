@@ -88,6 +88,26 @@ public sealed class QuicFlowTests
         core.RetireStagedFrontForTest();
         core.RetireStagedFrontForTest();
         Assert.AreEqual(0, core.StagedLiveForTest);
+        Assert.AreEqual(0UL, core.StagedFrontNumberForTest);
+    }
+
+    [TestMethod]
+    public void StagedQueueReusesASharedSlotWithoutLosingTheNextPacketNumber()
+    {
+        using var core = new QuicConnectionCore();
+        core.EnqueueStagedMarkerForTest(21);
+        core.EnqueueStagedMarkerForTest(22);
+        Assert.AreEqual(21UL, core.StagedFrontNumberForTest);
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(22UL, core.StagedFrontNumberForTest);
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(0, core.StagedLiveForTest);
+
+        core.EnqueueStagedMarkerForTest(23);
+        Assert.AreEqual(1, core.StagedLiveForTest);
+        Assert.AreEqual(23UL, core.StagedFrontNumberForTest);
+        core.RetireStagedFrontForTest();
+        Assert.AreEqual(0, core.StagedLiveForTest);
     }
 
     [TestMethod]
