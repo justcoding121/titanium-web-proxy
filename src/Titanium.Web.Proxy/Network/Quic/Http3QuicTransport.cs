@@ -369,7 +369,7 @@ internal sealed class Http3QuicStream : Stream
             return _sink.ReadAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.ReadAsync(buffer, cancellationToken);
-        return _managed!.ReadAsync(buffer, cancellationToken);
+        return _managed!.ReadCore(buffer, cancellationToken);
     }
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
@@ -384,7 +384,7 @@ internal sealed class Http3QuicStream : Stream
             return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, cancellationToken);
-        return _managed!.WriteAsync(buffer, cancellationToken);
+        return _managed!.WriteAsync(buffer, completeWrites: false, cancellationToken);
     }
 
     public override ValueTask DisposeAsync()

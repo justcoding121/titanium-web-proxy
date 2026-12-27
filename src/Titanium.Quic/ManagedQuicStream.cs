@@ -377,7 +377,11 @@ public sealed class ManagedQuicStream : Stream
     /// <param name="buffer">The destination.</param>
     /// <param name="cancellationToken">A token that cancels the read.</param>
     /// <returns>The number of bytes copied, or zero when the connection is closed and nothing remains.</returns>
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        ReadCore(buffer, cancellationToken);
+
+    /// <summary>Direct read that stays off the <see cref="Stream"/> dispatch stub.</summary>
+    internal ValueTask<int> ReadCore(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.ReadEnter, _session.LocalEndPoint.Port, 0);
