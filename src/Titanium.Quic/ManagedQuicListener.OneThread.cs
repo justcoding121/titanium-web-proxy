@@ -1971,19 +1971,10 @@ public sealed partial class ManagedQuicListener
 
         private void NotePendingSend(QuicConnectionSession session)
         {
-            // A true snapshot is enough to keep the session on the pending list. A false snapshot still takes the
-            // locked check: a stale false would drop a send that is still staged.
-            if (session.HasPendingTransmitFast)
-            {
-                if (!_pendingSends.Contains(session))
-                {
-                    _pendingSends.Add(session);
-                }
-
-                return;
-            }
-
-            if (!session.HasPendingTransmit)
+            // The snapshot is published under the gate on every path that can stage or retire a packet, including
+            // the flush that just ran. An off-loop writer posts another flush, so a brief stale false cannot strand
+            // a send: the posted flush runs on the next turn.
+            if (!session.HasPendingTransmitFast)
             {
                 _pendingSends.Remove(session);
                 return;

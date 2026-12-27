@@ -752,6 +752,8 @@ public sealed class QuicConnectionSessionTests
         Assert.IsFalse(session.HasPendingTransmitFast);
         session.NotifyStreamSendRoom();
         Assert.IsFalse(session.HasPendingTransmitFast);
+        session.Timeout(DateTimeOffset.UtcNow, out _, out _);
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
     }
 
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)

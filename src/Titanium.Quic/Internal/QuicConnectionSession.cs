@@ -150,8 +150,8 @@ internal sealed class QuicConnectionSession : IDisposable
     // 1 while a no-wait flush is already posted to the owning loop. Extra writers coalesce onto that one flag.
     private int _loopFlushPending;
 
-    // Snapshot of HasPendingTransmit, published under the gate after a drain or an idle flush. The owning loop
-    // reads this after a flush so NotePendingSend does not take the gate a second time.
+    // Snapshot of HasPendingTransmit, published under the gate whenever the core can stage or retire a packet.
+    // The owning loop reads this after a flush so NotePendingSend does not take the gate a second time.
     private int _pendingTransmit;
 
     // Count of writers parked in WaitForStreamSendRoom. NotifyStreamSendRoom skips the gate when this is zero.
@@ -1526,6 +1526,7 @@ internal sealed class QuicConnectionSession : IDisposable
             // parked reads observe the close. An open connection with no due deadline has nothing to flush or notify.
             notify = _core.IsClosed;
             flush = _core.HasPendingTransmit();
+            PublishPendingTransmitLocked();
             if (due)
             {
                 // Nothing moved the deadline when no timer was due, so the published value is still current.
@@ -1589,6 +1590,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     private void PublishNextTimeoutLocked()
     {
+        PublishPendingTransmitLocked();
         DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
         long ticks = due is DateTimeOffset value ? value.UtcTicks : 0;
         if (ticks == Volatile.Read(ref _nextTimeoutTicks))
