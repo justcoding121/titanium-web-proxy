@@ -80,13 +80,7 @@ internal sealed class QuicCompactSentRing
             _ascending = false;
         }
 
-        ref QuicCompactSentRecord slot = ref _slots[Index(_end)];
-        slot.Number = record.Number;
-        slot.StreamId = record.StreamId;
-        slot.Buffer = record.Buffer;
-        slot.Offset = record.Offset;
-        slot.Length = record.Length;
-        slot.Flags = record.Flags;
+        _slots[Index(_end)] = record;
         _end++;
         _count++;
     }

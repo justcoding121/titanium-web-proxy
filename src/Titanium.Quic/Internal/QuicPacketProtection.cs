@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Titanium.Tls;
 
@@ -73,13 +74,10 @@ internal sealed class QuicHeaderProtection : IDisposable
             throw new ArgumentException("The AES header-protection key length does not match the cipher.", nameof(headerProtectionKey));
         }
 
-        if (cipher == QuicHeaderCipher.Aes128)
+        _block = QuicAesBlock.TryCreate(headerProtectionKey);
+        if (_block is not null)
         {
-            _block = QuicAesBlock.TryCreate(headerProtectionKey);
-            if (_block is not null)
-            {
-                return;
-            }
+            return;
         }
 
         _aes = Aes.Create();
@@ -90,6 +88,12 @@ internal sealed class QuicHeaderProtection : IDisposable
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)
     {
         return Apply(packet, packetNumberOffset, sample, remove: false);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool Protect(Span<byte> packet, int packetNumberOffset, ref byte sample)
+    {
+        return Apply(packet, packetNumberOffset, MemoryMarshal.CreateReadOnlySpan(ref sample, 16), remove: false);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -173,17 +177,13 @@ internal sealed class QuicHeaderProtection : IDisposable
             return true;
         }
 
-        int written;
         if (_block is not null)
         {
-            _block.Encrypt(sample, mask);
-            written = 16;
-        }
-        else
-        {
-            written = _aes!.EncryptEcb(sample, mask, PaddingMode.None);
+            _block.EncryptPrefix(sample, mask);
+            return true;
         }
 
+        int written = _aes!.EncryptEcb(sample, mask, PaddingMode.None);
         return written >= 5;
     }
 

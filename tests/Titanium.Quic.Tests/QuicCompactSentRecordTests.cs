@@ -54,6 +54,8 @@ public sealed class QuicCompactSentRecordTests
         }
 
         Assert.AreEqual(130, ring.Count);
+        Assert.IsTrue(ring.TryGet(139, out QuicCompactSentRecord last));
+        Assert.AreEqual(139UL, last.Number);
         ring.ReleaseAll();
         Assert.AreEqual(0, ring.Count);
         send.Collect();

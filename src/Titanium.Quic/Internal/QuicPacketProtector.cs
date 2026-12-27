@@ -174,7 +174,7 @@ internal sealed class QuicPacketProtector : IDisposable
         QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintextLength);
 
         int total = headerLength + plaintextLength + 16;
-        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
+        if (!_header.Protect(destination[..total], packetNumberOffset, ref destination[packetNumberOffset + 4]))
         {
             return 0;
         }
@@ -203,7 +203,7 @@ internal sealed class QuicPacketProtector : IDisposable
         }
 
         int total = headerLength + plaintextLength + 16;
-        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
+        if (!_header.Protect(destination[..total], packetNumberOffset, ref destination[packetNumberOffset + 4]))
         {
             return 0;
         }
@@ -237,7 +237,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
         const int packetNumberLength = 2;
         int packetNumberOffset = headerLength - packetNumberLength;
-        if (packetNumberOffset < 1)
+        if (packetNumberOffset < 1 || packetNumberOffset + 4 + 16 > headerLength + plaintextLength + 16)
         {
             return 0;
         }
@@ -264,7 +264,7 @@ internal sealed class QuicPacketProtector : IDisposable
         }
 
         int total = headerLength + plaintextLength + 16;
-        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
+        if (!_header.Protect(destination[..total], packetNumberOffset, ref destination[packetNumberOffset + 4]))
         {
             return 0;
         }
@@ -283,9 +283,7 @@ internal sealed class QuicPacketProtector : IDisposable
             return false;
         }
 
-        Span<byte> sample = stackalloc byte[16];
-        packet.Slice(packetNumberOffset + 4, 16).CopyTo(sample);
-        if (!_header.Remove(packet, packetNumberOffset, sample))
+        if (!_header.Remove(packet, packetNumberOffset, packet.Slice(packetNumberOffset + 4, 16)))
         {
             return false;
         }

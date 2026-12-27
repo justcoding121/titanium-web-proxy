@@ -87,10 +87,58 @@ public sealed class QuicAesBlockTests
     }
 
     [TestMethod]
+    public void MatchesTheFips197Aes256Vector()
+    {
+        if (!QuicAesBlock.IsSupported)
+        {
+            Assert.IsNull(QuicAesBlock.TryCreate(new byte[32]));
+            return;
+        }
+
+        byte[] key = Convert.FromHexString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] plain = Convert.FromHexString("00112233445566778899aabbccddeeff");
+        byte[] expected = Convert.FromHexString("8ea2b7ca516745bfeafc49904b496089");
+        QuicAesBlock block = QuicAesBlock.TryCreate(key)!;
+        byte[] cipher = new byte[16];
+        block.Encrypt(plain, cipher);
+        CollectionAssert.AreEqual(expected, cipher);
+        byte[] prefix = new byte[5];
+        block.EncryptPrefix(plain, prefix);
+        CollectionAssert.AreEqual(expected[..5], prefix);
+        block.Clear();
+    }
+
+    [TestMethod]
+    public void MatchesThePlatformCipherOnRandomAes256KeysAndBlocks()
+    {
+        if (!QuicAesBlock.IsSupported)
+        {
+            return;
+        }
+
+        byte[] key = new byte[32];
+        byte[] plain = new byte[16];
+        byte[] fast = new byte[16];
+        byte[] reference = new byte[16];
+        for (int i = 0; i < 2000; i++)
+        {
+            RandomNumberGenerator.Fill(key);
+            RandomNumberGenerator.Fill(plain);
+            QuicAesBlock block = QuicAesBlock.TryCreate(key)!;
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.EncryptEcb(plain, reference, PaddingMode.None);
+            block.Encrypt(plain, fast);
+            CollectionAssert.AreEqual(reference, fast);
+        }
+    }
+
+    [TestMethod]
     public void RefusesKeysOfOtherLengths()
     {
         Assert.IsNull(QuicAesBlock.TryCreate(new byte[15]));
-        Assert.IsNull(QuicAesBlock.TryCreate(new byte[32]));
+        Assert.IsNull(QuicAesBlock.TryCreate(new byte[24]));
+        Assert.IsNull(QuicAesBlock.TryCreate(new byte[31]));
     }
 
     [TestMethod]
@@ -120,5 +168,93 @@ public sealed class QuicAesBlockTests
             Assert.IsTrue(protection.Protect(packet, 1, sample));
             CollectionAssert.AreEqual(expected, packet);
         }
+    }
+
+    [TestMethod]
+    public void Aes256HeaderProtectionMasksTheSamePacketNumberBytesAsThePlatformCipher()
+    {
+        byte[] key = new byte[32];
+        RandomNumberGenerator.Fill(key);
+        using var protection = new QuicHeaderProtection(QuicHeaderCipher.Aes256, key);
+        using var aes = Aes.Create();
+        aes.Key = key;
+        for (int i = 0; i < 200; i++)
+        {
+            byte[] sample = new byte[16];
+            RandomNumberGenerator.Fill(sample);
+            byte[] packet = new byte[40];
+            RandomNumberGenerator.Fill(packet);
+            packet[0] = (byte)(0x40 | (packet[0] & 0x3f));
+            byte[] expected = (byte[])packet.Clone();
+            byte[] mask = aes.EncryptEcb(sample, PaddingMode.None);
+            int length = (expected[0] & 0x03) + 1;
+            expected[0] ^= (byte)(mask[0] & 0x1f);
+            for (int n = 0; n < length; n++)
+            {
+                expected[1 + n] ^= mask[1 + n];
+            }
+
+            Assert.IsTrue(protection.Protect(packet, 1, sample));
+            CollectionAssert.AreEqual(expected, packet);
+            Assert.IsTrue(protection.Remove(packet, 1, sample));
+        }
+    }
+
+    [TestMethod]
+    public void Rfc9001AppendixAHeaderMaskMatchesThePlatformCipher()
+    {
+        byte[] key = Convert.FromHexString("9f50449e04a0e810283a1e9933adedd2");
+        byte[] sample = Convert.FromHexString("d1b1c98dd7689fb8ec11d242b123dc9b");
+        using var aes = Aes.Create();
+        aes.Key = key;
+        byte[] expected = aes.EncryptEcb(sample, PaddingMode.None);
+        if (QuicAesBlock.IsSupported)
+        {
+            QuicAesBlock block = QuicAesBlock.TryCreate(key)!;
+            byte[] mask = new byte[16];
+            block.Encrypt(sample, mask);
+            CollectionAssert.AreEqual(expected, mask);
+        }
+
+        using var protection = new QuicHeaderProtection(QuicHeaderCipher.Aes128, key);
+        byte[] header = Convert.FromHexString("c300000001088394c8f03e5157080000449e00000002");
+        Assert.IsTrue(protection.Protect(header, 18, sample));
+        CollectionAssert.AreEqual(Convert.FromHexString("c000000001088394c8f03e5157080000449e7b9aec34"), header);
+    }
+
+    [TestMethod]
+    public void HeaderProtectionRoundTripsShortAndLongHeadersFromThePacketSample()
+    {
+        AssertRoundTrip(QuicHeaderCipher.Aes128, 16);
+        AssertRoundTrip(QuicHeaderCipher.Aes256, 32);
+    }
+
+    private static void AssertRoundTrip(QuicHeaderCipher cipher, int keyLength)
+    {
+        byte[] key = new byte[keyLength];
+        RandomNumberGenerator.Fill(key);
+        using var protection = new QuicHeaderProtection(cipher, key);
+        using var aes = Aes.Create();
+        aes.Key = key;
+
+        byte[] shortHeader = new byte[1 + 8 + 2 + 16 + 16];
+        RandomNumberGenerator.Fill(shortHeader);
+        shortHeader[0] = 0x41;
+        byte[] shortOriginal = (byte[])shortHeader.Clone();
+        Assert.IsTrue(protection.Protect(shortHeader, 9, shortHeader.AsSpan(13, 16)));
+        Assert.IsTrue(protection.Remove(shortHeader, 9, shortHeader.AsSpan(13, 16)));
+        CollectionAssert.AreEqual(shortOriginal, shortHeader);
+
+        byte[] longHeader = Convert.FromHexString("c300000001088394c8f03e5157080000449e00000002");
+        byte[] sample = Convert.FromHexString("d1b1c98dd7689fb8ec11d242b123dc9b");
+        byte[] longOriginal = (byte[])longHeader.Clone();
+        Assert.IsTrue(protection.Protect(longHeader, 18, sample));
+        byte[] mask = aes.EncryptEcb(sample, PaddingMode.None);
+        Assert.AreEqual((byte)(longOriginal[0] ^ (mask[0] & 0x0f)), longHeader[0]);
+        Assert.IsTrue(protection.Remove(longHeader, 18, sample));
+        CollectionAssert.AreEqual(longOriginal, longHeader);
+
+        Assert.IsTrue(protection.Protect(shortOriginal, 9, ref shortOriginal[13]));
+        Assert.AreNotEqual(0x41, shortOriginal[0]);
     }
 }

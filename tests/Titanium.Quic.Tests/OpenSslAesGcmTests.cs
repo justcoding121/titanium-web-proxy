@@ -464,6 +464,11 @@ public sealed unsafe class OpenSslAesGcmTests
         byte[] ciphertext = new byte[plain.Length];
         byte[] tag = new byte[16];
         Assert.IsTrue(gcm.TryEncryptSpans(nonce, spans, ciphertext, tag, [1, 2, 3]));
+        byte[] secondNonce = RandomNumberGenerator.GetBytes(12);
+        byte[] secondCipher = new byte[plain.Length];
+        byte[] secondTag = new byte[16];
+        Assert.IsTrue(gcm.TryEncryptSpans(secondNonce, spans, secondCipher, secondTag, [1, 2, 3]), "a second seal keeps the 12-byte IV length from context creation");
+        CollectionAssert.AreNotEqual(tag, secondTag);
         gcm.Dispose();
         gcm.Dispose();
         Assert.ThrowsExactly<ObjectDisposedException>(() => gcm.TryEncryptSpans(nonce, spans, ciphertext, tag, []));
