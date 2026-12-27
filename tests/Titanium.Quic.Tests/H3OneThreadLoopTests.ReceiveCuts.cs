@@ -2,6 +2,7 @@
 using System;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,7 +18,15 @@ public sealed partial class H3OneThreadLoopTests
     {
         RequireLinuxLoop();
         using X509Certificate2 certificate = Certificate();
-        await using ManagedQuicListener listener = await Listen(certificate);
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+                IdleTimeout = TimeSpan.FromSeconds(30),
+            }),
+        });
         await using Pair pair = await Connect(listener);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
@@ -72,6 +81,45 @@ public sealed partial class H3OneThreadLoopTests
         Assert.IsTrue(outbound.PeerStoppedSending, "STOP_SENDING is visible without relying on a stale clear flag");
         Assert.IsTrue(outbound.PeerStoppedSending, "a second volatile read still reports the peer stop");
         Assert.IsFalse(pair.Server.SessionForTest.HasPendingHello);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ReusedClientStreamShellDoesNotKeepThePreviousPeerStop()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1 }, cancel.Token);
+        ManagedQuicStream inbound = await accept;
+        var buffer = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(buffer, cancel.Token));
+
+        inbound.Abort(QuicAbortDirection.Read, 0x10c);
+        DateTime until = DateTime.UtcNow.AddSeconds(5);
+        while (!outbound.PeerStoppedSending && DateTime.UtcNow < until)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.IsTrue(outbound.PeerStoppedSending, "the first stream observed STOP_SENDING");
+        inbound.Dispose();
+        outbound.Dispose();
+        Assert.IsTrue(pair.Server.SessionForTest.PooledStreamShells >= 1, "the aborted server shell returned to the pool");
+
+        Task<ManagedQuicStream> acceptNext = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        await using ManagedQuicStream nextOutbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await nextOutbound.WriteAsync(new byte[] { 2 }, cancel.Token);
+        ManagedQuicStream nextInbound = await acceptNext;
+        Assert.AreEqual(1, await nextInbound.ReadAsync(buffer, cancel.Token));
+        Assert.AreEqual(2, buffer[0]);
+        Assert.IsFalse(nextInbound.PeerStoppedSending, "a reused shell must not inherit the previous stream stop");
+        Assert.IsFalse(nextInbound.ClientResetObserved, "a reused shell must not inherit the previous stream reset");
+        nextInbound.Dispose();
     }
 
     [TestMethod]

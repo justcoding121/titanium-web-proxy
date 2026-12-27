@@ -451,7 +451,10 @@ public sealed partial class ManagedQuicListener
 
         private void NoteSendProgress(QuicConnectionSession session)
         {
-            _unscopedProgressDirty = true;
+            if (_unscopedPausedWriters.Count > 0)
+            {
+                _unscopedProgressDirty = true;
+            }
             if (!_pausedBySession.ContainsKey(session))
             {
                 return;

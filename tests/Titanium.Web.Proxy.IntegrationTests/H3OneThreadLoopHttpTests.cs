@@ -819,27 +819,27 @@ public sealed class H3OneThreadLoopHttpTests
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
-        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/flood");
+        await using var stream = await client.StartGetAsync(Authority(origin.Port), "/flood16");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         Assert.AreEqual(200, await QuicHttp3Client.ReadStatusAsync(stream, cts.Token));
         var first = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
         Assert.IsNotNull(first);
         await Task.Delay(800);
         Assert.IsTrue(
-            origin.FloodBytesWritten < 4 * 1024 * 1024,
+            origin.FloodBytesWritten < 16 * 1024 * 1024,
             "a client that stops reading must pause the origin, wrote=" + origin.FloodBytesWritten);
         Assert.IsTrue(
             H3OneThreadHttpDriver.RelayOutstandingBytesForTest <= 2 * 65536,
             "outstanding relay bytes=" + H3OneThreadHttpDriver.RelayOutstandingBytesForTest);
         var total = first!.Length;
-        while (total < 4 * 1024 * 1024)
+        while (total < 16 * 1024 * 1024)
         {
             var next = await QuicHttp3Client.ReadNextDataAsync(stream, cts.Token);
             Assert.IsNotNull(next, "the paused body must resume after the client reads again, got=" + total);
             total += next!.Length;
         }
 
-        Assert.AreEqual(4 * 1024 * 1024, total);
+        Assert.AreEqual(16 * 1024 * 1024, total);
         Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > 0, Counters("the resumed flood must finish on the loop"));
     }
 

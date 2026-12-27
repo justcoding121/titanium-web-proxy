@@ -67,6 +67,8 @@ public sealed class ManagedQuicStream : Stream
 
     private int _peerStopped;
 
+    private int _seenPeerStopEpoch;
+
     private int _seenPeerAbortEpoch;
 
     private long _peerResetError;
@@ -310,6 +312,9 @@ public sealed class ManagedQuicStream : Stream
         _offset = 0;
         Volatile.Write(ref _readAheadClosed, 0);
         Volatile.Write(ref _peerReset, 0);
+        Volatile.Write(ref _peerStopped, 0);
+        _seenPeerStopEpoch = 0;
+        _seenPeerAbortEpoch = 0;
         _peerResetError = 0;
         Volatile.Write(ref _connClosed, 0);
         Volatile.Write(ref _hasParkedSmall, 0);
@@ -2804,7 +2809,7 @@ public sealed class ManagedQuicStream : Stream
             }
 
             int epoch = _session.PeerAbortEpoch;
-            if (epoch == _seenPeerAbortEpoch)
+            if (epoch == _seenPeerStopEpoch)
             {
                 return false;
             }
@@ -2815,6 +2820,7 @@ public sealed class ManagedQuicStream : Stream
                 return true;
             }
 
+            _seenPeerStopEpoch = epoch;
             return false;
         }
     }
