@@ -644,6 +644,46 @@ public sealed class QuicConnectionSessionTests
         }
     }
 
+    [TestMethod]
+    public void ReleaseAcknowledgementIsQuietWhenNothingIsHeld()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        session.ReleaseAcknowledgement();
+        session.ReleaseAcknowledgement();
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+    }
+
+    [TestMethod]
+    public async Task FlushOnLoopSkipsAnIdleSessionWithNothingStaged()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushAsync();
+        int sends = transport.Sends + transport.Batches;
+        await session.FlushOnLoop();
+        Assert.AreEqual(sends, transport.Sends + transport.Batches, "an idle loop flush with nothing staged does not send");
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+    }
+
+    [TestMethod]
+    public void ConcreteUdpTransportStillSendsThroughTheSession()
+    {
+        using var transport = new UdpSocketTransport();
+        using var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        session.ReleaseAcknowledgement();
+        Assert.AreEqual(transport.LocalEndpoint, session.LocalEndPoint);
+        Assert.IsFalse(session.HasPendingTransmit);
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

@@ -1622,9 +1622,7 @@ public sealed partial class ManagedQuicListener
                     throw new InvalidOperationException("test fault");
                 }
 
-                tracked.Session.ReleaseAcknowledgement();
-                tracked.Session.CollectAcknowledgedSends();
-                tracked.Session.NotifyStreams();
+                tracked.Session.FinishReceiveOnLoop();
                 NoteSendProgress(tracked.Session);
                 if (_owner.Expire(tracked))
                 {
@@ -1667,6 +1665,8 @@ public sealed partial class ManagedQuicListener
 
                     try
                     {
+                        // FinishReceiveOnLoop already released a hold from this turn. A second call is a no-op
+                        // when nothing is held, and still covers a session that was only marked dirty by a write.
                         session.ReleaseAcknowledgement();
                         FlushOwned(session);
                     }
