@@ -5757,16 +5757,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal CancellationToken StopToken => _stop.Token;
 
-    internal int PendingPeerCount
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _pendingPeer.Count;
-            }
-        }
-    }
+    internal int PendingPeerCount => Volatile.Read(ref _pendingPeerCount);
 
     /// <summary>
     /// Waits until the peer opens a stream. Returns streams in the order their first frame arrived,

@@ -1484,13 +1484,12 @@ public sealed partial class ManagedQuicListener
             ReadOnlySpan<byte> datagram = udp.QueuedDatagram(index);
             Tracked? known = null;
             bool shortHeader = !datagram.IsEmpty && (datagram[0] & 0x80) == 0;
-            if (shortHeader)
+            if (shortHeader
+                && !TryMatchLastShort(datagram, out known)
+                && !TryMatchCachedShort(datagram, out known))
             {
-                if (!TryMatchLastShort(datagram, out known) && !TryMatchCachedShort(datagram, out known))
-                {
-                    _owner.TryMatchShort(datagram, out known, out int matchedLength);
-                    RememberLastShort(datagram, known, matchedLength);
-                }
+                _owner.TryMatchShort(datagram, out known, out int matchedLength);
+                RememberLastShort(datagram, known, matchedLength);
             }
 
             IPEndPoint remote;

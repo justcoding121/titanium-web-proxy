@@ -656,6 +656,10 @@ public sealed class QuicConnectionSessionTests
         session.ReleaseAcknowledgement();
         session.FinishReceiveOnLoop();
         session.FlushPeerAccept();
+        Assert.AreEqual(0, transport.Sends + transport.Batches, "releasing an unheld acknowledgement does not send");
+        Assert.IsFalse(session.HasPendingTransmit, "an idle session has nothing staged after a quiet release");
+        Assert.AreEqual(0, session.PendingPeerCount, "a quiet flush leaves no peer stream queued");
+        Assert.IsFalse(session.IsClosed, "a quiet release does not close the session");
     }
 
     [TestMethod]
