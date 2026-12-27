@@ -907,6 +907,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int StreamSendUnsent(ulong streamId) => _flow.StreamSendUnsent(streamId);
 
+    internal void GetStreamSendBacklog(ulong streamId, out int unsent, out int pending) =>
+        _flow.GetStreamSendBacklog(streamId, out unsent, out pending);
+
     internal void CollectAcknowledgedSends() => _flow.CollectAcknowledgedSends();
 
     internal int StreamUnsent(ulong streamId) => _flow.StreamUnsent(streamId);

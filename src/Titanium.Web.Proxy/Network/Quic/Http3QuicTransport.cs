@@ -234,6 +234,18 @@ internal sealed class Http3QuicStream : Stream
 
     internal int StreamSendUnsent => _managed?.StreamSendUnsent ?? 0;
 
+    internal void GetStreamSendBacklog(out int unsent, out int pending)
+    {
+        if (_managed is not null)
+        {
+            _managed.GetStreamSendBacklog(out unsent, out pending);
+            return;
+        }
+
+        unsent = 0;
+        pending = 0;
+    }
+
     internal ValueTask WaitForSendRoomAsync() =>
         _managed is not null ? _managed.WaitForSendRoomAsync() : default;
 

@@ -254,6 +254,7 @@ public sealed partial class ManagedQuicListener
         private readonly List<Tracked> _scratchOwned = [];
         private readonly HashSet<Action> _pausedWriters = [];
         private readonly List<Action> _scratchPausedWriters = [];
+        private bool _sendProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
@@ -980,6 +981,11 @@ public sealed partial class ManagedQuicListener
                     }
 
                     RunTimeouts();
+                    if (_originReady.Count > 0)
+                    {
+                        _sendProgressDirty = true;
+                    }
+
                     for (int i = 0; i < _originReady.Count; i++)
                     {
                         (Action<uint> ready, uint events) = _originReady[i];
@@ -997,6 +1003,19 @@ public sealed partial class ManagedQuicListener
                     FlushPendingSends();
                     for (int again = 0; again < OneThreadFlushAgainLimit; again++)
                     {
+                        if (_pausedWriters.Count == 0)
+                        {
+                            // Drop a leftover progress bit so a writer that pauses later waits for a new ACK, flush, origin read, or timeout.
+                            _sendProgressDirty = false;
+                            break;
+                        }
+
+                        if (!_sendProgressDirty)
+                        {
+                            break;
+                        }
+
+                        _sendProgressDirty = false;
                         if (!ResumePausedWriters())
                         {
                             break;
@@ -1010,6 +1029,12 @@ public sealed partial class ManagedQuicListener
                     if (!_posts.IsEmpty || _dirty.Count > 0)
                     {
                         FlushDirty();
+                    }
+
+                    if (_pausedWriters.Count == 0)
+                    {
+                        // A late flush is progress for writers already paused. With none paused, drop the bit so the next pause waits for later progress.
+                        _sendProgressDirty = false;
                     }
 
                     DisarmWritableIfIdle();
@@ -1316,6 +1341,7 @@ public sealed partial class ManagedQuicListener
                 tracked.Session.ReleaseAcknowledgement();
                 tracked.Session.CollectAcknowledgedSends();
                 tracked.Session.NotifyStreams();
+                _sendProgressDirty = true;
                 if (_owner.Expire(tracked))
                 {
                     MarkDirty(tracked.Session);
@@ -1438,6 +1464,7 @@ public sealed partial class ManagedQuicListener
             }
 
             AssertOnLoop();
+            _sendProgressDirty = true;
             try
             {
                 Task flush = session.FlushOnLoop();
@@ -1743,6 +1770,7 @@ public sealed partial class ManagedQuicListener
                     {
                         Interlocked.Increment(ref _timeoutWalks);
                         tracked.Session.Timeout(now, out bool flush, out bool notify);
+                        _sendProgressDirty = true;
                         if (flush)
                         {
                             MarkDirty(tracked.Session);

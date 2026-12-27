@@ -953,6 +953,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void ShardCountIsBoundedAndSingleOffLinux()
     {
         H3OneThreadGate.ResetForTest();
@@ -966,6 +967,7 @@ public sealed class QuicSlabAndPoolTests
             }
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            H3OneThreadGate.ResetForTest();
             int count = ManagedQuicListener.ShardCountForTest;
             Assert.IsTrue(count is >= 1 and <= 6, "the default loop-on shard count is capped at six to bound the per-shard reactor threads and avoid SMT contention");
             if (Environment.ProcessorCount > 1)
@@ -974,6 +976,7 @@ public sealed class QuicSlabAndPoolTests
             }
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
             int loopOff = ManagedQuicListener.ShardCountForTest;
             Assert.IsTrue(loopOff is >= 1 and <= 4, "with the one-thread loop off the shard count is capped at four");
             if (Environment.ProcessorCount > 1)
@@ -989,6 +992,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void ShardCountIsCappedAtFourOnManyCores()
     {
         if (!OperatingSystem.IsLinux())
@@ -1002,8 +1006,10 @@ public sealed class QuicSlabAndPoolTests
         try
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            H3OneThreadGate.ResetForTest();
             Assert.AreEqual(6, ManagedQuicListener.ShardCountForProcessorCount(64), "a many-core Linux host caps the default loop-on receive shards at six");
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
             Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(64), "a many-core Linux host caps the loop-off receive shards at four");
         }
         finally
@@ -1014,6 +1020,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void ShardCountScalesToSixOnlyWhenOneThreadLoopIsEnabled()
     {
         H3OneThreadGate.ResetForTest();
@@ -1027,8 +1034,10 @@ public sealed class QuicSlabAndPoolTests
             }
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
             Assert.AreEqual(4, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-off path keeps the four-shard cap");
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            H3OneThreadGate.ResetForTest();
             Assert.AreEqual(6, ManagedQuicListener.ShardCountForProcessorCount(12), "the default loop-on path uses six shards on a twelve-core host");
             H3OneThreadGate.EnableForTest();
             Assert.AreEqual(6, ManagedQuicListener.ShardCountForProcessorCount(12), "the loop-on path uses six shards on a twelve-core host");
@@ -1044,6 +1053,7 @@ public sealed class QuicSlabAndPoolTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void ShardCountIsAtLeastOne()
     {
         Assert.AreEqual(1, ManagedQuicListener.ShardCountForProcessorCount(1), "a single-core host opens one receive shard");

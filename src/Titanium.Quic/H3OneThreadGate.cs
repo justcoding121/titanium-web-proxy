@@ -18,6 +18,9 @@ internal static class H3OneThreadGate
     // 0 = follow DefaultEnabled and the environment, 1 = on, -1 = off. Tests set this; production does not.
     private static int _testOverride;
 
+    // Cached parse of EnableVariable: -1 = not read yet, 0 = off, 1 = on. Initialized once; ResetForTest invalidates.
+    private static int _cachedEnvironment = -1;
+
     [ThreadStatic]
     internal static bool OnLoop;
 
@@ -43,15 +46,26 @@ internal static class H3OneThreadGate
                 return forced > 0;
             }
 
-            string? setting = Environment.GetEnvironmentVariable(EnableVariable);
-            if (string.Equals(setting, "0", StringComparison.Ordinal))
+            int cached = Volatile.Read(ref _cachedEnvironment);
+            if (cached < 0)
             {
-                return false;
+                cached = ParseEnvironment();
+                Volatile.Write(ref _cachedEnvironment, cached);
             }
 
-            return DefaultEnabled
-                || string.Equals(setting, "1", StringComparison.Ordinal);
+            return cached != 0;
         }
+    }
+
+    private static int ParseEnvironment()
+    {
+        string? setting = Environment.GetEnvironmentVariable(EnableVariable);
+        if (string.Equals(setting, "0", StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        return DefaultEnabled || string.Equals(setting, "1", StringComparison.Ordinal) ? 1 : 0;
     }
 
     /// <summary>Test seam. Turns the loop on for this process without editing a workflow.</summary>
@@ -63,8 +77,12 @@ internal static class H3OneThreadGate
     /// <summary>Test seam. Restores a previously saved override value.</summary>
     internal static void RestoreForTest(int previous) => Volatile.Write(ref _testOverride, previous);
 
-    /// <summary>Test seam. Restores the shipping default.</summary>
-    internal static void ResetForTest() => Volatile.Write(ref _testOverride, 0);
+    /// <summary>Test seam. Restores the shipping default and invalidates the cached environment read.</summary>
+    internal static void ResetForTest()
+    {
+        Volatile.Write(ref _testOverride, 0);
+        Volatile.Write(ref _cachedEnvironment, -1);
+    }
 
     /// <summary>Test seam. Forces the next loop start to fail so the listener falls back.</summary>
     internal static bool FailStartForTest;

@@ -42,6 +42,7 @@ public sealed partial class H3OneThreadLoopTests
         try
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            H3OneThreadGate.ResetForTest();
             if (!OperatingSystem.IsLinux())
             {
                 Assert.IsFalse(H3OneThreadGate.IsEnabled, "the loop stays off outside Linux");
@@ -51,14 +52,17 @@ public sealed partial class H3OneThreadLoopTests
             Assert.IsTrue(H3OneThreadGate.IsEnabled, "the loop defaults on for Linux");
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
             Assert.IsFalse(H3OneThreadGate.IsEnabled, "=0 opts out");
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "1");
+            H3OneThreadGate.ResetForTest();
             Assert.IsTrue(H3OneThreadGate.IsEnabled, "=1 opts in");
         }
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
@@ -69,6 +73,7 @@ public sealed partial class H3OneThreadLoopTests
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
         Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+        H3OneThreadGate.ResetForTest();
         try
         {
             using X509Certificate2 certificate = Certificate();
@@ -82,6 +87,7 @@ public sealed partial class H3OneThreadLoopTests
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
@@ -92,6 +98,7 @@ public sealed partial class H3OneThreadLoopTests
         string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
         H3OneThreadGate.ResetForTest();
         Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+        H3OneThreadGate.ResetForTest();
         try
         {
             int before = ManagedQuicListener.ShardCountForTest;
@@ -107,6 +114,7 @@ public sealed partial class H3OneThreadLoopTests
         finally
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
         }
     }
 
@@ -933,7 +941,7 @@ public sealed partial class H3OneThreadLoopTests
         int beforeSecond = secondSession.LastFlushTurnForTest;
         int firstFlushesBefore = firstSession.LoopFlushCountForTest;
         int secondFlushesBefore = secondSession.LoopFlushCountForTest;
-        loop.Post(() => loop.AddPausedWriter(() =>
+        loop.Post(() =>
         {
             firstSession.IncompleteFlushForTest = firstFlush.Task;
             secondSession.IncompleteFlushForTest = secondFlush.Task;
@@ -942,7 +950,7 @@ public sealed partial class H3OneThreadLoopTests
             secondSession.ClearLoopDirty();
             loop.MarkDirty(firstSession);
             loop.MarkDirty(secondSession);
-        }));
+        });
         hold.Set();
         DateTime flushDeadline = DateTime.UtcNow.AddSeconds(5);
         while ((firstSession.LastFlushTurnForTest == beforeFirst || secondSession.LastFlushTurnForTest == beforeSecond)

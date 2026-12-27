@@ -1153,6 +1153,22 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>Returns unsent and pending stream send bytes under one gate acquisition.</summary>
+    internal void GetStreamSendBacklog(ulong streamId, out int unsent, out int pending)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                unsent = 0;
+                pending = 0;
+                return;
+            }
+
+            _core.GetStreamSendBacklog(streamId, out unsent, out pending);
+        }
+    }
+
     /// <summary>Returns owned send buffers after the peer acknowledges them. The owning loop calls this once a turn.</summary>
     internal void CollectAcknowledgedSends()
     {

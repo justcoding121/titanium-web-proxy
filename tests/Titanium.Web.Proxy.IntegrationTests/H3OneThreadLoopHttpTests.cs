@@ -1,4 +1,4 @@
-#pragma warning disable CA1416
+﻿#pragma warning disable CA1416
 #pragma warning disable TWP001
 
 using System;
@@ -153,7 +153,7 @@ public sealed class H3OneThreadLoopHttpTests
             Assert.Inconclusive("MsQuic / System.Net.Quic is not supported on this platform.");
         }
 
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "1");
+        OneThreadLoopEnvTest.Set("1");
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
         {
             Environment.SetEnvironmentVariable(
@@ -175,7 +175,7 @@ public sealed class H3OneThreadLoopHttpTests
     [TestCleanup]
     public void Cleanup()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", null);
+        OneThreadLoopEnvTest.Set(null);
     }
 
     [TestMethod]
@@ -493,7 +493,7 @@ public sealed class H3OneThreadLoopHttpTests
         bool loopOn, string resetPath, string headerName, string headerValue, int maxDecodedHeaderListBytes = 0, bool stallSecondRead = false)
     {
         string? previous = Environment.GetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP");
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", loopOn ? "1" : "0");
+        OneThreadLoopEnvTest.Set(loopOn ? "1" : "0");
         try
         {
             await using var origin = CleartextOrigin.Start(stallSecondRead: stallSecondRead);
@@ -534,7 +534,7 @@ public sealed class H3OneThreadLoopHttpTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", previous);
+            OneThreadLoopEnvTest.Set(previous);
         }
     }
 
@@ -1220,7 +1220,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_FinAfterHeaders_ReturnsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -1243,7 +1243,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_DataAfterHeaders_HandsOffTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -1317,7 +1317,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_DataAlreadyBufferedAfterHeaders_HandsOffTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -1535,7 +1535,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_PostInterimThenClose_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -1561,7 +1561,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task TimeoutPath_PostInterimThenClose_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
         await using var client = await Connect(started.Port);
@@ -1587,7 +1587,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_GarbageOriginStatus_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -1955,7 +1955,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_PooledOriginReset_RetriesTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2106,7 +2106,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginResetOnRequest_RetriesTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2214,7 +2214,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginDropOnAccept_RetriesOrFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start(dropOnAccept: true);
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2236,7 +2236,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginCloseBeforeHead_DoesNotReturnALoopSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2257,7 +2257,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_BlankOriginHeaderBlock_RetriesThenFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2273,7 +2273,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_ImmediateBlankHeaderBlock_RetriesThenFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2289,7 +2289,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_LeadingBlankLinesThenARealHead_ReturnsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2303,7 +2303,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_LeadingBlankLinesThenAFullHeadAfterTheStatusWait_ReturnsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2317,7 +2317,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_LeadingBlankLinesThenASplitHead_ReturnsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2331,7 +2331,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_LeadingBlankLinesThenACutHead_RetriesThenFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2364,7 +2364,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_TruncatedHeadersFrame_FailsTheStream()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2403,7 +2403,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task TimeoutPath_BlankOriginHeaderBlock_RetriesThenFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
         await using var client = await Connect(started.Port);
@@ -2429,7 +2429,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task TimeoutPath_CancelDuringASplitOriginHead_DoesNotHang()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
         await using var client = await Connect(started.Port);
@@ -2586,7 +2586,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginResetDuringALargeWrite_RetriesTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start(stallSecondRead: true);
         using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 2_000_000);
         await using var client = await Connect(started.Port);
@@ -2840,7 +2840,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_SplitOriginHead_StillReturnsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2854,7 +2854,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_IncompleteOriginHeaders_RetriesThenFailsTheGet()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2876,7 +2876,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_UnreadableOriginHead_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2977,7 +2977,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_SplitInterim1xx_ReturnsTheFinalHead()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -2997,7 +2997,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginCloseAfterTheRequestBody_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, accessLog: true);
         await using var client = await Connect(started.Port);
@@ -3022,7 +3022,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_ClientResetDuringTheRequest_FailsTheStream()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port);
         await using var client = await Connect(started.Port);
@@ -3134,7 +3134,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task LoopOff_OriginBlankBlockAfterThePostBody_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, accessLog: true);
         await using var client = await Connect(started.Port);
@@ -3159,7 +3159,7 @@ public sealed class H3OneThreadLoopHttpTests
     [Timeout(30_000)]
     public async Task TimeoutPath_OriginBlankBlockAfterThePostBody_DoesNotReturnSuccess()
     {
-        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", "0");
+        OneThreadLoopEnvTest.Set("0");
         await using var origin = CleartextOrigin.Start();
         using var started = StartProxy(origin.Port, requestTimeoutSeconds: 30);
         await using var client = await Connect(started.Port);
@@ -4084,5 +4084,26 @@ public sealed class H3OneThreadLoopHttpTests
                 }
             }
         }
+    }
+}
+
+internal static class OneThreadLoopEnvTest
+{
+    internal static void Set(string? value)
+    {
+        Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", value);
+        Type? gate = Type.GetType("Titanium.Quic.H3OneThreadGate, Titanium.Quic");
+        if (gate is null)
+        {
+            throw new InvalidOperationException("Titanium.Quic.H3OneThreadGate was not found.");
+        }
+
+        MethodInfo? reset = gate.GetMethod("ResetForTest", BindingFlags.Static | BindingFlags.NonPublic);
+        if (reset is null)
+        {
+            throw new InvalidOperationException("H3OneThreadGate.ResetForTest was not found.");
+        }
+
+        reset.Invoke(null, null);
     }
 }

@@ -1,0 +1,156 @@
+#pragma warning disable CA1416
+using System;
+using System.Net.Quic;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Titanium.Quic.Tests;
+
+public sealed partial class H3OneThreadLoopTests
+{
+    [TestMethod]
+    public void OneThreadGateCachesEnvironmentUntilReset()
+    {
+        string? previous = Environment.GetEnvironmentVariable(H3OneThreadGate.EnableVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
+            bool off = H3OneThreadGate.IsEnabled;
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.IsFalse(off, "the loop stays off outside Linux");
+                return;
+            }
+
+            Assert.IsFalse(off, "=0 opts out");
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "1");
+            Assert.IsFalse(H3OneThreadGate.IsEnabled, "the cached environment read is not repeated");
+
+            H3OneThreadGate.ResetForTest();
+            Assert.IsTrue(H3OneThreadGate.IsEnabled, "ResetForTest invalidates the cached environment read");
+            Assert.IsTrue(H3OneThreadGate.IsEnabled, "the refreshed value is cached");
+
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            Assert.IsTrue(H3OneThreadGate.IsEnabled, "the cached value survives later environment edits");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, previous);
+            H3OneThreadGate.ResetForTest();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task LoopOwnedDeadlineDoesNotArmListenerWake()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        object? tracked = listener.TrackedForTest(pair.Server);
+        Assert.IsNotNull(tracked, "the live connection has a tracked entry");
+        long before = listener.WakeArmedForTest;
+        long due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
+        listener.NoteNextTimeoutForTest(tracked, due);
+        Assert.AreEqual(before, listener.WakeArmedForTest, "a loop-owned deadline never arms the listener timer");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task NonLoopDeadlineStillArmsListenerWake()
+    {
+        RequireLinuxLoop();
+        int previous = H3OneThreadGate.DisableForTest();
+        try
+        {
+            using X509Certificate2 certificate = Certificate();
+            await using ManagedQuicListener listener = await Listen(certificate);
+            await using Pair pair = await Connect(listener);
+            await EchoOnce(pair);
+            object? tracked = listener.TrackedForTest(pair.Server);
+            Assert.IsNotNull(tracked, "the live connection has a tracked entry");
+            long due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
+            while (due <= DateTimeOffset.UtcNow.UtcTicks)
+            {
+                due = DateTimeOffset.UtcNow.AddSeconds(5).UtcTicks;
+            }
+
+            listener.NoteNextTimeoutForTest(tracked, due);
+            long armed = listener.WakeArmedForTest;
+            Assert.AreNotEqual(long.MaxValue, armed, "a non-loop session still arms the listener timer");
+            Assert.IsTrue(armed <= due, "the armed wake is at or before the noted deadline");
+        }
+        finally
+        {
+            H3OneThreadGate.RestoreForTest(previous);
+            H3OneThreadGate.ResetForTest();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task GetStreamSendBacklogMatchesIndividualQueries()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicStream> accept = pair.Server.AcceptInboundStreamAsync(cancel.Token).AsTask();
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1, 2, 3 }, completeWrites: false, cancel.Token);
+        ManagedQuicStream inbound = await accept;
+        int expectedUnsent = outbound.StreamSendUnsent;
+        int expectedPending = outbound.StreamSendPending;
+        outbound.GetStreamSendBacklog(out int unsent, out int pending);
+        Assert.AreEqual(expectedUnsent, unsent);
+        Assert.AreEqual(expectedPending, pending);
+        await EchoOnce(pair);
+        ManagedQuicStream idle = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        idle.GetStreamSendBacklog(out unsent, out pending);
+        Assert.AreEqual(0, unsent);
+        Assert.AreEqual(0, pending);
+        _ = inbound;
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task PausedWriterResumesOnlyAfterSendProgress()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        DateTime settle = DateTime.UtcNow.AddSeconds(5);
+        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
+        {
+            await Task.Delay(10);
+        }
+
+        using var added = new ManualResetEventSlim(false);
+        using var ran = new ManualResetEventSlim(false);
+        Action resume = () => ran.Set();
+        loop.Post(() =>
+        {
+            loop.AddPausedWriter(resume);
+            added.Set();
+        });
+        Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
+        Assert.IsFalse(
+            ran.Wait(TimeSpan.FromMilliseconds(150)),
+            "a turn without send progress does not resume paused writers, paused=" + loop.PausedWriterCountForTest
+                + " pending=" + loop.PendingSendCountForTest
+                + " waitMs=" + loop.LastWaitTimeoutMsForTest
+                + " turns=" + loop.TurnCountForTest);
+        await EchoOnce(pair);
+        Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "an ACK/send progress turn resumes paused writers");
+    }
+}
