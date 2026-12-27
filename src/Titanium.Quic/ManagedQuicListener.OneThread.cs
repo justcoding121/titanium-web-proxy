@@ -254,6 +254,7 @@ public sealed partial class ManagedQuicListener
         private readonly List<Tracked> _scratchOwned = [];
         private readonly HashSet<Action> _pausedWriters = [];
         private readonly List<Action> _scratchPausedWriters = [];
+        private bool _sendProgressDirty;
         private readonly List<(Action<uint> Ready, uint Events)> _originReady = [];
         private readonly Dictionary<Tracked, int> _turnCount = new();
         private readonly Dictionary<int, Action<uint>> _origins = new();
@@ -980,6 +981,11 @@ public sealed partial class ManagedQuicListener
                     }
 
                     RunTimeouts();
+                    if (_originReady.Count > 0)
+                    {
+                        _sendProgressDirty = true;
+                    }
+
                     for (int i = 0; i < _originReady.Count; i++)
                     {
                         (Action<uint> ready, uint events) = _originReady[i];
@@ -997,6 +1003,12 @@ public sealed partial class ManagedQuicListener
                     FlushPendingSends();
                     for (int again = 0; again < OneThreadFlushAgainLimit; again++)
                     {
+                        if (_pausedWriters.Count == 0 || !_sendProgressDirty)
+                        {
+                            break;
+                        }
+
+                        _sendProgressDirty = false;
                         if (!ResumePausedWriters())
                         {
                             break;
@@ -1316,6 +1328,7 @@ public sealed partial class ManagedQuicListener
                 tracked.Session.ReleaseAcknowledgement();
                 tracked.Session.CollectAcknowledgedSends();
                 tracked.Session.NotifyStreams();
+                _sendProgressDirty = true;
                 if (_owner.Expire(tracked))
                 {
                     MarkDirty(tracked.Session);
@@ -1438,6 +1451,7 @@ public sealed partial class ManagedQuicListener
             }
 
             AssertOnLoop();
+            _sendProgressDirty = true;
             try
             {
                 Task flush = session.FlushOnLoop();
@@ -1714,6 +1728,7 @@ public sealed partial class ManagedQuicListener
             }
 
             Volatile.Write(ref _cleanupDirty, 0);
+            _sendProgressDirty = true;
             _scratchOwned.Clear();
             lock (_owned)
             {

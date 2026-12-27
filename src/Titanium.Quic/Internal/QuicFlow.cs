@@ -196,6 +196,19 @@ internal sealed class QuicFlow
     internal int StreamSendUnsent(ulong streamId) =>
         _streams.TryGetValue(streamId, out StreamFlow? stream) ? stream.Send.Pending + stream.Send.Ready : 0;
 
+    internal void GetStreamSendBacklog(ulong streamId, out int unsent, out int pending)
+    {
+        if (_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            pending = stream.Send.Pending;
+            unsent = pending + stream.Send.Ready;
+            return;
+        }
+
+        unsent = 0;
+        pending = 0;
+    }
+
     /// <summary>
     /// Returns owned send buffers whose frames the peer has acknowledged. A stream leaves the sending
     /// list once nothing is unsent, so the next <see cref="TakeReady"/> would never collect those blocks.

@@ -2232,6 +2232,22 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NoteNextTimeout(Tracked tracked, long dueTicks)
     {
+        // A loop-owned connection drives its own deadlines through its epoll_wait timeout. Arming the listener's
+        // timer here would wake the timer thread on every send/deadline change for no gain.
+        if (tracked.Loop is not null)
+        {
+            lock (_deadlineGate)
+            {
+                if (ReferenceEquals(_minHolder, tracked))
+                {
+                    _deadlineDirty = true;
+                }
+            }
+
+            PublishLoopDeadline(tracked, dueTicks);
+            return;
+        }
+
         bool earliest = false;
         lock (_deadlineGate)
         {

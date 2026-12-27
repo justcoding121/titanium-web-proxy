@@ -1,4 +1,4 @@
-#pragma warning disable CA1416
+﻿#pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -42,6 +42,7 @@ public sealed partial class H3OneThreadLoopTests
         try
         {
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, null);
+            H3OneThreadGate.ResetForTest();
             if (!OperatingSystem.IsLinux())
             {
                 Assert.IsFalse(H3OneThreadGate.IsEnabled, "the loop stays off outside Linux");
@@ -51,9 +52,11 @@ public sealed partial class H3OneThreadLoopTests
             Assert.IsTrue(H3OneThreadGate.IsEnabled, "the loop defaults on for Linux");
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "0");
+            H3OneThreadGate.ResetForTest();
             Assert.IsFalse(H3OneThreadGate.IsEnabled, "=0 opts out");
 
             Environment.SetEnvironmentVariable(H3OneThreadGate.EnableVariable, "1");
+            H3OneThreadGate.ResetForTest();
             Assert.IsTrue(H3OneThreadGate.IsEnabled, "=1 opts in");
         }
         finally

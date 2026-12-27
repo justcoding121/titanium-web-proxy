@@ -2793,6 +2793,9 @@ public sealed class ManagedQuicStream : Stream
 
     internal int StreamSendUnsent => _session.StreamSendUnsent((ulong)Id);
 
+    internal void GetStreamSendBacklog(out int unsent, out int pending) =>
+        _session.GetStreamSendBacklog((ulong)Id, out unsent, out pending);
+
     internal bool ClientResetObserved
     {
         get

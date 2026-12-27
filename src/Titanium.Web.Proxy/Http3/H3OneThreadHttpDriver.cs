@@ -1006,8 +1006,7 @@ internal sealed class H3OneThreadHttpDriver
 
     private int BodyQueued()
     {
-        int unsent = _stream.StreamSendUnsent;
-        int pending = _stream.StreamSendPending;
+        _stream.GetStreamSendBacklog(out int unsent, out int pending);
         int queued = unsent > pending ? unsent : pending;
         if (_bytesSinceFlush > queued)
         {
@@ -1044,8 +1043,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _bytesSinceFlush = 0;
-        int unsent = _stream.StreamSendUnsent;
-        int pending = _stream.StreamSendPending;
+        _stream.GetStreamSendBacklog(out int unsent, out int pending);
         if (unsent >= BodyLowWater || pending >= BodyLowWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater)
         {
             _loop.AddPausedWriter(_resumeFromRoom);
