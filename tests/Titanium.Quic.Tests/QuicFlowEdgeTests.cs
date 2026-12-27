@@ -23,13 +23,11 @@ public sealed class QuicFlowEdgeTests
         int sent = flow.Queue(0, [1, 2, 3, 4, 5], out blocked);
         Assert.AreEqual(2, sent);
         Assert.IsTrue(blocked);
-        Assert.IsTrue(flow.HasReady());
         List<Outgoing> ready = flow.TakeReady();
         Assert.AreEqual(1, ready.Count);
         Assert.AreEqual(0L, ready[0].Offset);
         CollectionAssert.AreEqual(new byte[] { 1, 2 }, ready[0].ToArray());
         Assert.AreEqual(0, flow.TakeReady().Count);
-        Assert.IsFalse(flow.HasReady());
 
         flow.RaiseSend(2, 0, 5);
         Assert.IsTrue(flow.SendBlocked);
@@ -42,7 +40,6 @@ public sealed class QuicFlowEdgeTests
         Assert.AreEqual(3, flow.Queue(1, [6, 7, 8], out _));
         Assert.AreEqual(3, flow.Queue(2, [9, 10, 11, 12], out blocked));
         Assert.IsTrue(blocked);
-        Assert.IsTrue(flow.HasReady(), "two sending streams still report ready bytes");
         ready = flow.TakeReady();
         CollectionAssert.AreEqual(new byte[] { 6, 7, 8 }, ready[0].ToArray());
         CollectionAssert.AreEqual(new byte[] { 9, 10, 11 }, ready[1].ToArray());

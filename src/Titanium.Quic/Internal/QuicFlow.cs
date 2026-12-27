@@ -1699,14 +1699,7 @@ internal sealed class QuicFlow
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HasReady()
     {
-        int count = _sending.Count;
-        if (count == 1)
-        {
-            StreamFlow only = _sending[0];
-            return only.Send.Ready > 0 && !only.Send.Simulated;
-        }
-
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < _sending.Count; i++)
         {
             if (_sending[i].Send.Ready > 0 && !_sending[i].Send.Simulated)
             {

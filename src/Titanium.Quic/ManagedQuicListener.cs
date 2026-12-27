@@ -86,9 +86,6 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // lookup tries only the lengths that exist, longest first, instead of scanning every connection.
     private readonly int[] _idLengthCounts = new int[QuicDatagramReader.MaxConnectionIdLength + 1];
 
-    // Longest live destination id. Short-header last-hit reads this instead of scanning every longer length.
-    private int _maxLiveIdLength;
-
     /// <summary>Test hook. The next new server connection throws on its first handled datagram.</summary>
     internal bool FaultNextHandshakeForTest { get; set; }
 
@@ -2897,64 +2894,22 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         int updated = _idLengthCounts[length] + delta;
         Volatile.Write(ref _idLengthCounts[length], updated < 0 ? 0 : updated);
-        RefreshMaxLiveIdLength();
-    }
-
-    // Rebuild the longest live length after a map change. A concurrent add of a longer id is observed by a
-    // second scan so a stale-low max cannot let a shorter last-hit steal that id.
-    private void RefreshMaxLiveIdLength()
-    {
-        int ceiling = QuicDatagramReader.MaxConnectionIdLength;
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            int max = 0;
-            for (int candidate = ceiling; candidate >= 1; candidate--)
-            {
-                if (Volatile.Read(ref _idLengthCounts[candidate]) != 0)
-                {
-                    max = candidate;
-                    break;
-                }
-            }
-
-            Volatile.Write(ref _maxLiveIdLength, max);
-            bool stale = false;
-            for (int candidate = max + 1; candidate <= ceiling; candidate++)
-            {
-                if (Volatile.Read(ref _idLengthCounts[candidate]) != 0)
-                {
-                    stale = true;
-                    break;
-                }
-            }
-
-            if (!stale)
-            {
-                return;
-            }
-        }
     }
 
     // True when a live connection uses a destination id longer than <paramref name="length"/>. A last-hit
     // short-header match must then fall through so a longer id is not stolen by a shorter prefix.
     internal bool HasLiveIdLongerThan(int length)
     {
-        int max = Volatile.Read(ref _maxLiveIdLength);
-        if (max <= length)
+        int max = QuicDatagramReader.MaxConnectionIdLength;
+        for (int candidate = length + 1; candidate <= max; candidate++)
         {
-            int ceiling = QuicDatagramReader.MaxConnectionIdLength;
-            for (int candidate = length + 1; candidate <= ceiling; candidate++)
+            if (Volatile.Read(ref _idLengthCounts[candidate]) != 0)
             {
-                if (Volatile.Read(ref _idLengthCounts[candidate]) != 0)
-                {
-                    return true;
-                }
+                return true;
             }
-
-            return false;
         }
 
-        return true;
+        return false;
     }
 
     // Test hooks for the lock-free short-header lookup. They exercise the same connection map and lookup path the
