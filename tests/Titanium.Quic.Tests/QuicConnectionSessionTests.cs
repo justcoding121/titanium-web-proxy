@@ -803,6 +803,21 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(0, disposedPending);
     }
 
+    [TestMethod]
+    public void LoopPausedWriterCountTracksAddsAndClears()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(1);
+        Assert.IsTrue(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(-1);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+        session.NoteLoopPausedWriter(-3);
+        Assert.IsFalse(session.HasLoopPausedWriters);
+    }
+
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

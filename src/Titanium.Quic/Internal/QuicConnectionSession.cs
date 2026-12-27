@@ -170,6 +170,18 @@ internal sealed class QuicConnectionSession : IDisposable
     // Count of writers parked in WaitForStreamSendRoom. NotifyStreamSendRoom skips the gate when this is zero.
     private int _sendRoomWaitCount;
 
+    // Count of writers this session has parked on its owning loop. NoteSendProgress skips the pause map when this is zero.
+    private int _loopPausedWriters;
+
+    /// <summary>True while the owning loop still holds a paused writer for this session.</summary>
+    internal bool HasLoopPausedWriters => Volatile.Read(ref _loopPausedWriters) != 0;
+
+    internal void NoteLoopPausedWriter(int delta)
+    {
+        int next = Volatile.Read(ref _loopPausedWriters) + delta;
+        Volatile.Write(ref _loopPausedWriters, next < 0 ? 0 : next);
+    }
+
     /// <summary>The one-thread loop that owns this session, or null.</summary>
     internal object? OneThreadLoop => OwnedLoop;
 
