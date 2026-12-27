@@ -394,6 +394,7 @@ public sealed class H3OneThreadLoopHttpTests
         Assert.AreEqual(200, second.StatusCode, second.TextBody);
         Assert.AreEqual("ok-get", second.TextBody);
         Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 2, Counters("a second GET on the same connection must stay on the loop"));
+        Assert.IsTrue(H3OneThreadHttpDriver.DriverReuses >= 1, Counters("the second GET must reuse a pooled loop driver"));
     }
 
     [TestMethod]

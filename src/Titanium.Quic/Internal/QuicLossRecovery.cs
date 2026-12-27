@@ -321,15 +321,7 @@ internal sealed class QuicLossRecovery
             _flightAscending[space] = false;
         }
 
-        AppendFlight(flight, new Flight
-        {
-            Number = number,
-            Sent = sent,
-            Bytes = bytes,
-            Kind = QuicPacketKind.OneRtt,
-            Compact = true,
-            Pmtu = pmtu,
-        });
+        AppendCompactFlight(flight, number, sent, bytes, pmtu);
         if (!pmtu)
         {
             _lastAckEliciting[space] = sent;
@@ -929,6 +921,41 @@ internal sealed class QuicLossRecovery
         }
 
         flight.Add(entry);
+    }
+
+    // Compact 1-RTT packets keep their STREAM bytes in the compact ring, so the flight slot never names a payload
+    // list. Writing the blittable fields in place skips the reference store a full Flight copy would make.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AppendCompactFlight(List<Flight> flight, ulong number, DateTimeOffset sent, int bytes, bool pmtu)
+    {
+        int count = flight.Count;
+        if ((uint)count >= (uint)flight.Capacity)
+        {
+            flight.Add(new Flight
+            {
+                Number = number,
+                Sent = sent,
+                Bytes = bytes,
+                Kind = QuicPacketKind.OneRtt,
+                Compact = true,
+                Pmtu = pmtu,
+            });
+            return;
+        }
+
+        CollectionsMarshal.SetCount(flight, count + 1);
+        ref Flight slot = ref CollectionsMarshal.AsSpan(flight)[count];
+        slot.Number = number;
+        slot.Sent = sent;
+        slot.Bytes = bytes;
+        slot.Kind = QuicPacketKind.OneRtt;
+        slot.Compact = true;
+        slot.Pmtu = pmtu;
+        slot.Unreliable = false;
+        if (slot.Payload is not null)
+        {
+            slot.Payload = null;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -20,6 +20,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using FrameCodec = Titanium.Http3.Http3FrameCodec;
 
 namespace Titanium.Web.Proxy.Http3;
@@ -42,6 +43,19 @@ internal sealed class H3OneThreadHttpDriver
     internal static readonly ConcurrentDictionary<string, long> HandoffReasons = new(StringComparer.Ordinal);
     internal static ManagedQuicListener.OneThreadLoop? LoopForTest;
     private static Timer? _countTimer;
+
+    internal const int PoolCapacity = 128;
+
+    // One driver per in-flight loop GET. Reusing the instance keeps the 1 KiB read buffer and the three
+    // continuations off the allocator on every request.
+    private static readonly H3ShardedPool<H3OneThreadHttpDriver> DriverPool =
+        new(PoolCapacity, static () => new H3OneThreadHttpDriver());
+
+    internal static int DriverCreated => DriverPool.Created;
+
+    internal static int DriverPooled => DriverPool.Pooled;
+
+    internal static long DriverReuses;
 
     internal static int OriginCtlCountForTest => LoopForTest?.OriginCtlCountForTest ?? -1;
 
@@ -89,10 +103,10 @@ internal sealed class H3OneThreadHttpDriver
         File.WriteAllText(path + ".http", text.ToString());
     }
 
-    private readonly Http3Connection _connection;
-    private readonly Http3QuicStream _stream;
-    private readonly CancellationToken _token;
-    private readonly ManagedQuicListener.OneThreadLoop _loop;
+    private Http3Connection _connection = null!;
+    private Http3QuicStream _stream = null!;
+    private CancellationToken _token;
+    private ManagedQuicListener.OneThreadLoop _loop = null!;
     private readonly Action _continue;
     private byte[] _buf = [];
     private int _filled;
@@ -123,6 +137,14 @@ internal sealed class H3OneThreadHttpDriver
     private byte[]? _relayBuf;
     private bool _closeOrigin;
     private int _settled;
+    private int _returned;
+    private int _epoch;
+    private int _readEpoch;
+    private int _writeEpoch;
+    private int _originEpoch;
+    private int _relayEpoch;
+    private bool _bound;
+    private IBufferPool? _bufferPool;
     private bool _counted;
     private ValueTaskAwaiter<int> _readAwaiter;
     private bool _waitingRead;
@@ -139,21 +161,27 @@ internal sealed class H3OneThreadHttpDriver
     // Two owned relay buffers may be in flight so the next 64 KiB can be written while the first waits for ACK.
     private const int BodyHeldHighWater = H3DataWire.BufferBytes * 2;
 
-    private H3OneThreadHttpDriver(
-        Http3Connection connection,
-        Http3QuicStream stream,
-        CancellationToken token,
-        ManagedQuicListener.OneThreadLoop loop)
+    private H3OneThreadHttpDriver()
     {
-        _connection = connection;
-        _stream = stream;
-        _token = token;
-        _loop = loop;
         _continue = Continue;
         _onWriteDone = OnWriteDone;
         _resumeFromRoom = ResumeFromRoom;
         _buf = ArrayPool<byte>.Shared.Rent(1024);
     }
+
+    internal static bool TryTakeForTest(out H3OneThreadHttpDriver driver)
+    {
+        if (!DriverPool.TryTake(out driver))
+        {
+            return false;
+        }
+
+        driver._returned = 0;
+        driver._settled = 0;
+        return true;
+    }
+
+    internal void ReturnToPoolForTest() => ReturnToPool();
 
     internal static bool TryBegin(Http3Connection connection, Http3QuicStream stream, CancellationToken ct)
     {
@@ -165,14 +193,98 @@ internal sealed class H3OneThreadHttpDriver
             return false;
         }
 
+        if (!DriverPool.TryTake(out H3OneThreadHttpDriver driver))
+        {
+            return false;
+        }
+
+        driver._returned = 0;
+        driver._settled = 0;
+        if (driver._bound)
+        {
+            Interlocked.Increment(ref DriverReuses);
+        }
+
         stream.InlineReadContinuation = true;
         LoopForTest = loop;
-        new H3OneThreadHttpDriver(connection, stream, ct, loop).ReadFrame();
+        driver.Bind(connection, stream, ct, loop);
+        try
+        {
+            driver.ReadFrame();
+        }
+        catch (Exception ex)
+        {
+            driver.Fail(ex);
+        }
+
         return true;
+    }
+
+    private void Bind(
+        Http3Connection connection,
+        Http3QuicStream stream,
+        CancellationToken token,
+        ManagedQuicListener.OneThreadLoop loop)
+    {
+        _connection = connection;
+        _stream = stream;
+        _token = token;
+        _loop = loop;
+        _bufferPool = connection.ServerForRunner.BufferPool;
+        _filled = 0;
+        _headers = null;
+        _decodedMethod = null;
+        _decodedScheme = null;
+        _decodedAuthority = null;
+        _decodedPath = null;
+        _decodedProtocol = null;
+        _pseudosTaken = false;
+        _method = "GET";
+        _path = "/";
+        _authority = "";
+        _isHttps = false;
+        _target = default;
+        _origin = null;
+        _originFd = -1;
+        _qpack = null;
+        _qpackLength = 0;
+        _qpackRented = false;
+        _bodyLength = 0;
+        _bodySent = 0;
+        _headersWritten = false;
+        _writePending = false;
+        _pendingIsFlush = false;
+        _pendingClientWrite = default;
+        _relayHandedOff = false;
+        _relayBuf = null;
+        _closeOrigin = false;
+        _settled = 0;
+        _returned = 0;
+        _counted = false;
+        _readAwaiter = default;
+        _waitingRead = false;
+        _pausedForRoom = false;
+        _bytesSinceFlush = 0;
+        _relayHeld = 0;
+        _pendingWrite = null;
+        _bound = true;
+        unchecked
+        {
+            _epoch++;
+        }
+        if (_buf.Length == 0)
+        {
+            _buf = ArrayPool<byte>.Shared.Rent(1024);
+        }
     }
 
     private void Continue()
     {
+        if (_returned != 0 || _readEpoch != _epoch)
+        {
+            return;
+        }
+
         try
         {
             if (_waitingRead)
@@ -224,6 +336,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _waitingRead = true;
+        _readEpoch = _epoch;
         _readAwaiter = read.GetAwaiter();
         _readAwaiter.UnsafeOnCompleted(_continue);
     }
@@ -284,6 +397,7 @@ internal sealed class H3OneThreadHttpDriver
 
     private async Task FinishRequestEndAsync(ValueTask<int> read, byte[] scratch)
     {
+        int epoch = _epoch;
         int count;
         try
         {
@@ -292,7 +406,13 @@ internal sealed class H3OneThreadHttpDriver
         catch (Exception ex)
         {
             ArrayPool<byte>.Shared.Return(scratch);
-            _loop.Post(() => Fail(ex));
+            _loop.Post(() =>
+            {
+                if (_returned == 0 && _epoch == epoch)
+                {
+                    Fail(ex);
+                }
+            });
             return;
         }
 
@@ -308,11 +428,23 @@ internal sealed class H3OneThreadHttpDriver
 
         try
         {
-            _loop.Post(() => FinishRequestEnd(count, carried));
+            _loop.Post(() =>
+            {
+                if (_returned == 0 && _epoch == epoch)
+                {
+                    FinishRequestEnd(count, carried);
+                }
+            });
         }
         catch (Exception ex)
         {
-            _loop.Post(() => Fail(ex));
+            _loop.Post(() =>
+            {
+                if (_returned == 0 && _epoch == epoch)
+                {
+                    Fail(ex);
+                }
+            });
         }
     }
 
@@ -485,6 +617,7 @@ internal sealed class H3OneThreadHttpDriver
             _origin = rented;
             _origin.TcpSocket.Blocking = false;
             _originFd = (int)_origin.TcpSocket.Handle;
+            _originEpoch = _epoch;
             _loop.SetOriginHandler(_originFd, OnOriginReady);
             WriteOrigin();
             return;
@@ -494,6 +627,7 @@ internal sealed class H3OneThreadHttpDriver
         var target = _target;
         var connection = _connection;
         var token = _token;
+        int epoch = _epoch;
         // The dial receives token and always posts its result (or cancellation error) back to the loop,
         // so opt out of skipping this work item explicitly (S8949).
         _ = Task.Run(async () =>
@@ -515,6 +649,16 @@ internal sealed class H3OneThreadHttpDriver
             {
                 try
                 {
+                    if (_returned != 0 || _epoch != epoch)
+                    {
+                        if (dialed != null)
+                        {
+                            Http3OriginBridge.ReleaseFlatOrigin(connection.ServerForRunner, dialed, close: true);
+                        }
+
+                        return;
+                    }
+
                     if (error != null)
                     {
                         Fail(error);
@@ -524,6 +668,7 @@ internal sealed class H3OneThreadHttpDriver
                     _origin = dialed ?? throw new InvalidOperationException("The HTTP/1.1 origin connection was not established.");
                     _origin.TcpSocket.Blocking = false;
                     _originFd = (int)_origin.TcpSocket.Handle;
+                    _originEpoch = _epoch;
                     _loop.WatchOrigin(_originFd, OnOriginReady);
                     WriteOrigin();
                 }
@@ -582,6 +727,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 _pendingWrite = segment.AsSpan(sent, segment.Count - sent).ToArray();
                 _originFd = (int)origin.TcpSocket.Handle;
+                _originEpoch = _epoch;
                 _loop.SetOriginHandler(_originFd, OnOriginWritable);
                 _loop.ModifyOrigin(_originFd, write: true);
                 OnOriginWritable(0);
@@ -601,7 +747,7 @@ internal sealed class H3OneThreadHttpDriver
     private void OnOriginWritable(uint events)
     {
         _ = events;
-        if (_settled != 0 || _origin == null || _pendingWrite == null)
+        if (_returned != 0 || _originEpoch != _epoch || _settled != 0 || _origin == null || _pendingWrite == null)
         {
             return;
         }
@@ -654,6 +800,7 @@ internal sealed class H3OneThreadHttpDriver
 
             _pendingWrite = null;
             _loop.ModifyOrigin(_originFd, write: false);
+            _originEpoch = _epoch;
             _loop.SetOriginHandler(_originFd, OnOriginReady);
             OnOriginReady(0);
         }
@@ -675,7 +822,7 @@ internal sealed class H3OneThreadHttpDriver
     private void OnOriginReady(uint events)
     {
         _ = events;
-        if (_settled != 0 || _origin == null)
+        if (_returned != 0 || _originEpoch != _epoch || _settled != 0 || _origin == null)
         {
             return;
         }
@@ -1046,7 +1193,7 @@ internal sealed class H3OneThreadHttpDriver
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ResumeFromRoom()
     {
-        if (_settled != 0)
+        if (_returned != 0 || _settled != 0)
         {
             _pausedForRoom = false;
             return;
@@ -1094,6 +1241,7 @@ internal sealed class H3OneThreadHttpDriver
         _writePending = true;
         _pendingIsFlush = flush;
         _pendingClientWrite = write;
+        _writeEpoch = _epoch;
         if (write.IsCompleted)
         {
             OnWriteDone();
@@ -1105,6 +1253,11 @@ internal sealed class H3OneThreadHttpDriver
 
     private void OnWriteDone()
     {
+        if (_returned != 0 || _writeEpoch != _epoch || _loop is null)
+        {
+            return;
+        }
+
         if (_loop.IsCurrent)
         {
             FinishWriteDone();
@@ -1116,7 +1269,7 @@ internal sealed class H3OneThreadHttpDriver
 
     private void FinishWriteDone()
     {
-        if (_settled != 0)
+        if (_returned != 0 || _writeEpoch != _epoch || _settled != 0)
         {
             _writePending = false;
             _pendingClientWrite = default;
@@ -1178,9 +1331,10 @@ internal sealed class H3OneThreadHttpDriver
 
     private byte[] RentRelay()
     {
-        var buffer = _connection.ServerForRunner.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+        var buffer = _bufferPool!.GetBuffer(H3DataWire.BufferBytes);
         _relayBuf = buffer;
         _relayHandedOff = false;
+        _relayEpoch = _epoch;
         Interlocked.Increment(ref RelayBuffersRentedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, buffer.Length);
         Interlocked.Add(ref _relayHeld, buffer.Length);
@@ -1191,8 +1345,13 @@ internal sealed class H3OneThreadHttpDriver
     {
         Interlocked.Increment(ref RelayBuffersReturnedForTest);
         Interlocked.Add(ref RelayOutstandingBytesForTest, -buffer.Length);
+        _bufferPool!.ReturnBuffer(buffer);
+        if (_returned != 0 || _relayEpoch != _epoch)
+        {
+            return;
+        }
+
         Interlocked.Add(ref _relayHeld, -buffer.Length);
-        _connection.ServerForRunner.BufferPool.ReturnBuffer(buffer);
         if (ReferenceEquals(_relayBuf, buffer))
         {
             _relayBuf = null;
@@ -1218,14 +1377,27 @@ internal sealed class H3OneThreadHttpDriver
 
     private async Task FinishWriteAsync(ValueTask write)
     {
+        int epoch = _epoch;
         try
         {
             await write.ConfigureAwait(false);
-            _loop.Post(Succeed);
+            _loop.Post(() =>
+            {
+                if (_returned == 0 && _epoch == epoch)
+                {
+                    Succeed();
+                }
+            });
         }
         catch (Exception ex)
         {
-            _loop.Post(() => Fail(ex));
+            _loop.Post(() =>
+            {
+                if (_returned == 0 && _epoch == epoch)
+                {
+                    Fail(ex);
+                }
+            });
         }
     }
 
@@ -1297,6 +1469,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _connection.HandoffRequest(_stream, frame, _token);
+        ReturnToPool();
     }
 
     private void HandoffToFlatBeforeWrite(string reason)
@@ -1325,6 +1498,8 @@ internal sealed class H3OneThreadHttpDriver
         {
             _connection.HandoffRequest(_stream, null, _token);
         }
+
+        ReturnToPool();
     }
 
     private void HandoffAfterHead(string reason)
@@ -1350,10 +1525,12 @@ internal sealed class H3OneThreadHttpDriver
         {
             _connection.HandoffRequest(_stream, null, _token);
             Http3RequestStream.ReturnHeaderList(headers);
+            ReturnToPool();
             return;
         }
 
         _connection.HandoffOriginRelay(_stream, origin, _method, _authority, _path, _isHttps, headers, _token);
+        ReturnToPool();
     }
 
     private void CountCompletion()
@@ -1397,6 +1574,7 @@ internal sealed class H3OneThreadHttpDriver
 
         _stream.Dispose();
         _connection.ExitBackground();
+        ReturnToPool();
     }
 
     private void Fail(Exception ex)
@@ -1438,6 +1616,7 @@ internal sealed class H3OneThreadHttpDriver
 
         _stream.Dispose();
         _connection.ExitBackground();
+        ReturnToPool();
     }
 
     private void ReleaseOrigin(bool close)
@@ -1462,12 +1641,6 @@ internal sealed class H3OneThreadHttpDriver
 
     private void ReleaseBuffers()
     {
-        if (_buf.Length > 0)
-        {
-            ArrayPool<byte>.Shared.Return(_buf);
-            _buf = [];
-        }
-
         if (_relayBuf != null && !_relayHandedOff)
         {
             ReturnRelay(_relayBuf);
@@ -1480,6 +1653,40 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _qpack = null;
+    }
+
+    private void ReturnToPool()
+    {
+        if (Interlocked.Exchange(ref _returned, 1) != 0)
+        {
+            return;
+        }
+
+        ReleaseBuffers();
+        if (_headers != null)
+        {
+            Http3RequestStream.ReturnHeaderList(_headers);
+            _headers = null;
+        }
+
+        _connection = null!;
+        _stream = null!;
+        _loop = null!;
+        _origin = null;
+        _originFd = -1;
+        _filled = 0;
+        _waitingRead = false;
+        _readAwaiter = default;
+        _pendingClientWrite = default;
+        _writePending = false;
+        _pendingWrite = null;
+        if (_buf.Length > 16 * 1024)
+        {
+            ArrayPool<byte>.Shared.Return(_buf);
+            _buf = ArrayPool<byte>.Shared.Rent(1024);
+        }
+
+        DriverPool.Return(this);
     }
 
     private Http3Frame CopyFrame(ulong type, int header, int length)

@@ -201,4 +201,111 @@ public sealed class QuicSendBufferAdoptSealTests
         Assert.AreEqual(QuicSendBuffer.BlockSize, QuicSendBuffer.SlabSize(100, FrameLength, 100));
         Assert.AreEqual(QuicSendBuffer.BlockSize, QuicSendBuffer.SlabSize(QuicSendBuffer.BlockSize, FrameLength, 0));
     }
+
+    [TestMethod]
+    public void SequentialUntilBlockEndWalksForwardThenCollectKeepsTheActiveBlockOnTheLiveTail()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            byte[] payload = new byte[QuicSendBuffer.BlockSize + 80];
+            for (int i = 0; i < payload.Length; i++)
+            {
+                payload[i] = (byte)(i * 3);
+            }
+
+            send.Write(payload);
+            Assert.IsTrue(send.PooledBlockCount >= 2, "the write must span at least two slabs");
+
+            Assert.AreEqual(QuicSendBuffer.BlockSize, send.UntilBlockEnd(0));
+            Assert.AreEqual(1, send.UntilBlockEnd(QuicSendBuffer.BlockSize - 1));
+            Assert.AreEqual(send.UntilBlockEnd(QuicSendBuffer.BlockSize), send.PayloadView(QuicSendBuffer.BlockSize, out byte[] second, out int secondOffset));
+            Assert.AreEqual(payload[QuicSendBuffer.BlockSize], second[secondOffset]);
+            Assert.AreEqual(payload[^1], send.Read(payload.Length - 1, 1)[0]);
+
+            // A reverse lookup still resolves the first slab after the active block sat on the tail.
+            Assert.AreEqual(payload[0], send.Read(0, 1)[0]);
+            Assert.AreEqual(QuicSendBuffer.BlockSize, send.UntilBlockEnd(0));
+
+            send.Credit(payload.Length);
+            send.Frame(QuicSendBuffer.BlockSize);
+            send.Collect();
+            Assert.AreEqual(1, send.PooledBlockCount);
+            Assert.AreEqual(80, send.UntilBlockEnd(QuicSendBuffer.BlockSize));
+            Assert.AreEqual(payload[QuicSendBuffer.BlockSize], send.Read(QuicSendBuffer.BlockSize, 1)[0]);
+
+            send.Frame(80);
+            send.Collect();
+            Assert.AreEqual(0, send.PooledBlockCount);
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
+
+    [TestMethod]
+    public void HeaderBytesAndCopyFollowTheCachedActiveBlockAcrossARewind()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            byte[] payload = new byte[QuicSendBuffer.BlockSize + 40];
+            send.Write(payload);
+            send.Credit(payload.Length);
+            send.Frame(20);
+            send.Rewind(0);
+
+            long headers = send.HeaderBytes(0, 0, payload.Length);
+            Assert.IsTrue(headers > 0);
+            Assert.AreEqual(payload.Length, send.CopyTo(0, new byte[payload.Length]));
+            Assert.AreEqual(QuicSendBuffer.BlockSize, send.UntilBlockEnd(0));
+            Assert.AreEqual(40, send.UntilBlockEnd(QuicSendBuffer.BlockSize));
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
+
+    [TestMethod]
+    public void RetainAndReleaseRangeStayOnOneBlockWhenTheSpanDoesNotCrossABoundary()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            byte[] payload = new byte[QuicSendBuffer.BlockSize + 40];
+            send.Write(payload);
+            send.RetainRange(10, 20);
+            send.RetainRange(QuicSendBuffer.BlockSize, 8);
+            Assert.IsTrue(send.HasReferences);
+            send.ReleaseRange(10, 20);
+            send.ReleaseRange(QuicSendBuffer.BlockSize, 8);
+            Assert.IsFalse(send.HasReferences);
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
+
+    [TestMethod]
+    public void UntilBlockEndGrowsWhenTheActiveTailReceivesMoreBytes()
+    {
+        var send = new QuicSendBuffer();
+        try
+        {
+            send.Write(new byte[100]);
+            Assert.AreEqual(100, send.UntilBlockEnd(0));
+            Assert.AreEqual(40, send.UntilBlockEnd(60));
+            send.Write(new byte[50]);
+            Assert.AreEqual(150, send.UntilBlockEnd(0), "a later write into the same block must refresh the cached end");
+            Assert.AreEqual(90, send.UntilBlockEnd(60));
+            Assert.AreEqual(150, send.PayloadView(0, out _, out _));
+        }
+        finally
+        {
+            send.Discard();
+        }
+    }
 }
