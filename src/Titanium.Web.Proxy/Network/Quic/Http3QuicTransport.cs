@@ -234,6 +234,9 @@ internal sealed class Http3QuicStream : Stream
 
     internal int StreamSendUnsent => _managed?.StreamSendUnsent ?? 0;
 
+    /// <summary>The managed connection that owns this stream, or null on the platform stack.</summary>
+    internal QuicConnectionSession? ManagedSession => _managed?.Session;
+
     internal void GetStreamSendBacklog(out int unsent, out int pending)
     {
         if (_managed is not null)

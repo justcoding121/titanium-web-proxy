@@ -207,6 +207,9 @@ public sealed class ManagedQuicStream : Stream
         Type = type;
     }
 
+    /// <summary>The connection that owns this stream. The one-thread loop scopes paused writers to it.</summary>
+    internal QuicConnectionSession Session => _session;
+
     /// <summary>Gets the stream identifier.</summary>
     public long Id { get; private set; }
 

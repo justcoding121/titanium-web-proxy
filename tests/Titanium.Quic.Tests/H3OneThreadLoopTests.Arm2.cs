@@ -153,4 +153,102 @@ public sealed partial class H3OneThreadLoopTests
         await EchoOnce(pair);
         Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "an ACK/send progress turn resumes paused writers");
     }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task SessionPausedWriterIgnoresNeighbourSendProgress()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair first = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(first.Server)!;
+        await using Pair second = await ConnectOnLoop(listener, loop);
+        await EchoOnce(first);
+        await EchoOnce(second);
+        DateTime settle = DateTime.UtcNow.AddSeconds(5);
+        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
+        {
+            await Task.Delay(10);
+        }
+
+        using var added = new ManualResetEventSlim(false);
+        using var ran = new ManualResetEventSlim(false);
+        Action resume = () => ran.Set();
+        QuicConnectionSession sessionB = second.Server.SessionForTest;
+        loop.Post(() =>
+        {
+            loop.AddPausedWriter(sessionB, resume);
+            added.Set();
+        });
+        Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the session-B paused writer was registered on the loop");
+        await EchoOnce(first);
+        Assert.IsFalse(
+            ran.Wait(TimeSpan.FromMilliseconds(150)),
+            "session A send progress does not resume a writer paused on session B, paused=" + loop.PausedWriterCountForTest);
+        await EchoOnce(second);
+        Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "session B send progress resumes the writer paused on session B");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task SessionCloseResumesItsPausedWriter()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        DateTime settle = DateTime.UtcNow.AddSeconds(5);
+        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
+        {
+            await Task.Delay(10);
+        }
+
+        using var added = new ManualResetEventSlim(false);
+        using var ran = new ManualResetEventSlim(false);
+        Action resume = () => ran.Set();
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        loop.Post(() =>
+        {
+            loop.AddPausedWriter(session, resume);
+            added.Set();
+        });
+        Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
+        Assert.IsFalse(ran.Wait(TimeSpan.FromMilliseconds(150)), "the writer stays paused until the session closes or makes send progress");
+        session.Dispose();
+        Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "closing the owning session resumes its paused writer");
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task TimeoutMsUsesTheCachedDeadlineWithoutTheGate()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        await EchoOnce(pair);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop.Post(() =>
+        {
+            try
+            {
+                _ = loop.RecomputeDeadlineForTest();
+                int before = loop.DeadlineGateAcquireCountForTest;
+                int first = loop.TimeoutMsForTest();
+                int second = loop.TimeoutMsForTest();
+                Assert.AreEqual(before, loop.DeadlineGateAcquireCountForTest, "a clean deadline cache lets TimeoutMs skip the gate");
+                Assert.AreEqual(first, second, "two cached TimeoutMs reads agree");
+                done.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                done.TrySetException(error);
+            }
+        });
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
 }

@@ -842,6 +842,7 @@ internal sealed class H3OneThreadHttpDriver
         ReadBody();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ReadBody()
     {
         while (_bodySent < _bodyLength)
@@ -930,6 +931,7 @@ internal sealed class H3OneThreadHttpDriver
 
     // Sends the body bytes that are here now as one DATA frame. "drained" means that the origin socket has nothing more to
     // read, or is closed. False means that the write or the send queue makes this response wait.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool WriteAvailableBody(out bool drained)
     {
         drained = false;
@@ -1018,9 +1020,16 @@ internal sealed class H3OneThreadHttpDriver
 
     private bool BodyAtHighWater()
     {
+        // Bytes written since the last resume already fill the high-water mark, and owned relay
+        // buffers stay rented until ACK. Either check avoids the session gate on the common pause.
+        if (_bytesSinceFlush >= BodyHighWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater)
+        {
+            return true;
+        }
+
         // Owned relay buffers stay rented until the peer acknowledges the frames, so unsent
         // stream bytes drop to zero after a flush while memory is still held.
-        return BodyQueued() >= BodyHighWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater;
+        return BodyQueued() >= BodyHighWater;
     }
 
     private void PauseForRoom()
@@ -1031,9 +1040,10 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _pausedForRoom = true;
-        _loop.AddPausedWriter(_resumeFromRoom);
+        _loop.AddPausedWriter(_stream.ManagedSession, _resumeFromRoom);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ResumeFromRoom()
     {
         if (_settled != 0)
@@ -1043,10 +1053,16 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _bytesSinceFlush = 0;
-        _stream.GetStreamSendBacklog(out int unsent, out int pending);
-        if (unsent >= BodyLowWater || pending >= BodyLowWater || Volatile.Read(ref _relayHeld) >= BodyHeldHighWater)
+        if (Volatile.Read(ref _relayHeld) >= BodyHeldHighWater)
         {
-            _loop.AddPausedWriter(_resumeFromRoom);
+            _loop.AddPausedWriter(_stream.ManagedSession, _resumeFromRoom);
+            return;
+        }
+
+        _stream.GetStreamSendBacklog(out int unsent, out int pending);
+        if (unsent >= BodyLowWater || pending >= BodyLowWater)
+        {
+            _loop.AddPausedWriter(_stream.ManagedSession, _resumeFromRoom);
             return;
         }
 
@@ -1359,7 +1375,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         CountCompletion();
-        _loop.RemovePausedWriter(_resumeFromRoom);
+        _loop.RemovePausedWriter(_stream.ManagedSession, _resumeFromRoom);
         ReleaseOrigin(close: _closeOrigin || (_origin?.Stream.IsClosed ?? true));
         ReleaseBuffers();
         if (_headers != null)
@@ -1390,7 +1406,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        _loop.RemovePausedWriter(_resumeFromRoom);
+        _loop.RemovePausedWriter(_stream.ManagedSession, _resumeFromRoom);
         UnwatchOrigin();
         ReleaseOrigin(close: true);
         ReleaseBuffers();
