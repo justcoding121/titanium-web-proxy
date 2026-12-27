@@ -319,7 +319,7 @@ internal sealed class Http3QuicStream : Stream
 
         // Payload and FIN in one STREAM frame in one packet. The two-call form this replaces (write, then complete) sealed a
         // data packet and then a zero-length FIN-only packet for every request and every response.
-        return _managed!.WriteAsync(buffer, completeWrites: true, cancellationToken);
+        return _managed!.WriteCore(buffer, completeWrites: true, cancellationToken);
     }
 
     public override void Flush()
@@ -384,7 +384,7 @@ internal sealed class Http3QuicStream : Stream
             return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, cancellationToken);
-        return _managed!.WriteAsync(buffer, completeWrites: false, cancellationToken);
+        return _managed!.WriteCore(buffer, completeWrites: false, cancellationToken);
     }
 
     public override ValueTask DisposeAsync()

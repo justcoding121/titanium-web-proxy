@@ -420,7 +420,11 @@ public sealed class ManagedQuicStream : Stream
     // RS0026: the two overloads take their last parameter as optional exactly as QuicStream does, because the shape is the
     // platform type's. Source that names all three arguments is unambiguous, and the two-argument call binds the older
     // overload by arity, so nothing that compiled before changes meaning.
-    public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken = default)
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken = default) =>
+        WriteCore(buffer, completeWrites, cancellationToken);
+
+    /// <summary>Direct write that stays off the public <see cref="WriteAsync(ReadOnlyMemory{byte}, bool, CancellationToken)"/> entry.</summary>
+    internal ValueTask WriteCore(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_session.TryGetPeerStop((ulong)Id, out long peerStop))

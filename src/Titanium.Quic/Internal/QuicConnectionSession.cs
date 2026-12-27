@@ -150,6 +150,13 @@ internal sealed class QuicConnectionSession : IDisposable
     // 1 while a no-wait flush is already posted to the owning loop. Extra writers coalesce onto that one flag.
     private int _loopFlushPending;
 
+    // Snapshot of HasPendingTransmit, published under the gate after a drain or an idle flush. The owning loop
+    // reads this after a flush so NotePendingSend does not take the gate a second time.
+    private int _pendingTransmit;
+
+    // Count of writers parked in WaitForStreamSendRoom. NotifyStreamSendRoom skips the gate when this is zero.
+    private int _sendRoomWaitCount;
+
     /// <summary>The one-thread loop that owns this session, or null.</summary>
     internal object? OneThreadLoop => Volatile.Read(ref _oneThreadLoop);
 
@@ -164,6 +171,10 @@ internal sealed class QuicConnectionSession : IDisposable
             }
         }
     }
+
+    /// <summary>Last published pending-transmit snapshot. Read without the gate after a loop flush.</summary>
+    internal bool HasPendingTransmitFast =>
+        Volatile.Read(ref _disposedFlag) == 0 && Volatile.Read(ref _pendingTransmit) != 0;
 
     /// <summary>Test hook. When true, <see cref="HasPendingTransmitForTest"/> reports no staged packet.</summary>
     internal bool HidePendingTransmitForTest;
@@ -1302,17 +1313,24 @@ internal sealed class QuicConnectionSession : IDisposable
             var wait = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _sendRoomWaits ??= [];
             _sendRoomWaits.Add((streamId, wait));
+            Volatile.Write(ref _sendRoomWaitCount, _sendRoomWaits.Count);
             return new ValueTask(wait.Task);
         }
     }
 
     internal void NotifyStreamSendRoom()
     {
+        if (Volatile.Read(ref _sendRoomWaitCount) == 0)
+        {
+            return;
+        }
+
         List<TaskCompletionSource<bool>>? done = null;
         lock (_gate)
         {
             if (_sendRoomWaits is null || _sendRoomWaits.Count == 0)
             {
+                Volatile.Write(ref _sendRoomWaitCount, 0);
                 return;
             }
 
@@ -1326,6 +1344,8 @@ internal sealed class QuicConnectionSession : IDisposable
                     _sendRoomWaits.RemoveAt(i);
                 }
             }
+
+            Volatile.Write(ref _sendRoomWaitCount, _sendRoomWaits.Count);
         }
 
         if (done is null)
@@ -1554,8 +1574,15 @@ internal sealed class QuicConnectionSession : IDisposable
     internal long NextTimeoutTicksFast() => Volatile.Read(ref _nextTimeoutTicks);
 
     // The caller holds _gate.
+    private void PublishPendingTransmitLocked() =>
+        Volatile.Write(ref _pendingTransmit, !_disposed && _core.HasPendingTransmit() ? 1 : 0);
+
+    // The caller holds _gate.
     private void PublishNextTimeoutLocked()
     {
+        // Keep the lock-free pending-transmit snapshot current on every gate-held mutation that already
+        // publishes a deadline. NotePendingSend reads the snapshot after a loop flush.
+        PublishPendingTransmitLocked();
         DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
         long ticks = due is DateTimeOffset value ? value.UtcTicks : 0;
         if (ticks == Volatile.Read(ref _nextTimeoutTicks))
@@ -3161,6 +3188,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             if (!HasDirty && !_core.HasPendingTransmit())
             {
+                PublishPendingTransmitLocked();
                 return false;
             }
 
@@ -4164,6 +4192,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             Interlocked.Exchange(ref _actorState, ActorIdle);
+            PublishPendingTransmitLocked();
             idle = _flushIdle;
             _flushIdle = null;
         }
@@ -4183,6 +4212,7 @@ internal sealed class QuicConnectionSession : IDisposable
         if (_disposed)
         {
             Interlocked.Exchange(ref _actorState, ActorIdle);
+            PublishPendingTransmitLocked();
             TaskCompletionSource<bool>? dead = _flushIdle;
             _flushIdle = null;
             return dead;
@@ -4213,6 +4243,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return null;
         }
 
+        PublishPendingTransmitLocked();
         TaskCompletionSource<bool>? idle = _flushIdle;
         _flushIdle = null;
         return idle;
@@ -4832,6 +4863,8 @@ internal sealed class QuicConnectionSession : IDisposable
             _disposed = true;
             Volatile.Write(ref _disposedFlag, 1);
             Volatile.Write(ref _alive, 0);
+            Volatile.Write(ref _pendingTransmit, 0);
+            Volatile.Write(ref _sendRoomWaitCount, 0);
             DropDirtyLocked(new ObjectDisposedException(nameof(QuicConnectionSession)));
             wakes = new List<ManagedQuicStream.ReadOp>();
             lock (_streamsLock)
@@ -5188,6 +5221,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         // A send in this drain can arm a loss deadline, and the receive loop reads the deadline without the gate.
         PublishNextTimeoutLocked();
+        PublishPendingTransmitLocked();
         return count;
     }
 

@@ -702,6 +702,26 @@ public sealed class QuicConnectionSessionTests
         session.ReleaseAcknowledgement();
         Assert.AreEqual(transport.LocalEndpoint, session.LocalEndPoint);
         Assert.IsFalse(session.HasPendingTransmit);
+        Assert.IsFalse(session.HasPendingTransmitFast);
+        session.NotifyStreamSendRoom();
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+    }
+
+    [TestMethod]
+    public async Task PendingTransmitFastPathMatchesTheLockedCheckAfterALoopFlush()
+    {
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = NewStartedSession(core, transport);
+        await session.FlushOnLoop();
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
+        await session.FlushOnLoop();
+        Assert.AreEqual(session.HasPendingTransmit, session.HasPendingTransmitFast);
+        session.FinishReceiveOnLoop();
+        session.FlushPeerAccept();
+        session.NotifyStreamSendRoom();
+        session.Dispose();
+        Assert.IsFalse(session.HasPendingTransmitFast);
     }
 
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
