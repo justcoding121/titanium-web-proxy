@@ -4093,6 +4093,17 @@ internal static class OneThreadLoopEnvTest
     {
         Environment.SetEnvironmentVariable("TITANIUM_H3_ONE_THREAD_LOOP", value);
         Type? gate = Type.GetType("Titanium.Quic.H3OneThreadGate, Titanium.Quic");
-        gate?.GetMethod("ResetForTest", BindingFlags.Static | BindingFlags.NonPublic)?.Invoke(null, null);
+        if (gate is null)
+        {
+            throw new InvalidOperationException("Titanium.Quic.H3OneThreadGate was not found.");
+        }
+
+        MethodInfo? reset = gate.GetMethod("ResetForTest", BindingFlags.Static | BindingFlags.NonPublic);
+        if (reset is null)
+        {
+            throw new InvalidOperationException("H3OneThreadGate.ResetForTest was not found.");
+        }
+
+        reset.Invoke(null, null);
     }
 }

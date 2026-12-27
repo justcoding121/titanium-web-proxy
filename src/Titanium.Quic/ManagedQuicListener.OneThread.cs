@@ -1003,7 +1003,14 @@ public sealed partial class ManagedQuicListener
                     FlushPendingSends();
                     for (int again = 0; again < OneThreadFlushAgainLimit; again++)
                     {
-                        if (_pausedWriters.Count == 0 || !_sendProgressDirty)
+                        if (_pausedWriters.Count == 0)
+                        {
+                            // Drop a leftover progress bit so a writer that pauses later waits for a new ACK, flush, origin read, or timeout.
+                            _sendProgressDirty = false;
+                            break;
+                        }
+
+                        if (!_sendProgressDirty)
                         {
                             break;
                         }

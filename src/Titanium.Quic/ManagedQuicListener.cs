@@ -2236,14 +2236,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         // timer here would wake the timer thread on every send/deadline change for no gain.
         if (tracked.Loop is not null)
         {
-            lock (_deadlineGate)
-            {
-                if (ReferenceEquals(_minHolder, tracked))
-                {
-                    _deadlineDirty = true;
-                }
-            }
-
+            // Loop-owned sessions keep their deadlines on the loop. The listener cache is unused while the one-thread loops run.
             PublishLoopDeadline(tracked, dueTicks);
             return;
         }

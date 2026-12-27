@@ -1,4 +1,4 @@
-﻿#pragma warning disable CA1416
+#pragma warning disable CA1416
 using System;
 using System.Net.Quic;
 using System.Security.Cryptography.X509Certificates;
