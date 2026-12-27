@@ -1092,7 +1092,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         // The flush this wake owes, taken here so the loop does not drop the gate and take it again two instructions
         // later against the readers this pass just detached. Nothing queued means nothing is taken at all.
-        if (!HasDirty && !_core.HasPendingTransmit())
+        if (!HasDirty && !HasPendingTransmitFast && !_core.HasPendingTransmit())
         {
             return;
         }
@@ -3247,7 +3247,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (state == ActorIdle)
         {
-            if (!HasDirty && !_core.HasPendingTransmit())
+            if (!HasDirty && !HasPendingTransmitFast && !_core.HasPendingTransmit())
             {
                 PublishPendingTransmitLocked();
                 return false;
