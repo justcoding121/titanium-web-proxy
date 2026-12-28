@@ -271,8 +271,8 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             }
 
             var frame = _recv.AsSpan(9, length);
-            Consume(total);
             Dispatch(type, flags, streamId, frame);
+            Consume(total);
         }
     }
 

@@ -135,6 +135,41 @@ public sealed class H3OneThreadH2PoolAndDriverTests
     }
 
     [TestMethod]
+    public void Request_CoalescedHeadersAndDataFramesAreNotCorruptedByBufferShift()
+    {
+        var output = new MemoryStream();
+        var stream = new Http3QuicStream(output, requiresExplicitFlush: false, atReadEnd: true);
+        using var connection = new H3OneThreadH2Connection();
+        var completed = 0;
+        Exception? failed = null;
+        var request = new H3OneThreadH2Request(null, stream, default,
+            _ => completed++, (_, ex) => failed = ex);
+        Assert.IsTrue(connection.TryOpenStream("GET", "https", "example.test", "/",
+            Array.Empty<(string, string)>(), request, out var id));
+        request.Bind(id, null);
+        _ = connection.TakeOutput();
+
+        var headers = Frame(Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, id,
+            HpackResponseWithContentLength(200, 11));
+        var data = Frame(Http2FrameType.Data, (byte)Http2FrameFlag.EndStream, id, "hello world"u8);
+        var coalesced = new byte[headers.Length + data.Length];
+        headers.CopyTo(coalesced, 0);
+        data.CopyTo(coalesced, headers.Length);
+        connection.OnPlaintext(coalesced);
+
+        Assert.IsNull(failed);
+        Assert.AreEqual(1, completed);
+        var frames = ParseH3Frames(output.ToArray());
+        Assert.AreEqual(2, frames.Count);
+        Assert.AreEqual(Http3FrameType.Headers, frames[0].Type);
+        Assert.AreEqual(Http3FrameType.Data, frames[1].Type);
+        Assert.AreEqual("hello world", Encoding.ASCII.GetString(frames[1].Payload));
+        var decoded = QpackDecoder.Decode(frames[0].Payload);
+        Assert.AreEqual("200", decoded.First(h => h.Name == ":status").Value);
+        Assert.AreEqual("11", decoded.First(h => h.Name == "content-length").Value);
+    }
+
+    [TestMethod]
     public void Request_RelaysInterimHeadersTrailersAndEmptyEnd()
     {
         var output = new MemoryStream();
@@ -371,6 +406,26 @@ public sealed class H3OneThreadH2PoolAndDriverTests
         stream.WriteByte(0);
         WriteString(stream, ":status");
         WriteString(stream, status.ToString());
+        return stream.ToArray();
+    }
+
+    private static byte[] HpackResponseWithContentLength(int status, int contentLength)
+    {
+        using var stream = new MemoryStream();
+        if (status == 200)
+        {
+            stream.WriteByte(0x88);
+        }
+        else
+        {
+            stream.WriteByte(0);
+            WriteString(stream, ":status");
+            WriteString(stream, status.ToString());
+        }
+
+        stream.WriteByte(0x0f);
+        stream.WriteByte(0x0d);
+        WriteString(stream, contentLength.ToString());
         return stream.ToArray();
     }
 
