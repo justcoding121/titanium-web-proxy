@@ -192,6 +192,48 @@ public sealed partial class H3OneThreadLoopTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task SessionPausedWriterResumeClearsTheSessionFlag()
+    {
+        RequireLinuxLoop();
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate);
+        await using Pair pair = await Connect(listener);
+        ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
+        QuicConnectionSession session = pair.Server.SessionForTest;
+        await EchoOnce(pair);
+        DateTime settle = DateTime.UtcNow.AddSeconds(5);
+        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
+        {
+            await Task.Delay(10);
+        }
+
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            using var added = new ManualResetEventSlim(false);
+            using var ran = new ManualResetEventSlim(false);
+            Action resume = () => ran.Set();
+            loop.Post(() =>
+            {
+                loop.AddPausedWriter(session, resume);
+                added.Set();
+            });
+            Assert.IsTrue(added.Wait(TimeSpan.FromSeconds(5)), "the paused writer was registered on the loop");
+            Assert.IsTrue(session.HasLoopPausedWriters, "a paused writer is visible on the session");
+            await EchoOnce(pair);
+            Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "send progress resumes the paused writer");
+            settle = DateTime.UtcNow.AddSeconds(5);
+            while (session.HasLoopPausedWriters && DateTime.UtcNow < settle)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsFalse(session.HasLoopPausedWriters, "resuming the writer clears the session pause flag");
+            Assert.AreEqual(0, loop.PausedWriterCountForTest, "no paused writer stays registered on the loop");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task SessionCloseResumesItsPausedWriter()
     {
         RequireLinuxLoop();

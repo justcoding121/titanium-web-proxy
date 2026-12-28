@@ -178,8 +178,11 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void NoteLoopPausedWriter(int delta)
     {
-        int next = Volatile.Read(ref _loopPausedWriters) + delta;
-        Volatile.Write(ref _loopPausedWriters, next < 0 ? 0 : next);
+        int next = Interlocked.Add(ref _loopPausedWriters, delta);
+        if (next < 0)
+        {
+            Interlocked.Exchange(ref _loopPausedWriters, 0);
+        }
     }
 
     /// <summary>The one-thread loop that owns this session, or null.</summary>

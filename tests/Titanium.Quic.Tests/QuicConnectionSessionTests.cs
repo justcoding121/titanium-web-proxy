@@ -823,6 +823,13 @@ public sealed class QuicConnectionSessionTests
         Assert.IsFalse(session.HasLoopPausedWriters);
         session.NoteLoopPausedWriter(-3);
         Assert.IsFalse(session.HasLoopPausedWriters);
+        for (int cycle = 0; cycle < 4; cycle++)
+        {
+            session.NoteLoopPausedWriter(2);
+            Assert.IsTrue(session.HasLoopPausedWriters);
+            session.NoteLoopPausedWriter(-2);
+            Assert.IsFalse(session.HasLoopPausedWriters);
+        }
     }
 
     private static QuicConnectionSession NewStartedSession(QuicConnectionCore core, FakeTransport transport)
