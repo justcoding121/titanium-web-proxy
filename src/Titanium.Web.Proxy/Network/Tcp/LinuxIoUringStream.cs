@@ -11,8 +11,9 @@ using Titanium.Tls;
 namespace Titanium.Web.Proxy.Network.Tcp;
 
 /// <summary>
-/// Linux TCP stream over a single-issuer <c>io_uring</c> reactor. The multishot receive is armed on the
-/// first read, after the accept path's zero-byte receive has completed. A failed arm keeps the epoll stream.
+/// Linux TCP stream over a single-issuer <c>io_uring</c> reactor. A single-shot provided-buffer receive is
+/// armed on demand while a read is parked, after the accept path's zero-byte receive has completed, so a
+/// backpressured connection cannot hold the shard's whole provided buffer ring. A failed arm keeps the epoll stream.
 /// </summary>
 internal sealed class LinuxIoUringStream : Stream, ISyscallTransport, IPendingByteSource
 {
