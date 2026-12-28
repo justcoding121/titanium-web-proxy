@@ -1575,7 +1575,7 @@ public sealed class ManagedQuicStream : Stream
             throw new InvalidOperationException("A write is already waiting for send room on this stream.");
         }
 
-        if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
+        if (!TrySendWrite(ref buffer, ref completeWrites, ref ownedBuffer, ref returner, ref ownedOffset))
         {
             return ParkSendPause(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
         }
@@ -1583,14 +1583,30 @@ public sealed class ManagedQuicStream : Stream
         return default;
     }
 
-    private bool TrySendWrite(ReadOnlyMemory<byte> buffer, bool completeWrites, byte[]? ownedBuffer, Action<byte[]>? returner, int ownedOffset)
+    private bool TrySendWrite(ref ReadOnlyMemory<byte> buffer, ref bool completeWrites, ref byte[]? ownedBuffer, ref Action<byte[]>? returner, ref int ownedOffset)
     {
         if (ownedBuffer is not null)
         {
             return _session.SendAndScheduleFlushOwned(this, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
         }
 
-        return _session.SendAndScheduleFlush(this, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
+        while (true)
+        {
+            var span = buffer.Span;
+            var chunkLength = span.Length > QuicBufferCache.StreamBytes ? QuicBufferCache.StreamBytes : span.Length;
+            var last = chunkLength == span.Length;
+            if (!_session.SendAndScheduleFlush(this, span.Slice(0, chunkLength), completeWrites && last, ref _writesCompleted, ref _written))
+            {
+                return false;
+            }
+
+            if (last)
+            {
+                return true;
+            }
+
+            buffer = buffer.Slice(chunkLength);
+        }
     }
 
     private bool TryStageSmall(ReadOnlySpan<byte> data, bool fin)
@@ -2041,7 +2057,7 @@ public sealed class ManagedQuicStream : Stream
             AfterDisarmSendPauseForTest?.Invoke();
             _pausedToken.ThrowIfCancellationRequested();
             handedToSend = true;
-            if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
+            if (!TrySendWrite(ref buffer, ref completeWrites, ref ownedBuffer, ref returner, ref ownedOffset))
             {
                 _pausedWrite = buffer;
                 _pausedFin = completeWrites ? 1 : 0;

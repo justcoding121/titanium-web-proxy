@@ -168,9 +168,13 @@ internal sealed class QuicBufferCache
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    /// <summary>Test hook: reports each stream-slot rent size so a test can assert no rent exceeds the slot.</summary>
+    internal static Action<int>? OnStreamRentForTest;
+
     /// <summary>Rents a 64 KiB stream send buffer, reusing a returned one when the pool has it. Thread-safe: the send path rents outside the connection gate.</summary>
     internal byte[] RentStream(int minimum)
     {
+        OnStreamRentForTest?.Invoke(minimum);
         if (minimum > StreamBytes)
         {
             return System.Buffers.ArrayPool<byte>.Shared.Rent(minimum);

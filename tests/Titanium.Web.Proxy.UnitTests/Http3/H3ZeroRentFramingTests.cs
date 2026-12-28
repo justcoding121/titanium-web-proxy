@@ -236,7 +236,10 @@ public sealed class H3ZeroRentFramingTests
         // (header + payload + CRLF) must both stay at or below it so neither lands on the LOH.
         Assert.AreEqual(64 * 1024, H3FlatRequestRunner.CoalescedResponseBytes);
         Assert.IsTrue(H3FlatRequestRunner.CoalescedResponseBytes <= 65_536);
-        Assert.AreEqual(H3FlatRequestRunner.CoalescedResponseBytes - H3FlatRequestRunner.ChunkFramingOverhead,
+        Assert.AreEqual(16 * 1024, H3FlatRequestRunner.RelayPendingBytes,
+            "the pending chunk buffer held across awaits stays at the 16 KiB relay unit");
+        Assert.IsTrue(H3FlatRequestRunner.RelayPendingBytes <= 65_536);
+        Assert.AreEqual(H3FlatRequestRunner.RelayPendingBytes - H3FlatRequestRunner.ChunkFramingOverhead,
             H3FlatRequestRunner.MaxInlineChunkPayload);
         Assert.IsTrue(H3FlatRequestRunner.ChunkFramingOverhead + H3FlatRequestRunner.MaxInlineChunkPayload <= 65_536,
             "the inline chunk scratch must stay on the SOH");

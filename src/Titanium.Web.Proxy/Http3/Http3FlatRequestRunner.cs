@@ -49,8 +49,10 @@ internal sealed class H3FlatRequestRunner
     private static readonly H3ShardedPool<H3FlatRequestRunner> RunnerPool =
         new(PoolCapacity, static () => new H3FlatRequestRunner());
 
+    private const int InitialBufferBytes = 4096;
+
     private readonly Action _continue;
-    private byte[] _buf = new byte[4096];
+    private byte[] _buf = new byte[InitialBufferBytes];
     private bool _wide;
 
     private Http3Connection _connection = null!;
@@ -1344,7 +1346,7 @@ internal sealed class H3FlatRequestRunner
         var origin = _origin?.Stream.Transport;
         if (origin == null)
             return;
-        var pending = ArrayPool<byte>.Shared.Rent(CoalescedResponseBytes);
+        var pending = ArrayPool<byte>.Shared.Rent(RelayPendingBytes);
         var filled = 0;
         try
         {
@@ -1636,9 +1638,15 @@ internal sealed class H3FlatRequestRunner
     // the LOH. The chunk framing (hex length line + trailing CRLF) is reserved out of the same
     // budget so a coalesced chunk is written from one buffer with no second copy.
     internal const int CoalescedResponseBytes = 64 * 1024;
+    internal const int MaxSohRentBytes = 65_536;
     internal const int ChunkHeaderMax = 10; // 8 hex digits + CRLF
     internal const int ChunkFramingOverhead = ChunkHeaderMax + 2; // + trailing CRLF
-    internal const int MaxInlineChunkPayload = CoalescedResponseBytes - ChunkFramingOverhead;
+
+    // The pending buffer in CopyH3BodyAsChunksAsync is held across awaits, so it stays at the
+    // 16 KiB relay unit instead of the 64 KiB coalescing budget. The chunk framing is reserved out
+    // of that budget so a coalesced chunk still fits one buffer with no second copy.
+    internal const int RelayPendingBytes = 16 * 1024;
+    internal const int MaxInlineChunkPayload = RelayPendingBytes - ChunkFramingOverhead;
 
     private async Task WriteH3HeadersAsync(bool completeWrites)
     {
@@ -1650,6 +1658,7 @@ internal sealed class H3FlatRequestRunner
 
         var qpackLen = _qpackLength > 0 && _qpackLength <= _qpack.Length ? _qpackLength : _qpack.Length;
         var wire = ArrayPool<byte>.Shared.Rent(Math.Max(32 + qpackLen, 64));
+        OnBodyWireRentForTest?.Invoke(wire.Length);
         try
         {
             var n = FrameCodec.Write(wire, Http3FrameType.Headers, _qpack.AsSpan(0, qpackLen));
@@ -1708,7 +1717,14 @@ internal sealed class H3FlatRequestRunner
 
         var qpackLen = _qpackLength > 0 && _qpackLength <= _qpack.Length ? _qpackLength : _qpack.Length;
         var packed = 16 + qpackLen + (body.Length > 0 ? 16 + body.Length : 0);
+        if (packed > MaxSohRentBytes)
+        {
+            await WriteH3BodyInSohPiecesAsync(body).ConfigureAwait(false);
+            return;
+        }
+
         var wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
+        OnBodyWireRentForTest?.Invoke(wire.Length);
         try
         {
             var n = FrameCodec.Write(wire, Http3FrameType.Headers, _qpack.AsSpan(0, qpackLen));
@@ -1721,6 +1737,52 @@ internal sealed class H3FlatRequestRunner
         {
             ArrayPool<byte>.Shared.Return(wire);
         }
+    }
+
+    /// <summary>
+    ///     Writes a response whose HEADERS and DATA frames do not fit one SOH rent. The HEADERS frame
+    ///     and the DATA frame header come from small rents and the payload is written in
+    ///     <see cref="MaxSohRentBytes" /> pieces, with FIN attached to the last piece, so no rent
+    ///     reaches the large-object heap.
+    /// </summary>
+    private async Task WriteH3BodyInSohPiecesAsync(ReadOnlyMemory<byte> body)
+    {
+        await WriteH3HeadersAsync(completeWrites: false).ConfigureAwait(false);
+
+        var header = ArrayPool<byte>.Shared.Rent(16);
+        OnBodyWireRentForTest?.Invoke(header.Length);
+        try
+        {
+            var headerLength = FrameCodec.WriteHeader(header, Http3FrameType.Data, (ulong)body.Length);
+            await _stream.WriteAsync(header.AsMemory(0, headerLength), completeWrites: false, _token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
+
+        var remaining = body;
+        while (remaining.Length > MaxSohRentBytes)
+        {
+            await _stream.WriteAsync(remaining.Slice(0, MaxSohRentBytes), completeWrites: false, _token).ConfigureAwait(false);
+            remaining = remaining.Slice(MaxSohRentBytes);
+        }
+
+        await _stream.WriteAsync(remaining, completeWrites: true, _token).ConfigureAwait(false);
+        MarkResponseWritten(complete: true);
+    }
+
+    /// <summary>Test hook: reports each wire buffer length rented by <see cref="WriteH3BodyAsync" />.</summary>
+    internal static Action<int>? OnBodyWireRentForTest;
+
+    /// <summary>Test hook: runs <see cref="WriteH3BodyAsync" /> on a fresh runner backed by the supplied stream.</summary>
+    internal static Task WriteBodyForTestAsync(Http3QuicStream stream, byte[] qpack, ReadOnlyMemory<byte> body)
+    {
+        var runner = new H3FlatRequestRunner();
+        runner._stream = stream;
+        runner._qpack = qpack;
+        runner._qpackLength = qpack.Length;
+        return runner.WriteH3BodyAsync(body);
     }
 
     private async Task WriteH3StatusAsync(int status)
@@ -2418,8 +2480,24 @@ internal sealed class H3FlatRequestRunner
         _h2 = false;
         _authority = null;
         _isHttps = false;
+        if (_wide)
+        {
+            ArrayPool<byte>.Shared.Return(_buf);
+            _buf = new byte[InitialBufferBytes];
+            _wide = false;
+        }
+
         RunnerPool.Return(this);
     }
+
+    /// <summary>Test hook: length of the runner's replay buffer while it is out of the pool.</summary>
+    internal int BufferLengthForTest => _buf.Length;
+
+    /// <summary>Test hook: whether the runner's replay buffer outgrew the initial small buffer.</summary>
+    internal bool WideForTest => _wide;
+
+    /// <summary>Test hook: grows the replay buffer through the same path a large frame uses.</summary>
+    internal void GrowBufferForTest(int need) => Grow(need);
 }
 
 /// <summary>

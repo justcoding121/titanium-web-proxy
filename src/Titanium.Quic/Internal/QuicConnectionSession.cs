@@ -2711,6 +2711,30 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool SendAndScheduleFlush(ManagedQuicStream? stream, ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
     {
+        if (data.Length > QuicBufferCache.StreamBytes)
+        {
+            var offset = 0;
+            while (offset < data.Length)
+            {
+                var chunkLength = Math.Min(QuicBufferCache.StreamBytes, data.Length - offset);
+                var last = offset + chunkLength == data.Length;
+                if (!SendAndScheduleFlushSingle(stream, streamId, data.Slice(offset, chunkLength), completeWrites && last, ref writesCompleted, ref written))
+                {
+                    return false;
+                }
+
+                offset += chunkLength;
+            }
+
+            return true;
+        }
+
+        return SendAndScheduleFlushSingle(stream, streamId, data, completeWrites, ref writesCompleted, ref written);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool SendAndScheduleFlushSingle(ManagedQuicStream? stream, ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
+    {
         byte[]? owned = null;
         int ownedLength = 0;
         if (data.Length >= CopyOutsideLockBytes)
