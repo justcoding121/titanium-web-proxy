@@ -123,6 +123,7 @@ internal sealed class H3OneThreadHttpDriver
     private bool _isHttps;
     private Http3OriginBridge.FlatOriginTarget _target;
     private TcpServerConnection? _origin;
+    private H3OneThreadOriginTls? _originTls;
     private int _originFd = -1;
     private byte[]? _qpack;
     private int _qpackLength;
@@ -245,6 +246,7 @@ internal sealed class H3OneThreadHttpDriver
         _isHttps = false;
         _target = default;
         _origin = null;
+        _originTls = null;
         _originFd = -1;
         _qpack = null;
         _qpackLength = 0;
@@ -267,6 +269,7 @@ internal sealed class H3OneThreadHttpDriver
         _bytesSinceFlush = 0;
         _relayHeld = 0;
         _pendingWrite = null;
+        _pendingPlain = null;
         _bound = true;
         unchecked
         {
@@ -586,15 +589,6 @@ internal sealed class H3OneThreadHttpDriver
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
             _connection.EndPointForRunner, authority, _isHttps, _connection.AuthorityCache);
-        if (_target.IsHttps)
-        {
-            var frame = CopyFrame(type, header, (int)length);
-            Http3RequestStream.ReturnHeaderList(_headers);
-            _headers = null;
-            HandoffBeforeWrite(frame, "https-origin");
-            return;
-        }
-
         OpenOrigin();
     }
 
@@ -612,15 +606,24 @@ internal sealed class H3OneThreadHttpDriver
 
     private void OpenOriginCore()
     {
-        if (H3OneThreadOriginPool.TryRent(_loop, _target, out var rented) && rented != null)
+        if (H3OneThreadOriginPool.TryRent(_loop, _target, out var rented, out var rentedTls) && rented != null)
         {
             _origin = rented;
-            _origin.TcpSocket.Blocking = false;
-            _originFd = (int)_origin.TcpSocket.Handle;
-            _originEpoch = _epoch;
-            _loop.SetOriginHandler(_originFd, OnOriginReady);
-            WriteOrigin();
-            return;
+            _originTls = rentedTls;
+            if (_target.IsHttps && _originTls == null)
+            {
+                Http3OriginBridge.ReleaseFlatOrigin(_connection.ServerForRunner, _origin, close: true);
+                _origin = null;
+            }
+            else
+            {
+                _origin.TcpSocket.Blocking = false;
+                _originFd = (int)_origin.TcpSocket.Handle;
+                _originEpoch = _epoch;
+                _loop.SetOriginHandler(_originFd, OnOriginReady);
+                WriteOrigin();
+                return;
+            }
         }
 
         var loop = _loop;
@@ -666,6 +669,14 @@ internal sealed class H3OneThreadHttpDriver
                     }
 
                     _origin = dialed ?? throw new InvalidOperationException("The HTTP/1.1 origin connection was not established.");
+                    if (target.IsHttps && !TryAttachOriginTls())
+                    {
+                        Http3OriginBridge.ReleaseFlatOrigin(connection.ServerForRunner, _origin, close: true);
+                        _origin = null;
+                        HandoffHttpsOrigin("https-origin-detach");
+                        return;
+                    }
+
                     _origin.TcpSocket.Blocking = false;
                     _originFd = (int)_origin.TcpSocket.Handle;
                     _originEpoch = _epoch;
@@ -689,6 +700,17 @@ internal sealed class H3OneThreadHttpDriver
         {
             Http3OriginBridge.WriteFlatRequest(builder, _method, _path, _target.HostHeader, _headers!);
             var segment = builder.GetBuffer();
+            if (_originTls != null)
+            {
+                if (!WriteOriginTls(segment.AsSpan()))
+                {
+                    return;
+                }
+
+                OnOriginReady(0);
+                return;
+            }
+
             var sent = 0;
             while (sent < segment.Count)
             {
@@ -742,12 +764,165 @@ internal sealed class H3OneThreadHttpDriver
         OnOriginReady(0);
     }
 
+    private bool FlushOriginTls()
+    {
+        var origin = _origin!;
+        var tls = _originTls!;
+        while (tls.HasPendingWrite)
+        {
+            bool ready;
+            int n;
+            try
+            {
+                ready = TrySend(origin.TcpSocket, tls.PendingWrite, out n);
+            }
+            catch (Exception ex)
+            {
+                FailOrHandoffBeforeHead(ex, "origin-send-failed");
+                return false;
+            }
+
+            if (!ready)
+            {
+                _originFd = (int)origin.TcpSocket.Handle;
+                _originEpoch = _epoch;
+                _loop.SetOriginHandler(_originFd, OnOriginWritable);
+                _loop.ModifyOrigin(_originFd, write: true);
+                return false;
+            }
+
+            if (n <= 0)
+            {
+                if (TryHandoffOriginBeforeHead("origin-send-closed"))
+                {
+                    return false;
+                }
+
+                Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin write closed."));
+                return false;
+            }
+
+            tls.AdvancePending(n);
+        }
+
+        return true;
+    }
+
+    private bool WriteOriginTls(ReadOnlySpan<byte> plaintext)
+    {
+        var tls = _originTls!;
+        int offset = 0;
+        while (offset < plaintext.Length || tls.HasPendingWrite)
+        {
+            if (!tls.HasPendingWrite)
+            {
+                int consumed = tls.ProtectAvailable(plaintext.Slice(offset));
+                if (consumed < 0)
+                {
+                    if (TryHandoffOriginBeforeHead("https-origin-protect"))
+                    {
+                        return false;
+                    }
+
+                    Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin TLS protect failed."));
+                    return false;
+                }
+
+                if (consumed == 0)
+                {
+                    Fail(new Http3StreamException(Http3ErrorCode.InternalError, "The origin TLS protect made no progress."));
+                    return false;
+                }
+
+                offset += consumed;
+            }
+
+            if (!FlushOriginTls())
+            {
+                if (offset < plaintext.Length)
+                {
+                    _pendingPlain = plaintext.Slice(offset).ToArray();
+                }
+
+                return false;
+            }
+        }
+
+        _pendingPlain = null;
+        return true;
+    }
+
+    private bool TryAttachOriginTls()
+    {
+        if (_origin == null)
+        {
+            return false;
+        }
+
+        _originTls = H3OneThreadOriginTls.TryAttach(_origin);
+        return _originTls != null;
+    }
+
+    private void HandoffHttpsOrigin(string reason)
+    {
+        if (_filled >= 2
+            && FrameCodec.ReadFrameHeader(_buf.AsSpan(0, _filled), out var type, out var length, out var header)
+            && type == Http3FrameType.Headers
+            && length <= int.MaxValue
+            && _filled >= header + (int)length)
+        {
+            var frame = CopyFrame(type, header, (int)length);
+            HandoffBeforeWrite(frame, reason);
+            return;
+        }
+
+        HandoffToFlatBeforeWrite(reason);
+    }
+
     private byte[]? _pendingWrite;
+    private byte[]? _pendingPlain;
 
     private void OnOriginWritable(uint events)
     {
         _ = events;
-        if (_returned != 0 || _originEpoch != _epoch || _settled != 0 || _origin == null || _pendingWrite == null)
+        if (_returned != 0 || _originEpoch != _epoch || _settled != 0 || _origin == null)
+        {
+            return;
+        }
+
+        if (_originTls != null)
+        {
+            try
+            {
+                if (!FlushOriginTls())
+                {
+                    return;
+                }
+
+                if (_pendingPlain != null)
+                {
+                    var remaining = _pendingPlain;
+                    _pendingPlain = null;
+                    if (!WriteOriginTls(remaining))
+                    {
+                        return;
+                    }
+                }
+
+                _loop.ModifyOrigin(_originFd, write: false);
+                _originEpoch = _epoch;
+                _loop.SetOriginHandler(_originFd, OnOriginReady);
+                OnOriginReady(0);
+            }
+            catch (Exception ex)
+            {
+                FailOrHandoffBeforeHead(ex, "origin-writable-failed");
+            }
+
+            return;
+        }
+
+        if (_pendingWrite == null)
         {
             return;
         }
@@ -839,7 +1014,7 @@ internal sealed class H3OneThreadHttpDriver
                 return;
             }
 
-            if (_pendingWrite != null)
+            if (_pendingWrite != null || _pendingPlain != null || (_originTls != null && _originTls.HasPendingWrite))
             {
                 OnOriginWritable(events);
                 return;
@@ -901,6 +1076,34 @@ internal sealed class H3OneThreadHttpDriver
             if (!stream.TryPrepareFill(out var window))
             {
                 return;
+            }
+
+            if (_originTls != null)
+            {
+                int tlsRead = _originTls.ReadPlaintext(_origin.TcpSocket, window.Span);
+                if (tlsRead == 0)
+                {
+                    if (_originTls.HasPendingWrite)
+                    {
+                        FlushOriginTls();
+                    }
+
+                    return;
+                }
+
+                if (tlsRead < 0)
+                {
+                    stream.MarkTransportClosed();
+                    return;
+                }
+
+                stream.CommitDirectFill(tlsRead);
+                if (Http3OriginBridge.HeaderBlockReady(stream) && _bodyLength == 0)
+                {
+                    return;
+                }
+
+                continue;
             }
 
             var read = _origin.TcpSocket.Receive(window.Span, SocketFlags.None, out var error);
@@ -1056,6 +1259,28 @@ internal sealed class H3OneThreadHttpDriver
         var stream = _origin!.Stream;
         while (!stream.IsClosed)
         {
+            if (_originTls != null)
+            {
+                int tlsRead = _originTls.ReadPlaintext(_origin.TcpSocket, destination);
+                if (tlsRead > 0)
+                {
+                    return tlsRead;
+                }
+
+                if (tlsRead == 0)
+                {
+                    if (_originTls.HasPendingWrite)
+                    {
+                        FlushOriginTls();
+                    }
+
+                    return 0;
+                }
+
+                stream.MarkTransportClosed();
+                return 0;
+            }
+
             var read = _origin.TcpSocket.Receive(destination, SocketFlags.None, out var error);
             if (error == SocketError.Success && read > 0)
             {
@@ -1445,6 +1670,7 @@ internal sealed class H3OneThreadHttpDriver
         // arrived after HEADERS or the header block is small: the complex path maps that
         // origin close to 502 and the two modes disagree.
         _pendingWrite = null;
+        _pendingPlain = null;
         UnwatchOrigin();
         ReleaseOrigin(close: true);
         HandoffToFlatBeforeWrite(reason);
@@ -1516,7 +1742,25 @@ internal sealed class H3OneThreadHttpDriver
         _origin = null;
         if (origin != null)
         {
-            origin.TcpSocket.Blocking = true;
+            if (_originTls != null)
+            {
+                if (!_originTls.TryReattach(origin.Stream))
+                {
+                    _originTls.Dispose();
+                    _originTls = null;
+                    Http3OriginBridge.ReleaseFlatOrigin(_connection.ServerForRunner, origin, close: true);
+                    origin = null;
+                }
+                else
+                {
+                    _originTls = null;
+                }
+            }
+
+            if (origin != null)
+            {
+                origin.TcpSocket.Blocking = true;
+            }
         }
         var headers = _headers ?? Http3RequestStream.RentHeaderList();
         _headers = null;
@@ -1628,14 +1872,20 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        if (!close && !origin.IsClosed && origin.Stream.UnreadCount == 0)
+        if (!close
+            && !origin.IsClosed
+            && origin.Stream.UnreadCount == 0
+            && (_originTls == null || (!_originTls.IsClosed && !_originTls.WriteKeyUpdateDue && !_originTls.HasPendingWrite)))
         {
-            H3OneThreadOriginPool.Return(_loop, _target, origin, _connection.ServerForRunner);
+            H3OneThreadOriginPool.Return(_loop, _target, origin, _connection.ServerForRunner, _originTls);
+            _originTls = null;
             _originFd = -1;
             return;
         }
 
         UnwatchOrigin();
+        _originTls?.Dispose();
+        _originTls = null;
         Http3OriginBridge.ReleaseFlatOrigin(_connection.ServerForRunner, origin, close: true);
     }
 
@@ -1673,6 +1923,7 @@ internal sealed class H3OneThreadHttpDriver
         _stream = null!;
         _loop = null!;
         _origin = null;
+        _originTls = null;
         _originFd = -1;
         _filled = 0;
         _waitingRead = false;
@@ -1680,6 +1931,7 @@ internal sealed class H3OneThreadHttpDriver
         _pendingClientWrite = default;
         _writePending = false;
         _pendingWrite = null;
+        _pendingPlain = null;
         if (_buf.Length > 16 * 1024)
         {
             ArrayPool<byte>.Shared.Return(_buf);
@@ -1929,26 +2181,30 @@ internal static class H3OneThreadOriginPool
     internal static bool TryRent(
         ManagedQuicListener.OneThreadLoop loop,
         Http3OriginBridge.FlatOriginTarget target,
-        out TcpServerConnection? connection)
+        out TcpServerConnection? connection,
+        out H3OneThreadOriginTls? tls)
     {
         connection = null;
+        tls = null;
         if (!Pools.TryGetValue(loop, out var idle))
         {
             return false;
         }
 
-        return idle.TryRent(target, out connection);
+        return idle.TryRent(target, out connection, out tls);
     }
 
     internal static void Return(
         ManagedQuicListener.OneThreadLoop loop,
         Http3OriginBridge.FlatOriginTarget target,
         TcpServerConnection connection,
-        ProxyServer server)
+        ProxyServer server,
+        H3OneThreadOriginTls? tls = null)
     {
         var idle = Pools.GetOrAdd(loop, static key => new LoopIdle(key));
-        if (!idle.TryReturn(target, connection, server))
+        if (!idle.TryReturn(target, connection, server, tls))
         {
+            tls?.Dispose();
             loop.UnwatchOrigin((int)connection.TcpSocket.Handle);
             Http3OriginBridge.ReleaseFlatOrigin(server, connection, close: true);
         }
@@ -1957,19 +2213,24 @@ internal static class H3OneThreadOriginPool
     private sealed class LoopIdle
     {
         private readonly ManagedQuicListener.OneThreadLoop _loop;
-        private readonly List<(Http3OriginBridge.FlatOriginTarget Target, TcpServerConnection Connection)> _idle = [];
+        private readonly List<(Http3OriginBridge.FlatOriginTarget Target, TcpServerConnection Connection, H3OneThreadOriginTls? Tls)> _idle = [];
         private ProxyServer? _server;
 
         internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
 
-        internal bool TryRent(Http3OriginBridge.FlatOriginTarget target, out TcpServerConnection? connection)
+        internal bool TryRent(
+            Http3OriginBridge.FlatOriginTarget target,
+            out TcpServerConnection? connection,
+            out H3OneThreadOriginTls? tls)
         {
             connection = null;
+            tls = null;
             for (var i = _idle.Count - 1; i >= 0; i--)
             {
                 var entry = _idle[i];
                 if (entry.Connection.IsClosed
-                    || entry.Connection.Stream.UnreadCount != 0)
+                    || entry.Connection.Stream.UnreadCount != 0
+                    || (entry.Target.IsHttps && entry.Tls is null))
                 {
                     Drop(i);
                     continue;
@@ -1979,6 +2240,7 @@ internal static class H3OneThreadOriginPool
                 {
                     _idle.RemoveAt(i);
                     connection = entry.Connection;
+                    tls = entry.Tls;
                     return true;
                 }
             }
@@ -1986,9 +2248,18 @@ internal static class H3OneThreadOriginPool
             return false;
         }
 
-        internal bool TryReturn(Http3OriginBridge.FlatOriginTarget target, TcpServerConnection connection, ProxyServer server)
+        internal bool TryReturn(
+            Http3OriginBridge.FlatOriginTarget target,
+            TcpServerConnection connection,
+            ProxyServer server,
+            H3OneThreadOriginTls? tls)
         {
             _server = server;
+            if (target.IsHttps && tls is null)
+            {
+                return false;
+            }
+
             var loops = Math.Max(1, H3OneThreadGate.LoopCount);
             var cap = Math.Max(1, server.MaxCachedConnections / loops);
             if (_idle.Count >= cap)
@@ -1996,7 +2267,7 @@ internal static class H3OneThreadOriginPool
                 return false;
             }
 
-            _idle.Add((target, connection));
+            _idle.Add((target, connection, tls));
             var fd = (int)connection.TcpSocket.Handle;
             _loop.SetOriginHandler(fd, events => OnIdle(connection, events));
             return true;
@@ -2014,6 +2285,19 @@ internal static class H3OneThreadOriginPool
                 try
                 {
                     var fd = (int)connection.TcpSocket.Handle;
+                    var tls = _idle[i].Tls;
+                    if (tls != null)
+                    {
+                        connection.TcpSocket.Blocking = false;
+                        if (!tls.TryKeepIdle(connection.TcpSocket)
+                            || (events & (uint)(LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup)) != 0)
+                        {
+                            Drop(i);
+                        }
+
+                        return;
+                    }
+
                     if (!H3OneThreadHttpDriver.OriginStillOpen(fd, connection)
                         || (events & (uint)(LinuxEpollNative.EpollErr | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollRdHup)) != 0)
                     {
@@ -2031,8 +2315,10 @@ internal static class H3OneThreadOriginPool
 
         private void Drop(int index)
         {
-            var connection = _idle[index].Connection;
+            var entry = _idle[index];
+            var connection = entry.Connection;
             _idle.RemoveAt(index);
+            entry.Tls?.Dispose();
             _loop.UnwatchOrigin((int)connection.TcpSocket.Handle);
             if (_server != null)
             {
