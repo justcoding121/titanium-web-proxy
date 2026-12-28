@@ -53,9 +53,10 @@ public class Http3UdpBlackholeRegressionTests
     {
         RequireQuic();
 
-        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        var (origin, blackhole) = BindTcpOriginAndUdpBlackhole();
+        using var originScope = origin;
+        using var blackholeScope = blackhole;
         AnswerWithAltSvc(origin);
-        using var blackhole = UdpBlackhole.Bind(origin.Port);
 
         using var testSuite = new TestSuite();
         var proxy = ConfigureProxy(testSuite);
@@ -104,9 +105,10 @@ public class Http3UdpBlackholeRegressionTests
     {
         RequireQuic();
 
-        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        var (origin, blackhole) = BindTcpOriginAndUdpBlackhole();
+        using var originScope = origin;
+        using var blackholeScope = blackhole;
         AnswerWithAltSvc(origin);
-        using var blackhole = UdpBlackhole.Bind(origin.Port);
 
         using var testSuite = new TestSuite();
         var proxy = ConfigureProxy(testSuite);
@@ -149,9 +151,10 @@ public class Http3UdpBlackholeRegressionTests
     {
         RequireQuic();
 
-        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        var (origin, blackhole) = BindTcpOriginAndUdpBlackhole();
+        using var originScope = origin;
+        using var blackholeScope = blackhole;
         AnswerWithAltSvc(origin);
-        using var blackhole = UdpBlackhole.Bind(origin.Port);
 
         using var testSuite = new TestSuite();
         var proxy = ConfigureProxy(testSuite);
@@ -194,9 +197,10 @@ public class Http3UdpBlackholeRegressionTests
         var release = new TaskCompletionSource<QuicHttp3Response>();
         try
         {
-            using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+            var (origin, quicOrigin) = BindTcpOriginAndQuicOrigin();
+            using var originScope = origin;
+            await using var quicOriginScope = quicOrigin;
             AnswerWithAltSvc(origin);
-            await using var quicOrigin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, origin.Port);
             var silentRequests = 0;
             quicOrigin.HandleRequest(_ =>
             {
@@ -253,8 +257,9 @@ public class Http3UdpBlackholeRegressionTests
     {
         RequireQuic();
 
-        using var origin = new Http11OnlyOriginServer(TestCertificateAuthority.ServerCertificate);
-        using var blackhole = UdpBlackhole.Bind(origin.Port);
+        var (origin, blackhole) = BindHttp11OriginAndUdpBlackhole();
+        using var originScope = origin;
+        using var blackholeScope = blackhole;
 
         using var testSuite = new TestSuite();
         var proxy = ConfigureProxy(testSuite);
@@ -279,9 +284,10 @@ public class Http3UdpBlackholeRegressionTests
         Http3OriginBridge.TcpRaceDelay = TimeSpan.FromSeconds(30);
         try
         {
-            using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+            var (origin, quicOrigin) = BindTcpOriginAndQuicOrigin();
+            using var originScope = origin;
+            await using var quicOriginScope = quicOrigin;
             AnswerWithAltSvc(origin);
-            await using var quicOrigin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, origin.Port);
             var seen = 0;
             quicOrigin.HandleRequest(async _ =>
             {
@@ -323,6 +329,66 @@ public class Http3UdpBlackholeRegressionTests
     {
         if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
             Assert.Inconclusive("MsQuic / System.Net.Quic is not supported on this platform.");
+    }
+
+    private static (Http2RawOriginServer Origin, QuicHttp3OriginServer QuicOrigin) BindTcpOriginAndQuicOrigin()
+    {
+        const int maxAttempts = 20;
+        Exception? last = null;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+            try
+            {
+                return (origin, new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, origin.Port));
+            }
+            catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+            {
+                origin.Dispose();
+                last = ex;
+            }
+            catch
+            {
+                origin.Dispose();
+                throw;
+            }
+        }
+
+        throw new AssertFailedException(
+            $"Could not bind TCP and QUIC on the same loopback port after {maxAttempts} attempts." +
+            (last is null ? string.Empty : $" Last error: {last.GetType().Name}: {last.Message}"));
+    }
+
+    private static (Http2RawOriginServer Origin, UdpBlackhole Blackhole) BindTcpOriginAndUdpBlackhole()
+    {
+        const int maxAttempts = 20;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+            var blackhole = UdpBlackhole.TryBind(origin.Port);
+            if (blackhole != null)
+                return (origin, blackhole);
+            origin.Dispose();
+        }
+
+        throw new AssertFailedException(
+            $"Could not bind a UDP blackhole on a TCP origin port after {maxAttempts} attempts.");
+    }
+
+    private static (Http11OnlyOriginServer Origin, UdpBlackhole Blackhole) BindHttp11OriginAndUdpBlackhole()
+    {
+        const int maxAttempts = 20;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var origin = new Http11OnlyOriginServer(TestCertificateAuthority.ServerCertificate);
+            var blackhole = UdpBlackhole.TryBind(origin.Port);
+            if (blackhole != null)
+                return (origin, blackhole);
+            origin.Dispose();
+        }
+
+        throw new AssertFailedException(
+            $"Could not bind a UDP blackhole on a TCP origin port after {maxAttempts} attempts.");
     }
 
     private static ProxyServer ConfigureProxy(TestSuite testSuite)
@@ -410,7 +476,7 @@ public class Http3UdpBlackholeRegressionTests
 
         public int Datagrams => Volatile.Read(ref datagrams);
 
-        public static UdpBlackhole Bind(int port)
+        public static UdpBlackhole? TryBind(int port)
         {
             var blackhole = new UdpBlackhole();
             foreach (var address in new[] { IPAddress.Loopback, IPAddress.IPv6Loopback })
@@ -421,15 +487,24 @@ public class Http3UdpBlackholeRegressionTests
                     blackhole.sockets.Add(socket);
                     _ = blackhole.PumpAsync(socket);
                 }
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AddressAlreadyInUse
+                    or SocketError.AccessDenied)
+                {
+                    // The port is already taken on this family (Windows uses separate TCP/UDP excluded
+                    // ranges): the paired TCP origin must be recreated on another port.
+                    blackhole.Dispose();
+                    return null;
+                }
                 catch (SocketException)
                 {
-                    // That family is unavailable or the port is taken; the other one may still work.
+                    // That family is unavailable; the other one may still work.
                 }
             }
 
             if (blackhole.sockets.Count == 0)
             {
-                Assert.Inconclusive($"Could not bind a UDP blackhole on port {port}.");
+                blackhole.Dispose();
+                return null;
             }
 
             return blackhole;
