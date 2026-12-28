@@ -1564,22 +1564,53 @@ internal sealed class TitaniumCliHost : IDisposable
     internal static int GetFreeTcpPort(Func<int, bool>? isLoopbackUdpPortFree = null)
     {
         var udpPortFree = isLoopbackUdpPortFree ?? IsLoopbackUdpPortFree;
-        for (var attempt = 0; attempt < 64; attempt++)
+        var rejected = new List<TcpListener>(64);
+        try
         {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            listener.Stop();
-
-            if (!udpPortFree(port))
-                continue;
-
-            lock (ReservedPorts)
+            for (var attempt = 0; attempt < 64; attempt++)
             {
-                if (ReservedPorts.Add(port))
+                // Probe random ports in the ephemeral range instead of bind(0): the OS allocates
+                // ephemeral ports sequentially, so a UDP exclusion range (up to 100 ports) can make
+                // 64 consecutive bind(0) attempts all land on UDP-unavailable ports.
+                var port = Random.Shared.Next(49152, 65536);
+                var listener = new TcpListener(IPAddress.Loopback, port);
+                try
                 {
+                    listener.Start();
+                }
+                catch (SocketException)
+                {
+                    listener.Dispose();
+                    continue;
+                }
+
+                if (!udpPortFree(port))
+                {
+                    // Keep the listener bound so another attempt in this loop cannot pick this port.
+                    rejected.Add(listener);
+                    continue;
+                }
+
+                bool added;
+                lock (ReservedPorts)
+                {
+                    added = ReservedPorts.Add(port);
+                }
+
+                if (added)
+                {
+                    listener.Stop();
                     return port;
                 }
+
+                rejected.Add(listener);
+            }
+        }
+        finally
+        {
+            foreach (var listener in rejected)
+            {
+                listener.Stop();
             }
         }
 
