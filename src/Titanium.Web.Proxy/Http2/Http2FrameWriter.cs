@@ -55,6 +55,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private int watermarkTierCrossed; // bit0=soft, bit1=warn, bit2=critical (per writer lifetime)
     private int rentReturns;
     private TaskCompletionSource? spaceWaiter;
+    private Action<Exception>? faultHandler;
 
     public Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock = null)
     {
@@ -86,6 +87,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     /// <summary>The fault that aborted this writer, if any (queue limit breach).</summary>
     internal Exception? WriterFault => Volatile.Read(ref writerFault);
+
+    /// <summary>
+    ///     Registers the callback invoked synchronously when this writer faults (queue limit breach).
+    ///     If the writer already faulted, the callback runs immediately.
+    /// </summary>
+    internal void AttachFaultHandler(Action<Exception> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        if (Interlocked.CompareExchange(ref faultHandler, handler, null) != null)
+            throw new InvalidOperationException("A fault handler is already attached to this frame writer.");
+        if (Volatile.Read(ref writerFault) is { } fault)
+            handler(fault);
+    }
 
     /// <summary>
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
@@ -226,6 +240,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         catch (ObjectDisposedException)
         {
             // DisposeAsync already cancelled and disposed the token source.
+        }
+
+        var handler = Volatile.Read(ref faultHandler);
+        if (handler != null)
+        {
+            try
+            {
+                handler(fault);
+            }
+            catch
+            {
+                // A teardown observer must not disrupt fault propagation to the drain task.
+            }
         }
     }
 

@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -258,6 +259,7 @@ namespace Titanium.Web.Proxy.Http2
                 new Http2FrameWriter(clientStream, connectionState.ClientWriteLock);
             connectionState.ServerFrameWriter =
                 new Http2FrameWriter(serverStream, connectionState.ServerWriteLock);
+            connectionState.AttachFrameWriterFaultTeardown();
 
             Http2OriginRelayPool? originPool = null;
             // Same-protocol H2↔H2 (not NullOrigin / extended CONNECT) can use compressed-relay topology.
@@ -287,7 +289,8 @@ namespace Titanium.Web.Proxy.Http2
                 connectionState.ServerFrameWriter = null;
 
                 originPool = new Http2OriginRelayPool(originConnection!, openOriginConnectionAsync!,
-                    resourceLimits, logger, connectionState.ServerWriteLock, maxDecodedHeaderListBytes);
+                    resourceLimits, logger, connectionState.ServerWriteLock, maxDecodedHeaderListBytes,
+                    connectionState.AbortForWriterFault);
                 connectionState.OriginRelayPool = originPool;
             }
 
@@ -323,32 +326,45 @@ namespace Titanium.Web.Proxy.Http2
                         forceStaticHpackForMitmUnchangedRelay: forceStaticHpackForMitmUnchangedRelay);
             }
 
-            await Task.WhenAny(sendRelay, receiveRelay);
-            await cancellationTokenSource.CancelAsync();
-
-            await Task.WhenAll(sendRelay, receiveRelay);
-
-            // Drain queued origin and client-bound frame writes so HPACK/socket work is not abandoned mid-frame.
-            try { await connectionState.ServerWriteChain; }
-            catch { /* relay already faulted / cancelled */ }
-            try { await connectionState.ClientWriteChain; }
-            catch { /* relay already faulted / cancelled */ }
-            if (connectionState.ClientFrameWriter != null)
+            Exception? relayFailure = null;
+            try
             {
-                try { await connectionState.ClientFrameWriter.DisposeAsync(); }
-                catch { /* ignore */ }
+                await Task.WhenAny(sendRelay, receiveRelay);
+                await cancellationTokenSource.CancelAsync();
+
+                try
+                {
+                    await Task.WhenAll(sendRelay, receiveRelay);
+                }
+                catch (Exception ex)
+                {
+                    relayFailure = ex;
+                }
             }
-
-            if (connectionState.ServerFrameWriter != null)
+            finally
             {
-                try { await connectionState.ServerFrameWriter.DisposeAsync(); }
-                catch { /* ignore */ }
-            }
+                // Drain queued origin and client-bound frame writes so HPACK/socket work is not abandoned mid-frame.
+                try { await connectionState.ServerWriteChain; }
+                catch { /* relay already faulted / cancelled */ }
+                try { await connectionState.ClientWriteChain; }
+                catch { /* relay already faulted / cancelled */ }
+                if (connectionState.ClientFrameWriter != null)
+                {
+                    try { await connectionState.ClientFrameWriter.DisposeAsync(); }
+                    catch { /* ignore */ }
+                }
 
-            if (originPool != null)
-            {
-                try { await originPool.DisposeAsync(); }
-                catch { /* ignore */ }
+                if (connectionState.ServerFrameWriter != null)
+                {
+                    try { await connectionState.ServerFrameWriter.DisposeAsync(); }
+                    catch { /* ignore */ }
+                }
+
+                if (originPool != null)
+                {
+                    try { await originPool.DisposeAsync(); }
+                    catch { /* ignore */ }
+                }
             }
 
             // Both relay directions have stopped (client/server disconnect, cancellation, or an
@@ -377,6 +393,11 @@ namespace Titanium.Web.Proxy.Http2
             {
                 await connectionState.PendingFinalizations.WhenAllAsync();
             }
+
+            if (connectionState.WriterFault is { } writerFault)
+                ExceptionDispatchInfo.Capture(writerFault).Throw();
+            if (relayFailure != null)
+                ExceptionDispatchInfo.Capture(relayFailure).Throw();
         }
 
         private static async Task RunMultiOriginReceiveAsync( // NOSONAR S107

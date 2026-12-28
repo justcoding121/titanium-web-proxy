@@ -240,6 +240,32 @@ internal sealed class Http2ConnectionState
     /// <summary>Cancels both relay directions; shared with the caller so either can trigger connection-wide teardown.</summary>
     public CancellationTokenSource CancellationTokenSource { get; }
 
+    private Exception? writerFault;
+
+    /// <summary>The frame-writer fault that aborted this connection, if any.</summary>
+    internal Exception? WriterFault => Volatile.Read(ref writerFault);
+
+    /// <summary>Wires both dedicated writers so a queue-overflow fault aborts the connection.</summary>
+    internal void AttachFrameWriterFaultTeardown()
+    {
+        ClientFrameWriter?.AttachFaultHandler(AbortForWriterFault);
+        ServerFrameWriter?.AttachFaultHandler(AbortForWriterFault);
+    }
+
+    /// <summary>Cancels the connection once, recording the writer fault that caused the teardown.</summary>
+    internal void AbortForWriterFault(Exception fault)
+    {
+        ArgumentNullException.ThrowIfNull(fault);
+        Interlocked.CompareExchange(ref writerFault, fault, null);
+        try
+        {
+            CancellationTokenSource.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     /// <summary>
     ///     Set to <see langword="true"/> once the proxy has actually written SETTINGS_ENABLE_CONNECT_PROTOCOL=1
     ///     to the client (either relayed from the server or injected).  Extended CONNECT requests received
