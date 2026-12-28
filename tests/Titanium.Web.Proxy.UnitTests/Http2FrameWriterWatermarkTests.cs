@@ -40,6 +40,38 @@ public class Http2FrameWriterWatermarkTests
     }
 
     [TestMethod]
+    public async Task EnqueueRentedSlice_AgainstStalledDrain_IsBounded()
+    {
+        await using var stall = new StallStream();
+        await using var writer = new Http2FrameWriter(stall);
+
+        var primer = ArrayPool<byte>.Shared.Rent(32);
+        writer.EnqueueRented(primer, 32);
+        var writeStarted = stall.WaitForWriteStarted();
+        var started = await Task.WhenAny(writeStarted, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.AreEqual(writeStarted, started, "drain did not reach WriteAsync");
+
+        try
+        {
+            const int offered = 2048;
+            for (var i = 0; i < offered; i++)
+            {
+                var rented = ArrayPool<byte>.Shared.Rent(32);
+                writer.EnqueueRentedSlice(rented, 0, 32);
+            }
+
+            // Bug: the writer's channel is unbounded, so a stalled client accepts every enqueued
+            // frame without backpressure. A bounded queue must keep queued frames at <= 1024.
+            Assert.IsTrue(writer.HighWaterMark <= 1024,
+                $"queued frames must stay bounded under a stalled drain, got high-water {writer.HighWaterMark} for {offered} offered (pending={writer.PendingFrameCount})");
+        }
+        finally
+        {
+            stall.Release();
+        }
+    }
+
+    [TestMethod]
     public async Task SubmitAsync_AnEmptyBatchWritesNothing()
     {
         await using var output = new RecordingStream();

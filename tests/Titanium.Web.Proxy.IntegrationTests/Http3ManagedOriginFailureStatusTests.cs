@@ -701,6 +701,64 @@ public class Http3ManagedOriginFailureStatusTests
         }
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Early413WithStopSending_Returns413_Not502_AndReusesOriginConnection()
+    {
+        await using var origin = await ManagedH3Origin.StartAsync();
+        origin.Handler = async (_, stream, token) =>
+        {
+            var headers = await Http3Frame.ReadAsync(stream, 64 * 1024, token);
+            if (headers is null)
+                return;
+            var path = string.Empty;
+            try
+            {
+                foreach (var (name, value) in QpackDecoder.Decode(headers.Payload.Span))
+                {
+                    if (name == ":path")
+                        path = value;
+                }
+            }
+            finally
+            {
+                headers.ReturnPayload();
+            }
+
+            if (path == "/upload")
+            {
+                var responseHeaders = QpackEncoder.Encode([(":status", "413")]);
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, responseHeaders, token,
+                    completeWrites: true);
+                stream.Abort(QuicAbortDirection.Read, (long)Http3ErrorCode.RequestCancelled);
+                await Task.Delay(Timeout.Infinite, token);
+                return;
+            }
+
+            await Http3Frame.WriteHeadersAndDataAsync(stream, QpackEncoder.Encode([(":status", "200")]),
+                Encoding.UTF8.GetBytes("ok"), token);
+        };
+
+        await using var started = await StartManagedReverseProxyAsync(
+            origin.Port, origin.Port,
+            configure: proxy => proxy.EnableHttpInterception = true,
+            upstreamProtocol: UpstreamHttpProtocol.Http3,
+            originUseHttps: true);
+        await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
+
+        var upload = await client.SendStreamingUploadAsync(
+            $"localhost:{origin.Port}", "/upload", 16 * 1024 * 1024);
+
+        Assert.AreEqual(413, upload.StatusCode,
+            $"early 413 must reach the client instead of 502; body={upload.TextBody}");
+
+        var second = await client.SendAsync($"localhost:{origin.Port}", "/after");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok", second.TextBody);
+        Assert.AreEqual(1, origin.AcceptedConnections,
+            "the origin QUIC connection must stay pooled and reused after an early 413");
+    }
+
     private sealed class Started(
         ProxyServer server, TransparentQuicProxyEndPoint quic, ClusterManager manager) : IAsyncDisposable
     {
@@ -722,6 +780,7 @@ public class Http3ManagedOriginFailureStatusTests
         private readonly CancellationTokenSource lifetime = new(TimeSpan.FromSeconds(30));
         private readonly Task acceptTask;
         private readonly TaskCompletionSource drop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int acceptedConnections;
 
         private ManagedH3Origin(ManagedQuicListener listener)
         {
@@ -730,6 +789,10 @@ public class Http3ManagedOriginFailureStatusTests
         }
 
         internal int Port => listener.LocalEndPoint.Port;
+
+        internal int AcceptedConnections => Volatile.Read(ref acceptedConnections);
+
+        internal Func<ManagedQuicConnection, ManagedQuicStream, CancellationToken, Task>? Handler { get; set; }
 
         internal bool DropConnectionWithoutFin { get; set; }
 
@@ -759,6 +822,7 @@ public class Http3ManagedOriginFailureStatusTests
                 while (!lifetime.IsCancellationRequested)
                 {
                     var connection = await listener.AcceptConnectionAsync(lifetime.Token);
+                    Interlocked.Increment(ref acceptedConnections);
                     _ = HandleConnectionAsync(connection);
                 }
             }
@@ -812,6 +876,12 @@ public class Http3ManagedOriginFailureStatusTests
         {
             try
             {
+                if (Handler is { } handler)
+                {
+                    await handler(connection, stream, lifetime.Token);
+                    return;
+                }
+
                 var requestHeaders = await Http3Frame.ReadAsync(stream, 64 * 1024, lifetime.Token);
                 if (requestHeaders is null)
                     return;
@@ -938,6 +1008,36 @@ public class Http3ManagedOriginFailureStatusTests
             await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
             await WriteRequestHeadersAsync(stream, "HEAD", authority, path, token);
             stream.CompleteWrites();
+            return await ReadResponseAsync(stream, token);
+        }
+
+        internal async Task<ManagedH3Response> SendStreamingUploadAsync(
+            string authority, string path, int contentLength, CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
+            var token = linked.Token;
+            await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+            var headers = BuildRequestHeaders("POST", authority, path);
+            headers.Add(("content-length", contentLength.ToString(CultureInfo.InvariantCulture)));
+            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
+
+            _ = Task.Run(async () =>
+            {
+                var slice = new byte[16 * 1024];
+                try
+                {
+                    for (var sent = 0; sent < contentLength; sent += slice.Length)
+                    {
+                        await Http3Frame.WriteAsync(stream, Http3FrameType.Data, slice, token);
+                        await Task.Delay(1, token);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Expected: the proxy or origin ends the request side once the early response is sent.
+                }
+            }, token);
+
             return await ReadResponseAsync(stream, token);
         }
 
