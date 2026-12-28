@@ -167,7 +167,7 @@ public class QuicConnectionPoolMultiConnectionTests
             .WithMaxConcurrentStreamsPerConnection(16)
             .WithMaxOriginQuicConnectionsPerAuthority(4);
         var factory = new CountingQuicFactory(proxy);
-        await using var pool = new QuicConnectionPool(proxy, factory);
+        await using var pool = new QuicConnectionPool(proxy, factory, startBackgroundSweep: false);
 
         var oldest = await Acquire(pool);
         var middle = await Acquire(pool);
@@ -198,7 +198,7 @@ public class QuicConnectionPoolMultiConnectionTests
     {
         using var proxy = new ProxyServer(false, false, false);
         var factory = new CountingQuicFactory(proxy);
-        await using var pool = new QuicConnectionPool(proxy, factory);
+        await using var pool = new QuicConnectionPool(proxy, factory, startBackgroundSweep: false);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         factory.DuringHandshake = async cancellationToken =>
         {
