@@ -838,8 +838,23 @@ internal static partial class Http3RequestStream
             {
                 sessionArgs.Http3BufferedBodyReader = null;
                 sessionArgs.Http3RequestBodyPump = null;
-                await StreamRequestBodyToOriginAsync(stream, originStream, server, sessionArgs, ct);
-                streamState.RequestClosed = true;
+                try
+                {
+                    await StreamRequestBodyToOriginAsync(stream, originStream, server, sessionArgs, ct);
+                    streamState.RequestClosed = true;
+                }
+                catch (Exception ex) when (Http3OriginBridge.IsPeerStreamAbort(ex, originStream))
+                {
+                    // The origin answered early and sent STOP_SENDING for the upload. Stop reading
+                    // the client's body too so its unread bytes do not pin connection flow control.
+                    if (!streamState.RequestClosed)
+                    {
+                        stream.Abort(QuicAbortDirection.Read, (long)Http3ErrorCode.RequestCancelled);
+                        streamState.RequestClosed = true;
+                    }
+
+                    throw;
+                }
             };
         }
 

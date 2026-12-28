@@ -230,6 +230,9 @@ internal sealed class Http3QuicStream : Stream
     internal bool ClientResetObserved =>
         _managed is not null ? _managed.ClientResetObserved : !CanWrite;
 
+    internal bool WriteStoppedByPeer =>
+        _managed is not null ? _managed.PeerStoppedSending : _platform is not null && !_platform.CanWrite;
+
     internal int StreamSendPending => _managed?.StreamSendPending ?? 0;
 
     internal int StreamSendUnsent => _managed?.StreamSendUnsent ?? 0;
