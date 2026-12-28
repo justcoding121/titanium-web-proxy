@@ -4588,7 +4588,7 @@ public sealed class H3OneThreadLoopHttpTests
         private static byte[] H2ResponseHeaders()
         {
             var header = H2ResponseHeadersBlock();
-            var index = header.Length;
+            var index = 1;
             header[index++] = 0x00;
             header[index++] = 14;
             Encoding.ASCII.GetBytes("content-length").CopyTo(header, index);

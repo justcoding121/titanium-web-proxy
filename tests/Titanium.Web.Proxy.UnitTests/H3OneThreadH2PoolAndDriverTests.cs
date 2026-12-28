@@ -272,7 +272,16 @@ public sealed class H3OneThreadH2PoolAndDriverTests
 
         await pair.Server.WriteAsync(Frame(Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, id, HpackResponse(200)));
         await pair.Server.WriteAsync(Frame(Http2FrameType.Data, (byte)Http2FrameFlag.EndStream, id, "ok"u8));
-        loop.Fire(origin.Fd);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (completed == 0 && DateTime.UtcNow < deadline)
+        {
+            loop.Fire(origin.Fd);
+            if (completed == 0)
+            {
+                await Task.Delay(5);
+            }
+        }
+
         Assert.AreEqual(1, completed);
         Assert.AreEqual(2, ParseH3Frames(output.ToArray()).Count);
 
