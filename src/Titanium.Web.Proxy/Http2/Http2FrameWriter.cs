@@ -1,5 +1,7 @@
 using System;
 using System.Buffers;
+using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -45,6 +47,8 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     // SingleReader drain: reuse coalesce scratch (avoids new FrameItem[64] under multiplex).
     private readonly FrameItem[] coalesceItems = new FrameItem[CoalesceMaxFrames];
     private int disposed;
+    private int faulted;
+    private Exception? writerFault;
     private int pendingFrames;
     private int _socketOwner;
     private int highWaterMark;
@@ -79,6 +83,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     /// <summary>Rented buffers this writer returned to <see cref="ArrayPool{T}.Shared" /> (tests assert no leak).</summary>
     internal int RentReturns => Volatile.Read(ref rentReturns);
+
+    /// <summary>The fault that aborted this writer, if any (queue limit breach).</summary>
+    internal Exception? WriterFault => Volatile.Read(ref writerFault);
 
     /// <summary>
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
@@ -124,7 +131,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     public void EnqueueRentedSlice(byte[] rented, int offset, int length, bool flushImmediately = false,
         bool completeBatch = false, IBatchWriteCompletion? completion = null)
     {
-        if (disposed != 0)
+        if (disposed != 0 || Volatile.Read(ref faulted) != 0)
         {
             AbandonBatch(rented, completion);
             return;
@@ -134,6 +141,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (depth > MaxQueuedFrames)
         {
             Interlocked.Decrement(ref pendingFrames);
+            Fault(new IOException("HTTP/2 outbound frame queue limit exceeded (stalled peer)."));
             AbandonBatch(rented, completion);
             return;
         }
@@ -177,6 +185,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         {
             if (disposed != 0)
                 return false;
+            ThrowIfFaulted();
 
             if (Volatile.Read(ref pendingFrames) < MaxQueuedFrames)
                 return true;
@@ -186,14 +195,44 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             if (existing != null)
                 waiter = existing;
 
+            // Double-check after publishing the waiter: the drain may free a slot, or dispose/fault
+            // may wake waiters, between the depth check and the exchange above. Re-reading terminal
+            // state and depth here (and looping) closes that missed-wakeup window.
             if (disposed != 0)
                 return false;
+            ThrowIfFaulted();
 
             if (Volatile.Read(ref pendingFrames) < MaxQueuedFrames)
                 continue;
 
             await waiter.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private void Fault(Exception fault)
+    {
+        if (Interlocked.CompareExchange(ref writerFault, fault, null) != null)
+            return;
+
+        Volatile.Write(ref faulted, 1);
+        // Complete with the fault so the drain surfaces the IOException, then cancel to abort a
+        // write stuck on a stalled peer so the drain can release and return every queued rent.
+        channel.Writer.TryComplete(fault);
+        SignalSpaceAvailable();
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // DisposeAsync already cancelled and disposed the token source.
+        }
+    }
+
+    private void ThrowIfFaulted()
+    {
+        if (Volatile.Read(ref writerFault) is { } fault)
+            ExceptionDispatchInfo.Capture(fault).Throw();
     }
 
     /// <summary>
@@ -285,6 +324,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     {
         if (disposed != 0)
             return false;
+        ThrowIfFaulted();
 
         while (true)
         {
@@ -308,13 +348,13 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     private bool TryOwnSocket()
     {
-        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0 || Volatile.Read(ref faulted) != 0)
             return false;
 
         if (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
             return false;
 
-        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0 || Volatile.Read(ref faulted) != 0)
         {
             Volatile.Write(ref _socketOwner, 0);
             return false;
@@ -391,7 +431,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // normal shutdown
+            // normal shutdown, or a writer fault cancelled the stalled write
         }
         finally
         {
@@ -402,6 +442,11 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 leftover.Completion?.OnBatchWritten();
             }
         }
+
+        // A queue-limit fault cancelled the in-flight write; surface the stored IOException after
+        // every queued rent has been returned and the writer has stopped.
+        if (Volatile.Read(ref writerFault) is { } fault)
+            ExceptionDispatchInfo.Capture(fault).Throw();
     }
 
     /// <summary>

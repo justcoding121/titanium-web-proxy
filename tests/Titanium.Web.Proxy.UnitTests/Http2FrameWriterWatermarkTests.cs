@@ -60,10 +60,21 @@ public class Http2FrameWriterWatermarkTests
                 writer.EnqueueRentedSlice(rented, 0, 32);
             }
 
-            // Bug: the writer's channel is unbounded, so a stalled client accepts every enqueued
-            // frame without backpressure. A bounded queue must keep queued frames at <= 1024.
-            Assert.IsTrue(writer.HighWaterMark <= 1024,
+            Assert.IsTrue(writer.HighWaterMark <= Http2FrameWriter.MaxQueuedFrames,
                 $"queued frames must stay bounded under a stalled drain, got high-water {writer.HighWaterMark} for {offered} offered (pending={writer.PendingFrameCount})");
+            Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames, writer.HighWaterMark);
+
+            // Overflow must fault and stop the writer instead of silently dropping frames and
+            // keeping the connection alive.
+            var fault = await Assert.ThrowsExceptionAsync<IOException>(
+                () => writer.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsTrue(fault.Message.Contains("queue limit exceeded", StringComparison.Ordinal),
+                $"unexpected fault message: {fault.Message}");
+            Assert.IsInstanceOfType(writer.WriterFault, typeof(IOException));
+
+            Assert.AreEqual(0, writer.PendingFrameCount);
+            Assert.AreEqual(1 + offered, writer.RentReturns,
+                "every primer, queued, and rejected rent must return exactly once");
         }
         finally
         {
@@ -123,9 +134,12 @@ public class Http2FrameWriterWatermarkTests
         var rejected = ArrayPool<byte>.Shared.Rent(32);
         writer.EnqueueRentedSlice(rejected, 0, 32, completeBatch: true);
 
-        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames, writer.PendingFrameCount);
-        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames, writer.HighWaterMark);
-        Assert.AreEqual(1, writer.RentReturns);
+        var fault = await Assert.ThrowsExceptionAsync<IOException>(
+            () => writer.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(fault.Message.Contains("queue limit exceeded", StringComparison.Ordinal));
+        Assert.IsInstanceOfType(writer.WriterFault, typeof(IOException));
+        Assert.AreEqual(0, writer.PendingFrameCount);
+        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames + 2, writer.RentReturns);
 
         stall.Release();
         await writer.DisposeAsync();
@@ -154,12 +168,47 @@ public class Http2FrameWriterWatermarkTests
 
         Assert.AreEqual(1, completion.Written);
         Assert.AreSame(owned, completion.Buffer);
-        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames, writer.PendingFrameCount);
-        Assert.AreEqual(0, writer.RentReturns);
+
+        await Assert.ThrowsExceptionAsync<IOException>(
+            () => writer.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsInstanceOfType(writer.WriterFault, typeof(IOException));
+        Assert.AreEqual(0, writer.PendingFrameCount);
+        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames + 1, writer.RentReturns,
+            "queued rents return; the completion-owned slot buffer stays with its owner");
 
         ArrayPool<byte>.Shared.Return(owned);
         stall.Release();
         await writer.DisposeAsync();
+    }
+
+    [TestMethod]
+    public async Task SubmitAsync_FullQueue_WriterFaultSurfacesIOExceptionToWaiterAndRejectsLaterSubmits()
+    {
+        await using var stall = new StallStream();
+        await using var writer = new Http2FrameWriter(stall);
+        await ParkDrainAsync(stall, writer);
+        FillQueue(writer);
+
+        var submit = writer.SubmitAsync(new byte[] { 1, 2, 3, 4 }, flush: false, CancellationToken.None).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(submit.IsCompleted);
+
+        var overflow = ArrayPool<byte>.Shared.Rent(32);
+        writer.EnqueueRentedSlice(overflow, 0, 32, completeBatch: true);
+
+        await Assert.ThrowsExceptionAsync<IOException>(() => submit.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsExceptionAsync<IOException>(
+            () => writer.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(0, writer.PendingFrameCount);
+        Assert.AreEqual(Http2FrameWriter.MaxQueuedFrames + 3, writer.RentReturns,
+            "primer, queued frames, rejected overflow, and the cancelled submit copy all return");
+
+        var returnsBefore = writer.RentReturns;
+        await Assert.ThrowsExceptionAsync<IOException>(
+            () => writer.SubmitAsync(new byte[] { 5, 6, 7, 8 }, flush: false, CancellationToken.None).AsTask());
+        Assert.AreEqual(returnsBefore + 1, writer.RentReturns);
+
+        stall.Release();
     }
 
     [TestMethod]
