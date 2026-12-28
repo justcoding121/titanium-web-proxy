@@ -1622,6 +1622,35 @@ public sealed partial class H3OneThreadLoopTests
     }
 
     [TestMethod]
+    public async Task ShutdownCallbacksRunOnStopAndImmediatelyAfterExit()
+    {
+        using X509Certificate2 certificate = Certificate();
+        ManagedQuicListener owner = InjectedOwner(certificate);
+        try
+        {
+            using var transport = new IdleTestTransport();
+            var shard = new ManagedQuicListener.UdpShard(transport, ManagedQuicListener.ReceiveReactorPool.Shared);
+            var loop = new ManagedQuicListener.OneThreadLoop(owner, shard, 0);
+            int calls = 0;
+            loop.RegisterShutdown(() =>
+            {
+                calls++;
+                throw new InvalidOperationException("shutdown fault");
+            });
+            loop.Stop();
+            Assert.AreEqual(1, calls, "a registered shutdown callback runs once when the loop stops");
+
+            int afterExit = 0;
+            loop.RegisterShutdown(() => afterExit++);
+            Assert.AreEqual(1, afterExit, "a shutdown callback registered after exit runs immediately");
+        }
+        finally
+        {
+            await owner.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     public async Task PostExitOffLoopGuardsIgnoreLoopOnlyState()
     {
         using X509Certificate2 certificate = Certificate();
