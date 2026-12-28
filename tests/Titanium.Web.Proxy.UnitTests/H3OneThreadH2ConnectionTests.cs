@@ -72,6 +72,25 @@ public sealed class H3OneThreadH2ConnectionTests
     }
 
     [TestMethod]
+    public void ManyResponsesOnOneConnection_KeepStatusPastHeaderSizeLimit()
+    {
+        using var connection = new H3OneThreadH2Connection();
+        var sink = new RecordingSink();
+        var block = HpackResponse(200, ("content-length", "0"));
+        for (var i = 0; i < 4000; i++)
+        {
+            Assert.IsTrue(connection.TryOpenStream(
+                "GET", "https", "example.test", "/", Array.Empty<(string, string)>(), sink, out var streamId));
+            connection.OnPlaintext(Frame(Http2FrameType.Headers,
+                (byte)(Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), streamId, block));
+            Assert.AreEqual(i + 1, sink.Headers.Count, "stream " + i + " must deliver headers");
+            var (qpack, status, _) = sink.Headers[i];
+            Assert.IsTrue(qpack.Length > 0, "stream " + i + " must emit a non-empty QPACK block");
+            Assert.AreEqual(200, status, "stream " + i + " must decode :status");
+        }
+    }
+
+    [TestMethod]
     public void ResponseHeadersAndData_ProducesQpackAndWindowUpdates()
     {
         using var connection = new H3OneThreadH2Connection();

@@ -621,6 +621,13 @@ internal sealed class H3OneThreadH2Connection : IDisposable
         {
             capture.Begin(default);
             _decoder.Decode(block, capture);
+            if (_decoder.EndHeaderBlock())
+            {
+                capture.Abandon();
+                FailConnection(ErrorProtocol);
+                return;
+            }
+
             capture.Finish();
         }
         catch (Exception)
