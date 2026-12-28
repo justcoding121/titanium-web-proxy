@@ -166,7 +166,15 @@ public class InspectorFeatureSanityE2ETests
             await WaitAsync(() => interception.IsRunning);
 
             vm.InstallCaCommand.Execute(null);
-            await WaitAsync(() => dialogs.TrustRecoveryCalls >= 1 || interception.IsRootTrusted);
+            // TrustRecoveryCalls increments when the dialog opens, before the accepted recovery
+            // finishes installing trust ("Trusting root CA (administrator)…"). Wait for the
+            // observable end state, not the first flag that flips.
+            await WaitAsync(
+                () => dialogs.TrustRecoveryCalls >= 1 && interception.IsRootTrusted && !vm.IsStatusBusy,
+                () => "Install CA elevation did not finish. Status=" + vm.StatusText
+                      + " recoveryCalls=" + dialogs.TrustRecoveryCalls
+                      + " trusted=" + interception.IsRootTrusted
+                      + " busy=" + vm.IsStatusBusy);
 
             Assert.AreEqual(1, dialogs.TrustRecoveryCalls);
             Assert.IsTrue(interception.IsRootTrusted, vm.StatusText);
