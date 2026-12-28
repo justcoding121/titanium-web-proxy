@@ -68,10 +68,10 @@ public class H1InlineOriginTlsCoverageTests
     }
 
     private static (ProxyServer Proxy, H1InlineRelayTarget Target) CreateTarget(bool originTls,
-        byte[]? hostOverride = null, int forwardPort = 8080)
+        byte[]? hostOverride = null, int forwardPort = 8080, bool decryptSsl = true)
     {
         var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
-        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl)
         {
             ForwardHost = "127.0.0.1",
             ForwardPort = forwardPort,
@@ -1263,6 +1263,209 @@ public class H1InlineOriginTlsCoverageTests
         }
     }
 
+    [TestMethod]
+    public void OriginTlsHttpPhase_CleartextClientKeepAlive_ReusesEncryptedOriginWithoutHandoff()
+    {
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 443, decryptSsl: false);
+        using (proxy)
+        {
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                var kernel = new OriginTlsKernel();
+                kernel.EnqueueRecv(ClientDescriptor,
+                    Encoding.ASCII.GetBytes("GET /one HTTP/1.1\r\nHost: origin.example\r\n\r\n"));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+                connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                var exchangesBefore = Interlocked.Read(ref H1InlineCounters.Exchanges);
+                var handoffsBefore = Interlocked.Read(ref H1InlineCounters.Handoffs);
+
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the first request is encrypted to the origin");
+                var firstRequest = DecryptOriginRecord(originVerifier, kernel.SentToOrigin[0]);
+                StringAssert.StartsWith(firstRequest, "GET /one HTTP/1.1");
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.SentToClient.Count);
+                StringAssert.EndsWith(Encoding.ASCII.GetString(kernel.SentToClient[0]), "one");
+
+                kernel.EnqueueRecv(ClientDescriptor,
+                    Encoding.ASCII.GetBytes("POST /two HTTP/1.1\r\nHost: origin.example\r\nContent-Length: 4\r\n\r\ndata"));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(2, kernel.SentToOrigin.Count,
+                    "the second keep-alive request reuses the encrypted origin connection");
+                var secondRequest = DecryptOriginRecord(originVerifier, kernel.SentToOrigin[1]);
+                StringAssert.StartsWith(secondRequest, "POST /two HTTP/1.1");
+                StringAssert.EndsWith(secondRequest, "data");
+
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(2, kernel.SentToClient.Count);
+                StringAssert.EndsWith(Encoding.ASCII.GetString(kernel.SentToClient[1]), "two");
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin,
+                    "the origin connection was not re-dialled or re-handshaken");
+                Assert.AreEqual(0, kernel.DetachCount, "both keep-alive exchanges stay inline");
+                Assert.AreEqual(handoffsBefore, Interlocked.Read(ref H1InlineCounters.Handoffs));
+                Assert.AreEqual(exchangesBefore + 2, Interlocked.Read(ref H1InlineCounters.Exchanges),
+                    "both exchanges are counted on the inline path");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OriginTlsHttpPhase_DualTlsKeepAlive_ReusesEncryptedOriginWithoutHandoff()
+    {
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 443);
+        using (proxy)
+        {
+            var (clientRead, clientWrite, clientSender, clientKey, clientIv) = CreateKeys();
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (clientRead)
+            using (clientWrite)
+            using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var clientVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, clientKey, clientIv))
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                const string firstRequest = "GET /one HTTP/1.1\r\nHost: origin.example\r\n\r\n";
+                var kernel = new OriginTlsKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(clientRead, clientWrite, ProtectRecords(clientSender, 23,
+                        Encoding.ASCII.GetBytes(firstRequest))));
+                connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(1, kernel.SentToOrigin.Count, "the first request is encrypted to the origin");
+                Assert.AreEqual(firstRequest, DecryptOriginRecord(originVerifier, kernel.SentToOrigin[0]));
+
+                const string firstResponse = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none";
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes(firstResponse)));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(1, kernel.SentToClient.Count, "the first response is encrypted to the client");
+                Assert.AreEqual(firstResponse, DecryptClientRecord(clientVerifier, kernel.SentToClient[0]));
+
+                const string secondRequest =
+                    "POST /two HTTP/1.1\r\nHost: origin.example\r\nContent-Length: 4\r\n\r\ndata";
+                kernel.EnqueueRecv(ClientDescriptor, ProtectRecords(clientSender, 23,
+                    Encoding.ASCII.GetBytes(secondRequest)));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(2, kernel.SentToOrigin.Count,
+                    "the second keep-alive request reuses the encrypted origin connection");
+                Assert.AreEqual(secondRequest, DecryptOriginRecord(originVerifier, kernel.SentToOrigin[1]));
+
+                const string secondResponse = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo";
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes(secondResponse)));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(2, kernel.SentToClient.Count, "the second response is encrypted to the client");
+                Assert.AreEqual(secondResponse, DecryptClientRecord(clientVerifier, kernel.SentToClient[1]));
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin,
+                    "the origin connection was not re-dialled or re-handshaken");
+                Assert.AreEqual(0, kernel.DetachCount, "both keep-alive exchanges stay inline");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AttachOriginTls_NonTls13OrNonAesGcm_HandsOffWithRequiresRewrite()
+    {
+        RequireInlineHost();
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 443);
+        using (proxy)
+        {
+            var scenarios = new (bool IsTls12, SslProtocols Protocol, TlsAeadSuite Suite)[]
+            {
+                (true, SslProtocols.Tls12, TlsAeadSuite.Aes128Gcm),
+                (false, SslProtocols.Tls13, TlsAeadSuite.ChaCha20Poly1305),
+            };
+
+            foreach (var scenario in scenarios)
+            {
+                var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+                var (originRead, originWrite, _, _, _) = CreateKeys();
+                using (clientRead)
+                using (clientWrite)
+                using (clientSender)
+                using (originRead)
+                using (originWrite)
+                {
+                    var kernel = new OriginTlsKernel();
+                    byte[] ciphertext = ProtectRecords(clientSender, 23,
+                        Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: h\r\n\r\n"));
+                    var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                        Handoff(clientRead, clientWrite, ciphertext));
+                    var originHandoff = new H1InlineOriginTlsHandoff(
+                        new TlsTrafficKeys(originRead, originWrite, scenario.IsTls12, scenario.Suite),
+                        Array.Empty<byte>(), Array.Empty<byte>(), scenario.Protocol,
+                        TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+                    connection.AttachOriginTls(OriginDescriptor, originHandoff);
+
+                    Assert.AreEqual(1, kernel.DetachCount,
+                        $"an unsupported origin handshake ({scenario.Protocol}/{scenario.Suite}) hands the client off");
+                    Assert.AreEqual(H1InlineHandoffReason.RequiresRewrite, connection.LastHandoffReason,
+                        "the fallback reports the RequiresRewrite reason");
+                    Assert.AreEqual(1, kernel.CloseCount,
+                        "the unsupported origin descriptor is closed");
+                    Assert.AreEqual(-1, connection.Origin, "no unsupported origin stays attached");
+                    Assert.ThrowsException<ObjectDisposedException>(() =>
+                            originRead.Protect(23, "x"u8.ToArray(), new byte[64]),
+                        "the unsupported origin keys are disposed");
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    public void IsSupportedOriginTlsHandoff_RejectsOversizedBuffersInsteadOfAllocatingLoh()
+    {
+        var (originRead, originWrite, _, _, _) = CreateKeys();
+        using (originRead)
+        using (originWrite)
+        {
+            var oversizedPlain = new H1InlineOriginTlsHandoff(
+                new TlsTrafficKeys(originRead, originWrite, false, TlsAeadSuite.Aes128Gcm),
+                Array.Empty<byte>(), new byte[H1InlineConnection.ReadBufferBytes + 1], SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            Assert.IsFalse(H1InlineConnection.IsSupportedOriginTlsHandoff(oversizedPlain, out var plainReason));
+            Assert.AreEqual(H1InlineHandoffReason.BodyTooLarge, plainReason,
+                "a plaintext tail past the record buffer falls back instead of growing a buffer");
+
+            var oversizedCipher = new H1InlineOriginTlsHandoff(
+                new TlsTrafficKeys(originRead, originWrite, false, TlsAeadSuite.Aes128Gcm),
+                new byte[H1InlineConnection.ReadBufferBytes + 1], Array.Empty<byte>(), SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+            Assert.IsFalse(H1InlineConnection.IsSupportedOriginTlsHandoff(oversizedCipher, out var cipherReason));
+            Assert.AreEqual(H1InlineHandoffReason.BodyTooLarge, cipherReason,
+                "a ciphertext tail past the record buffer falls back instead of growing a buffer");
+        }
+    }
+
+    private static string DecryptOriginRecord(TlsRecordProtector verifier, byte[] record)
+    {
+        var result = verifier.TryUnprotect(record);
+        Assert.IsTrue(result.Success, "the origin request record must decrypt");
+        return Encoding.ASCII.GetString(record, result.ContentOffset, result.ContentLength);
+    }
+
+    private static string DecryptClientRecord(TlsRecordProtector verifier, byte[] record)
+    {
+        var result = verifier.TryUnprotect(record);
+        Assert.IsTrue(result.Success, "the client response record must decrypt");
+        return Encoding.ASCII.GetString(record, result.ContentOffset, result.ContentLength);
+    }
+
     // ---- Origin TLS host resolution and dial -------------------------------
 
     [TestMethod]
@@ -1856,7 +2059,7 @@ public class H1InlineOriginTlsCoverageTests
     }
 
     [TestMethod]
-    public void IsOriginTlsWsEligible_CoversAllConditions()
+    public void IsOriginTlsInlineEligible_CoversAllConditions()
     {
         using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
         var eligible = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
@@ -1865,7 +2068,17 @@ public class H1InlineOriginTlsCoverageTests
             ForwardPort = 443,
             ForwardCleartext = false,
         };
-        Assert.IsTrue(proxy.IsOriginTlsWsEligible(eligible));
+        Assert.IsTrue(proxy.IsOriginTlsInlineEligible(eligible));
+
+        // h1c-h1tls: cleartext client, TLS origin. Only the origin leg needs the managed stack.
+        var cleartextClient = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(proxy.IsOriginTlsInlineEligible(cleartextClient),
+            "a cleartext-client re-encrypting listener runs its origin leg on the managed stack");
 
         var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
         {
@@ -1873,7 +2086,7 @@ public class H1InlineOriginTlsCoverageTests
             ForwardPort = 443,
             ForwardCleartext = true,
         };
-        Assert.IsFalse(proxy.IsOriginTlsWsEligible(cleartext));
+        Assert.IsFalse(proxy.IsOriginTlsInlineEligible(cleartext));
 
         var noDecrypt = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
         {
@@ -1881,13 +2094,13 @@ public class H1InlineOriginTlsCoverageTests
             ForwardPort = 443,
             ForwardCleartext = false,
         };
-        Assert.IsFalse(proxy.IsOriginTlsWsEligible(noDecrypt));
-
         using var platform = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = false };
-        Assert.IsFalse(platform.IsOriginTlsWsEligible(eligible));
+        Assert.IsFalse(platform.IsOriginTlsInlineEligible(noDecrypt),
+            "the origin TLS leg requires the managed stack to detach its keys");
+        Assert.IsFalse(platform.IsOriginTlsInlineEligible(eligible));
 
         using var h2 = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = true };
-        Assert.IsTrue(h2.IsOriginTlsWsEligible(eligible),
+        Assert.IsTrue(h2.IsOriginTlsInlineEligible(eligible),
             "the inline origin-TLS dial pins HTTP/1.1 ALPN, so a server-level HTTP/2 preference does not block it");
 
         var sslAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
@@ -1897,7 +2110,7 @@ public class H1InlineOriginTlsCoverageTests
             ForwardCleartext = false,
         };
         sslAuth.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
-        Assert.IsFalse(proxy.IsOriginTlsWsEligible(sslAuth));
+        Assert.IsFalse(proxy.IsOriginTlsInlineEligible(sslAuth));
 
         var httpAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
         {
@@ -1906,7 +2119,49 @@ public class H1InlineOriginTlsCoverageTests
             ForwardCleartext = false,
         };
         httpAuth.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
-        Assert.IsFalse(proxy.IsOriginTlsWsEligible(httpAuth));
+        Assert.IsFalse(proxy.IsOriginTlsInlineEligible(httpAuth));
+    }
+
+    [TestMethod]
+    public void IsEligible_AdmitsBothReencryptingArmsAndRejectsDisabledManagedTlsOrBlockingFeatures()
+    {
+        RequireInlineHost();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = true };
+
+        var h1cH1tls = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, h1cH1tls, out var host, out var port, out var lane,
+                out var originTls),
+            "h1c-h1tls is admitted with managed TLS and no blocking feature");
+        Assert.AreEqual("127.0.0.1", host);
+        Assert.AreEqual(443, port);
+        Assert.IsTrue(originTls);
+        Assert.IsTrue(lane.OriginHttps);
+
+        var h1tlsH1tls = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, h1tlsH1tls, out _, out _, out _, out var dualTls),
+            "h1tls-h1tls is admitted with managed TLS on both legs");
+        Assert.IsTrue(dualTls);
+
+        using var platform = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = false };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(platform, h1cH1tls, out _, out _, out _),
+            "managed TLS disabled: h1c-h1tls is rejected");
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(platform, h1tlsH1tls, out _, out _, out _),
+            "managed TLS disabled: h1tls-h1tls is rejected");
+
+        proxy.BeforeRequest += static (_, _) => Task.CompletedTask;
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(proxy, h1cH1tls, out _, out _, out _),
+            "a blocking server feature keeps the session path");
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(proxy, h1tlsH1tls, out _, out _, out _));
     }
 
     [TestMethod]

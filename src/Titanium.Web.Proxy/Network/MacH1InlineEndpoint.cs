@@ -75,10 +75,9 @@ internal sealed class MacH1InlineEndpoint
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
-        // Defence in depth: a re-encrypting lane is only admitted for the origin-TLS WebSocket path, which dials and
-        // handshakes asynchronously in H1InlineConnection. Any other re-encrypting lane is refused before a socket is
-        // created so a future eligibility change cannot send plaintext to a TLS origin.
-        if (Lane.OriginHttps && !Owner.IsOriginTlsWsEligible(_endPoint))
+        // Defence in depth: every re-encrypting lane must satisfy the generalized origin-TLS inline eligibility before a
+        // socket is created, so no future eligibility change can send plaintext to a TLS origin.
+        if (Lane.OriginHttps && !Owner.IsOriginTlsInlineEligible(_endPoint))
         {
             return -1;
         }

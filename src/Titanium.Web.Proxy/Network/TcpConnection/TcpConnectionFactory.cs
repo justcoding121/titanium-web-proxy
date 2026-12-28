@@ -926,9 +926,9 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
-    ///     Opens a fresh origin TLS connection for the inline origin-TLS WebSocket leg. The managed stack is mandatory
+    ///     Opens a fresh origin TLS connection for the inline origin-TLS relay. The managed stack is mandatory
     ///     because the inline reactor detaches the traffic keys, and the connection is never rented from the pool
-    ///     because it becomes a dedicated tunnel. The handshake runs off the shard thread.
+    ///     because it becomes dedicated to the inline pair. The handshake runs off the shard thread.
     /// </summary>
     internal async Task<TcpServerConnection?> GetServerConnectionForInlineOriginTls(
         ProxyServer proxyServer,

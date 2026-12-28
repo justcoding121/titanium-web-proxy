@@ -156,6 +156,9 @@ internal sealed class H1InlineConnection
     /// <summary>True while an origin-TLS dial+handshake is in flight off the shard thread.</summary>
     private bool _originHandshakePending;
 
+    /// <summary>The reason the last handoff returned the client to the session path, for diagnostics and tests.</summary>
+    internal H1InlineHandoffReason LastHandoffReason { get; private set; }
+
     /// <summary>Cancels the in-flight origin-TLS dial when the connection closes.</summary>
     private CancellationTokenSource? _originDialCts;
 
@@ -1792,14 +1795,9 @@ internal sealed class H1InlineConnection
             return true;
         }
 
-        // The origin-TLS leg is admitted only for the WebSocket upgrade shape: the HTTP phase dials and handshakes
-        // the origin, and the tunnel pump owns the raw frames. Any other request on a re-encrypting listener keeps
-        // the session path, which owns the full origin TLS exchange.
-        if (_target.Lane.OriginHttps && !head.IsWebSocketUpgrade)
-        {
-            HandOff(H1InlineHandoffReason.RequiresRewrite);
-            return true;
-        }
+        // Any other request on an origin-TLS lane is a simple HTTP/1 exchange over the encrypted origin fd: the origin
+        // handshake happened off the shard thread, the detached record keys encrypt the request and decrypt the
+        // response on the shard, and a non-supported handshake result hands the untouched client to the session path.
 
         if (_server.InlineHeaderCountExceeded(head.HeaderCount))
         {
@@ -3311,6 +3309,17 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        // Only a TLS 1.3 AES-GCM origin can stay inline; any other handshake result falls back losslessly to the
+        // session path, which owns the full origin TLS exchange. The client was never consumed.
+        if (!IsSupportedOriginTlsHandoff(handoff, out var failureReason))
+        {
+            handoff.DisposeKeys();
+            ClearLinger(originFd);
+            _kernel.Close(originFd);
+            OnOriginTlsDialFailed(failureReason);
+            return;
+        }
+
         _originTlsRead = handoff.Keys.Read;
         _originTlsWrite = handoff.Keys.Write;
         _originTlsDisposed = 0;
@@ -3364,8 +3373,33 @@ internal sealed class H1InlineConnection
         UpdateInterest();
     }
 
+    /// <summary>
+    ///     True when the detached origin handshake is one the inline record layer can carry: TLS 1.3 with an AES-GCM
+    ///     suite, and record buffers that fit the small-object-heap ceiling.
+    /// </summary>
+    internal static bool IsSupportedOriginTlsHandoff(H1InlineOriginTlsHandoff handoff,
+        out H1InlineHandoffReason failureReason)
+    {
+        if (handoff.Protocol != SslProtocols.Tls13
+            || handoff.Keys.IsTls12
+            || handoff.Keys.Suite is not (TlsAeadSuite.Aes128Gcm or TlsAeadSuite.Aes256Gcm))
+        {
+            failureReason = H1InlineHandoffReason.RequiresRewrite;
+            return false;
+        }
+
+        if (handoff.Ciphertext.Length > TlsCipherBufferBytes || handoff.Plaintext.Length > ReadBufferBytes)
+        {
+            failureReason = H1InlineHandoffReason.BodyTooLarge;
+            return false;
+        }
+
+        failureReason = H1InlineHandoffReason.None;
+        return true;
+    }
+
     /// <summary>Handles a failed origin-TLS dial on the shard thread by returning the untouched client to the session path.</summary>
-    internal void OnOriginTlsDialFailed()
+    internal void OnOriginTlsDialFailed(H1InlineHandoffReason reason = H1InlineHandoffReason.OriginUnavailable)
     {
         _originHandshakePending = false;
         _clientReadParked = false;
@@ -3374,7 +3408,7 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        HandOff(H1InlineHandoffReason.OriginUnavailable);
+        HandOff(reason);
     }
 
     private void CancelOriginDial()
@@ -4051,6 +4085,7 @@ internal sealed class H1InlineConnection
 
     private void HandOff(H1InlineHandoffReason reason)
     {
+        LastHandoffReason = reason;
         if (_tlsRead is not null)
         {
             HandOffTls(reason);

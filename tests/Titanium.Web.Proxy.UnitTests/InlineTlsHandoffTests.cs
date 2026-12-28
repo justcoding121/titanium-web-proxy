@@ -96,6 +96,7 @@ public class InlineTlsHandoffTests
         proxy.Start();
         try
         {
+            H1InlineReactor.ResetCounters();
             using var tcp = new TcpClient();
             await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
             await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
@@ -109,11 +110,84 @@ public class InlineTlsHandoffTests
             Assert.AreEqual("tls-origin-ok", response.Body);
             Assert.IsTrue(origin.TlsHandshakeCompleted, "the proxy must dial the origin over TLS");
             Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+                "the non-WebSocket exchange stays on the inline path");
+            Assert.AreEqual(0, H1InlineReactor.Handoffs,
+                "the origin-TLS HTTP phase must not hand off to the session path");
         }
         finally
         {
             proxy.Stop();
         }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ReencryptingInlineListener_Tls12Origin_FallsBackToSessionPathWithWholeRequest()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "tls12-origin-ok", SslProtocols.Tls12);
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            H1InlineReactor.ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+            await WriteAsync(ssl,
+                "POST /echo?x=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world");
+            var response = await ReadResponseAsync(ssl);
+            origin.ReleaseResponseSent();
+
+            Assert.AreEqual(200, response.Status);
+            Assert.AreEqual("tls12-origin-ok", response.Body);
+            Assert.IsTrue(origin.TlsHandshakeCompleted, "the proxy dials the origin over TLS 1.2");
+            StringAssert.Contains(origin.LastRequestText, "POST /echo?x=1 HTTP/1.1",
+                "the session path receives the request head after the fallback");
+            StringAssert.EndsWith(origin.LastRequestText, "hello world",
+                "no request byte is lost across the fallback");
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+                "a TLS 1.2 origin handshake falls back to the session path");
+            Assert.AreEqual(0, H1InlineReactor.Exchanges,
+                "the fallback exchange is not counted on the inline path");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    private static async Task<bool> WaitFor(Func<long> value, long expected, int timeoutMs = 5000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (value() >= expected)
+            {
+                return true;
+            }
+
+            await Task.Delay(10);
+        }
+
+        return value() >= expected;
     }
 
     private static ProxyServer CreateProxy() => new(false, false, false)
@@ -341,14 +415,16 @@ public class InlineTlsHandoffTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _loop;
         private readonly X509Certificate2? _certificate;
+        private readonly SslProtocols? _protocols;
         private readonly string _body;
         private volatile bool _tlsHandshakeCompleted;
         private volatile bool _requestReceived;
 
-        private LoopbackOrigin(X509Certificate2? certificate, string body)
+        private LoopbackOrigin(X509Certificate2? certificate, string body, SslProtocols? protocols)
         {
             _certificate = certificate;
             _body = body;
+            _protocols = protocols;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -361,8 +437,11 @@ public class InlineTlsHandoffTests
 
         public bool RequestReceived => _requestReceived;
 
-        public static Task<LoopbackOrigin> Start(X509Certificate2? certificate, string body) =>
-            Task.FromResult(new LoopbackOrigin(certificate, body));
+        public string LastRequestText { get; private set; } = string.Empty;
+
+        public static Task<LoopbackOrigin> Start(X509Certificate2? certificate, string body,
+            SslProtocols? protocols = null) =>
+            Task.FromResult(new LoopbackOrigin(certificate, body, protocols));
 
         public void ReleaseResponseSent() => _release.TrySetResult();
 
@@ -386,7 +465,22 @@ public class InlineTlsHandoffTests
         {
             try
             {
-                using var accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                while (!_stop.IsCancellationRequested)
+                {
+                    using var accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    await HandleClientAsync(accepted);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException
+                                           or ObjectDisposedException)
+            {
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient accepted)
+        {
+            try
+            {
                 Stream stream = accepted.GetStream();
                 SslStream? ssl = null;
                 try
@@ -394,18 +488,25 @@ public class InlineTlsHandoffTests
                     if (_certificate is not null)
                     {
                         ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-                        await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                        var serverOptions = new SslServerAuthenticationOptions
                         {
                             ServerCertificate = _certificate,
                             ApplicationProtocols = [SslApplicationProtocol.Http11],
-                        }, _stop.Token);
+                        };
+                        if (_protocols is { } protocols)
+                        {
+                            serverOptions.EnabledSslProtocols = protocols;
+                        }
+
+                        await ssl.AuthenticateAsServerAsync(serverOptions, _stop.Token);
                         _tlsHandshakeCompleted = true;
                         stream = ssl;
                     }
 
                     var head = new List<byte>();
                     var scratch = new byte[1024];
-                    while (FindHeadEnd(head.ToArray()) < 0)
+                    int headEnd;
+                    while ((headEnd = FindHeadEnd(head.ToArray())) < 0)
                     {
                         int read = await stream.ReadAsync(scratch, _stop.Token);
                         if (read == 0)
@@ -416,6 +517,30 @@ public class InlineTlsHandoffTests
                         head.AddRange(scratch.AsSpan(0, read).ToArray());
                     }
 
+                    var headText = Encoding.ASCII.GetString(head.ToArray(), 0, headEnd);
+                    var contentLength = 0;
+                    foreach (string line in headText.Split("\r\n"))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                            && int.TryParse(line["Content-Length:".Length..].Trim(), out int length))
+                        {
+                            contentLength = length;
+                            break;
+                        }
+                    }
+
+                    while (head.Count < headEnd + 4 + contentLength)
+                    {
+                        int read = await stream.ReadAsync(scratch, _stop.Token);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+
+                        head.AddRange(scratch.AsSpan(0, read).ToArray());
+                    }
+
+                    LastRequestText = Encoding.ASCII.GetString(head.ToArray());
                     _requestReceived = true;
                     byte[] response = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Length: {_body.Length}\r\n\r\n{_body}");

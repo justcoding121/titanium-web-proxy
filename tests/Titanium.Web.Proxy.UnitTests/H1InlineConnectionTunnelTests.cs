@@ -1469,25 +1469,44 @@ public class H1InlineConnectionTunnelTests
     }
 
     [TestMethod]
-    public void OriginTlsLane_NonWebSocketRequest_HandsOffToSessionPath()
+    public void OriginTlsLane_NonWebSocketRequest_StaysInlineAndEncryptsRequest()
     {
+        ResetTunnelDrains();
         var (proxy, target) = CreateOriginTlsTarget();
         using (proxy)
         {
             var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
+            var (originRead, originWrite, _, originKey, originIv) = CreateKeys();
             using (clientRead)
             using (clientWrite)
             using (clientSender)
+            using (originRead)
+            using (originWrite)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
             {
-                byte[] ciphertext = ProtectRecords(clientSender, 23,
-                    Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: h\r\n\r\n"));
+                const string request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(request));
                 var kernel = new TunnelKernel();
                 var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
                     Handoff(clientRead, clientWrite, ciphertext));
-                Assert.IsTrue(connection.Register());
-                Assert.AreEqual(1, kernel.DetachCount,
-                    "a non-WebSocket request on an origin-TLS lane hands off to the session path");
-                Assert.AreEqual(1, kernel.ReleaseCount);
+                var originHandoff = new H1InlineOriginTlsHandoff(
+                    new TlsTrafficKeys(originRead, originWrite, false, TlsAeadSuite.Aes128Gcm),
+                    Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13,
+                    TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+                connection.AttachOriginTls(OriginDescriptor, originHandoff);
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(0, kernel.DetachCount,
+                    "a non-WebSocket request on an origin-TLS lane stays inline");
+                Assert.AreEqual(1, kernel.SentToOrigin.Count,
+                    "the request is sent encrypted to the origin");
+                var sent = kernel.SentToOrigin[0];
+                var recordLength = (sent[3] << 8) | sent[4];
+                var result = originVerifier.TryUnprotect(sent.AsSpan(0, TlsRecordProtector.HeaderLength + recordLength));
+                Assert.IsTrue(result.Success, "the origin request record decrypts");
+                Assert.AreEqual(request,
+                    Encoding.ASCII.GetString(sent, result.ContentOffset, result.ContentLength));
             }
         }
     }

@@ -2768,6 +2768,34 @@ public class H1InlineReactorTests
             new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null, OriginHttps: true));
         Assert.AreEqual(-1, reencrypt.TryDialOrigin(),
             "defence in depth: a re-encrypting lane never dials a cleartext socket");
+
+        using var platform = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = false,
+        };
+        var reencryptEndpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = false,
+        };
+        var refusedPlatform = new H1InlineEndpoint(platform, reencryptEndpoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true));
+        Assert.AreEqual(-1, refusedPlatform.TryDialOrigin(),
+            "a re-encrypting lane on the platform TLS stack cannot detach origin keys and is refused");
+
+        var callbackEndpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = false,
+        };
+        callbackEndpoint.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+        var refusedCallback = new H1InlineEndpoint(server, callbackEndpoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true));
+        Assert.AreEqual(-1, refusedCallback.TryDialOrigin(),
+            "a re-encrypting lane with an authenticate callback is refused");
     }
 
     [TestMethod]
@@ -3999,8 +4027,8 @@ public class H1InlineReactorTests
                 out _, out _, out _));
         }
 
-        // A TLS listener that re-encrypts to the origin is admitted for the origin-TLS WebSocket path when it
-        // terminates TLS on the managed stack, has no HTTP/2 origin preference, and carries no auth callback.
+        // A TLS listener that re-encrypts to the origin is admitted for the origin-TLS inline path when its legs run
+        // on the managed stack and it carries no auth callback.
         if (IsInlineHost)
         {
             Assert.IsTrue(H1InlineEndpoint.IsEligible(server,
@@ -4011,13 +4039,14 @@ public class H1InlineReactorTests
                     ForwardCleartext = false,
                 },
                 out _, out var reencryptPort, out var reencryptLane, out var originTls));
-            Assert.IsTrue(originTls, "a re-encrypting listener is the origin-TLS WebSocket shape");
+            Assert.IsTrue(originTls, "a re-encrypting listener keeps its origin TLS leg");
             Assert.AreEqual(443, reencryptPort);
             Assert.IsTrue(reencryptLane.OriginHttps, "the lane re-encrypts to the origin");
         }
 
-        // A re-encrypting listener that does not terminate TLS has no client leg to detach.
-        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+        // A cleartext-client re-encrypting listener (h1c-h1tls) is admitted when the origin leg runs on the managed
+        // stack: only the origin side needs the detachable traffic keys.
+        Assert.AreEqual(IsInlineHost, H1InlineEndpoint.IsEligible(server,
             new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
             {
                 ForwardHost = "127.0.0.1",
@@ -4050,7 +4079,7 @@ public class H1InlineReactorTests
             out _, out _, out _));
 
         // A re-encrypting listener on a server that negotiates HTTP/2 to the origin is still admitted for the
-        // origin-TLS WebSocket path: the inline origin dial pins HTTP/1.1 ALPN.
+        // origin-TLS inline path: the inline origin dial pins HTTP/1.1 ALPN.
         using var h2Reencrypt = new ProxyServer(false, false, false) { EnableHttp2 = true };
         Assert.AreEqual(IsInlineHost, H1InlineEndpoint.IsEligible(h2Reencrypt,
             new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
@@ -4107,17 +4136,17 @@ public class H1InlineReactorTests
             return;
         }
 
-        // A re-encrypting listener needs an origin TLS leg this cleartext dial does not build. Judging it eligible is
-        // what left the client waiting for a response that never came on the h1c origin-scheme arms.
+        // A cleartext-client re-encrypting listener is admitted: only the origin side needs the managed stack.
         using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
-        Assert.IsFalse(H1InlineEndpoint.IsEligible(server,
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(server,
             new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
             {
                 ForwardHost = "127.0.0.1",
                 ForwardPort = 443,
                 ForwardCleartext = false,
             },
-            out _, out _, out _));
+            out _, out _, out var reencryptLane2));
+        Assert.IsTrue(reencryptLane2.OriginHttps, "the lane re-encrypts to the origin");
 
         // A server that enables HTTP/2 still admits an HTTP/1 origin lane: the inline relay builds only HTTP/1.1
         // and the session path owns the client's h2 ALPN / h2c handshake.
@@ -4191,7 +4220,16 @@ public class H1InlineReactorTests
             ForwardPort = 443,
             ForwardCleartext = false,
         };
-        Assert.IsTrue(server.InlineListenerBlocked(reencrypt), "a re-encrypting listener is never inline");
+        Assert.IsFalse(server.InlineListenerBlocked(reencrypt),
+            "a re-encrypting listener on the managed stack is inline");
+
+        using var platform = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = false,
+        };
+        Assert.IsTrue(platform.InlineListenerBlocked(reencrypt),
+            "a re-encrypting listener without managed TLS stays on the session path");
 
         var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
         {

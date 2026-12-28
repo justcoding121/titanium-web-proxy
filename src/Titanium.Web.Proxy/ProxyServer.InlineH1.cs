@@ -65,9 +65,9 @@ public partial class ProxyServer
     /// </summary>
     /// <param name="endPoint">The listener the inline reactor would serve.</param>
     internal bool InlineListenerBlocked(TransparentBaseProxyEndPoint endPoint) =>
-        // A re-encrypting listener is admitted only for the origin-TLS WebSocket path: managed TLS on both legs, no
-        // HTTP/2, and no per-request authenticate callback.
-        (!endPoint.ForwardCleartext && !IsOriginTlsWsEligible(endPoint))
+        // A re-encrypting listener is admitted only when the origin leg runs on the managed TLS stack so the reactor
+        // can detach and reuse its traffic keys, with no per-request authenticate callback.
+        (!endPoint.ForwardCleartext && !IsOriginTlsInlineEligible(endPoint))
         // A per-request authenticate callback has no seam here, so a listener carrying one keeps the session path.
         || endPoint.HasBeforeSslAuthenticateHandlers
         || endPoint.HasBeforeHttpAuthenticateHandlers;
@@ -81,13 +81,13 @@ public partial class ProxyServer
         negotiated == SslApplicationProtocol.Http11 || negotiated == default;
 
     /// <summary>
-    ///     True when a re-encrypting listener can run the origin-TLS WebSocket path inline: it terminates TLS on the
-    ///     managed stack and carries no per-request authenticate callback. The origin leg pins HTTP/1.1 ALPN for the
-    ///     inline dial, so a server-level HTTP/2 preference does not change what this path negotiates.
+    ///     True when a re-encrypting listener can run an origin-TLS leg inline: the origin handshake runs on the
+    ///     managed stack so the reactor can detach and reuse its traffic keys, and no per-request authenticate callback
+    ///     is attached. The origin leg pins HTTP/1.1 ALPN for the inline dial, so a server-level HTTP/2 preference does
+    ///     not change what this path negotiates. The client leg may be cleartext or TLS.
     /// </summary>
-    internal bool IsOriginTlsWsEligible(TransparentBaseProxyEndPoint endPoint) =>
+    internal bool IsOriginTlsInlineEligible(TransparentBaseProxyEndPoint endPoint) =>
         !endPoint.ForwardCleartext
-        && endPoint.DecryptSsl
         && UseManagedTlsStack
         && !endPoint.HasBeforeSslAuthenticateHandlers
         && !endPoint.HasBeforeHttpAuthenticateHandlers;
