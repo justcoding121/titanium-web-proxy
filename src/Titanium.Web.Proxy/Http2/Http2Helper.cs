@@ -50,10 +50,11 @@ namespace Titanium.Web.Proxy.Http2
         internal const int InitialConnectionWindowIncrement = 15663105;
 
         /// <summary>
-        ///     2 MiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE
-        ///     RFC default 65535 is one byte short of a 64 KiB POST and serializes concurrent uploads; the larger window keeps more bytes in flight so receive-credit WINDOW_UPDATE is granted less frequently.
+        ///     256 KiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE.
+        ///     Larger than the RFC default 65535 (which serializes concurrent uploads) while bounding
+        ///     per-stream in-flight memory across many concurrent streams.
         /// </summary>
-        internal const int ClientInitialStreamWindowSize = 2 * 1024 * 1024;
+        internal const int ClientInitialStreamWindowSize = 256 * 1024;
 
         /// <summary>
         ///     2 MiB connection receive window for the HTTP/2 client. Sent as a connection-level
@@ -94,7 +95,7 @@ namespace Titanium.Web.Proxy.Http2
             var frameHeaderBuffer = new byte[9];
 
             // SETTINGS: ENABLE_PUSH=0 + HEADER_TABLE_SIZE=0 (static-table-only for compressed relay /
-            // origin connections the proxy owns) + the 768 KiB INITIAL_WINDOW_SIZE +
+            // origin connections the proxy owns) + the 256 KiB INITIAL_WINDOW_SIZE +
             // MAX_HEADER_LIST_SIZE = decode cap. The stream window must be at least
             // ReceiveCreditBatchThreshold or the batched receive-credit grants never flush and a
             // >64 KiB response body deadlocks on the RFC-default 65,535 window.

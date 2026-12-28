@@ -23,6 +23,35 @@ namespace Titanium.Web.Proxy.Http2
 {
     internal partial class Http2Helper
     {
+        private const int MaxDataPayloadWithHeader = 16384 - Http2FrameIntake.FrameHeaderPrefix;
+
+        private static void EnqueueDataFramesFromBuffer(byte[] source, int sourceOffset, int length, bool endStream,
+            int streamId, Http2FrameWriter? dedicatedWriter, bool isClient, Http2ConnectionState connectionState,
+            SemaphoreSlim outputWriteLock, Stream output)
+        {
+            var pos = sourceOffset;
+            var remaining = length;
+            while (true)
+            {
+                var chunk = Math.Min(remaining, MaxDataPayloadWithHeader);
+                var chunkEnd = endStream && remaining == chunk;
+                var rented = ArrayPool<byte>.Shared.Rent(Http2FrameIntake.FrameHeaderPrefix + chunk);
+                Http2DataFrame.WriteHeader(rented, chunk, chunkEnd, streamId);
+                if (chunk > 0)
+                    Buffer.BlockCopy(source, pos, rented, Http2FrameIntake.FrameHeaderPrefix, chunk);
+                var wireLen = Http2FrameIntake.FrameHeaderPrefix + chunk;
+                if (dedicatedWriter != null)
+                    dedicatedWriter.EnqueueRented(rented, wireLen);
+                else
+                    connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output, rented,
+                        wireLen);
+                if (remaining <= chunk)
+                    return;
+                pos += chunk;
+                remaining -= chunk;
+            }
+        }
+
         private static readonly HashSet<string> ForbiddenConnectionSpecificHeaders = new(StringComparer.OrdinalIgnoreCase)
         {
             "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"
@@ -188,7 +217,7 @@ namespace Titanium.Web.Proxy.Http2
             }
 
             // Grants back flow-control credit consumed by reading DATA frames. Batched at
-            // ReceiveCreditBatchThreshold (half of the 2 MiB stream window) so every DATA frame
+            // ReceiveCreditBatchThreshold (half of the 256 KiB stream window) so every DATA frame
             // does not take the write lock for two WINDOW_UPDATE frames. Flushed on END_STREAM / stream
             // removal and when the threshold is crossed.
             int pendingConnectionReceiveCredit = 0;
@@ -681,10 +710,18 @@ namespace Titanium.Web.Proxy.Http2
                         // payload at that offset so a full-window send stamps the header in place and
                         // hands this exact buffer to the frame writer (no second payload copy).
                         const int framePrefix = Http2FrameIntake.FrameHeaderPrefix;
+                        // Keep every rent <= the 16 KiB ArrayPool bucket. A full 16 KiB inbound DATA
+                        // payload plus its 9-byte header would round to a 32 KiB bucket, so read it
+                        // without headroom and emit split frames (<= 16,375 B payload each) downstream.
+                        var payloadOffset = length <= MaxDataPayloadWithHeader ? framePrefix : 0;
                         var payloadRented = length > 0
-                            ? ArrayPool<byte>.Shared.Rent(framePrefix + length)
+                            ? ArrayPool<byte>.Shared.Rent(payloadOffset == framePrefix ? framePrefix + length : length)
                             : Array.Empty<byte>();
-                        if (length > 0 && !await intake.ReadFramedPayloadAsync(payloadRented, length, cancellationToken))
+                        var payloadRead = length <= 0
+                            || (payloadOffset == framePrefix
+                                ? await intake.ReadFramedPayloadAsync(payloadRented, length, cancellationToken)
+                                : await intake.ReadExactAsync(payloadRented, 0, length, cancellationToken));
+                        if (length > 0 && !payloadRead)
                         {
                             ArrayPool<byte>.Shared.Return(payloadRented);
                             await TrySendGracefulGoAwayAsync();
@@ -701,7 +738,7 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             // RFC 9113 §6.1: a padded frame needs the pad-length octet and padding no longer
                             // than the rest of the payload; anything else is a connection error.
-                            if (!Http2DataFrame.TryUnpad(payloadRented, framePrefix, length, out forwardLength,
+                            if (!Http2DataFrame.TryUnpad(payloadRented, payloadOffset, length, out forwardLength,
                                     out var padFrameSizeError))
                             {
                                 if (length > 0)
@@ -761,7 +798,7 @@ namespace Titanium.Web.Proxy.Http2
                                     : ArrayPool<byte>.Shared.Rent(1);
                                 var ownedPayload = forwardLength > 0;
                                 if (!sendDeferred.TryEnqueue(wireStreamId, toEnqueue,
-                                        forwardLength > 0 ? framePrefix : 0, forwardLength, dataEndStream))
+                                        forwardLength > 0 ? payloadOffset : 0, forwardLength, dataEndStream))
                                 {
                                     ArrayPool<byte>.Shared.Return(toEnqueue);
                                     if (ownedPayload)
@@ -801,7 +838,7 @@ namespace Titanium.Web.Proxy.Http2
                                 EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, dataEndStream, wireStreamId,
                                     dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             }
-                            else
+                            else if (payloadOffset == framePrefix)
                             {
                                 // Header + payload already share this buffer. Single-frame drains write it
                                 // straight through; a coalesce of several frames is the only later copy.
@@ -813,6 +850,12 @@ namespace Titanium.Web.Proxy.Http2
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
                                         payloadRented, wireLen);
                                 payloadRented = Array.Empty<byte>();
+                            }
+                            else
+                            {
+                                EnqueueDataFramesFromBuffer(payloadRented, payloadOffset, forwardLength,
+                                    dataEndStream, wireStreamId, dedicatedWriter, isClient, connectionState,
+                                    outputWriteLock, output);
                             }
 
                             if (length > 0 && payloadRented.Length > 0)
@@ -833,10 +876,13 @@ namespace Titanium.Web.Proxy.Http2
                             // copying the head, so the head is framed in place in the buffer that already holds
                             // it and the parked remainder drains with its own header stamped in place too.
                             var rem = forwardLength - reserved;
-                            var remainder = ArrayPool<byte>.Shared.Rent(framePrefix + rem);
-                            payloadRented.AsSpan(framePrefix + reserved, rem).CopyTo(remainder.AsSpan(framePrefix));
+                            var remainderOffset = rem <= MaxDataPayloadWithHeader ? framePrefix : 0;
+                            var remainder = ArrayPool<byte>.Shared.Rent(remainderOffset == framePrefix
+                                ? framePrefix + rem
+                                : rem);
+                            Buffer.BlockCopy(payloadRented, payloadOffset + reserved, remainder, remainderOffset, rem);
                             var parked = false;
-                            if (!sendDeferred.TryEnqueue(wireStreamId, remainder, framePrefix, rem, dataEndStream))
+                            if (!sendDeferred.TryEnqueue(wireStreamId, remainder, remainderOffset, rem, dataEndStream))
                             {
                                 ArrayPool<byte>.Shared.Return(remainder);
                                 ArrayPool<byte>.Shared.Return(payloadRented);
@@ -849,13 +895,23 @@ namespace Titanium.Web.Proxy.Http2
                             else
                             {
                                 parked = true;
-                                Http2DataFrame.WriteHeader(payloadRented, reserved, false, wireStreamId);
-                                var wireLen = framePrefix + reserved;
-                                if (dedicatedWriter != null)
-                                    dedicatedWriter.EnqueueRented(payloadRented, wireLen);
+                                if (payloadOffset == framePrefix)
+                                {
+                                    Http2DataFrame.WriteHeader(payloadRented, reserved, false, wireStreamId);
+                                    var wireLen = framePrefix + reserved;
+                                    if (dedicatedWriter != null)
+                                        dedicatedWriter.EnqueueRented(payloadRented, wireLen);
+                                    else
+                                        connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
+                                            payloadRented, wireLen);
+                                }
                                 else
-                                    connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
-                                        payloadRented, wireLen);
+                                {
+                                    EnqueueDataFramesFromBuffer(payloadRented, payloadOffset, reserved, false,
+                                        wireStreamId, dedicatedWriter, isClient, connectionState, outputWriteLock,
+                                        output);
+                                    ArrayPool<byte>.Shared.Return(payloadRented);
+                                }
                                 payloadRented = Array.Empty<byte>();
                             }
 
@@ -2378,7 +2434,7 @@ namespace Titanium.Web.Proxy.Http2
                                     // Raise only the stream window *advertised to the other leg* (wire rewrite),
                                     // in both directions. Toward the client this lifts upload throughput; toward
                                     // the origin it is required for liveness: receive credit is batched at
-                                    // ReceiveCreditBatchThreshold (1 MiB), so an origin left at the RFC-default
+                                    // ReceiveCreditBatchThreshold (128 KiB), so an origin left at the RFC-default
                                     // 65,535 window (e.g. relayed from an HttpClient) stalls a >64 KiB response
                                     // body waiting for a WINDOW_UPDATE the batching will never flush.
                                     // Do not change the send flow controller above — that must reflect the
@@ -2597,7 +2653,7 @@ namespace Titanium.Web.Proxy.Http2
                         length + 6 <= buffer.Length)
                     {
                         // Peer omitted SETTINGS_INITIAL_WINDOW_SIZE (RFC default 65535). Inject the
-                        // 768 KiB stream window onto the wire toward the other leg — required toward
+                        // 256 KiB stream window onto the wire toward the other leg — required toward
                         // the origin for the same batched-receive-credit liveness reason as the in-place
                         // rewrite above.
                         var window = ClientInitialStreamWindowSize;

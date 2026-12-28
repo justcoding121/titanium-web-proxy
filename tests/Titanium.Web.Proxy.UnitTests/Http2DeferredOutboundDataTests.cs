@@ -228,6 +228,49 @@ public class Http2DeferredOutboundDataTests
     }
 
     [TestMethod]
+    public async Task QueuedBytes_StaysExact_AcrossEnqueuePartialDrainFullDrainAndCancel()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        Assert.AreEqual(65535 - 8192, flow.TryReservePartial(1, 65535 - 8192));
+
+        await using var ms = new MemoryStream();
+        await using var writer = new Http2FrameWriter(ms);
+        var deferred = new Http2DeferredOutboundData(40 * 1024);
+
+        var first = ArrayPool<byte>.Shared.Rent(30 * 1024);
+        Assert.IsTrue(deferred.TryEnqueue(1, first, 0, 30 * 1024, endStream: false));
+        Assert.AreEqual(30 * 1024, deferred.QueuedBytes(1));
+
+        var second = ArrayPool<byte>.Shared.Rent(10 * 1024);
+        Assert.IsTrue(deferred.TryEnqueue(1, second, 0, 10 * 1024, endStream: true));
+        Assert.AreEqual(40 * 1024, deferred.QueuedBytes(1));
+
+        var overflow = ArrayPool<byte>.Shared.Rent(1);
+        Assert.IsFalse(deferred.TryEnqueue(1, overflow, 0, 1, endStream: false));
+        ArrayPool<byte>.Shared.Return(overflow);
+        Assert.AreEqual(40 * 1024, deferred.QueuedBytes(1));
+
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(32 * 1024, deferred.QueuedBytes(1));
+        Assert.AreEqual(2, deferred.PendingCount(1));
+
+        flow.OnWindowUpdate(0, 100_000);
+        flow.OnWindowUpdate(1, 100_000);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(0, deferred.QueuedBytes(1));
+        Assert.AreEqual(0, deferred.PendingCount(1));
+
+        var other = ArrayPool<byte>.Shared.Rent(50);
+        Assert.IsTrue(deferred.TryEnqueue(7, other, 0, 50, endStream: false));
+        Assert.AreEqual(50, deferred.QueuedBytes(7));
+        deferred.CancelStream(7);
+        Assert.AreEqual(0, deferred.QueuedBytes(7));
+
+        await writer.DisposeAsync();
+    }
+
+    [TestMethod]
     public void TryEnqueue_HardCap_Rejects()
     {
         var deferred = new Http2DeferredOutboundData();

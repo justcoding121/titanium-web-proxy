@@ -47,6 +47,7 @@ internal sealed class Http2DeferredOutboundData
     // Inbound bytes read from the sender and parked here. Returned via onBytesForwarded as TryDrain
     // writes them. Cleared by CancelStream and by an END_STREAM frame (the sender is finished).
     private readonly Dictionary<int, int> withheldStreamCredit = new();
+    private readonly Dictionary<int, long> queuedStreamBytes = new();
     // Sticky credit target for parked bytes. Needed when the drain runs on a different frame loop
     // than the reader that withheld (multi-origin response DATA: ServerFrameWriter is null and the
     // origin leg writer must receive the WINDOW_UPDATE). Cleared by CancelStream / END_STREAM only
@@ -87,6 +88,15 @@ internal sealed class Http2DeferredOutboundData
         lock (gate)
         {
             return byStream.TryGetValue(streamId, out var q) ? q.Count : 0;
+        }
+    }
+
+    /// <summary>Payload bytes currently waiting for stream <paramref name="streamId" />.</summary>
+    public long QueuedBytes(int streamId)
+    {
+        lock (gate)
+        {
+            return queuedStreamBytes.TryGetValue(streamId, out var bytes) ? bytes : 0;
         }
     }
 
@@ -250,17 +260,18 @@ internal sealed class Http2DeferredOutboundData
                     ArrayPool<byte>.Shared.Return(last.Rented);
                     ArrayPool<byte>.Shared.Return(rented);
                     lastNode.Value = new PendingFrame(merged, 0, combined, endStream: false);
+                    queuedStreamBytes.TryGetValue(streamId, out var coalescedBytes);
+                    queuedStreamBytes[streamId] = coalescedBytes + payloadLength;
                     return true;
                 }
             }
 
-            var queuedBytes = 0;
-            foreach (var pending in q)
-                queuedBytes += pending.PayloadLength;
+            queuedStreamBytes.TryGetValue(streamId, out var queuedBytes);
             if (queuedBytes + payloadLength > maxDeferredBytes || q.Count >= HardMaxFramesPerStream)
                 return false;
 
             q.AddLast(new PendingFrame(rented, offset, payloadLength, endStream));
+            queuedStreamBytes[streamId] = queuedBytes + payloadLength;
             return true;
         }
     }
@@ -274,6 +285,7 @@ internal sealed class Http2DeferredOutboundData
             endStreamHandedOff.Remove(streamId);
             withheldStreamCredit.Remove(streamId);
             creditRoutes.Remove(streamId);
+            queuedStreamBytes.Remove(streamId);
             if (!byStream.Remove(streamId, out q))
                 return;
             roundRobinOrder.Remove(streamId);
@@ -330,6 +342,7 @@ internal sealed class Http2DeferredOutboundData
                 if (!byStream.TryGetValue(streamId, out var q) || q.Count == 0)
                 {
                     byStream.Remove(streamId);
+                    queuedStreamBytes.Remove(streamId);
                     roundRobinOrder.RemoveAt(roundRobinIndex);
                     idlePasses = 0;
                     continue;
@@ -360,6 +373,7 @@ internal sealed class Http2DeferredOutboundData
                     if (q.Count == 0)
                     {
                         byStream.Remove(streamId);
+                        queuedStreamBytes.Remove(streamId);
                         roundRobinOrder.RemoveAt(roundRobinIndex);
                         if (roundRobinOrder.Count == 0)
                             roundRobinIndex = 0;
@@ -384,6 +398,8 @@ internal sealed class Http2DeferredOutboundData
 
                 idlePasses = 0;
                 q.RemoveFirst();
+                queuedStreamBytes.TryGetValue(streamId, out var streamQueued);
+                queuedStreamBytes[streamId] = Math.Max(0, streamQueued - reserved);
 
                 var remaining = pending.PayloadLength - reserved;
                 var endStreamNow = pending.EndStream && remaining == 0;
@@ -426,6 +442,7 @@ internal sealed class Http2DeferredOutboundData
                 if (q.Count == 0)
                 {
                     byStream.Remove(streamId);
+                    queuedStreamBytes.Remove(streamId);
                     roundRobinOrder.RemoveAt(roundRobinIndex);
                     if (roundRobinOrder.Count == 0)
                         roundRobinIndex = 0;
@@ -509,15 +526,27 @@ internal sealed class Http2DeferredOutboundData
             onEndStreamSent(id);
     }
 
+    private const int MaxDataPayloadWithHeader = 16384 - Http2FrameIntake.FrameHeaderPrefix;
+
     private static void EnqueueDataFrame(Http2FrameWriter writer, int streamId, ReadOnlySpan<byte> payload,
         bool endStream)
     {
-        var total = 9 + payload.Length;
-        var rented = ArrayPool<byte>.Shared.Rent(total);
-        Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
-            endStream ? Http2FrameFlag.EndStream : 0, streamId);
-        payload.CopyTo(rented.AsSpan(9));
-        writer.EnqueueRented(rented, total);
+        var offset = 0;
+        while (true)
+        {
+            var remaining = payload.Length - offset;
+            var chunk = Math.Min(remaining, MaxDataPayloadWithHeader);
+            var chunkEnd = endStream && remaining == chunk;
+            var total = Http2FrameIntake.FrameHeaderPrefix + chunk;
+            var rented = ArrayPool<byte>.Shared.Rent(total);
+            Http2FrameHeader.Write(rented, chunk, Http2FrameType.Data,
+                chunkEnd ? Http2FrameFlag.EndStream : 0, streamId);
+            payload.Slice(offset, chunk).CopyTo(rented.AsSpan(Http2FrameIntake.FrameHeaderPrefix));
+            writer.EnqueueRented(rented, total);
+            if (remaining <= chunk)
+                return;
+            offset += chunk;
+        }
     }
 
     /// <summary>
