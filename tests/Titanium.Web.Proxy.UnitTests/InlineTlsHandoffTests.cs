@@ -465,7 +465,22 @@ public class InlineTlsHandoffTests
         {
             try
             {
-                using var accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                while (!_stop.IsCancellationRequested)
+                {
+                    using var accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    await HandleClientAsync(accepted);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException
+                                           or ObjectDisposedException)
+            {
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient accepted)
+        {
+            try
+            {
                 Stream stream = accepted.GetStream();
                 SslStream? ssl = null;
                 try

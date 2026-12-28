@@ -1418,7 +1418,7 @@ public class H1InlineOriginTlsCoverageTests
                         "the fallback reports the RequiresRewrite reason");
                     Assert.AreEqual(1, kernel.CloseCount,
                         "the unsupported origin descriptor is closed");
-                    Assert.IsNull(connection.Origin, "no unsupported origin stays attached");
+                    Assert.AreEqual(-1, connection.Origin, "no unsupported origin stays attached");
                     Assert.ThrowsException<ObjectDisposedException>(() =>
                             originRead.Protect(23, "x"u8.ToArray(), new byte[64]),
                         "the unsupported origin keys are disposed");
