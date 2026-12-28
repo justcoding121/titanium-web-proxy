@@ -18,6 +18,8 @@ internal class TcpServerConnection : IDisposable
 {
     private bool disposed;
 
+    private bool immediateDispose;
+
     private int disposalScheduled;
 
     private int firstUseClaimed;
@@ -356,6 +358,17 @@ internal class TcpServerConnection : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    /// <summary>
+    ///     Closes the transport synchronously and releases the parse buffer now. Use only when the
+    ///     caller is already finished with the socket (dead, reset, or aborted origin connections),
+    ///     never for a graceful eviction where the peer may still be reading a FIN or response.
+    /// </summary>
+    internal void DisposeImmediate()
+    {
+        immediateDispose = true;
+        Dispose();
+    }
+
     protected virtual void Dispose(bool disposing)
     {
         if (disposed) return;
@@ -372,18 +385,26 @@ internal class TcpServerConnection : IDisposable
             OriginChannelBinding?.Dispose();
             OriginChannelBinding = null;
 
-            // No finalizer: sockets/streams already have their own finalization, and scheduling
-            // Task.Run / logging from a finalizer thread is unsafe.
-            Task.Run(async () =>
+            if (immediateDispose)
             {
-                // delay calling tcp connection close()
-                // so that server have enough time to call close first.
-                // This way we can push tcp Time_Wait to server side when possible.
-                await Task.Delay(1000);
-
                 ProxyServer.UpdateServerConnectionCount(false);
                 CloseTransport();
-            });
+            }
+            else
+            {
+                // No finalizer: sockets/streams already have their own finalization, and scheduling
+                // Task.Run / logging from a finalizer thread is unsafe.
+                Task.Run(async () =>
+                {
+                    // delay calling tcp connection close()
+                    // so that server have enough time to call close first.
+                    // This way we can push tcp Time_Wait to server side when possible.
+                    await Task.Delay(1000);
+
+                    ProxyServer.UpdateServerConnectionCount(false);
+                    CloseTransport();
+                });
+            }
         }
 
         disposed = true;

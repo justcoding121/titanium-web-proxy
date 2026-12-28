@@ -39,6 +39,38 @@ public sealed class H3FlatLargeResponseRelayTests
     private const int RelayBufferBytes = 64 * 1024;
 
     [TestMethod]
+    public async Task SohBoundaryGet_64KiBBodySplitsFramesWithoutAnOversizedRent()
+    {
+        const int size = 64 * 1024;
+        var body = Pattern(size);
+        await using var origin = new LargeOrigin(body);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, origin.Port, out var cts);
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{origin.Port}"),
+                (":path", "/soh-boundary"));
+
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), cts.Token);
+            await origin.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(1, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+            CollectionAssert.AreEqual(body, await ReadBodyBytesAsync(response));
+            Assert.AreEqual(size, body.Length);
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task LargeGet_RelaysEveryByteThroughFinishComplexAsync()
     {
         var body = Pattern(BodyBytes);

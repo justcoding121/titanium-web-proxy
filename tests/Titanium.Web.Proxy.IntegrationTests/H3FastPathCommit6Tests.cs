@@ -19,6 +19,7 @@ using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3;
+using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
@@ -428,6 +429,104 @@ public class H3FastPathCommit6Tests
             var next = await client.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/next");
             Assert.AreEqual(200, next.StatusCode, next.TextBody);
             Assert.AreEqual("next", next.TextBody);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(90_000)]
+    public async Task H3ToH1_EarlyResponseThenClientReset_ForceClosesHalfWrittenOriginAndNextGetRedials()
+    {
+        RequireQuic();
+        using var suite = new TestSuite();
+        var server = suite.GetServer();
+        string? firstConnection = null;
+        string? nextConnection = null;
+        var uploadFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.HandleRequest(async ctx =>
+        {
+            if (ctx.Request.Path == "/next")
+            {
+                nextConnection = ctx.Connection.Id;
+                await ctx.Response.WriteAsync("next");
+                return;
+            }
+
+            firstConnection = ctx.Connection.Id;
+            var buf = new byte[8192];
+            var got = 0;
+            while (got < 8192)
+            {
+                var n = await ctx.Request.Body.ReadAsync(buf.AsMemory(0, 8192 - got));
+                if (n == 0)
+                    break;
+                got += n;
+            }
+
+            ctx.Response.ContentLength = 4;
+            await ctx.Response.WriteAsync("pong");
+            await ctx.Response.Body.FlushAsync();
+            try
+            {
+                while (await ctx.Request.Body.ReadAsync(buf) > 0)
+                {
+                }
+            }
+            catch (Exception)
+            {
+                // The proxy force-closes the origin because the upload never completed.
+            }
+            finally
+            {
+                uploadFinished.TrySetResult();
+            }
+        });
+
+        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            await using (var stream = await client.OpenBidirectionalStreamAsync())
+            {
+                var headers = new List<(string, string)>
+                {
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", $"localhost:{server.HttpsListeningPort}"),
+                    (":path", "/early-reset"),
+                };
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+                var payload = new byte[8192];
+                Array.Fill(payload, (byte)'Q');
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Data, payload, CancellationToken.None);
+
+                var frame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: 64 * 1024, CancellationToken.None);
+                Assert.IsNotNull(frame, "expected the early response HEADERS frame");
+                Assert.AreEqual(Http3FrameType.Headers, frame!.Type);
+                var status = 0;
+                foreach (var (name, value) in QpackDecoder.Decode(frame.Payload.Span))
+                {
+                    if (name == ":status" && int.TryParse(value, out var code))
+                        status = code;
+                }
+
+                Assert.AreEqual(200, status);
+                frame.ReturnPayload();
+                stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.RequestCancelled);
+            }
+
+            await uploadFinished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var next = await client.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/next");
+            Assert.AreEqual(200, next.StatusCode, next.TextBody);
+            Assert.AreEqual("next", next.TextBody);
+            Assert.IsNotNull(firstConnection);
+            Assert.IsNotNull(nextConnection);
+            Assert.AreNotEqual(firstConnection, nextConnection,
+                "the half-written origin connection must be force-closed, never reused");
         }
         finally
         {
