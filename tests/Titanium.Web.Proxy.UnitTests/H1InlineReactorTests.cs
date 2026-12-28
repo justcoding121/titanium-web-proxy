@@ -1854,9 +1854,13 @@ public class H1InlineReactorTests
         return shards.GetValue(0)!;
     }
 
-    private static void SetInlineReactor(ProxyServer proxy, H1InlineReactor reactor) =>
-        typeof(ProxyServer).GetField("inlineReactor", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(proxy, reactor);
+    private static void SetInlineReactor(ProxyServer proxy, H1InlineReactor reactor)
+    {
+        var reactors = (System.Collections.Concurrent.ConcurrentDictionary<ProxyEndPoint, H1InlineReactor>)typeof(ProxyServer)
+            .GetField("inlineReactors", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(proxy)!;
+        reactors[reactor.EndPoint.EndPoint] = reactor;
+    }
 
     private static void SetClientTransport(TcpClientConnection connection, Stream transport) =>
         typeof(TcpClientConnection).GetField("_transport", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -2471,6 +2475,190 @@ public class H1InlineReactorTests
         rebind.Stop();
 
         proxy.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TwoInlineListeners_TrackTheirReactorsIndependently()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        var baselineThreads = H1InlineReactor.RunningThreads;
+        var shardCount = InlineShardCount();
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var first = CreateInlineListener(origin.Port);
+        var second = CreateInlineListener(origin.Port);
+        try
+        {
+            proxy.AddEndPoint(first);
+            proxy.AddEndPoint(second);
+            proxy.Start();
+
+            Assert.AreEqual(2, proxy.InlineReactorCount, "each eligible listener gets its own reactor");
+            Assert.IsTrue(proxy.HasInlineReactorFor(first));
+            Assert.IsTrue(proxy.HasInlineReactorFor(second));
+            Assert.IsTrue(
+                await WaitFor(() => H1InlineReactor.RunningThreads, baselineThreads + (2L * shardCount)),
+                $"both reactors should start their shard threads, saw {H1InlineReactor.RunningThreads - baselineThreads}");
+            Assert.AreEqual(baselineThreads + (2L * shardCount), H1InlineReactor.RunningThreads,
+                "two listeners must not share or overwrite one reactor");
+
+            foreach (var port in new[] { first.Port, second.Port })
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using var stream = client.GetStream();
+                await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+                Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
+            }
+        }
+        finally
+        {
+            if (proxy.ProxyRunning)
+            {
+                proxy.Stop();
+            }
+
+            proxy.Dispose();
+        }
+
+        var deadline = Environment.TickCount64 + 10_000;
+        while (H1InlineReactor.RunningThreads > baselineThreads && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.AreEqual(baselineThreads, H1InlineReactor.RunningThreads,
+            "stopping the proxy joins every shard thread from both reactors");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task RemoveEndPoint_StopsOnlyItsInlineReactorAndLeavesTheOtherServing()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        var baselineThreads = H1InlineReactor.RunningThreads;
+        var shardCount = InlineShardCount();
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var removed = CreateInlineListener(origin.Port);
+        var survivor = CreateInlineListener(origin.Port);
+        try
+        {
+            proxy.AddEndPoint(removed);
+            proxy.AddEndPoint(survivor);
+            proxy.Start();
+            var removedPort = removed.Port;
+            var survivorPort = survivor.Port;
+            Assert.IsTrue(
+                await WaitFor(() => H1InlineReactor.RunningThreads, baselineThreads + (2L * shardCount)),
+                "both reactors must be running before the removal");
+
+            proxy.RemoveEndPoint(removed);
+
+            Assert.IsFalse(proxy.HasInlineReactorFor(removed), "the removed listener's reactor is unregistered");
+            Assert.IsTrue(proxy.HasInlineReactorFor(survivor), "the survivor keeps its reactor");
+            Assert.AreEqual(1, proxy.InlineReactorCount);
+
+            var deadline = Environment.TickCount64 + 10_000;
+            while (H1InlineReactor.RunningThreads > baselineThreads + shardCount
+                   && Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.AreEqual(baselineThreads + shardCount, H1InlineReactor.RunningThreads,
+                "only the removed listener's shard threads exit");
+
+            using (var refused = new TcpClient())
+            {
+                await Assert.ThrowsAsync<SocketException>(
+                    async () => await refused.ConnectAsync(IPAddress.Loopback, removedPort));
+            }
+
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, survivorPort);
+            await using var stream = client.GetStream();
+            await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+            var response = await ReadResponseAsync(stream);
+            Assert.AreEqual(200, response.Status);
+            Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body));
+        }
+        finally
+        {
+            if (proxy.ProxyRunning)
+            {
+                proxy.Stop();
+            }
+
+            proxy.Dispose();
+        }
+
+        var finalDeadline = Environment.TickCount64 + 10_000;
+        while (H1InlineReactor.RunningThreads > baselineThreads && Environment.TickCount64 < finalDeadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.AreEqual(baselineThreads, H1InlineReactor.RunningThreads,
+            "Stop joins the remaining listener's shard threads");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Stop_StopsAllInlineReactorsAndLeavesNoShardThreads()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        var baselineThreads = H1InlineReactor.RunningThreads;
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var first = CreateInlineListener(origin.Port);
+        var second = CreateInlineListener(origin.Port);
+        try
+        {
+            proxy.AddEndPoint(first);
+            proxy.AddEndPoint(second);
+            proxy.Start();
+            Assert.AreEqual(2, proxy.InlineReactorCount);
+            Assert.IsTrue(proxy.HasInlineReactorFor(first));
+            Assert.IsTrue(proxy.HasInlineReactorFor(second));
+
+            proxy.Stop();
+
+            Assert.AreEqual(0, proxy.InlineReactorCount, "Stop unregisters every reactor");
+            Assert.IsFalse(proxy.HasInlineReactorFor(first));
+            Assert.IsFalse(proxy.HasInlineReactorFor(second));
+
+            var deadline = Environment.TickCount64 + 10_000;
+            while (H1InlineReactor.RunningThreads > baselineThreads && Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.AreEqual(baselineThreads, H1InlineReactor.RunningThreads,
+                "Stop joins every inline shard thread with no leak");
+        }
+        finally
+        {
+            if (proxy.ProxyRunning)
+            {
+                proxy.Stop();
+            }
+
+            proxy.Dispose();
+        }
     }
 
     [TestMethod]
@@ -6054,15 +6242,23 @@ public class H1InlineReactorTests
         return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
     }
 
-    private static StartedInlineProxy StartInline(int originPort, bool enableHttp2 = false)
-    {
-        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = enableHttp2 };
-        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+    private static int InlineShardCount() =>
+        OperatingSystem.IsMacOS()
+            ? MacH1InlineReactor.RecommendedShardCount()
+            : H1InlineReactor.RecommendedShardCount();
+
+    private static TransparentProxyEndPoint CreateInlineListener(int originPort) =>
+        new(IPAddress.Loopback, 0, false)
         {
             ForwardHost = "127.0.0.1",
             ForwardPort = originPort,
             ForwardCleartext = true,
         };
+
+    private static StartedInlineProxy StartInline(int originPort, bool enableHttp2 = false)
+    {
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = enableHttp2 };
+        var endpoint = CreateInlineListener(originPort);
         proxy.AddEndPoint(endpoint);
         proxy.Start();
         return new StartedInlineProxy(proxy, endpoint.Port);

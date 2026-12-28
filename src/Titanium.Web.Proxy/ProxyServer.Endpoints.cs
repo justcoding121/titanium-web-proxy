@@ -173,7 +173,12 @@ public partial class ProxyServer : IDisposable
     {
         foreach (var endPoint in ProxyEndPoints.ToList())
         {
-            if (endPoint is TransparentQuicProxyEndPoint || endPoint.Listener is not { } listener)
+            if (endPoint is TransparentQuicProxyEndPoint)
+                continue;
+
+            BeginInlineDrainFor(endPoint);
+
+            if (endPoint.Listener is not { } listener)
                 continue;
 
             // The accept loop ends on the disposed socket. AcceptLoopCts is left alone: cancelling it would also
