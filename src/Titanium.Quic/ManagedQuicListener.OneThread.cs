@@ -966,14 +966,14 @@ public sealed partial class ManagedQuicListener
         /// <summary>Marks a disposed session for cleanup on the loop and wakes it.</summary>
         internal void NotifyDisposed()
         {
-            Volatile.Write(ref _cleanupDirty, 1);
+            Interlocked.Increment(ref _cleanupDirty);
             Wake();
         }
 
         /// <summary>Marks a removed session for cleanup on the loop. Off-loop removals wake the loop.</summary>
         internal void NotifyCleanup()
         {
-            Volatile.Write(ref _cleanupDirty, 1);
+            Interlocked.Increment(ref _cleanupDirty);
             if (IsCurrent)
             {
                 _workLeft = true;
@@ -1131,7 +1131,7 @@ public sealed partial class ManagedQuicListener
                 {
                     Interlocked.Increment(ref _turns);
                     int timeout = TimeoutMs();
-                    if (!_posts.IsEmpty || _workLeft)
+                    if (!_posts.IsEmpty || _workLeft || Volatile.Read(ref _cleanupDirty) != 0)
                     {
                         timeout = 0;
                     }
@@ -2252,12 +2252,16 @@ public sealed partial class ManagedQuicListener
                 }
             }
 
-            Volatile.Write(ref _cleanupDirty, 0);
+            int seenCleanup = Volatile.Read(ref _cleanupDirty);
             _scratchOwned.Clear();
             lock (_owned)
             {
                 _scratchOwned.AddRange(_owned);
             }
+
+            // Clear only the notifications seen before the snapshot. A notify that raced in keeps the counter
+            // non-zero, so the next turn runs another sweep instead of losing the cleanup.
+            _ = Interlocked.CompareExchange(ref _cleanupDirty, 0, seenCleanup);
 
             try
             {
