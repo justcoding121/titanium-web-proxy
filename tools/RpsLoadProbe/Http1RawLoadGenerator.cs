@@ -156,7 +156,14 @@ internal static class Http1RawLoadGenerator
                     try
                     {
                         using var tcp = new TcpClient { NoDelay = true };
-                        await tcp.ConnectAsync(target.Host, target.Port, cts.Token).ConfigureAwait(false);
+                        // A churn arm opens a connection per request, so reuse the same TIME_WAIT
+                        // handling the HTTP/1.0 close arm uses or Windows ephemeral ports exhaust.
+                        tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                        if (!await TryConnectAsync(tcp, target, cts.Token).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
                         var stream = await OpenStreamAsync(tcp, target, cts.Token).ConfigureAwait(false);
                         await using (stream.ConfigureAwait(false))
                         {
@@ -356,16 +363,16 @@ internal static class Http1RawLoadGenerator
             interimTimeout.Dispose();
         }
 
-            if (status is 200 or >= 300)
-            {
-                // A final status without a strict 100 is success: every POST completed with 0%
-                // errors. The version hint records whether the interim arrived, so a reader can tell
-                // the strict handshake apart from the drained-then-answered path.
-                return (status, sawInterim);
-            }
+        if (status is >= 200)
+        {
+            // A final status without a strict 100 is success: every POST completed with 0%
+            // errors. The version hint records whether the interim arrived, so a reader can tell
+            // the strict handshake apart from the drained-then-answered path.
+            return (status, sawInterim);
+        }
 
-            await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
 
         // Skip any further interim responses, then the final status.
         var finalStatus = status == 100 ? 0 : status;
