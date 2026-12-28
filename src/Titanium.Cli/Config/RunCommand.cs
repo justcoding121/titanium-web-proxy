@@ -495,6 +495,11 @@ internal static class RunCommand
                 return 1;
             }
 
+            if (previousProcess is null)
+            {
+                StartOptionalHttp3Listeners(proxy, runningListeners.Values, loaded.Config);
+            }
+
             // Opt-in OS registration runs after Start() so the listener's port is final. The backend keeps
             // its own snapshot, so the original configuration returns on Stop()/process exit even if this
             // process is killed with a signal it handles.
@@ -1036,8 +1041,14 @@ internal static class RunCommand
         }
     }
 
+    private static readonly JsonSerializerOptions CloneListenerOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     private static ListenerConfig CloneListener(ListenerConfig listener) =>
-        JsonSerializer.Deserialize<ListenerConfig>(ListenerReconciler.CanonicalJson(listener))
+        JsonSerializer.Deserialize<ListenerConfig>(ListenerReconciler.CanonicalJson(listener), CloneListenerOptions)
         ?? new ListenerConfig { Host = listener.Host, Port = listener.Port, Type = listener.Type };
 
     private static string ResolveOverlayPath(TwpConfig config, string? configDir)
@@ -1611,13 +1622,13 @@ internal static class RunCommand
         {
             proxy.SetHttp3Enabled(false);
         }
-        else if (ShouldEnableHttp3(config) && config.Server?.EnableHttp3 != true)
-        {
-            proxy.TryEnableHttp3IfSupported();
-        }
         else if (!ShouldEnableHttp3(config))
         {
             proxy.SetHttp3Enabled(false);
+        }
+        else if (!proxy.EnableHttp3)
+        {
+            proxy.TryEnableHttp3IfSupported();
         }
     }
 
@@ -1830,6 +1841,9 @@ internal static class RunCommand
 
         endPoint.ReusePort = reusePort;
         ApplyListenerOverrides(endPoint, listener);
+        var autoHttp3 = deferHttp3 is null
+            && listener.EnableHttp3 is null
+            && endPoint is TransparentProxyEndPoint { EnableHttp3: true };
         if (deferHttp3 is not null && endPoint is TransparentProxyEndPoint { EnableHttp3: true } withHttp3)
         {
             // Hot restart successor: the previous process still owns the UDP port. Bind TCP now and the QUIC side
@@ -1837,9 +1851,19 @@ internal static class RunCommand
             withHttp3.EnableHttp3 = false;
             deferHttp3(() => proxy.StartHttp3Listener(withHttp3));
         }
+        else if (autoHttp3)
+        {
+            // Auto-enabled HTTP/3 must not abort startup when the UDP port is busy. Bind TCP now and try QUIC
+            // after the proxy starts (StartOptionalHttp3Listeners), keeping explicit enableHttp3: true fatal.
+            ((TransparentProxyEndPoint)endPoint).EnableHttp3 = false;
+        }
 
         ApplyStreamFilters(endPoint, listener, currentPlugins);
         proxy.AddEndPoint(endPoint);
+        if (autoHttp3 && proxy.ProxyRunning && proxy.EnableHttp3)
+        {
+            StartOptionalHttp3(proxy, (TransparentProxyEndPoint)endPoint, listener);
+        }
 
         if (endPoint is TransparentProxyEndPoint { ForwardHost: not null } transparent)
         {
@@ -2476,6 +2500,74 @@ internal static class RunCommand
     /// </summary>
     private static bool Http3InboundAvailable(ProxyServer? proxy) =>
         proxy?.UseManagedQuicStack == true || System.Net.Quic.QuicListener.IsSupported;
+
+    /// <summary>
+    ///     Starts the auto-enabled HTTP/3 side of transparent listeners after their TCP side is serving.
+    ///     <c>enableHttp3: true</c> still binds inside <see cref="ProxyServer.Start" /> and stays fatal;
+    ///     the host default degrades to TCP with a warning when the UDP port cannot be bound.
+    /// </summary>
+    private static void StartOptionalHttp3Listeners(
+        ProxyServer proxy,
+        IEnumerable<(ListenerConfig Config, ProxyEndPoint Endpoint)> runningListeners,
+        TwpConfig hostConfig)
+    {
+        if (hostConfig.Server?.EnableHttp3 == false || !ShouldEnableHttp3(hostConfig))
+        {
+            return;
+        }
+
+        foreach (var (config, endpoint) in runningListeners)
+        {
+            if (config.EnableHttp3 is null
+                && endpoint is TransparentProxyEndPoint { DecryptSsl: true, EnableHttp3: false } transparent
+                && Http3InboundAvailable(proxy))
+            {
+                StartOptionalHttp3(proxy, transparent, config);
+            }
+        }
+    }
+
+    private static void StartOptionalHttp3(ProxyServer proxy, TransparentProxyEndPoint endPoint, ListenerConfig listener)
+    {
+        if (!proxy.EnableHttp3 && !proxy.TryEnableHttp3IfSupported())
+        {
+            proxy.Logger.LogWarning(
+                "HTTP/3 UDP {Address}:{Port} was skipped because ProxyServer.EnableHttp3 is off and no QUIC stack is available; listener {Host}:{ListenPort} serves TCP only.",
+                endPoint.IpAddress, endPoint.Port, listener.Host, listener.Port);
+            return;
+        }
+
+        try
+        {
+            proxy.StartHttp3Listener(endPoint);
+        }
+        catch (Exception ex) when (IsHttp3UdpBindFailure(ex))
+        {
+            var message =
+                $"HTTP/3 UDP {endPoint.IpAddress}:{endPoint.Port} is unavailable ({ex.GetBaseException().Message}); " +
+                $"listener {listener.Host}:{listener.Port} serves HTTP/1.1 and HTTP/2 over TCP only. " +
+                "Set listeners[].enableHttp3: false to silence this warning or free the UDP port to enable HTTP/3.";
+            proxy.Logger.LogWarning("{Message}", message);
+            AsyncConsole.WriteError("warning: " + message);
+        }
+    }
+
+    internal static bool IsHttp3UdpBindFailure(Exception ex)
+    {
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is SocketException socket &&
+                (socket.SocketErrorCode is SocketError.AddressAlreadyInUse
+                     or SocketError.AddressNotAvailable
+                     or SocketError.AccessDenied
+                 || socket.NativeErrorCode is 10048 or 98 or 10049 or 99 or 10013 or 13))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static Dictionary<string, string> BuildPlusOptions(PlusConfig plus) // NOSONAR S3776 -- Plus option flattening mirrors config surface area.
     {
