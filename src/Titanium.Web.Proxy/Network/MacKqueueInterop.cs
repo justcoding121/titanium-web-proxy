@@ -272,6 +272,9 @@ internal static partial class MacKqueueInterop
     [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
     internal static partial int GetSockName(int descriptor, ref byte address, ref int length);
 
+    [LibraryImport("libc", EntryPoint = "getpeername", SetLastError = true)]
+    internal static partial int GetPeerName(int descriptor, ref byte address, ref int length);
+
     [LibraryImport("libc", EntryPoint = "sysctlbyname", SetLastError = true)]
     private static partial int SysctlByName([MarshalAs(UnmanagedType.LPUTF8Str)] string name, ref int value,
         ref nuint size, nint newValue, nuint newLength);

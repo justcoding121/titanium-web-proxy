@@ -1511,6 +1511,84 @@ public class H1InlineConnectionTunnelTests
         }
     }
 
+    [TestMethod]
+    public void InlineAccessLog_RecordsKeepAliveHttp10AndFailureWithParityFields()
+    {
+        ResetTunnelDrains();
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var records = new List<LiteAccessLogRecord>();
+        proxy.LiteAccessLogSink = new RecordingSink(records);
+        using (proxy)
+        {
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 8080,
+                ForwardCleartext = true,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, "route-1", "cluster-1",
+                StripsCloseConnection: true, DestinationId: "dest-1");
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 8080, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => OriginDescriptor);
+            var kernel = new TunnelKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            Assert.IsTrue(connection.Register());
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("GET /one?q=1 HTTP/1.1\r\nHost: h\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(1, records.Count, "a completed exchange records exactly once");
+            var first = records[0];
+            Assert.AreEqual("GET", first.Method);
+            Assert.AreEqual("/one?q=1", first.Target);
+            Assert.AreEqual("HTTP/1.1", first.Protocol);
+            Assert.AreEqual(200, first.StatusCode);
+            Assert.AreEqual("route-1", first.RouteId);
+            Assert.AreEqual("cluster-1", first.ClusterId);
+            Assert.AreEqual("dest-1", first.DestinationId);
+            Assert.AreEqual(Encoding.ASCII.GetByteCount("GET /one?q=1 HTTP/1.1\r\nHost: h\r\n\r\n"), first.BytesIn);
+            Assert.AreEqual(Encoding.ASCII.GetByteCount("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+                first.BytesOut);
+            Assert.IsTrue(first.DurationMs > 0);
+            Assert.IsNull(first.Error);
+
+            kernel.EnqueueRecv(ClientDescriptor,
+                Encoding.ASCII.GetBytes("GET /two HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(2, records.Count, "keep-alive does not lose or duplicate a record");
+            Assert.AreEqual("GET", records[1].Method);
+            Assert.AreEqual("/two", records[1].Target);
+            Assert.AreEqual("HTTP/1.0", records[1].Protocol);
+            Assert.AreEqual(204, records[1].StatusCode);
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("GET /bad HTTP/1.1\r\nHost: h\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes("not an http response\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(3, records.Count, "the failed exchange is recorded once");
+            Assert.AreEqual("/bad", records[2].Target);
+            Assert.AreEqual(502, records[2].StatusCode);
+            Assert.AreEqual("Other", records[2].Error);
+        }
+    }
+
+    private sealed class RecordingSink : ILiteAccessLogSink
+    {
+        private readonly List<LiteAccessLogRecord> _records;
+
+        internal RecordingSink(List<LiteAccessLogRecord> records) => _records = records;
+
+        public void Record(in LiteAccessLogRecord record) => _records.Add(record);
+    }
+
     private sealed class TunnelKernel : IH1InlineKernel
     {
         private readonly Dictionary<int, Queue<RecvStep>> _recv = new();

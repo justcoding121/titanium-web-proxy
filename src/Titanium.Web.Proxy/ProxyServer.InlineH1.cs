@@ -54,7 +54,6 @@ public partial class ProxyServer
         || TracingEnabled
         || RequestIdHeader != null
         || ProxyAuthenticationRequired
-        || LiteAccessLogSink != null
         || UpStreamHttpProxy != null
         || UpStreamHttpsProxy != null
         // Per-request header/body deadlines have no timer sweep on the inline shard, and the shard cannot
