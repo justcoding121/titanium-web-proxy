@@ -137,7 +137,9 @@ internal static class ScaleLoadGenerator
             }
 
             sw.Stop();
-            var dropped = idle.Count(c => !c.IsAlive);
+            var alive = await Task.WhenAll(idle.Select(c => c.IsAliveAsync(cancellationToken)))
+                .ConfigureAwait(false);
+            var dropped = alive.Count(a => !a);
             if (dropped > 0)
             {
                 errors += dropped;
@@ -371,8 +373,9 @@ internal static class ScaleLoadGenerator
     }
 
     /// <summary>One held-open TLS connection that reports whether the peer closed it.</summary>
-    private sealed class IdleConnection : IDisposable
+    internal sealed class IdleConnection : IDisposable
     {
+        private static readonly TimeSpan IdleProbeTimeout = TimeSpan.FromMilliseconds(250);
         private readonly TcpClient tcp;
         private readonly Stream stream;
 
@@ -382,23 +385,31 @@ internal static class ScaleLoadGenerator
             this.stream = stream;
         }
 
-        /// <summary>True while the peer has not closed and the socket is still usable.</summary>
-        public bool IsAlive
+        /// <summary>
+        ///     True while the peer has not closed the connection. Reads through the stream rather than
+        ///     peeking the raw socket: a TLS 1.3 server sends NewSessionTicket right after the handshake,
+        ///     which leaves ciphertext readable on the socket while the connection is still healthy.
+        ///     <see cref="SslStream" /> consumes that post-handshake record and then waits for application
+        ///     data, so a read that only times out means the peer is still holding the connection open,
+        ///     while zero bytes or an error means it closed.
+        /// </summary>
+        public async Task<bool> IsAliveAsync(CancellationToken cancellationToken)
         {
-            get
+            try
             {
-                try
-                {
-                    if (!tcp.Connected)
-                        return false;
-                    // A readable socket with zero bytes is a clean peer close; readable with bytes is
-                    // unsolicited data, which also means the connection is no longer idle.
-                    return !tcp.Client.Poll(0, SelectMode.SelectRead) || tcp.Client.Available == 0;
-                }
-                catch
-                {
-                    return false;
-                }
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(IdleProbeTimeout);
+                var buffer = new byte[1];
+                var read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+                return read > 0;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
