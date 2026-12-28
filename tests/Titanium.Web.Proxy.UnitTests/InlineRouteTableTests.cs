@@ -289,4 +289,61 @@ public class InlineRouteTableTests
         var badHost = new H1FlatRequestHead { TargetOffset = -1, TargetLength = 1 };
         Assert.IsFalse(table.AllowsRequest(badHost, message));
     }
+
+    [TestMethod]
+    public async Task Specificity_MoreSpecificSessionOnlyRouteIsNeverShadowedByABroaderEligibleRoute()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var manager = await ManagerAsync(
+            Cluster("c", Destination()),
+            Cluster("session", Destination("s1", "127.0.0.1", 8080), Destination("s2", "127.0.0.1", 8080)));
+        server.ReverseProxy = Options(manager,
+            Route("broad", "c", new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix }),
+            Route("session-host", "session",
+                new RouteMatch { Host = "api.example.test", Path = "/", PathKind = PathMatchKind.Prefix }));
+        var table = InlineRouteTable.For(server, Listener())!;
+        Assert.IsTrue(table.HasEligibleRoute);
+        Assert.IsFalse(table.HasUnmatchableRoute);
+
+        var head = Head("GET", "/x", "api.example.test", out var message);
+        Assert.IsFalse(table.AllowsRequest(head, message),
+            "the host-constrained session-only route outranks the broader hostless eligible route");
+        head = Head("GET", "/x", "other.example.test", out message);
+        Assert.IsTrue(table.AllowsRequest(head, message),
+            "the eligible route still serves requests the session-only route does not match");
+
+        server.ReverseProxy = Options(manager,
+            Route("session-order", "session", new RouteMatch { Path = "/api", PathKind = PathMatchKind.Prefix },
+                r => r.Order = 5),
+            Route("eligible", "c", new RouteMatch { Path = "/api/v1", PathKind = PathMatchKind.Exact }, r => r.Order = 6));
+        table = InlineRouteTable.For(server, Listener())!;
+        head = Head("GET", "/api/v1", "other.example.test", out message);
+        Assert.IsFalse(table.AllowsRequest(head, message),
+            "a lower-order session-only route outranks a more specific eligible route");
+    }
+
+    [TestMethod]
+    public async Task MethodConstrainedRoute_CoexistingWithEligibleRouteDeniesTheListenerAndHandsOff()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var manager = await ManagerAsync(Cluster("c", Destination()));
+        server.ReverseProxy = Options(manager,
+            Route("broad", "c", new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix }),
+            Route("post-only", "c",
+                new RouteMatch { Method = "POST", Path = "/api", PathKind = PathMatchKind.Prefix }));
+
+        var table = InlineRouteTable.For(server, Listener())!;
+        Assert.IsTrue(table.HasEligibleRoute);
+        Assert.IsTrue(table.HasUnmatchableRoute);
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(server, Listener(), null, null),
+            "a table with a match the inline reactor cannot evaluate is denied as a whole");
+
+        var head = Head("POST", "/api/x", "example.test", out var message);
+        Assert.IsFalse(table.AllowsRequest(head, message),
+            "the method-constrained session-only route hands off instead of being shadowed");
+        head = Head("GET", "/api/x", "example.test", out message);
+        Assert.IsFalse(table.AllowsRequest(head, message));
+        head = Head("GET", "/other", "example.test", out message);
+        Assert.IsFalse(table.AllowsRequest(head, message));
+    }
 }

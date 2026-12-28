@@ -103,6 +103,11 @@ internal sealed class InlineRouteTable
     /// </summary>
     internal bool AllowsRequest(in H1FlatRequestHead head, ReadOnlySpan<byte> message)
     {
+        if (HasUnmatchableRoute)
+        {
+            return false;
+        }
+
         if (head.TargetLength <= 0 || head.TargetOffset < 0 || head.TargetOffset + head.TargetLength > message.Length)
         {
             return false;
@@ -129,6 +134,11 @@ internal sealed class InlineRouteTable
         for (var i = 0; i < _entries.Length; i++)
         {
             var entry = _entries[i];
+            if (!entry.Evaluable)
+            {
+                continue;
+            }
+
             if (best >= 0 && entry.Order > bestOrder)
             {
                 continue;
@@ -168,13 +178,13 @@ internal sealed class InlineRouteTable
             if (!IsSimpleMatch(route.Match))
             {
                 hasUnmatchable = true;
-                entries[i] = Entry.Unmatchable;
+                entries[i] = Entry.For(route, eligible: false, evaluable: false);
                 continue;
             }
 
             var eligible = IsEligibleRoute(route, snapshot, forwardHost, forwardPort, forwardCleartext, forwarded);
             hasEligible |= eligible;
-            entries[i] = Entry.For(route, eligible);
+            entries[i] = Entry.For(route, eligible, evaluable: true);
         }
 
         return new InlineRouteTable(entries, hasEligible, hasUnmatchable);
@@ -284,7 +294,7 @@ internal sealed class InlineRouteTable
 
     private static bool HostMatches(in Entry entry, ReadOnlySpan<byte> host)
     {
-        if (!entry.HasHost)
+        if (!entry.HostConstrained)
         {
             return true;
         }
@@ -396,43 +406,60 @@ internal sealed class InlineRouteTable
             return length;
         }
 
-        return (candidate.HasHost ? 1 : 0) - (current.HasHost ? 1 : 0);
+        var host = (candidate.HasHost ? 1 : 0) - (current.HasHost ? 1 : 0);
+        if (host != 0)
+        {
+            return host;
+        }
+
+        var method = (candidate.HasMethod ? 1 : 0) - (current.HasMethod ? 1 : 0);
+        if (method != 0)
+        {
+            return method;
+        }
+
+        return candidate.ConstraintCount - current.ConstraintCount;
     }
 
     private readonly struct Entry
     {
         internal bool Eligible { get; init; }
+        internal bool Evaluable { get; init; }
+        internal bool HostConstrained { get; init; }
         internal bool HasHost { get; init; }
         internal string? Host { get; init; }
         internal IReadOnlyList<string>? Hosts { get; init; }
         internal string? Path { get; init; }
         internal byte[]? PathBytes { get; init; }
         internal PathMatchKind PathKind { get; init; }
+        internal bool HasMethod { get; init; }
         internal int Order { get; init; }
         internal int PathRank { get; init; }
         internal int PathLength { get; init; }
+        internal int ConstraintCount { get; init; }
 
-        internal static Entry Unmatchable => new() { Eligible = false };
-
-        internal static Entry For(RouteConfig route, bool eligible)
+        internal static Entry For(RouteConfig route, bool eligible, bool evaluable)
         {
             var match = route.Match;
             var hosts = match.Hosts is { Count: > 0 } list ? list : null;
             var host = string.IsNullOrEmpty(match.Host) ? null : match.Host;
-            var hasHost = hosts is not null || (host is not null && host != "*");
             var path = string.IsNullOrEmpty(match.Path) ? null : match.Path;
             return new Entry
             {
                 Eligible = eligible,
-                HasHost = hasHost,
+                Evaluable = evaluable,
+                HostConstrained = hosts is not null || (host is not null && host != "*"),
+                HasHost = !string.IsNullOrEmpty(match.Host),
                 Host = host,
                 Hosts = hosts,
                 Path = path,
                 PathBytes = path is null ? null : System.Text.Encoding.ASCII.GetBytes(path),
                 PathKind = match.PathKind,
+                HasMethod = !string.IsNullOrEmpty(match.Method),
                 Order = route.Order,
                 PathRank = PathRankOf(match),
                 PathLength = path?.Length ?? 0,
+                ConstraintCount = ConstraintCountOf(match),
             };
         }
 
@@ -447,8 +474,13 @@ internal sealed class InlineRouteTable
             {
                 PathMatchKind.Exact => 4,
                 PathMatchKind.SegmentPrefix => 3,
+                PathMatchKind.Template => 1,
                 _ => 2,
             };
         }
+
+        private static int ConstraintCountOf(RouteMatch match) =>
+            (match.Headers?.Count ?? 0) + (match.HeaderMatches?.Count ?? 0) +
+            (match.Query?.Count ?? 0) + (match.QueryParameters?.Count ?? 0);
     }
 }

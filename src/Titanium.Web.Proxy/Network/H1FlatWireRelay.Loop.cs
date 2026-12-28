@@ -96,8 +96,7 @@ internal static partial class H1FlatWireRelay
         if (BlockedByServerPolicy(server, endPoint, upstreamProtocol))
             return false;
 
-        if (server.ReverseProxy?.Routes is { Count: > 0 } &&
-            !Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy))
+        if (server.ReverseProxy?.Routes is { Count: > 0 } && !RouteConfigIsRelayable(server, endPoint))
             return false;
 
         if (endPoint is TransparentBaseProxyEndPoint transparent)
@@ -707,6 +706,7 @@ internal static partial class H1FlatWireRelay
         var clientCache = FlatClientCache.Capture(server, client);
         var poolKey = lane.PoolKey;
         var poolCache = new LanePool();
+        var routes = InlineRouteTable.For(server, endPoint);
         TcpServerConnection? origin = null;
         TcpServerConnection? stickyOrigin = null;
         var idleTimeout = server.ConnectionTimeOutSeconds;
@@ -769,6 +769,12 @@ internal static partial class H1FlatWireRelay
                 }
 
                 if (head.TargetLength == 1 && client.UnreadSpan[head.TargetOffset] == (byte)'*')
+                {
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
+                if (routes is { } routeTable && !routeTable.AllowsRequest(head, client.UnreadSpan))
                 {
                     NoteHandoff();
                     return H1FlatLoopResult.Handoff;
@@ -3167,6 +3173,27 @@ internal static partial class H1FlatWireRelay
             return true;
         return reverse.Policies is { Count: > 0 }
                && (RoutePolicies.HoldsConnectionSlot(reverse) || RoutePolicies.AnyRouteUsesPolicies(reverse));
+    }
+
+    /// <summary>
+    ///     True when a routed listener has at least one relayable route configuration and no route the inline
+    ///     matcher cannot evaluate. A flat, unconstrained single route keeps the unrestricted lane; a static
+    ///     host/prefix table is admitted only when it yields an eligible route, no unmatchable route, and a
+    ///     reproducible inline lane. Everything else stays on the session path.
+    /// </summary>
+    private static bool RouteConfigIsRelayable(ProxyServer server, ProxyEndPoint endPoint)
+    {
+        if (Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy))
+            return true;
+
+        if (endPoint is not TransparentBaseProxyEndPoint transparent)
+            return false;
+
+        var table = InlineRouteTable.For(server, transparent);
+        if (table is not { HasEligibleRoute: true, HasUnmatchableRoute: false })
+            return false;
+
+        return TryGetInlineRelayLane(server, transparent, out _, allowOriginTls: !transparent.ForwardCleartext);
     }
 
     private static bool ForwardTargetIsStable(ProxyServer server, ProxyEndPoint endPoint, TransparentBaseProxyEndPoint transparent)
