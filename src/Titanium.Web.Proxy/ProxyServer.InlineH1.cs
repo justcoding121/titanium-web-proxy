@@ -25,13 +25,13 @@ public partial class ProxyServer
     /// <summary>Inline pairs holding an admission slot, so a drain can exclude them from the handler wait.</summary>
     private int inlineAdmittedConnections;
 
-    private Network.H1InlineReactor? inlineReactor;
+    private readonly ConcurrentDictionary<ProxyEndPoint, Network.H1InlineReactor> inlineReactors = new();
 
     /// <summary>
-    ///     The Darwin reactor, when this host started one. Kept separate from the Linux field because the two own
-    ///     different kernel objects and only one can ever be non-null on a given host.
+    ///     The Darwin reactors, keyed by the listener each one serves. Kept separate from the Linux map because the two
+    ///     own different kernel objects and only one can ever hold an entry on a given host.
     /// </summary>
-    private Network.MacH1InlineReactor? macInlineReactor;
+    private readonly ConcurrentDictionary<ProxyEndPoint, Network.MacH1InlineReactor> macInlineReactors = new();
 
     /// <summary>
     ///     True when a feature the inline reactor cannot serve is configured, so the listener must keep the session
@@ -170,6 +170,8 @@ public partial class ProxyServer
     /// <summary>Starts the inline reactor for one listener when it is eligible. Returns true when it owns the port.</summary>
     internal bool TryStartInlineReactor(ProxyEndPoint endPoint)
     {
+        StopInlineReactorFor(endPoint);
+
         // Darwin has its own readiness primitive (kqueue) and its own listener shape, so the platform picks the
         // backend here and the shared relay below is the only thing the two have in common.
         if (OperatingSystem.IsMacOS())
@@ -189,14 +191,24 @@ public partial class ProxyServer
         {
             // The session path owns the listener and the TLS handshake; the reactor only receives
             // detached connections through its intake queue.
-            inlineReactor = Network.H1InlineReactor.TryStartHandoffOnly(this, endpoint,
+            var handoffReactor = Network.H1InlineReactor.TryStartHandoffOnly(this, endpoint,
                 Network.H1InlineReactor.RecommendedShardCount());
+            if (handoffReactor is not null)
+            {
+                StoreReactor(inlineReactors, endPoint, handoffReactor, static reactor => reactor.Stop());
+            }
+
             return false;
         }
 
-        inlineReactor = Network.H1InlineReactor.TryStart(this, endpoint,
+        var reactor = Network.H1InlineReactor.TryStart(this, endpoint,
             Network.H1InlineReactor.RecommendedShardCount());
-        return inlineReactor != null;
+        if (reactor is not null)
+        {
+            StoreReactor(inlineReactors, endPoint, reactor, static existing => existing.Stop());
+        }
+
+        return reactor is not null;
     }
 
     /// <summary>
@@ -215,14 +227,59 @@ public partial class ProxyServer
             this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
         if (endpoint.EndPoint.DecryptSsl)
         {
-            macInlineReactor = Network.MacH1InlineReactor.TryStartHandoffOnly(this, endpoint,
+            var handoffReactor = Network.MacH1InlineReactor.TryStartHandoffOnly(this, endpoint,
                 Network.MacH1InlineReactor.RecommendedShardCount());
+            if (handoffReactor is not null)
+            {
+                StoreReactor(macInlineReactors, endPoint, handoffReactor, static reactor => reactor.Stop());
+            }
+
             return false;
         }
 
-        macInlineReactor = Network.MacH1InlineReactor.TryStart(this, endpoint,
+        var reactor = Network.MacH1InlineReactor.TryStart(this, endpoint,
             Network.MacH1InlineReactor.RecommendedShardCount());
-        return macInlineReactor != null;
+        if (reactor is not null)
+        {
+            StoreReactor(macInlineReactors, endPoint, reactor, static existing => existing.Stop());
+        }
+
+        return reactor is not null;
+    }
+
+    private static void StoreReactor<TReactor>(ConcurrentDictionary<ProxyEndPoint, TReactor> reactors,
+        ProxyEndPoint endPoint, TReactor reactor, Action<TReactor> stop)
+    {
+        while (true)
+        {
+            if (reactors.TryAdd(endPoint, reactor))
+            {
+                return;
+            }
+
+            if (reactors.TryRemove(endPoint, out var existing))
+            {
+                stop(existing);
+            }
+        }
+    }
+
+    internal bool HasInlineReactorFor(ProxyEndPoint endPoint) =>
+        inlineReactors.ContainsKey(endPoint) || macInlineReactors.ContainsKey(endPoint);
+
+    internal int InlineReactorCount => inlineReactors.Count + macInlineReactors.Count;
+
+    internal void StopInlineReactorFor(ProxyEndPoint endPoint)
+    {
+        if (inlineReactors.TryRemove(endPoint, out var reactor))
+        {
+            reactor.Stop();
+        }
+
+        if (macInlineReactors.TryRemove(endPoint, out var macReactor))
+        {
+            macReactor.Stop();
+        }
     }
 
     /// <summary>
@@ -231,8 +288,28 @@ public partial class ProxyServer
     /// </summary>
     internal void BeginInlineDrain()
     {
-        inlineReactor?.BeginDrain();
-        macInlineReactor?.BeginDrain();
+        foreach (var reactor in inlineReactors.Values)
+        {
+            reactor.BeginDrain();
+        }
+
+        foreach (var macReactor in macInlineReactors.Values)
+        {
+            macReactor.BeginDrain();
+        }
+    }
+
+    internal void BeginInlineDrainFor(ProxyEndPoint endPoint)
+    {
+        if (inlineReactors.TryGetValue(endPoint, out var reactor))
+        {
+            reactor.BeginDrain();
+        }
+
+        if (macInlineReactors.TryGetValue(endPoint, out var macReactor))
+        {
+            macReactor.BeginDrain();
+        }
     }
 
     /// <summary>
@@ -266,10 +343,20 @@ public partial class ProxyServer
 
     internal void StopInlineReactor()
     {
-        var reactor = Interlocked.Exchange(ref inlineReactor, null);
-        reactor?.Stop();
+        foreach (var key in inlineReactors.Keys)
+        {
+            if (inlineReactors.TryRemove(key, out var reactor))
+            {
+                reactor.Stop();
+            }
+        }
 
-        var macReactor = Interlocked.Exchange(ref macInlineReactor, null);
-        macReactor?.Stop();
+        foreach (var key in macInlineReactors.Keys)
+        {
+            if (macInlineReactors.TryRemove(key, out var macReactor))
+            {
+                macReactor.Stop();
+            }
+        }
     }
 }

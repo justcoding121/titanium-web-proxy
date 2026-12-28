@@ -44,8 +44,8 @@ public partial class ProxyServer
             return false;
         }
 
-        var reactor = inlineReactor;
-        var macReactor = macInlineReactor;
+        inlineReactors.TryGetValue(endPoint, out var reactor);
+        macInlineReactors.TryGetValue(endPoint, out var macReactor);
         if (reactor is null && macReactor is null)
         {
             return false;

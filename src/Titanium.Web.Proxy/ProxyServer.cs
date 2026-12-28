@@ -2871,8 +2871,10 @@ public partial class ProxyServer : IDisposable
     /// <summary>
     ///     Quit listening on the given end point.
     /// </summary>
-    private static void QuitListen(ProxyEndPoint endPoint)
+    private void QuitListen(ProxyEndPoint endPoint)
     {
+        StopInlineReactorFor(endPoint);
+
         try
         {
             endPoint.AcceptLoopCts?.Cancel();
