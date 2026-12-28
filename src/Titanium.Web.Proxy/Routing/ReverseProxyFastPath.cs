@@ -267,7 +267,7 @@ public static class ReverseProxyFastPath
         route.Limits is null && route.Retry is not { Attempts: > 0 } && route.Redirect is null &&
         route.DirectResponse is null && route.Clusters is not { Count: > 0 } && route.Mirror is null &&
         route.ErrorPages is not { Count: > 0 } && !route.GrpcWeb && route.Middleware is not { Count: > 0 } &&
-        route.Policies is not { Count: > 0 } &&
+        route.Policies is not { Count: > 0 } && route.Compression is null &&
         string.IsNullOrEmpty(route.SplitOverrideHeader) && string.IsNullOrEmpty(route.SplitOverrideCookie) &&
         FlatWirePlan.TransformsAreFlat(route.Transforms);
 

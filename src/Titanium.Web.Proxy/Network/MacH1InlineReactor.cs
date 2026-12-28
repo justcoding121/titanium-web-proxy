@@ -82,7 +82,7 @@ internal sealed class MacH1InlineReactor
     {
         Server = server;
         _endpoint = endpoint;
-        _target = new H1InlineRelayTarget(endpoint.Lane, endpoint.EndPoint, endpoint.TryDialOrigin);
+        _target = new H1InlineRelayTarget(endpoint.Lane, endpoint.EndPoint, endpoint.TryDialOrigin, endpoint.RouteTable);
         _shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
         {
