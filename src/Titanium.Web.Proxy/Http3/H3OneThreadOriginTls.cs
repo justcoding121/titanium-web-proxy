@@ -106,6 +106,11 @@ internal sealed class H3OneThreadOriginTls : IDisposable
             uring.ReleaseRegistrationForHandoff(out drained);
             transport = new NetworkStream(origin.TcpSocket, ownsSocket: false);
         }
+        else if (transport is LinuxEpollStream epoll)
+        {
+            epoll.ReleaseRegistrationForHandoff();
+            transport = new NetworkStream(origin.TcpSocket, ownsSocket: false);
+        }
 
         int combined = cipherTail.Length + drained.Length;
         if (combined > CipherCapacity || plainTail.Length > TlsRecordProtector.MaxPlaintext)
