@@ -70,13 +70,17 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
     ///     Test seam: inject a fake factory so pool share/invalidate/warmup policy can be exercised
     ///     without MsQuic.
     /// </summary>
-    internal QuicConnectionPool(ProxyServer proxyServer, IQuicConnectionFactory factory)
+    internal QuicConnectionPool(ProxyServer proxyServer, IQuicConnectionFactory factory,
+        bool startBackgroundSweep = true)
     {
         _proxyServer = proxyServer;
         _factory = factory;
         // Run on the thread pool so the first sweep (which may complete synchronously if the pool
-        // starts empty) cannot block construction.
-        _cleanupTask = Task.Run(ClearIdleConnectionsAsync, _cleanupCts.Token);
+        // starts empty) cannot block construction. Tests that drive sweeps explicitly disable the
+        // background loop so its delayed first pass cannot race an explicit sweep.
+        _cleanupTask = startBackgroundSweep
+            ? Task.Run(ClearIdleConnectionsAsync, _cleanupCts.Token)
+            : Task.CompletedTask;
     }
 
     /// <summary>
