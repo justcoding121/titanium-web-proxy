@@ -275,6 +275,7 @@ public sealed partial class ManagedQuicListener
         private readonly byte[] _shortCids = new byte[ShortCacheSlots * QuicDatagramReader.MaxConnectionIdLength];
         private readonly byte[] _shortLens = new byte[ShortCacheSlots];
         private readonly Dictionary<int, Action<uint>> _origins = new();
+        private readonly List<Action> _shutdownCallbacks = new();
         private readonly object _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
         private Tracked? _minHolder;
@@ -789,6 +790,22 @@ public sealed partial class ManagedQuicListener
             }
         }
 
+        /// <summary>Registers cleanup that must run once after the loop has stopped, before its descriptors close.</summary>
+        internal void RegisterShutdown(Action callback)
+        {
+            ArgumentNullException.ThrowIfNull(callback);
+            lock (_shutdownCallbacks)
+            {
+                if (Volatile.Read(ref _exited) == 0)
+                {
+                    _shutdownCallbacks.Add(callback);
+                    return;
+                }
+            }
+
+            callback();
+        }
+
         internal void Stop()
         {
             Interlocked.Exchange(ref _stop, 1);
@@ -811,6 +828,24 @@ public sealed partial class ManagedQuicListener
             {
                 Interlocked.Exchange(ref _exited, 1);
                 Monitor.PulseAll(_postGate);
+            }
+
+            Action[] shutdown;
+            lock (_shutdownCallbacks)
+            {
+                shutdown = _shutdownCallbacks.ToArray();
+                _shutdownCallbacks.Clear();
+            }
+
+            for (int i = 0; i < shutdown.Length; i++)
+            {
+                try
+                {
+                    shutdown[i]();
+                }
+                catch (Exception)
+                {
+                }
             }
 
             DrainPosts();
