@@ -1,0 +1,449 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+[DoNotParallelize]
+public class InlineTlsHandoffTests
+{
+    private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandleInlineTlsHandOff_ReencryptingListener_ForwardsToTlsOrigin()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "tls-origin-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+
+        var response = await SendDirectTlsHandoffAsync(proxy, endpoint, origin);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("tls-origin-ok", response.Body);
+        Assert.IsTrue(origin.TlsHandshakeCompleted, "the proxy must dial the origin over TLS");
+        Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandleInlineTlsHandOff_CleartextListener_ForwardsToCleartextOrigin()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(null, "plain-origin-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+
+        var response = await SendDirectTlsHandoffAsync(proxy, endpoint, origin);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("plain-origin-ok", response.Body);
+        Assert.IsFalse(origin.TlsHandshakeCompleted, "a cleartext listener must dial the origin in plaintext");
+        Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ReencryptingInlineListener_NonWebSocketRequest_ForwardsToTlsOrigin()
+    {
+        if (!IsInlineHost)
+        {
+            Assert.Inconclusive("The inline reactor only starts on Linux and macOS.");
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "tls-origin-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+            await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var response = await ReadResponseAsync(ssl);
+            origin.ReleaseResponseSent();
+
+            Assert.AreEqual(200, response.Status);
+            Assert.AreEqual("tls-origin-ok", response.Body);
+            Assert.IsTrue(origin.TlsHandshakeCompleted, "the proxy must dial the origin over TLS");
+            Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    private static ProxyServer CreateProxy() => new(false, false, false)
+    {
+        EnableHttp2 = false,
+        UseManagedTlsStack = true,
+        IgnoreServerCertificateErrors = true,
+    };
+
+    private static async Task<InlineResponse> SendDirectTlsHandoffAsync(ProxyServer proxy,
+        TransparentProxyEndPoint endpoint, LoopbackOrigin origin)
+    {
+        (Socket client, Socket server) = PairSockets();
+        int descriptor = (int)server.Handle;
+        server.SafeHandle.SetHandleAsInvalid();
+        using (client)
+        {
+            byte[] key = new byte[16];
+            byte[] iv = new byte[12];
+            key[0] = 31;
+            iv[0] = 32;
+            var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var sender = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+
+            byte[] request = Encoding.ASCII.GetBytes("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            byte[] ciphertext = ProtectRecord(sender, request);
+            int sent = 0;
+            while (sent < ciphertext.Length)
+            {
+                sent += client.Send(ciphertext, sent, ciphertext.Length - sent, SocketFlags.None);
+            }
+
+            client.Shutdown(SocketShutdown.Send);
+
+            var handoff = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13,
+                TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+
+            var admit = typeof(ProxyServer).GetMethod("TryAdmitClientConnection",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.IsTrue((bool)admit.Invoke(proxy, [endpoint])!, "the connection must be admitted");
+            var cancellationTokenSource = proxy.RentSessionCancellation();
+            proxy.RegisterSessionCancellation(cancellationTokenSource);
+
+            var method = typeof(ProxyServer).GetMethod("HandleInlineTlsHandOffAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var handoffTask = (Task)method.Invoke(proxy,
+                [endpoint, descriptor, handoff, cancellationTokenSource])!;
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var pending = new List<byte>();
+            var plaintext = new MemoryStream();
+            var raw = new byte[8192];
+            while (!TryParseResponse(plaintext, out var response))
+            {
+                int readBytes = await client.ReceiveAsync(raw, SocketFlags.None, timeout.Token);
+                if (readBytes == 0)
+                {
+                    break;
+                }
+
+                pending.AddRange(raw.AsSpan(0, readBytes).ToArray());
+                DecryptRecords(pending, receiver, plaintext);
+            }
+
+            Assert.IsTrue(TryParseResponse(plaintext, out var parsed),
+                "the client must receive a complete HTTP response");
+            origin.ReleaseResponseSent();
+            await handoffTask.WaitAsync(TimeSpan.FromSeconds(10));
+            return parsed;
+        }
+    }
+
+    private static byte[] ProtectRecord(TlsRecordProtector sender, byte[] plaintext)
+    {
+        var output = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        int written = sender.Protect(23, plaintext, output);
+        return output.AsSpan(0, written).ToArray();
+    }
+
+    private static void DecryptRecords(List<byte> pending, TlsRecordProtector receiver, MemoryStream plaintext)
+    {
+        int offset = 0;
+        while (pending.Count - offset >= TlsRecordProtector.HeaderLength)
+        {
+            int length = (pending[offset + 3] << 8) | pending[offset + 4];
+            int total = TlsRecordProtector.HeaderLength + length;
+            if (pending.Count - offset < total)
+            {
+                break;
+            }
+
+            byte[] record = pending.GetRange(offset, total).ToArray();
+            RecordResult result = receiver.TryUnprotect(record);
+            Assert.IsTrue(result.Success, "the proxy response record must decrypt");
+            plaintext.Write(record, result.ContentOffset, result.ContentLength);
+            offset += total;
+        }
+
+        if (offset > 0)
+        {
+            pending.RemoveRange(0, offset);
+        }
+    }
+
+    private static bool TryParseResponse(MemoryStream plaintext, out InlineResponse response)
+    {
+        byte[] data = plaintext.ToArray();
+        int headEnd = FindHeadEnd(data);
+        if (headEnd < 0)
+        {
+            response = default;
+            return false;
+        }
+
+        string head = Encoding.ASCII.GetString(data, 0, headEnd);
+        string[] statusLine = head.Split("\r\n")[0].Split(' ');
+        int status = statusLine.Length > 1 && int.TryParse(statusLine[1], out int parsed) ? parsed : 0;
+        int contentLength = 0;
+        foreach (string line in head.Split("\r\n"))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(line["Content-Length:".Length..].Trim(), out int length))
+            {
+                contentLength = length;
+                break;
+            }
+        }
+
+        int bodyStart = headEnd + 4;
+        if (data.Length - bodyStart < contentLength)
+        {
+            response = default;
+            return false;
+        }
+
+        response = new InlineResponse(status,
+            Encoding.ASCII.GetString(data, bodyStart, contentLength));
+        return true;
+    }
+
+    private static int FindHeadEnd(byte[] data)
+    {
+        for (int i = 0; i + 3 < data.Length; i++)
+        {
+            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static (Socket Client, Socket Server) PairSockets()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+        client.Connect(listener.LocalEndPoint!);
+        Socket server = listener.Accept();
+        server.NoDelay = true;
+        return (client, server);
+    }
+
+    private static X509Certificate2 CreateOriginCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(2));
+        byte[] pfx = created.Export(X509ContentType.Pfx);
+        return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task WriteAsync(Stream stream, string text)
+    {
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(text));
+        await stream.FlushAsync();
+    }
+
+    private static async Task<InlineResponse> ReadResponseAsync(Stream stream)
+    {
+        var data = new MemoryStream();
+        var scratch = new byte[8192];
+        while (true)
+        {
+            int read = await stream.ReadAsync(scratch);
+            if (read == 0)
+            {
+                break;
+            }
+
+            data.Write(scratch, 0, read);
+            if (TryParseResponse(data, out var response))
+            {
+                return response;
+            }
+        }
+
+        Assert.IsTrue(TryParseResponse(data, out var final), "the origin response must be complete");
+        return final;
+    }
+
+    private readonly record struct InlineResponse(int Status, string Body);
+
+    private sealed class LoopbackOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _stop = new();
+        private readonly TaskCompletionSource _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task _loop;
+        private readonly X509Certificate2? _certificate;
+        private readonly string _body;
+        private volatile bool _tlsHandshakeCompleted;
+        private volatile bool _requestReceived;
+
+        private LoopbackOrigin(X509Certificate2? certificate, string body)
+        {
+            _certificate = certificate;
+            _body = body;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _loop = Task.Run(AcceptAsync);
+        }
+
+        public int Port { get; }
+
+        public bool TlsHandshakeCompleted => _tlsHandshakeCompleted;
+
+        public bool RequestReceived => _requestReceived;
+
+        public static Task<LoopbackOrigin> Start(X509Certificate2? certificate, string body) =>
+            Task.FromResult(new LoopbackOrigin(certificate, body));
+
+        public void ReleaseResponseSent() => _release.TrySetResult();
+
+        public async ValueTask DisposeAsync()
+        {
+            _release.TrySetResult();
+            _stop.Cancel();
+            _listener.Stop();
+            try
+            {
+                await _loop.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+            {
+            }
+
+            _stop.Dispose();
+        }
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                using var accepted = await _listener.AcceptTcpClientAsync(_stop.Token);
+                Stream stream = accepted.GetStream();
+                SslStream? ssl = null;
+                try
+                {
+                    if (_certificate is not null)
+                    {
+                        ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+                        await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                        {
+                            ServerCertificate = _certificate,
+                            ApplicationProtocols = [SslApplicationProtocol.Http11],
+                        }, _stop.Token);
+                        _tlsHandshakeCompleted = true;
+                        stream = ssl;
+                    }
+
+                    var head = new List<byte>();
+                    var scratch = new byte[1024];
+                    while (FindHeadEnd(head.ToArray()) < 0)
+                    {
+                        int read = await stream.ReadAsync(scratch, _stop.Token);
+                        if (read == 0)
+                        {
+                            return;
+                        }
+
+                        head.AddRange(scratch.AsSpan(0, read).ToArray());
+                    }
+
+                    _requestReceived = true;
+                    byte[] response = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 200 OK\r\nContent-Length: {_body.Length}\r\n\r\n{_body}");
+                    await stream.WriteAsync(response, _stop.Token);
+                    await stream.FlushAsync(_stop.Token);
+                    await _release.Task.WaitAsync(TimeSpan.FromSeconds(30), _stop.Token);
+                }
+                catch (Exception ex) when (ex is IOException or AuthenticationException or SocketException
+                                               or OperationCanceledException or ObjectDisposedException
+                                               or TimeoutException)
+                {
+                }
+                finally
+                {
+                    if (ssl is not null)
+                    {
+                        await ssl.DisposeAsync();
+                    }
+                    else
+                    {
+                        stream.Dispose();
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException
+                                           or ObjectDisposedException)
+            {
+            }
+        }
+    }
+}
