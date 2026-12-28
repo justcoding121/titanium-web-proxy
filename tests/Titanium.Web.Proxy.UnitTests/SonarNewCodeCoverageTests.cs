@@ -323,6 +323,7 @@ public class SonarNewCodeCoverageTests
         var outPath = Path.Combine(Path.GetTempPath(), $"twp-diag-pick-{Guid.NewGuid():N}.log");
         Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", "1");
         Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK_OUT", outPath);
+        Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
         try
         {
             Http2OriginConnectionPool.DiagPickStats.OnRent();
@@ -344,6 +345,7 @@ public class SonarNewCodeCoverageTests
         {
             Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", previousPick);
             Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK_OUT", previousOut);
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
             try { if (File.Exists(outPath)) File.Delete(outPath); } catch (IOException) { /* ignore */ }
         }
     }
@@ -914,6 +916,7 @@ public class SonarNewCodeCoverageTests
         try
         {
             Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", "1");
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
             loggerStarted.SetValue(null, 0);
 
             var outPath = Path.Combine(Path.GetTempPath(), $"twp-pool-diag-{Guid.NewGuid():N}.log");
@@ -954,6 +957,7 @@ public class SonarNewCodeCoverageTests
         finally
         {
             Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", previousPick);
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
             loggerStarted.SetValue(null, previousLogger);
         }
     }

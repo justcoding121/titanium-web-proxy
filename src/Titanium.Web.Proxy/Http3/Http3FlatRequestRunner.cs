@@ -99,7 +99,7 @@ internal sealed class H3FlatRequestRunner
     private H3H2FastForward? _h2Fwd;
     private Http3StreamState? _h2State;
     private CancellationTokenSource? _h2Cts;
-    private CancellationTokenSource? _h2LinkedCts;
+    private CancellationTokenRegistration _h2Link;
 
     private H3FlatRequestRunner() => _continue = Step;
 
@@ -190,7 +190,7 @@ internal sealed class H3FlatRequestRunner
         _authority = null;
         _isHttps = false;
         _h2Cts = null;
-        _h2LinkedCts = null;
+        _h2Link = default;
         try
         {
             ReadFrame();
@@ -2075,8 +2075,9 @@ internal sealed class H3FlatRequestRunner
 
         var cts = server.RentSessionCancellation();
         _h2Cts = cts;
-        var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _token);
-        _h2LinkedCts = linked;
+        _h2Link = _token.CanBeCanceled
+            ? _token.UnsafeRegister(static state => CancelRentedSession((CancellationTokenSource)state!), cts)
+            : default;
         // A fresh state per request: the connection's GOAWAY/teardown sweep holds a reference to
         // the state it enumerated, so reusing one object across pooled requests would let a stale
         // sweep finalize the next request's CTS.
@@ -2092,7 +2093,7 @@ internal sealed class H3FlatRequestRunner
             fwd.OriginStatus = 503;
         }
 
-        var pending = RunH2Async(fwd, linked.Token, !prepared);
+        var pending = RunH2Async(fwd, cts.Token, !prepared);
         if (pending.IsCompletedSuccessfully)
         {
             pending.GetAwaiter().GetResult();
@@ -2200,7 +2201,20 @@ internal sealed class H3FlatRequestRunner
         return stub;
     }
 
-    private void ReleaseH2()
+    private static void CancelRentedSession(CancellationTokenSource source)
+    {
+        try
+        {
+            if (!source.IsCancellationRequested)
+                source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The rented session CTS was already returned.
+        }
+    }
+
+    private void ReleaseH2(bool abnormal = false)
     {
         if (!_h2)
             return;
@@ -2217,8 +2231,8 @@ internal sealed class H3FlatRequestRunner
         _h2State = null;
         _h2Cts = null;
 
-        _h2LinkedCts?.Dispose();
-        _h2LinkedCts = null;
+        _h2Link.Dispose();
+        _h2Link = default;
 
         if (state != null)
             _connection?.UnregisterActiveStream(state.StreamId);
@@ -2232,14 +2246,8 @@ internal sealed class H3FlatRequestRunner
         if (state != null && Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) != 0)
             return;
 
-        try
-        {
-            if (!cts.IsCancellationRequested)
-                cts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
+        if (abnormal)
+            CancelRentedSession(cts);
 
         _connection?.ServerForRunner.ReturnSessionCancellation(cts);
     }
@@ -2328,7 +2336,7 @@ internal sealed class H3FlatRequestRunner
         }
 
         var connection = _connection;
-        ReleaseH2();
+        ReleaseH2(abnormal: true);
         ReleaseClientStream();
         ReturnToPool();
         connection.ExitBackground();
@@ -2386,7 +2394,7 @@ internal sealed class H3FlatRequestRunner
 
         // Defensive: every completion path calls ReleaseH2 before ReturnToPool, but a path that
         // skipped it must still unregister the active stream and return the session CTS.
-        ReleaseH2();
+        ReleaseH2(abnormal: true);
         if (_h2State != null)
         {
             _connection?.UnregisterActiveStream(_h2State.StreamId);
@@ -2399,8 +2407,8 @@ internal sealed class H3FlatRequestRunner
             _h2Cts = null;
         }
 
-        _h2LinkedCts?.Dispose();
-        _h2LinkedCts = null;
+        _h2Link.Dispose();
+        _h2Link = default;
 
         _connection = null!;
         _stream = null!;

@@ -560,9 +560,15 @@ internal sealed class Http2OriginConnectionPool : IAsyncDisposable
     /// </summary>
     internal static class DiagPickStats
     {
-        private static bool Enabled =>
+        private static bool enabled = ReadEnabled();
+
+        private static bool ReadEnabled() =>
             string.Equals(Environment.GetEnvironmentVariable("TWP_DIAG_POOL_PICK"), "1",
                 StringComparison.Ordinal);
+
+        private static bool Enabled => enabled;
+
+        internal static void RefreshEnabledForTest() => enabled = ReadEnabled();
 
         internal static long RentCalls; // NOSONAR S2223 -- Interlocked counters cannot be readonly
         internal static long TryPickCalls; // NOSONAR S2223 -- Interlocked counters cannot be readonly

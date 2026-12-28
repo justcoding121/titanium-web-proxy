@@ -1651,11 +1651,12 @@ internal static partial class Http3RequestStream
         if (qpackLength <= 0 || qpackLength > qpackHeaders.Length)
             qpackLength = qpackHeaders.Length;
         ReadOnlyMemory<byte> headers = qpackHeaders.AsMemory(0, qpackLength);
-        var scratch = Http3FrameScratch.Rent();
+        Http3FrameScratch? scratch = null;
         try
         {
             if (streamBodyWriter != null)
             {
+                scratch = Http3FrameScratch.Rent();
                 await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, scratch: scratch);
                 var bodyWriter = new Http3DataBodyWriter(stream, scratch);
                 await streamBodyWriter(bodyWriter, ct);
@@ -1691,6 +1692,8 @@ internal static partial class Http3RequestStream
                 return;
             }
 
+            if (scratch == null)
+                scratch = Http3FrameScratch.Rent();
             if (body.Length > 0)
             {
                 await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, scratch: scratch);
@@ -1711,7 +1714,7 @@ internal static partial class Http3RequestStream
         }
         finally
         {
-            scratch.Return();
+            scratch?.Return();
         }
     }
 
