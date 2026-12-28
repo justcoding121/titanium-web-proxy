@@ -270,6 +270,7 @@ internal sealed class H3OneThreadHttpDriver
         _bytesSinceFlush = 0;
         _relayHeld = 0;
         _pendingWrite = null;
+        _pendingWriteOffset = 0;
         _pendingPlain = null;
         _h2Request = null;
         _h2Owner = null;
@@ -894,6 +895,7 @@ internal sealed class H3OneThreadHttpDriver
             if (sent < segment.Count)
             {
                 _pendingWrite = segment.AsSpan(sent, segment.Count - sent).ToArray();
+                _pendingWriteOffset = 0;
                 _originFd = (int)origin.TcpSocket.Handle;
                 _originEpoch = _epoch;
                 _loop.SetOriginHandler(_originFd, OnOriginWritable);
@@ -1026,6 +1028,7 @@ internal sealed class H3OneThreadHttpDriver
     }
 
     private byte[]? _pendingWrite;
+    private int _pendingWriteOffset;
     private byte[]? _pendingPlain;
     private H3OneThreadH2Request? _h2Request;
     private IH3OneThreadH2Owner? _h2Owner;
@@ -1079,14 +1082,15 @@ internal sealed class H3OneThreadHttpDriver
 
         try
         {
-            var sent = 0;
-            while (sent < _pendingWrite.Length)
+            var pending = _pendingWrite;
+            var sent = _pendingWriteOffset;
+            while (sent < pending.Length)
             {
                 bool ready;
                 int n;
                 try
                 {
-                    ready = TrySend(_origin.TcpSocket, _pendingWrite.AsSpan(sent), out n);
+                    ready = TrySend(_origin.TcpSocket, pending.AsSpan(sent), out n);
                 }
                 catch (Exception ex)
                 {
@@ -1113,17 +1117,14 @@ internal sealed class H3OneThreadHttpDriver
                 sent += n;
             }
 
-            if (sent < _pendingWrite.Length)
+            if (sent < pending.Length)
             {
-                if (sent > 0)
-                {
-                    _pendingWrite = _pendingWrite.AsSpan(sent).ToArray();
-                }
-
+                _pendingWriteOffset = sent;
                 return;
             }
 
             _pendingWrite = null;
+            _pendingWriteOffset = 0;
             _loop.ModifyOrigin(_originFd, write: false);
             _originEpoch = _epoch;
             _loop.SetOriginHandler(_originFd, OnOriginReady);
@@ -1820,6 +1821,7 @@ internal sealed class H3OneThreadHttpDriver
         // arrived after HEADERS or the header block is small: the complex path maps that
         // origin close to 502 and the two modes disagree.
         _pendingWrite = null;
+        _pendingWriteOffset = 0;
         _pendingPlain = null;
         UnwatchOrigin();
         ReleaseOrigin(close: true);
@@ -2081,6 +2083,7 @@ internal sealed class H3OneThreadHttpDriver
         _pendingClientWrite = default;
         _writePending = false;
         _pendingWrite = null;
+        _pendingWriteOffset = 0;
         _pendingPlain = null;
         var h2Request = _h2Request;
         var h2Owner = _h2Owner;
