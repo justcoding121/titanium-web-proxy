@@ -19,11 +19,15 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Http3;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
 
@@ -1823,6 +1827,29 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task HttpsOrigin_CloseBeforeHead_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start(closeBeforeHead: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            var response = await client.SendAsync("GET", authority, "/get");
+            Assert.AreNotEqual(200, response.StatusCode, "an HTTPS origin that closes before the head must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions,
+            Counters("an HTTPS origin close before the head must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the HTTPS origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task OriginGarbageHead_DoesNotFinishOnTheLoop()
     {
         await using var origin = CleartextOrigin.Start();
@@ -1937,19 +1964,396 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
-    public async Task HttpsOrigin_HandsOffBeforeTheOriginWrite()
+    public async Task HttpsOrigin_KnownLength_StaysOnTheLoop()
     {
         await using var origin = TlsOrigin.Start();
         using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
         await using var client = await Connect(started.Port);
-        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var before);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var httpsBefore);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin-detach", out var detachBefore);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-get", first.TextBody);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var httpsAfter);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin-detach", out var detachAfter);
+        Assert.AreEqual(httpsBefore, httpsAfter, Counters("an HTTPS origin GET must not hand off as https-origin"));
+        Assert.AreEqual(detachBefore, detachAfter, Counters("a TLS 1.3 origin must detach onto the loop"));
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= before + 2,
+            Counters("HTTPS origin GETs must finish on the loop"));
+        Assert.AreEqual(1, origin.Accepts, "a second HTTPS GET must reuse the pooled TLS origin, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_Chunked_HandsOffAfterTheHead()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var before = H3OneThreadHttpDriver.HandoffsAfterHead;
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var response = await client.SendAsync("GET", authority, "/chunked");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("chunk-body", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsAfterHead > before,
+            Counters("a chunked HTTPS origin must hand off after the head"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_LargeBody_StaysOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/big");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual(262144, response.Body.Length);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("a large HTTPS origin body must finish on the loop"));
+        Assert.AreEqual(1, origin.Accepts, "the large HTTPS body must reuse one origin, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_IdleClose_DropsThePooledTlsSocket()
+    {
+        await using var origin = TlsOrigin.Start(closeIdleAfterFirst: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-get", first.TextBody);
+        await Task.Delay(600);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "an origin that closes while idle must be dialed again, accepts=" + origin.Accepts);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 1,
+            Counters("the first HTTPS GET must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_CloseNotify_DoesNotReuseTheSocket()
+    {
+        await using var origin = TlsOrigin.Start(closeNotify: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "close_notify must not return the origin to the pool, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_PoolCap_DropsTheExtraIdleTlsSocket()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost",
+            maxCachedConnections: 1);
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = client.SendAsync("GET", authority, "/get");
+        var second = client.SendAsync("GET", authority, "/get");
+        var results = await Task.WhenAll(first, second);
+        Assert.AreEqual(200, results[0].StatusCode, results[0].TextBody);
+        Assert.AreEqual(200, results[1].StatusCode, results[1].TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "two overlapping HTTPS GETs need two origin sockets, accepts=" + origin.Accepts);
+        var third = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, third.StatusCode, third.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 3,
+            Counters("capped HTTPS origin pooling must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_PlatformTls_HandsOffWhenDetachFails()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost", managedTls: false);
+        await using var client = await Connect(started.Port);
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin-detach", out var before);
         var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var response = await client.SendAsync("GET", authority, "/get");
         Assert.AreEqual(200, response.StatusCode, response.TextBody);
         Assert.AreEqual("ok-get", response.TextBody);
-        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin", out var after);
-        Assert.IsTrue(after > before, Counters("an HTTPS origin must leave the loop before the origin write"));
-        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, Counters("an HTTPS origin must not finish on the loop"));
+        H3OneThreadHttpDriver.HandoffReasons.TryGetValue("https-origin-detach", out var after);
+        Assert.IsTrue(after > before, Counters("platform TLS cannot detach and must leave the loop"));
+        Assert.AreEqual(0, H3OneThreadHttpDriver.LoopCompletions, Counters("platform TLS must not finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_IdleTicket_KeepsThePooledTlsSocket()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        await Task.Delay(500);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.AreEqual(1, origin.Accepts, "an idle HTTPS origin must survive a post-handshake ticket, accepts=" + origin.Accepts);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= 2,
+            Counters("idle HTTPS origin reuse must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_KeyUpdate_StaysOnTheLoop()
+    {
+        await using var origin = ManagedTlsOrigin.Start(keyUpdate: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("an HTTPS origin KeyUpdate must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_KeyUpdateDuringTheBody_StaysOnTheLoop()
+    {
+        await using var origin = ManagedTlsOrigin.Start(keyUpdate: true, keyUpdateDuringBody: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("an HTTPS origin KeyUpdate during the body must still finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_PoolRejectsAnHttpsSocketWithoutTlsState()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        var loop = H3OneThreadHttpDriver.LoopForTest;
+        Assert.IsNotNull(loop, "the one-thread loop must be running after an HTTPS GET");
+
+        using var originTcp = new TcpClient();
+        await originTcp.ConnectAsync(IPAddress.Loopback, origin.Port);
+        using var stream = new HttpServerStream(started.Proxy, originTcp.GetStream(), new DefaultBufferPool(), default);
+        var connection = new TcpServerConnection(started.Proxy, originTcp.Client, stream, "localhost", origin.Port, true,
+            SslApplicationProtocol.Http11, new Version(1, 1), null, null, "https-without-tls");
+        var target = new Http3OriginBridge.FlatOriginTarget
+        {
+            Host = "localhost",
+            Port = origin.Port,
+            IsHttps = true,
+            HostHeader = authority,
+        };
+        int acceptsAfterDummy = origin.Accepts;
+        H3OneThreadOriginPool.Return(loop!, target, connection, started.Proxy, tls: null);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.AreEqual(acceptsAfterDummy, origin.Accepts,
+            "an HTTPS origin without detached TLS state must not replace the pooled TLS socket, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HttpsOrigin_DropWhileTheWriteIsStalled_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start(stallThenDrop: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 16_000_000, forwardCleartext: false,
+            forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('e', 12_000_000)) };
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var response = await client.SendAsync("GET", authority, "/get", extraRequestHeaders: extra, cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an HTTPS origin that resets a stalled write must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions,
+            Counters("an HTTPS origin reset during a stalled write must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the HTTPS origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HttpsOrigin_ClientReset_DuringAStalledWrite_EndsTheStream()
+    {
+        await using var origin = TlsOrigin.Start(stallThenRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 16_000_000, forwardCleartext: false,
+            forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('r', 12_000_000)) };
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await using (var stream = await client.OpenBidirectionalStreamAsync())
+        {
+            var headers = new List<(string, string)>
+            {
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", authority),
+                (":path", "/get"),
+                ("x-pad", new string('r', 3_200_000)),
+            };
+            await Http3Frame.WriteAsync(stream, Titanium.Http3.Http3FrameType.Headers, QpackEncoder.Encode(headers), CancellationToken.None);
+            stream.CompleteWrites();
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (origin.Accepts < 1 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.IsTrue(origin.Accepts >= 1, "the HTTPS origin accepted the proxy connection");
+            await Task.Delay(200);
+            stream.Abort(QuicAbortDirection.Both, (long)Http3ErrorCode.RequestCancelled);
+        }
+
+        await Task.Delay(200);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_IdleReset_DropsThePooledTlsSocket()
+    {
+        await using var origin = TlsOrigin.Start(resetIdleAfterFirst: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        await Task.Delay(600);
+        var second = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.AreEqual("ok-get", second.TextBody);
+        Assert.IsTrue(origin.Accepts >= 2, "an origin that resets while idle must be dialed again, accepts=" + origin.Accepts);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_SlowBody_StaysOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start(slowBody: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/get");
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("an HTTPS origin that pauses before the body must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HttpsOrigin_TruncatedBody_DoesNotFinishAsACompleteKnownLength()
+    {
+        await using var origin = TlsOrigin.Start(truncBody: true);
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            var response = await client.SendAsync("GET", authority, "/get");
+            Assert.AreNotEqual("ok-get-truncated-body!!", response.TextBody);
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.IsTrue(origin.Accepts >= 1, "the HTTPS origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HttpsOrigin_LargeHeaderGet_StaysOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 4_000_000, forwardCleartext: false,
+            forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('d', 3_200_000)) };
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("a 3.2 MiB HTTPS request header GET must finish on the loop"));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HttpsOrigin_DropAfterHandshake_DuringALargeHeaderWrite_DoesNotFinishOnTheLoop()
+    {
+        await using var origin = TlsOrigin.Start(dropAfterHandshake: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 16_000_000, forwardCleartext: false,
+            forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var completions = H3OneThreadHttpDriver.LoopCompletions;
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('z', 12_000_000)) };
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var response = await client.SendAsync("GET", authority, "/get", extraRequestHeaders: extra, cancellationToken: cts.Token);
+            Assert.AreNotEqual(200, response.StatusCode, "an HTTPS origin that resets during a large write must not look like a loop success");
+        }
+        catch (Exception ex) when (ex is QuicException or InvalidOperationException or OperationCanceledException or IOException)
+        {
+        }
+
+        Assert.AreEqual(completions, H3OneThreadHttpDriver.LoopCompletions,
+            Counters("an HTTPS origin reset during a large write must not count as a loop completion"));
+        Assert.IsTrue(origin.Accepts >= 1, "the HTTPS origin accepted the proxy connection");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HttpsOrigin_StallThenRead_StillFinishesALargeHeaderGet()
+    {
+        await using var origin = TlsOrigin.Start(stallThenRead: true);
+        using var started = StartProxy(origin.Port, maxDecodedHeaderListBytes: 16_000_000, forwardCleartext: false,
+            forwardHost: "localhost");
+        await using var client = await Connect(started.Port);
+        var extra = new List<(string Name, string Value)> { ("x-pad", new string('c', 12_000_000)) };
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var response = await client.SendAsync("GET", authority, "/get", extraRequestHeaders: extra);
+        Assert.AreEqual(200, response.StatusCode, response.TextBody);
+        Assert.AreEqual("ok-get", response.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            Counters("an HTTPS GET whose origin waits before reading must still finish on the loop"));
     }
 
     [TestMethod]
@@ -3253,7 +3657,8 @@ public sealed class H3OneThreadLoopHttpTests
         string? forwardHost = null,
         int maxCachedConnections = 0,
         bool accessLog = false,
-        int requestTimeoutSeconds = 0)
+        int requestTimeoutSeconds = 0,
+        bool managedTls = true)
     {
         var quicEp = new TransparentQuicProxyEndPoint(IPAddress.Loopback, 0)
         {
@@ -3273,6 +3678,7 @@ public sealed class H3OneThreadLoopHttpTests
             EnableHttp3 = true,
             EnableHttpsSvcbDnsDiscovery = false,
             UseManagedQuicStack = true,
+            UseManagedTlsStack = managedTls,
         };
         if (maxDecodedHeaderListBytes > 0)
         {
@@ -4008,21 +4414,49 @@ public sealed class H3OneThreadLoopHttpTests
     {
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _cts = new();
+        private readonly bool _closeIdleAfterFirst;
+        private readonly bool _closeNotify;
+        private readonly bool _stallThenRead;
+        private readonly bool _slowBody;
+        private readonly bool _truncBody;
+        private readonly bool _dropAfterHandshake;
+        private readonly bool _stallThenDrop;
+        private readonly bool _resetIdleAfterFirst;
+        private readonly bool _closeBeforeHead;
+        private int _accepts;
+        private int _served;
 
-        private TlsOrigin(TcpListener listener)
+        private TlsOrigin(TcpListener listener, bool closeIdleAfterFirst, bool closeNotify, bool stallThenRead,
+            bool slowBody, bool truncBody, bool dropAfterHandshake, bool stallThenDrop, bool resetIdleAfterFirst,
+            bool closeBeforeHead)
         {
             _listener = listener;
+            _closeIdleAfterFirst = closeIdleAfterFirst;
+            _closeNotify = closeNotify;
+            _stallThenRead = stallThenRead;
+            _slowBody = slowBody;
+            _truncBody = truncBody;
+            _dropAfterHandshake = dropAfterHandshake;
+            _stallThenDrop = stallThenDrop;
+            _resetIdleAfterFirst = resetIdleAfterFirst;
+            _closeBeforeHead = closeBeforeHead;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _ = Task.Run(AcceptLoop);
         }
 
         internal int Port { get; }
 
-        internal static TlsOrigin Start()
+        internal int Accepts => _accepts;
+
+        internal static TlsOrigin Start(bool closeIdleAfterFirst = false, bool closeNotify = false,
+            bool stallThenRead = false, bool slowBody = false, bool truncBody = false,
+            bool dropAfterHandshake = false, bool stallThenDrop = false, bool resetIdleAfterFirst = false,
+            bool closeBeforeHead = false)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return new TlsOrigin(listener);
+            return new TlsOrigin(listener, closeIdleAfterFirst, closeNotify, stallThenRead, slowBody, truncBody,
+                dropAfterHandshake, stallThenDrop, resetIdleAfterFirst, closeBeforeHead);
         }
 
         public async ValueTask DisposeAsync()
@@ -4047,6 +4481,7 @@ public sealed class H3OneThreadLoopHttpTests
                     return;
                 }
 
+                Interlocked.Increment(ref _accepts);
                 _ = Task.Run(() => Serve(client));
             }
         }
@@ -4054,9 +4489,254 @@ public sealed class H3OneThreadLoopHttpTests
         private async Task Serve(TcpClient client)
         {
             using (client)
+            {
+            if (_stallThenRead || _stallThenDrop)
+            {
+                try
+                {
+                    // A TLS record is larger than 1 KiB, so the origin window must stay above one record.
+                    client.Client.ReceiveBufferSize = 32 * 1024;
+                }
+                catch (SocketException)
+                {
+                }
+            }
+
             await using (var ssl = new SslStream(client.GetStream(), false))
             {
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = TestCertificateAuthority.ServerCertificate,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                }, _cts.Token);
+
+                if (_dropAfterHandshake)
+                {
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                    return;
+                }
+
+                if (_stallThenDrop)
+                {
+                    await Task.Delay(800, _cts.Token);
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                    return;
+                }
+
+                if (_stallThenRead)
+                {
+                    await Task.Delay(400, _cts.Token);
+                    var peek = new byte[1];
+                    _ = await ssl.ReadAsync(peek, _cts.Token);
+                    await Task.Delay(300, _cts.Token);
+                    var drain = new byte[64];
+                    var drained = 1;
+                    while (drained < 96 * 1024)
+                    {
+                        var nDrain = await ssl.ReadAsync(drain, _cts.Token);
+                        if (nDrain == 0)
+                        {
+                            return;
+                        }
+
+                        drained += nDrain;
+                        await Task.Delay(8, _cts.Token);
+                    }
+                }
+
+                var buf = new byte[_stallThenRead ? 16_000_000 : 4096];
+                var filled = 0;
+                while (true)
+                {
+                    if (filled == buf.Length)
+                    {
+                        Array.Resize(ref buf, buf.Length * 2);
+                    }
+
+                    var n = await ssl.ReadAsync(buf.AsMemory(filled), _cts.Token);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    filled += n;
+                    if (IndexOfHeaderEnd(buf, filled) < 0)
+                    {
+                        continue;
+                    }
+
+                    if (_closeBeforeHead)
+                    {
+                        return;
+                    }
+
+                    byte[] body;
+                    if (ContainsAscii(buf, filled, "GET /chunked"))
+                    {
+                        body = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\nchunk-body\r\n0\r\n\r\n");
+                    }
+                    else if (ContainsAscii(buf, filled, "GET /big"))
+                    {
+                        var payload = new byte[262144];
+                        Array.Fill(payload, (byte)'B');
+                        var head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n");
+                        body = new byte[head.Length + payload.Length];
+                        head.CopyTo(body, 0);
+                        payload.CopyTo(body, head.Length);
+                    }
+                    else if (_truncBody)
+                    {
+                        body = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nok-ge");
+                    }
+                    else
+                    {
+                        body = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
+                    }
+
+                    if (_slowBody)
+                    {
+                        var split = body.AsSpan().IndexOf("\r\n\r\n"u8);
+                        await ssl.WriteAsync(body.AsMemory(0, split + 4), _cts.Token);
+                        await ssl.FlushAsync(_cts.Token);
+                        await Task.Delay(80, _cts.Token);
+                        await ssl.WriteAsync(body.AsMemory(split + 4), _cts.Token);
+                    }
+                    else
+                    {
+                        await ssl.WriteAsync(body, _cts.Token);
+                    }
+
+                    if (_truncBody)
+                    {
+                        return;
+                    }
+
+                    filled = 0;
+                    int served = Interlocked.Increment(ref _served);
+                    if (_closeNotify)
+                    {
+                        await ssl.ShutdownAsync();
+                        return;
+                    }
+
+                    if (_closeIdleAfterFirst && served >= 1)
+                    {
+                        // Keep the socket open until the loop has pooled it, then close so OnIdle drops it.
+                        await Task.Delay(400, _cts.Token);
+                        return;
+                    }
+
+                    if (_resetIdleAfterFirst && served >= 1)
+                    {
+                        await Task.Delay(400, _cts.Token);
+                        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
+                        return;
+                    }
+                }
+            }
+            }
+        }
+
+        private static int IndexOfHeaderEnd(byte[] buf, int filled)
+        {
+            for (var i = 3; i < filled; i++)
+            {
+                if (buf[i] == (byte)'\n' && buf[i - 1] == (byte)'\r' && buf[i - 2] == (byte)'\n' && buf[i - 3] == (byte)'\r')
+                {
+                    return i - 3;
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool ContainsAscii(byte[] buf, int filled, string value)
+        {
+            var needle = Encoding.ASCII.GetBytes(value);
+            for (var i = 0; i <= filled - needle.Length; i++)
+            {
+                var match = true;
+                for (var j = 0; j < needle.Length; j++)
+                {
+                    if (buf[i + j] != needle[j])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+
+                if (match)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private sealed class ManagedTlsOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly bool _keyUpdate;
+        private readonly bool _keyUpdateDuringBody;
+        private int _accepts;
+
+        private ManagedTlsOrigin(TcpListener listener, bool keyUpdate, bool keyUpdateDuringBody)
+        {
+            _listener = listener;
+            _keyUpdate = keyUpdate;
+            _keyUpdateDuringBody = keyUpdateDuringBody;
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoop);
+        }
+
+        internal int Port { get; }
+
+        internal int Accepts => _accepts;
+
+        internal static ManagedTlsOrigin Start(bool keyUpdate = false, bool keyUpdateDuringBody = false)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return new ManagedTlsOrigin(listener, keyUpdate, keyUpdateDuringBody);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            await Task.Yield();
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoop()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+
+                Interlocked.Increment(ref _accepts);
+                _ = Task.Run(() => Serve(client));
+            }
+        }
+
+        private async Task Serve(TcpClient client)
+        {
+            using (client)
+            await using (var tls = new TlsStream(client.GetStream(), leaveInnerStreamOpen: true))
+            {
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = TestCertificateAuthority.ServerCertificate,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
@@ -4066,24 +4746,65 @@ public sealed class H3OneThreadLoopHttpTests
                 var filled = 0;
                 while (true)
                 {
-                    var n = await ssl.ReadAsync(buf.AsMemory(filled), _cts.Token);
+                    var n = await tls.ReadAsync(buf.AsMemory(filled), _cts.Token);
                     if (n == 0)
                     {
                         return;
                     }
 
                     filled += n;
-                    var text = Encoding.ASCII.GetString(buf, 0, filled);
-                    if (text.IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                    if (IndexOfHeaderEnd(buf, filled) < 0)
                     {
                         continue;
                     }
 
-                    var body = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nok-get");
-                    await ssl.WriteAsync(body, _cts.Token);
+                    var head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n");
+                    await tls.WriteAsync(head, _cts.Token);
+                    if (_keyUpdateDuringBody)
+                    {
+                        await Task.Delay(200, _cts.Token);
+                        await tls.WriteAsync(Encoding.ASCII.GetBytes("ok"), _cts.Token);
+                        await Task.Delay(200, _cts.Token);
+                        tls.GetType().GetMethod("UpdateKeys", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .Invoke(tls, null);
+                        var sendUpdate = tls.GetType().GetMethod("SendPendingKeyUpdateAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .Invoke(tls, [_cts.Token]);
+                        if (sendUpdate is Task sendTask)
+                        {
+                            await sendTask;
+                        }
+
+                        await Task.Delay(200, _cts.Token);
+                        await tls.WriteAsync(Encoding.ASCII.GetBytes("-get"), _cts.Token);
+                    }
+                    else
+                    {
+                        if (_keyUpdate)
+                        {
+                            await Task.Delay(40, _cts.Token);
+                            tls.GetType().GetMethod("UpdateKeys", BindingFlags.Instance | BindingFlags.NonPublic)!
+                                .Invoke(tls, null);
+                            await Task.Delay(40, _cts.Token);
+                        }
+
+                        await tls.WriteAsync(Encoding.ASCII.GetBytes("ok-get"), _cts.Token);
+                    }
                     filled = 0;
                 }
             }
+        }
+
+        private static int IndexOfHeaderEnd(byte[] buf, int filled)
+        {
+            for (var i = 3; i < filled; i++)
+            {
+                if (buf[i] == (byte)'\n' && buf[i - 1] == (byte)'\r' && buf[i - 2] == (byte)'\n' && buf[i - 3] == (byte)'\r')
+                {
+                    return i - 3;
+                }
+            }
+
+            return -1;
         }
     }
 }

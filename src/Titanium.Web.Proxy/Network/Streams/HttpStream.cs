@@ -78,7 +78,19 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
     public event EventHandler<DataEventArgs>? DataWrite;
 
-    private Stream BaseStream { get; }
+    private Stream BaseStream { get; set; }
+
+    /// <summary>
+    ///     Swaps the transport after a TLS detach so a later relay can read and write records.
+    ///     The previous transport is disposed.
+    /// </summary>
+    internal void ReplaceTransport(Stream transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        Stream previous = BaseStream;
+        BaseStream = transport;
+        previous.Dispose();
+    }
 
     public bool IsClosed { get; private set; }
 
