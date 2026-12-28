@@ -4324,6 +4324,108 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    public void HasInlineBlockingFeature_DoesNotIncludeLiteAccessLogSink()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        server.LiteAccessLogSink = new CollectingAccessLogSink();
+        Assert.IsFalse(server.HasInlineBlockingFeature,
+            "the non-blocking lite access log sink is served by the inline reactor");
+
+        server.BeforeRequest += static (_, _) => Task.CompletedTask;
+        Assert.IsTrue(server.HasInlineBlockingFeature,
+            "a blocking request handler still keeps the session path");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task InlineAccessLog_CleartextKeepAliveAndTlsEmitMatchingRecords()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var sink = new CollectingAccessLogSink();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        proxy.LiteAccessLogSink = sink;
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            ResetCounters();
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+                await using var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false,
+                    static (_, _, _, _) => true);
+                await ssl.AuthenticateAsClientAsync("localhost");
+                for (var i = 0; i < 2; i++)
+                {
+                    await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    var response = await ReadResponseAsync(ssl);
+                    Assert.AreEqual(200, response.Status);
+                }
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 2));
+            var logged = DateTime.UtcNow.AddSeconds(3);
+            while (sink.Snapshot().Count < 2 && DateTime.UtcNow < logged)
+            {
+                await Task.Delay(10);
+            }
+
+            var records = sink.Snapshot();
+            Assert.AreEqual(2, records.Count, "one record per inline exchange, no duplicates");
+            foreach (var record in records)
+            {
+                Assert.AreEqual("GET", record.Method);
+                Assert.AreEqual("/ping", record.Target);
+                Assert.AreEqual("HTTP/1.1", record.Protocol);
+                Assert.AreEqual(200, record.StatusCode);
+                Assert.AreEqual("127.0.0.1", record.ClientIp);
+                Assert.IsTrue(record.DurationMs > 0, "duration is measured for the exchange");
+                Assert.IsTrue(record.BytesIn > 0);
+                Assert.IsTrue(record.BytesOut > 0);
+                Assert.IsNull(record.Error);
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    private sealed class CollectingAccessLogSink : ILiteAccessLogSink
+    {
+        private readonly List<LiteAccessLogRecord> _records = new();
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            lock (_records)
+            {
+                _records.Add(record);
+            }
+        }
+
+        public List<LiteAccessLogRecord> Snapshot()
+        {
+            lock (_records)
+            {
+                return new List<LiteAccessLogRecord>(_records);
+            }
+        }
+    }
+
+    [TestMethod]
     public void ResolveConnectTimeoutMilliseconds_UsesConfiguredSecondsAndDisablesAtZero()
     {
         Assert.AreEqual(-1, H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(0), "zero disables the connect timeout");

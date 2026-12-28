@@ -377,7 +377,7 @@ internal static partial class H1FlatWireRelay
     ///     stays on the fast path instead of paying a session handoff.
     /// </param>
     internal readonly record struct InlineRelayLane(byte[]? HostOverrideBytes, string? RouteId, string? ClusterId,
-        bool OriginHttps = false, bool StripsCloseConnection = false)
+        bool OriginHttps = false, bool StripsCloseConnection = false, string? DestinationId = null)
     {
         /// <summary>
         ///     True when both lanes would put the same bytes on the wire and report the same route, which is the only
@@ -387,6 +387,7 @@ internal static partial class H1FlatWireRelay
         internal bool SameBytesAs(in InlineRelayLane other) =>
             string.Equals(RouteId, other.RouteId, StringComparison.Ordinal)
             && string.Equals(ClusterId, other.ClusterId, StringComparison.Ordinal)
+            && string.Equals(DestinationId, other.DestinationId, StringComparison.Ordinal)
             && OriginHttps == other.OriginHttps
             && StripsCloseConnection == other.StripsCloseConnection
             && HostOverrideBytes.AsSpan().SequenceEqual(other.HostOverrideBytes);
@@ -440,7 +441,8 @@ internal static partial class H1FlatWireRelay
         // keeps the fast path instead of paying a session handoff for a single line.
         laneInfo = new InlineRelayLane(lane.HostOverrideBytes, lane.RouteId, lane.ClusterId,
             OriginHttps: lane.Destination.OriginHttps,
-            StripsCloseConnection: endPoint.ForwardCleartext);
+            StripsCloseConnection: endPoint.ForwardCleartext,
+            DestinationId: lane.Destination.DestinationId);
 
         // Belt and braces with the scheme above: a re-encrypting origin is refused unless the caller explicitly
         // admits the origin-TLS WebSocket path. The lane is still reported so a caller can see why.
@@ -459,11 +461,42 @@ internal static partial class H1FlatWireRelay
         long bytesIn,
         long bytesOut,
         string? routeId,
-        string? clusterId)
+        string? clusterId,
+        string? method = null,
+        string? target = null,
+        string protocol = "HTTP/1.1",
+        string? clientIp = null,
+        string? destinationId = null,
+        string error = nameof(Abstractions.Diagnostics.ForwarderError.None))
     {
         Interlocked.Increment(ref Exchanges);
-        NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None), startedTimestamp,
-            bytesIn, bytesOut, null, default, new FlatDestination { RouteId = routeId, ClusterId = clusterId });
+        NoteFlatExchange(server, status, error, startedTimestamp,
+            bytesIn, bytesOut, null, default,
+            new FlatDestination { RouteId = routeId, ClusterId = clusterId, DestinationId = destinationId });
+
+        var sink = server.LiteAccessLogSink;
+        if (sink == null)
+            return;
+
+        var elapsed = startedTimestamp == 0
+            ? 0d
+            : (Stopwatch.GetTimestamp() - startedTimestamp) * 1000d / Stopwatch.Frequency;
+        sink.Record(new LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            method ?? string.Empty,
+            string.IsNullOrEmpty(target) ? "/" : target,
+            protocol,
+            status,
+            elapsed,
+            bytesIn,
+            bytesOut,
+            clientIp,
+            routeId,
+            clusterId,
+            destinationId,
+            error == nameof(Abstractions.Diagnostics.ForwarderError.None) ? null : error,
+            null,
+            null));
     }
     private static bool TryBeginClusterSupplied(
         ProxyServer server,

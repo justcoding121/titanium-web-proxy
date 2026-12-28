@@ -113,6 +113,9 @@ internal static partial class H1InlineNative
     [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
     internal static partial int GetSockName(int descriptor, Span<byte> address, ref int length);
 
+    [LibraryImport("libc", EntryPoint = "getpeername", SetLastError = true)]
+    internal static partial int GetPeerName(int descriptor, Span<byte> address, ref int length);
+
     // The eventfd calls are the reactor's own: Titanium.Quic.UdpOffload carries pointer-based versions for the QUIC
     // transport, and the shard must reach the same syscall without an unsafe block. The length stays an explicit
     // parameter because the source generator supplies the pointer only, so a span alone would make the kernel read the

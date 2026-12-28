@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -256,6 +257,12 @@ internal sealed class H1InlineConnection
     private long _responseBytes;
     private int _responseStatus;
     private bool _exchangeRecorded;
+    private string? _requestMethod;
+    private string? _requestTarget;
+    private string _requestProtocol = "HTTP/1.1";
+    private string? _clientIp;
+    private bool _clientIpResolved;
+    private string _exchangeError = nameof(Abstractions.Diagnostics.ForwarderError.None);
 
     // Origin-reuse recovery. The origin descriptor is dedicated to this pair, but the origin may still close it
     // between requests; a request already buffered here can then be replayed on a fresh dial, but only when repeating
@@ -1925,6 +1932,7 @@ internal sealed class H1InlineConnection
     /// <summary>Consumes exactly one relayable request and starts the exchange it describes.</summary>
     private void ConsumeClientRequest(in H1FlatRequestHead head, int peeked)
     {
+        CaptureAccessLogRequest(head);
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
         if (head.ContentLength > 0 && total > peeked)
         {
@@ -2319,6 +2327,7 @@ internal sealed class H1InlineConnection
         _responseBytes = 0;
         _responseStatus = 0;
         _exchangeRecorded = false;
+        _exchangeError = nameof(Abstractions.Diagnostics.ForwarderError.None);
         MarkInFlight();
         _toOriginBuffer = toOriginBuffer;
         _toOriginLength = sendLength;
@@ -3176,8 +3185,63 @@ internal sealed class H1InlineConnection
 
         _exchangeRecorded = true;
         Interlocked.Increment(ref H1InlineCounters.Exchanges);
+        var clientIp = _server.LiteAccessLogSink == null ? null : ResolveClientIp();
         H1FlatWireRelay.NoteInlineExchange(_server, _responseStatus, _exchangeStarted,
-            _requestBytes, _responseBytes, _target.Lane.RouteId, _target.Lane.ClusterId);
+            _requestBytes, _responseBytes, _target.Lane.RouteId, _target.Lane.ClusterId,
+            _requestMethod, _requestTarget, _requestProtocol, clientIp, _target.Lane.DestinationId,
+            _exchangeError);
+    }
+
+    /// <summary>
+    ///     Captures the request method, target, and protocol for the access log. Only the method and target strings are
+    ///     allocated, and only when a sink is configured; the source offsets are read before the request bytes are
+    ///     consumed or compacted.
+    /// </summary>
+    private void CaptureAccessLogRequest(in H1FlatRequestHead head)
+    {
+        if (_server.LiteAccessLogSink == null)
+        {
+            _requestMethod = null;
+            _requestTarget = null;
+            _requestProtocol = "HTTP/1.1";
+            return;
+        }
+
+        _requestMethod = head.MethodLength > 0 && head.MethodOffset + head.MethodLength <= _clientRead.Length
+            ? Encoding.ASCII.GetString(_clientRead, head.MethodOffset, head.MethodLength)
+            : string.Empty;
+        _requestTarget = head.TargetLength > 0 && head.TargetOffset + head.TargetLength <= _clientRead.Length
+            ? Encoding.ASCII.GetString(_clientRead, head.TargetOffset, head.TargetLength)
+            : "/";
+        _requestProtocol = head.IsHttp10 ? "HTTP/1.0" : "HTTP/1.1";
+    }
+
+    private string? ResolveClientIp()
+    {
+        if (_clientIpResolved)
+        {
+            return _clientIp;
+        }
+
+        _clientIpResolved = true;
+        _clientIp = ReadClientAddress(_client);
+        return _clientIp;
+    }
+
+    private static string? ReadClientAddress(int descriptor)
+    {
+        if (descriptor < 0 || (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()))
+            return null;
+
+        Span<byte> address = stackalloc byte[H1InlineNative.SockAddrInBytes];
+        var length = address.Length;
+        var result = OperatingSystem.IsMacOS()
+            ? MacKqueueInterop.GetPeerName(descriptor, ref address[0], ref length)
+            : H1InlineNative.GetPeerName(descriptor, address, ref length);
+        if (result != 0 || length < 8)
+            return null;
+
+        return new IPAddress(new[] { address[4], address[5], address[6], address[7] }).ToString();
     }
 
     private enum OriginDialOutcome : byte
@@ -3715,6 +3779,7 @@ internal sealed class H1InlineConnection
 
         // The exchange ended without a usable origin response, so record it as a failure rather than losing it.
         _responseStatus = 502;
+        _exchangeError = nameof(Abstractions.Diagnostics.ForwarderError.Other);
         Drop();
     }
 
@@ -3926,6 +3991,7 @@ internal sealed class H1InlineConnection
 
     private void ConsumeClientRequestTls(in H1FlatRequestHead head)
     {
+        CaptureAccessLogRequest(head);
         var total = head.HeadLength + (head.ContentLength < 0 ? 0 : (int)head.ContentLength);
         if (head.ContentLength > 0 && total > _plainLength)
         {
