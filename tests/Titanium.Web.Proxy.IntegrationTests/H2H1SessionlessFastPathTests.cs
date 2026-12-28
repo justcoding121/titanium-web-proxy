@@ -342,6 +342,51 @@ public class H2H1SessionlessFastPathTests
         Assert.AreEqual(20_000, Volatile.Read(ref got));
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FastPath_ChunkedResponse_EmitsFirstSmallChunkBeforeBodyIsFull()
+    {
+        await using var origin = new Origin
+        {
+            Reply = _ => Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                "c\r\ndata: ping\n\n\r\n"),
+        };
+        await using var started = await StartAsync(origin.Port);
+        using var raw = await Http2RawClient.ConnectDirectAsync(started.Port, "localhost");
+        var encoder = new Encoder(4096);
+        var block = Http2RawFrame.EncodeHeaderBlock(encoder,
+            new[] { (":method", "GET"), (":scheme", "https"), (":authority", "127.0.0.1"), (":path", "/sse") },
+            Array.Empty<(string, string)>());
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: true);
+        var headers = await raw.Connection.ReadHeadersOrRstAsync(1);
+        Assert.AreEqual("200", Header(headers.Headers, ":status"));
+
+        var body = new MemoryStream();
+        var firstData = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var frame = await raw.Connection.ReadFrameAsync();
+                if (frame.Type == Http2FrameType.Data && frame.StreamId == 1)
+                {
+                    lock (body)
+                        body.Write(frame.Payload, 0, frame.Payload.Length);
+                    if (Encoding.UTF8.GetString(body.ToArray()).Contains("data: ping"))
+                        return (string?)null;
+                }
+                else if (frame.Type == Http2FrameType.RstStream && frame.StreamId == 1)
+                {
+                    return "stream reset before the first chunk";
+                }
+            }
+        });
+        var done = await Task.WhenAny(firstData, Task.Delay(500));
+        Assert.AreEqual(firstData, done,
+            "first SSE chunk was not forwarded within 500 ms; the chunked relay buffers until 64 KiB or EOF");
+        Assert.IsNull(await firstData);
+    }
+
     private static async Task<string> Text(HttpClient client, HttpRequestMessage message)
     {
         message.Version = HttpVersion.Version20;
