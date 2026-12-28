@@ -147,17 +147,10 @@ internal sealed class H1InlineEndpoint
     private static bool IsTlsConfigurationEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent,
         bool reEncrypt)
     {
-        // A TLS listener is admitted only when it terminates the managed stack: the reactor decrypts the client leg
-        // with the detached traffic keys.
-        if (transparent.DecryptSsl && !server.UseManagedTlsStack)
-        {
-            return false;
-        }
-
-        // A re-encrypting listener (ForwardCleartext=false) is admitted only for the origin-TLS WebSocket path: it
-        // must terminate TLS on the managed stack, and the reactor dials and handshakes the origin off the shard
-        // thread. A cleartext-forward listener keeps the existing shape.
-        return !reEncrypt || transparent.DecryptSsl;
+        // A TLS leg — client or origin — is admitted only when it runs on the managed stack: the reactor decrypts the
+        // client leg and encrypts the origin leg with detached traffic keys. A cleartext client with a re-encrypting
+        // origin (h1c-h1tls) only needs the managed origin stack, not a client-side TLS termination.
+        return (!transparent.DecryptSsl && !reEncrypt) || server.UseManagedTlsStack;
     }
 
     private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent)
@@ -207,10 +200,9 @@ internal sealed class H1InlineEndpoint
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal int TryDialOrigin()
     {
-        // Defence in depth: a re-encrypting lane is only admitted for the origin-TLS WebSocket path, which dials and
-        // handshakes asynchronously in H1InlineConnection. Any other re-encrypting lane is refused before a socket is
-        // created so a future eligibility change cannot send plaintext to a TLS origin.
-        if (Lane.OriginHttps && !Owner.IsOriginTlsWsEligible(_endPoint))
+        // Defence in depth: every re-encrypting lane must satisfy the generalized origin-TLS inline eligibility before a
+        // socket is created, so no future eligibility change can send plaintext to a TLS origin.
+        if (Lane.OriginHttps && !Owner.IsOriginTlsInlineEligible(_endPoint))
         {
             return -1;
         }

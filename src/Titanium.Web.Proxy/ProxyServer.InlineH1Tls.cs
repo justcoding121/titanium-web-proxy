@@ -28,8 +28,8 @@ public partial class ProxyServer
             return false;
         }
 
-        // A re-encrypting listener is admitted only for the origin-TLS WebSocket path.
-        if (!endPoint.ForwardCleartext && !IsOriginTlsWsEligible(endPoint))
+        // A re-encrypting listener is admitted only when its origin TLS leg can stay inline.
+        if (!endPoint.ForwardCleartext && !IsOriginTlsInlineEligible(endPoint))
         {
             return false;
         }
@@ -336,7 +336,8 @@ public partial class ProxyServer
                 uring.ReleaseRegistrationForHandoff(out drained);
             }
 
-            bool canOffer = cipher.Length + drained.Length <= InboundBufferPool.BufferLength;
+            bool canOffer = cipher.Length + drained.Length <= InboundBufferPool.BufferLength
+                && plain.Length <= H1InlineConnection.ReadBufferBytes;
             if (canOffer && drained.Length > 0)
             {
                 var combined = new byte[cipher.Length + drained.Length];

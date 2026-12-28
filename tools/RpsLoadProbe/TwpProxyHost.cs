@@ -107,11 +107,6 @@ internal sealed class TwpProxyHost : IDisposable
             GenericCertificateName = "localhost",
             MaxCachedConnections = 256
         };
-        endPoint.BeforeHttpAuthenticate += (_, args) =>
-        {
-            args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
-            return Task.CompletedTask;
-        };
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
