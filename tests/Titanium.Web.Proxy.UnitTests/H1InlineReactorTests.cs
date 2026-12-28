@@ -4222,6 +4222,54 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
+    public void HasInlineBlockingFeature_BlocksConfiguredTimeoutDeadlines()
+    {
+        using (var clientHeader = new ProxyServer(false, false, false) { ClientHeaderTimeoutSeconds = 5 })
+        {
+            Assert.IsTrue(clientHeader.HasInlineBlockingFeature, "client-header deadline has no shard timer sweep");
+        }
+
+        using (var responseHeader = new ProxyServer(false, false, false) { ResponseHeaderTimeoutSeconds = 5 })
+        {
+            Assert.IsTrue(responseHeader.HasInlineBlockingFeature, "response-header deadline keeps the session path");
+        }
+
+        using (var idleRead = new ProxyServer(false, false, false) { IdleReadTimeoutSeconds = 5 })
+        {
+            Assert.IsTrue(idleRead.HasInlineBlockingFeature, "idle-read deadline keeps the session path");
+        }
+
+        using (var idleWrite = new ProxyServer(false, false, false) { IdleWriteTimeoutSeconds = 5 })
+        {
+            Assert.IsTrue(idleWrite.HasInlineBlockingFeature, "idle-write deadline keeps the session path");
+        }
+
+        using (var request = new ProxyServer(false, false, false) { RequestTimeoutSeconds = 5 })
+        {
+            Assert.IsTrue(request.HasInlineBlockingFeature, "total-request deadline keeps the session path");
+        }
+
+        using (var poolEviction = new ProxyServer(false, false, false) { ConnectionTimeOutSeconds = 5 })
+        {
+            Assert.IsTrue(poolEviction.HasInlineBlockingFeature, "a non-default connection timeout keeps the session path");
+        }
+
+        using (var connect = new ProxyServer(false, false, false) { ConnectTimeOutSeconds = 5 })
+        {
+            Assert.IsFalse(connect.HasInlineBlockingFeature, "the connect timeout is enforced inline from the configured value");
+        }
+    }
+
+    [TestMethod]
+    public void ResolveConnectTimeoutMilliseconds_UsesConfiguredSecondsAndDisablesAtZero()
+    {
+        Assert.AreEqual(-1, H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(0), "zero disables the connect timeout");
+        Assert.AreEqual(-1, H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(-3), "negative disables the connect timeout");
+        Assert.AreEqual(20000, H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(20), "default 20 seconds");
+        Assert.AreEqual(int.MaxValue, H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(int.MaxValue), "overflow is clamped");
+    }
+
+    [TestMethod]
     public void InlineAdmitsProtocol_AdmitsHttp11AndNoAlpnAndRefusesEverythingElse()
     {
         Assert.IsTrue(ProxyServer.InlineAdmitsProtocol(SslApplicationProtocol.Http11));

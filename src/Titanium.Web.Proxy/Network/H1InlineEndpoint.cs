@@ -231,10 +231,26 @@ internal sealed class H1InlineEndpoint
     }
 
     /// <summary>
+    ///     The connect wait in milliseconds for the configured <see cref="ProxyServer.ConnectTimeOutSeconds" />,
+    ///     or <c>-1</c> when the timeout is disabled. Shared with the Darwin endpoint so both hosts enforce the same
+    ///     configured deadline instead of a hardcoded constant.
+    /// </summary>
+    internal static int ResolveConnectTimeoutMilliseconds(int connectTimeoutSeconds)
+    {
+        if (connectTimeoutSeconds <= 0)
+        {
+            return -1;
+        }
+
+        var milliseconds = (long)connectTimeoutSeconds * 1000L;
+        return milliseconds >= int.MaxValue ? int.MaxValue : (int)milliseconds;
+    }
+
+    /// <summary>
     ///     Connects the descriptor without ever parking the shard thread in the kernel. A blocking <c>connect</c> to a
     ///     slow or unreachable origin can wait for the full SYN retry window, which wedges the epoll shard and makes
     ///     <c>Stop()</c> block in <c>JoinThread()</c>. The socket is switched to non-blocking, the connect is started,
-    ///     and the wait for completion is bounded by <see cref="H1InlineNative.ConnectTimeoutMilliseconds" />.
+    ///     and the wait for completion is bounded by the configured <see cref="ProxyServer.ConnectTimeOutSeconds" />.
     /// </summary>
     private bool ConnectWithTimeout(int origin)
     {
@@ -257,7 +273,8 @@ internal sealed class H1InlineEndpoint
         }
 
         var poll = new H1InlineNative.PollFd { Fd = origin, Events = H1InlineNative.PollOut };
-        if (H1InlineNative.Poll(ref poll, 1, H1InlineNative.ConnectTimeoutMilliseconds) <= 0)
+        if (H1InlineNative.Poll(ref poll, 1,
+                ResolveConnectTimeoutMilliseconds(Owner.ConnectTimeOutSeconds)) <= 0)
         {
             return false;
         }

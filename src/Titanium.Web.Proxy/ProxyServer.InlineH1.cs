@@ -56,7 +56,18 @@ public partial class ProxyServer
         || ProxyAuthenticationRequired
         || LiteAccessLogSink != null
         || UpStreamHttpProxy != null
-        || UpStreamHttpsProxy != null;
+        || UpStreamHttpsProxy != null
+        // Per-request header/body deadlines have no timer sweep on the inline shard, and the shard cannot
+        // reproduce the session path's cancel-after status handling, so any configured deadline keeps the
+        // session path. The inline path enforces only the connect timeout (from ConnectTimeOutSeconds).
+        || ClientHeaderTimeoutSeconds > 0
+        || ResponseHeaderTimeoutSeconds > 0
+        || IdleReadTimeoutSeconds > 0
+        || IdleWriteTimeoutSeconds > 0
+        || RequestTimeoutSeconds > 0
+        // The inline pair owns one dedicated origin and never pools idle origins, so the pool eviction
+        // window (ConnectionTimeOutSeconds) has no inline equivalent when configured away from its default.
+        || ConnectionTimeOutSeconds != 60;
 
     /// <summary>
     ///     True when this listener's own configuration puts it outside the inline relay. These conditions live on the

@@ -92,7 +92,7 @@ internal sealed class MacH1InlineEndpoint
         // Darwin has no SO_NOSIGPIPE default: a peer that vanishes mid-send raises SIGPIPE unless the socket opts
         // out. It is set before the dial so no later write can race the option.
         MacKqueueInterop.SetSocketOption(origin, MacKqueueInterop.SolSocket, MacKqueueInterop.SoNoSigPipe, 1);
-        if (MacKqueueInterop.Connect(origin, ref _originAddress[0], MacKqueueInterop.SockAddrInBytes) != 0)
+        if (!ConnectWithTimeout(origin))
         {
             MacKqueueInterop.Close(origin);
             return -1;
@@ -100,5 +100,45 @@ internal sealed class MacH1InlineEndpoint
 
         MacKqueueInterop.PrepareDescriptor(origin);
         return origin;
+    }
+
+    /// <summary>
+    ///     Non-blocking dial bounded by the configured <see cref="ProxyServer.ConnectTimeOutSeconds" />, mirroring the
+    ///     Linux endpoint so a slow origin cannot park the kqueue shard for the full SYN retry window.
+    /// </summary>
+    private bool ConnectWithTimeout(int origin)
+    {
+        if (!MacKqueueInterop.SetNonBlocking(origin))
+        {
+            return false;
+        }
+
+        if (MacKqueueInterop.Connect(origin, ref _originAddress[0], MacKqueueInterop.SockAddrInBytes) == 0)
+        {
+            return true;
+        }
+
+        var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+        if (error != MacKqueueInterop.EInProgress && error != MacKqueueInterop.EAlready)
+        {
+            return false;
+        }
+
+        var poll = new MacKqueueInterop.PollFd { Fd = origin, Events = MacKqueueInterop.PollOut };
+        var timeout = H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(Owner.ConnectTimeOutSeconds);
+        if (MacKqueueInterop.Poll(ref poll, 1, timeout) <= 0)
+        {
+            return false;
+        }
+
+        var socketError = 0;
+        uint length = sizeof(int);
+        if (MacKqueueInterop.GetSockOpt(origin, MacKqueueInterop.SolSocket, MacKqueueInterop.SoError,
+                ref socketError, ref length) != 0)
+        {
+            return false;
+        }
+
+        return socketError == 0;
     }
 }
