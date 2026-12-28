@@ -120,6 +120,51 @@ public class RunCommandAutoHttp3FallbackBehaviorTests
     }
 
     [TestMethod]
+    [Timeout(60_000)]
+    public void AutoHttp3Listener_ProxyHttp3StartsOff_EnablesProxyBeforeStartingH3()
+    {
+        var port = GetFreeLoopbackPort();
+        using var scope = new ConsoleScope();
+        using var proxy = new ProxyServer(userTrustRootCertificate: false)
+        {
+            UseManagedQuicStack = true,
+            EnableHttp3 = false,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, port, decryptSsl: true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            EnableHttp3 = false,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start(changeSystemProxySettings: false);
+        try
+        {
+            var listener = new ListenerConfig
+            {
+                Host = "127.0.0.1",
+                Port = port,
+                DecryptSsl = true,
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 8080,
+            };
+            var method = typeof(RunCommand).GetMethod("StartOptionalHttp3", BindingFlags.NonPublic | BindingFlags.Static)
+                         ?? throw new MissingMethodException(typeof(RunCommand).FullName, "StartOptionalHttp3");
+            method.Invoke(null, [proxy, endpoint, listener]);
+
+            Assert.IsTrue(proxy.EnableHttp3, "auto HTTP/3 must enable ProxyServer.EnableHttp3 before starting the listener");
+            Assert.IsTrue(endpoint.EnableHttp3, "the endpoint must serve HTTP/3 once StartOptionalHttp3 succeeds");
+        }
+        finally
+        {
+            if (proxy.ProxyRunning)
+            {
+                proxy.Stop();
+            }
+        }
+    }
+
+    [TestMethod]
     public void IsHttp3UdpBindFailure_ClassifiesSocketErrors()
     {
         Assert.IsTrue(RunCommand.IsHttp3UdpBindFailure(
@@ -158,6 +203,28 @@ public class RunCommandAutoHttp3FallbackBehaviorTests
             server:
               drainTimeoutSeconds: 0
             """;
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        for (var attempt = 0; attempt < 64; attempt++)
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            try
+            {
+                using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
+                return port;
+            }
+            catch (SocketException)
+            {
+                // The UDP port is busy; try another TCP-assigned port.
+            }
+        }
+
+        throw new InvalidOperationException("Could not find a loopback port free for both TCP and UDP.");
     }
 
     private static (UdpClient Occupier, int Port) OccupyLoopbackUdpWithFreeTcp()

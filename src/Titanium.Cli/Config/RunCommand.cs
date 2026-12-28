@@ -497,7 +497,7 @@ internal static class RunCommand
 
             if (previousProcess is null)
             {
-                StartOptionalHttp3Listeners(proxy, runningListeners.Values);
+                StartOptionalHttp3Listeners(proxy, runningListeners.Values, loaded.Config);
             }
 
             // Opt-in OS registration runs after Start() so the listener's port is final. The backend keeps
@@ -1041,8 +1041,14 @@ internal static class RunCommand
         }
     }
 
+    private static readonly JsonSerializerOptions CloneListenerOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     private static ListenerConfig CloneListener(ListenerConfig listener) =>
-        JsonSerializer.Deserialize<ListenerConfig>(ListenerReconciler.CanonicalJson(listener))
+        JsonSerializer.Deserialize<ListenerConfig>(ListenerReconciler.CanonicalJson(listener), CloneListenerOptions)
         ?? new ListenerConfig { Host = listener.Host, Port = listener.Port, Type = listener.Type };
 
     private static string ResolveOverlayPath(TwpConfig config, string? configDir)
@@ -1616,13 +1622,13 @@ internal static class RunCommand
         {
             proxy.SetHttp3Enabled(false);
         }
-        else if (ShouldEnableHttp3(config) && config.Server?.EnableHttp3 != true)
-        {
-            proxy.TryEnableHttp3IfSupported();
-        }
         else if (!ShouldEnableHttp3(config))
         {
             proxy.SetHttp3Enabled(false);
+        }
+        else if (!proxy.EnableHttp3)
+        {
+            proxy.TryEnableHttp3IfSupported();
         }
     }
 
@@ -1854,7 +1860,7 @@ internal static class RunCommand
 
         ApplyStreamFilters(endPoint, listener, currentPlugins);
         proxy.AddEndPoint(endPoint);
-        if (autoHttp3 && proxy.ProxyRunning)
+        if (autoHttp3 && proxy.ProxyRunning && proxy.EnableHttp3)
         {
             StartOptionalHttp3(proxy, (TransparentProxyEndPoint)endPoint, listener);
         }
@@ -2502,8 +2508,14 @@ internal static class RunCommand
     /// </summary>
     private static void StartOptionalHttp3Listeners(
         ProxyServer proxy,
-        IEnumerable<(ListenerConfig Config, ProxyEndPoint Endpoint)> runningListeners)
+        IEnumerable<(ListenerConfig Config, ProxyEndPoint Endpoint)> runningListeners,
+        TwpConfig hostConfig)
     {
+        if (hostConfig.Server?.EnableHttp3 == false || !ShouldEnableHttp3(hostConfig))
+        {
+            return;
+        }
+
         foreach (var (config, endpoint) in runningListeners)
         {
             if (config.EnableHttp3 is null
@@ -2517,6 +2529,14 @@ internal static class RunCommand
 
     private static void StartOptionalHttp3(ProxyServer proxy, TransparentProxyEndPoint endPoint, ListenerConfig listener)
     {
+        if (!proxy.EnableHttp3 && !proxy.TryEnableHttp3IfSupported())
+        {
+            proxy.Logger.LogWarning(
+                "HTTP/3 UDP {Address}:{Port} was skipped because ProxyServer.EnableHttp3 is off and no QUIC stack is available; listener {Host}:{ListenPort} serves TCP only.",
+                endPoint.IpAddress, endPoint.Port, listener.Host, listener.Port);
+            return;
+        }
+
         try
         {
             proxy.StartHttp3Listener(endPoint);
