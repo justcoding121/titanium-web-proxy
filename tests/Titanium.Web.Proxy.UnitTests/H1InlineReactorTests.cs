@@ -4256,14 +4256,17 @@ public class H1InlineReactorTests
         };
         server.AddEndPoint(endpoint);
         server.Start();
+        Socket? acceptedClient = null;
+        var handedOff = false;
         try
         {
             using var pairListener = new TcpListener(IPAddress.Loopback, 0);
             pairListener.Start();
             using var pairClient = new TcpClient();
             pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
-            using var pairAccepted = pairListener.AcceptTcpClient();
-            using var connection = new TcpClientConnection(server, pairAccepted.Client);
+            var acceptedSocket = pairListener.AcceptSocket();
+            acceptedClient = acceptedSocket;
+            using var connection = new TcpClientConnection(server, acceptedSocket);
             var serverTransport = connection.GetStream();
             using var managed = new TlsStream(serverTransport, leaveInnerStreamOpen: false);
             using var clientSsl = new SslStream(pairClient.GetStream(), leaveInnerStreamOpen: false,
@@ -4289,12 +4292,21 @@ public class H1InlineReactorTests
             Assert.IsNull(fallback);
 
             connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http11;
-            Assert.IsTrue(server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out fallback),
+            handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out fallback);
+            Assert.IsTrue(handedOff,
                 "an http/1.1 connection proceeds past the ALPN gate and hands off");
             Assert.IsNull(fallback);
+
+            // The reactor now owns the client descriptor; disposing the invalidated Socket after the transfer
+            // spins in the runtime's socket close path until its ref drops, so the test must leave it alone.
         }
         finally
         {
+            if (acceptedClient is not null && !handedOff)
+            {
+                acceptedClient.Dispose();
+            }
+
             server.Stop();
         }
     }
