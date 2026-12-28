@@ -100,9 +100,15 @@ try {
     Write-Fixture $bulkAbsentTwp @(
         (New-Row 'yarp-reverse-http2-bulk4m' 64 1000)
     )
-    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $bulkAbsentTwp -Suite bulk -Concurrency 64 *>&1 |
-        ForEach-Object { Write-Host $_ }
+    $absentOut = & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $bulkAbsentTwp -Suite bulk -Concurrency 64 *>&1 |
+        ForEach-Object { Write-Host $_; "$_" } | Out-String
     if ($LASTEXITCODE -eq 0) { throw 'bulk gate must fail when the peer ran but the TWP arm is absent from the CSV' }
+    if ($absentOut -notmatch 'twp-reverse-http2-cleartext-bulk4m') {
+        throw "absent-TWP failure message did not name the missing arm: $absentOut"
+    }
+    if ($absentOut -match '\{0\}|\{1\}') {
+        throw "absent-TWP failure message leaked a format placeholder: $absentOut"
+    }
 
     $tunnelCsv = Join-Path $tmp 'tunnels.csv'
     Write-Fixture $tunnelCsv @(

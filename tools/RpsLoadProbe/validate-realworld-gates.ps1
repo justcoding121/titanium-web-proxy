@@ -195,8 +195,8 @@ foreach ($p in $pairs) {
         # were split or renamed apart); an arm present but never SLO-passing is a real throughput
         # failure. Reporting them identically once sent a rename bug looking like a perf regression.
         if (-not (Test-ArmPresent $p.Twp)) {
-            Write-Host ("FAIL {0} : peer of this row ran but TWP arm {1} is absent from the CSV " +
-                '(row/arm wiring mismatch)' -f $p.Label, $p.Twp) -ForegroundColor Red
+            Write-Host (("FAIL {0} : peer of this row ran but TWP arm {1} is absent from the CSV " +
+                '(row/arm wiring mismatch)') -f $p.Label, $p.Twp) -ForegroundColor Red
         }
         else {
             Write-Host "FAIL $($p.Label) : TWP sustain/peak <= 0 ($($p.Twp))" -ForegroundColor Red
