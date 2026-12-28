@@ -774,7 +774,7 @@ internal static partial class H1FlatWireRelay
                     return H1FlatLoopResult.Handoff;
                 }
 
-                if (routes is { } routeTable && !routeTable.AllowsRequest(head, client.UnreadSpan))
+                if (routes is { HasEligibleRoute: true } routeTable && !routeTable.AllowsRequest(head, client.UnreadSpan))
                 {
                     NoteHandoff();
                     return H1FlatLoopResult.Handoff;
@@ -3184,9 +3184,10 @@ internal static partial class H1FlatWireRelay
     private static bool RouteConfigIsRelayable(ProxyServer server, ProxyEndPoint endPoint)
     {
         if (Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy))
-            return true;
+            return FlatDestinationsHealthy(server);
 
-        if (endPoint is not TransparentBaseProxyEndPoint transparent)
+        if (endPoint is not TransparentBaseProxyEndPoint transparent
+            || transparent.ForwardHost is not { Length: > 0 })
             return false;
 
         var table = InlineRouteTable.For(server, transparent);
@@ -3194,6 +3195,28 @@ internal static partial class H1FlatWireRelay
             return false;
 
         return TryGetInlineRelayLane(server, transparent, out _, allowOriginTls: !transparent.ForwardCleartext);
+    }
+
+    private static bool FlatDestinationsHealthy(ProxyServer server)
+    {
+        if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out _, out var cluster))
+            return false;
+
+        var snapshot = server.ReverseProxy?.ClusterManager?.Snapshot;
+        if (snapshot is null)
+            return false;
+
+        var destinations = cluster.Destinations;
+        for (var i = 0; i < destinations.Count; i++)
+        {
+            if (snapshot.DestinationStates.TryGetValue(destinations[i].Id, out var state)
+                && state != Abstractions.Clusters.DestinationState.Healthy)
+            {
+                return false;
+            }
+        }
+
+        return destinations.Count > 0;
     }
 
     private static bool ForwardTargetIsStable(ProxyServer server, ProxyEndPoint endPoint, TransparentBaseProxyEndPoint transparent)
