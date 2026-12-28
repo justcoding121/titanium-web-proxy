@@ -13,8 +13,8 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// </summary>
 internal static class LinuxOriginConnect
 {
-    /// <summary>Test seam that runs after the connect poll and before the epoll wait.</summary>
-    internal static Action<LinuxEpollEngine.Registration>? AfterPollBeforeWaitForTest;
+    /// <summary>Test seam that runs after the connect poll and before the epoll wait, with the pre-poll write epoch.</summary>
+    internal static Action<LinuxEpollEngine.Registration, int>? AfterPollBeforeWaitForTest;
 
     /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
     internal static bool FailRegisterForTest;
@@ -65,7 +65,7 @@ internal static class LinuxOriginConnect
                     // advances this value, and the wait parks on the captured epoch rather than the new one.
                     int epoch = registration.WriteEpoch;
                     bool ready = socket.Poll(0, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError);
-                    AfterPollBeforeWaitForTest?.Invoke(registration);
+                    AfterPollBeforeWaitForTest?.Invoke(registration, epoch);
                     if (!ready || AfterPollBeforeWaitForTest != null)
                     {
                         await registration.WaitConnectAsync(epoch, cancellationToken).ConfigureAwait(false);

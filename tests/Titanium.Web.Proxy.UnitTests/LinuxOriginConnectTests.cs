@@ -254,7 +254,7 @@ public sealed class LinuxOriginConnectTests
         Task<Socket> accepted = listener.AcceptSocketAsync();
         var hold = new ManualResetEventSlim(false);
         LinuxEpollEngine.HoldWriteReadyForTest = hold;
-        LinuxOriginConnect.AfterPollBeforeWaitForTest = _ => { };
+        LinuxOriginConnect.AfterPollBeforeWaitForTest = (_, _) => { };
         Task connect = LinuxOriginConnect.ConnectAsync(socket, listener.LocalEndpoint, CancellationToken.None);
         await Task.Delay(40);
         Assert.IsFalse(connect.IsCompleted, "The connect finished before the write edge was released.");
@@ -519,13 +519,13 @@ public sealed class LinuxOriginConnectTests
         }
     }
 
-    private static void WaitUntilConnectEdge(LinuxEpollEngine.Registration registration)
+    private static void WaitUntilConnectEdge(LinuxEpollEngine.Registration registration, int pollEpoch)
     {
         // Let the edge-triggered write or error event run after Poll and before the wait parks.
-        // That is the window that used to lose the wakeup.
-        int start = registration.WriteEpoch;
+        // That is the window that used to lose the wakeup. Use the epoch captured before the poll
+        // so an edge already handled before Poll ends the wait instead of hanging for a new one.
         long until = Environment.TickCount64 + 1000;
-        while (registration.WriteEpoch == start && Environment.TickCount64 < until)
+        while (registration.WriteEpoch == pollEpoch && Environment.TickCount64 < until)
         {
             Thread.Sleep(1);
         }
