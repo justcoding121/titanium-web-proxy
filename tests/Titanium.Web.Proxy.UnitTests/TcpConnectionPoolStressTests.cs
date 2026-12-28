@@ -262,6 +262,37 @@ public sealed class TcpConnectionPoolStressTests
     }
 
     [TestMethod]
+    [Timeout(10000)]
+    public void DisposeImmediately_IsIdempotent_WhenAlreadyScheduled()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        proxy.EnableConnectionPool = true;
+        var (local, peer) = Pair();
+        try
+        {
+            var stream = new HttpServerStream(proxy, new NetworkStream(local, ownsSocket: true), proxy.BufferPool, CancellationToken.None);
+            var connection = new LeaseProbe(proxy, local, stream, "pool-immediate-idempotent");
+            var method = typeof(TcpConnectionFactory).GetMethod(
+                "DisposeImmediately", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.IsNotNull(method);
+
+            method!.Invoke(null, new object[] { connection });
+            Assert.AreEqual(1, connection.DisposeCount);
+            Assert.IsTrue(connection.IsClosed, "the first close disposes the origin socket synchronously");
+            Assert.IsTrue(connection.IsDisposalScheduled);
+
+            method.Invoke(null, new object[] { connection });
+            Assert.AreEqual(1, connection.DisposeCount,
+                "a second close must hit the disposal-scheduled guard and not dispose again");
+            Assert.IsTrue(connection.IsClosed);
+        }
+        finally
+        {
+            peer.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task DefensivePoolBranchesDisposeExactlyOnce()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
