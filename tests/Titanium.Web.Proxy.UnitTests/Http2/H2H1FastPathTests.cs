@@ -1921,7 +1921,7 @@ public class H2H1FastPathTests
         origin.Enqueue("HTTP/1.1 204 No Content\r\nAlt-Svc: h3=\":9\"; ma=1\r\n\r\n");
         origin.Start();
 
-        var frames = new MemoryStream();
+        var frames = new RecordingStream();
         await using var harness = FastHarness.Start(origin.Port, frameCapture: frames);
         var endpoint = (TransparentProxyEndPoint)harness.State.SessionlessH2H1!.EndPoint;
 #pragma warning disable TWP001
@@ -1931,7 +1931,7 @@ public class H2H1FastPathTests
 
         await DrainFast(harness, 1);
         await DrainFast(harness, 3);
-        await harness.FlushFrames();
+        await WaitForEndStreamAsync(frames, 1, 3);
         var injected = frames.ToArray();
         var injectedText = Encoding.ASCII.GetString(injected);
         Assert.IsTrue(injectedText.Contains("alt-svc", StringComparison.Ordinal), injectedText);
@@ -1939,7 +1939,7 @@ public class H2H1FastPathTests
         Assert.IsTrue(advertisedHits >= 2, injectedText);
 
         await DrainFast(harness, 5);
-        await harness.FlushFrames();
+        await WaitForEndStreamAsync(frames, 1, 3, 5);
         var all = Encoding.ASCII.GetString(frames.ToArray());
         Assert.AreEqual(advertisedHits, CountOf(all, advertised), all);
         Assert.IsTrue(all.Contains("h3=\":9\"; ma=1", StringComparison.Ordinal), all);
@@ -1993,6 +1993,39 @@ public class H2H1FastPathTests
         }
 
         return count;
+    }
+
+    private static async Task WaitForEndStreamAsync(RecordingStream capture, params int[] streamIds)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!EndedStreams(capture.ToArray(), streamIds))
+        {
+            if (DateTime.UtcNow >= deadline)
+                Assert.Fail("timed out waiting for END_STREAM on HTTP/2 streams " + string.Join(", ", streamIds));
+            await Task.Delay(10);
+        }
+    }
+
+    private static bool EndedStreams(byte[] wire, int[] streamIds)
+    {
+        var remaining = new HashSet<int>(streamIds);
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var length = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            if (offset + 9 + length > wire.Length)
+                break;
+            if ((wire[offset + 4] & (byte)Http2FrameFlag.EndStream) != 0)
+            {
+                var streamId = ((wire[offset + 5] & 0x7f) << 24) | (wire[offset + 6] << 16)
+                    | (wire[offset + 7] << 8) | wire[offset + 8];
+                remaining.Remove(streamId);
+            }
+
+            offset += 9 + length;
+        }
+
+        return remaining.Count == 0;
     }
 
     private static async Task<H2H1InboundBody> WaitForInboundBody(FastHarness harness, int streamId)
