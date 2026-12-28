@@ -92,6 +92,45 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         previous.Dispose();
     }
 
+    /// <summary>
+    ///     Detaches the raw transport and any unread buffered bytes from a wrapper created for ClientHello
+    ///     peeking, so an inline TLS handoff continues from the exact byte boundary the TLS stream read.
+    ///     The wrapper is marked disposed and returns its pooled read buffer without closing the transport.
+    /// </summary>
+    internal Stream DetachTransportForHandoff(out byte[] buffered)
+    {
+        if (Available == 0)
+        {
+            buffered = Array.Empty<byte>();
+        }
+        else
+        {
+            buffered = new byte[Available];
+            Buffer.BlockCopy(streamBuffer, bufferPos, buffered, 0, Available);
+            Available = 0;
+            bufferPos = 0;
+        }
+
+        Stream transport = BaseStream;
+        if (!disposed)
+        {
+            disposed = true;
+            IsClosed = true;
+            closedWrite = true;
+            DiscardPendingHeaders();
+
+            if (ownsStreamBuffer && Interlocked.Exchange(ref _parseBufferReleased, 1) == 0 && streamBuffer.Length > 0)
+                bufferPool.ReturnBuffer(streamBuffer);
+            if (pendingStartLine != null)
+            {
+                ArrayPool<byte>.Shared.Return(pendingStartLine);
+                pendingStartLine = null;
+            }
+        }
+
+        return transport;
+    }
+
     public bool IsClosed { get; private set; }
 
     /// <summary>
