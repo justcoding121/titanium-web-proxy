@@ -818,13 +818,18 @@ internal static class LinuxIoUringEngine
                 return false;
             }
 
+            // One single-shot receive per parked read. A multishot receive stays armed while the
+            // application is backpressured and consumes every shared provided buffer on the shard
+            // into one registration's held queue, starving peers on the same ring. Arming only while
+            // a read is actually parked caps each registration at one in-flight buffer and leaves the
+            // rest of the ring for other connections.
             LinuxIoUringNative.PrepareRecv(
                 sqe,
                 registration.Descriptor,
                 ring.BufferLength,
                 ring.Group,
                 userData,
-                true);
+                false);
             return true;
         }
 
@@ -1239,8 +1244,6 @@ internal static class LinuxIoUringEngine
 
         private bool _eof;
 
-        private bool _armOnce;
-
         private Exception? _error;
 
         private readonly ParkedRead _reads = new();
@@ -1465,12 +1468,7 @@ internal static class LinuxIoUringEngine
                         Accept(bid, result);
                     }
 
-                    if (_disposed == 0 && !more && !_eof && result != -LinuxIoUringNative.Enobufs)
-                    {
-                        _shard.RequestArm(this);
-                    }
-
-                    if (terminal && !KeepRecvFlight(result, more))
+                    if (terminal && !KeepRecvFlight(result))
                     {
                         ReleaseRecvHold();
                     }
@@ -1504,7 +1502,6 @@ internal static class LinuxIoUringEngine
                 return ValueTask.FromCanceled<int>(cancellationToken);
             }
 
-            EnsureArmed();
             short version;
             lock (_gate)
             {
@@ -1540,6 +1537,10 @@ internal static class LinuxIoUringEngine
                 }
 
                 _readerBuffer = buffer;
+                if (_recvInKernel == 0)
+                {
+                    _shard.RequestArm(this);
+                }
             }
 
             if (cancellationToken.CanBeCanceled)
@@ -2159,19 +2160,14 @@ internal static class LinuxIoUringEngine
             }
         }
 
-        private bool KeepRecvFlight(int result, bool more)
+        private bool KeepRecvFlight(int result)
         {
             if (_disposed != 0 || _eof)
             {
                 return false;
             }
 
-            if (result == -LinuxIoUringNative.Enobufs)
-            {
-                return true;
-            }
-
-            return !more && result != 0;
+            return result == -LinuxIoUringNative.Enobufs;
         }
 
         internal void ReleaseCancelledRecv()
@@ -2203,21 +2199,6 @@ internal static class LinuxIoUringEngine
                     Volatile.Write(ref _sendQueued, Math.Max(0, _sendQueued - 1));
                 }
             }
-        }
-
-        private void EnsureArmed()
-        {
-            lock (_gate)
-            {
-                if (_armOnce || _disposed != 0)
-                {
-                    return;
-                }
-
-                _armOnce = true;
-            }
-
-            _shard.RequestArm(this);
         }
 
         private void Accept(ushort bid, int length)

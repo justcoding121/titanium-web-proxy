@@ -187,6 +187,65 @@ public sealed class LinuxIoUringStarvationTests
 
     [TestMethod]
     [Timeout(15000)]
+    public async Task ACompletedReadReleasesItsReceiveInsteadOfHoldingTheShardBufferRing()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        ValueTask<int> first = registration.ReadAsync(new byte[2], CancellationToken.None);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+
+        drive.Ring.WriteBufferForTests(0, new byte[] { 1, 2, 3, 4 });
+        drive.Shard.DeliverForTests(
+            registration.ArmedRecvUserDataForTests,
+            4,
+            LinuxIoUringNative.CqeBuffer | (0u << LinuxIoUringNative.CqeBufferShift));
+
+        Assert.AreEqual(2, await first);
+        Assert.AreEqual(0, registration.InFlightForTests, "a finished single-shot receive must release the kernel flight");
+        Assert.IsFalse(drive.Shard.DrainForTests(), "no reader is parked, so the receive must not be re-armed");
+        Assert.AreEqual(0, drive.Shard.PendingArmsForTests);
+
+        // The unbuffered tail stays with this connection while the shared ring keeps its buffers for peers.
+        ValueTask<int> second = registration.ReadAsync(new byte[8], CancellationToken.None);
+        Assert.IsTrue(second.IsCompletedSuccessfully);
+        Assert.AreEqual(2, second.Result);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task AParkedReadOnAnotherConnectionStillCompletesWhenAPeerStopsReading()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration slow = drive.Adopt();
+        LinuxIoUringEngine.Registration peer = drive.Adopt();
+
+        ValueTask<int> slowRead = slow.ReadAsync(new byte[2], CancellationToken.None);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        drive.Ring.WriteBufferForTests(0, new byte[] { 1, 2, 3, 4 });
+        drive.Shard.DeliverForTests(
+            slow.ArmedRecvUserDataForTests,
+            4,
+            LinuxIoUringNative.CqeBuffer | (0u << LinuxIoUringNative.CqeBufferShift));
+        Assert.AreEqual(2, await slowRead);
+
+        // The slow connection now holds one buffer tail and no kernel receive. The peer can still
+        // park, get a receive posted, and complete with its own provided buffer.
+        ValueTask<int> peerRead = peer.ReadAsync(new byte[8], CancellationToken.None);
+        Assert.IsFalse(peerRead.IsCompleted);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        Assert.AreEqual(1, peer.InFlightForTests);
+        drive.Ring.WriteBufferForTests(1, new byte[] { 9, 8, 7 });
+        drive.Shard.DeliverForTests(
+            peer.ArmedRecvUserDataForTests,
+            3,
+            LinuxIoUringNative.CqeBuffer | (1u << LinuxIoUringNative.CqeBufferShift));
+        Assert.AreEqual(3, await peerRead);
+        Assert.AreEqual(0, peer.InFlightForTests);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
     public async Task ABulkSeparateBatchKeepsItsSlotOnAbort()
     {
         using var drive = new Drive();

@@ -915,6 +915,83 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [Timeout(30000)]
+    public async Task IoUring_MultiConnectionBulkReadsShareTheBufferRingWithoutStalling()
+    {
+        if (!OperatingSystem.IsLinux() || !LinuxIoUringProbe.TryProbeTcp())
+        {
+            Assert.Inconclusive("io_uring TCP is not available.");
+            return;
+        }
+
+        using LinuxIoUringEngine.Shard? shard = LinuxIoUringEngine.StartPrivate(4, 4096);
+        Assert.IsNotNull(shard);
+        var sockets = new System.Collections.Generic.List<Socket>();
+        var streams = new System.Collections.Generic.List<Stream>();
+        try
+        {
+            // One connection reads one small chunk and then stops reading while its peer pushes more
+            // data. Its receive must not stay armed and drain the shard's four provided buffers.
+            (Socket slowClientSocket, Socket slowServerSocket) = Pair();
+            sockets.Add(slowClientSocket);
+            sockets.Add(slowServerSocket);
+            var slowServer = new LinuxIoUringStream(slowServerSocket, ownsSocket: true, shard!.Register);
+            streams.Add(slowServer);
+            slowClientSocket.Send(new byte[3000]);
+            Assert.AreEqual(1000, (await ReadExactAsync(slowServer, 1000).WaitAsync(TimeSpan.FromSeconds(5))).Length);
+            slowClientSocket.Send(new byte[16 * 1024]);
+            await Task.Delay(100);
+
+            // Peers share the same shard ring. Each streams 32 KiB; all must finish even though the
+            // slow connection still holds one buffer tail and never reads again.
+            const int peers = 5;
+            const int payload = 32 * 1024;
+            Task[] tasks = new Task[peers];
+            for (int i = 0; i < peers; i++)
+            {
+                (Socket clientSocket, Socket serverSocket) = Pair();
+                sockets.Add(clientSocket);
+                sockets.Add(serverSocket);
+                var server = new LinuxIoUringStream(serverSocket, ownsSocket: true, shard!.Register);
+                streams.Add(server);
+                byte[] request = new byte[4];
+                request[0] = (byte)i;
+                tasks[i] = RunPeerBulkAsync(clientSocket, server, request, payload);
+            }
+
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            foreach (Stream stream in streams)
+            {
+                stream.Dispose();
+            }
+
+            foreach (Socket socket in sockets)
+            {
+                socket.Dispose();
+            }
+        }
+    }
+
+    private static async Task RunPeerBulkAsync(Socket client, Stream server, byte[] header, int payload)
+    {
+        Task send = Task.Run(() =>
+        {
+            client.Send(header);
+            byte[] data = new byte[payload];
+            for (int sent = 0; sent < data.Length; sent += 4096)
+            {
+                client.Send(data, sent, Math.Min(4096, data.Length - sent), SocketFlags.None);
+            }
+        });
+        byte[] got = await ReadExactAsync(server, header.Length + payload);
+        await send;
+        Assert.AreEqual(header[0], got[0]);
+    }
+
+    [TestMethod]
     [Timeout(15000)]
     public void CloseWithoutAStream_ClosesTheSocketImmediately()
     {

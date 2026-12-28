@@ -159,6 +159,8 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         var ring = new IoUringRing(-1, entries, entries - 1, entries, 4096, 1);
         ring._sq = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128);
         ring._sqes = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(entries * LinuxIoUringNative.SqeBytes));
+        ring._slab = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(entries * 4096), LinuxIoUringNative.Page);
+        new Span<byte>(ring._slab, entries * 4096).Clear();
         ring._localPages = 1;
         return ring;
     }
