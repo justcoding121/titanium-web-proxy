@@ -156,10 +156,17 @@ public sealed class IngressControllerTests
         await f.StartCacheAsync();
         await SettleAsync(f, 1);
         await f.Reconciler.ReconcileOnceAsync(CancellationToken.None);
-        await ClusterFixture.WaitForAsync(() => f.Cache.Snapshot().Ingresses.Single().Status?.LoadBalancer?.Ingress?.Count > 0);
-        // Let any in-flight status patches settle before counting writes; otherwise
-        // the "nothing changed" reconcile can race a late status write (Expected 0, Actual 3).
-        await SettleAsync(f, 1);
+        // Wait for every status this reconcile wrote (GatewayClass, Gateway, HTTPRoute, Ingress) to
+        // reach the cache; each informer runs independently, so waiting on the Ingress alone can let the
+        // "nothing changed" reconcile see a stale Gateway/Route status and write it again.
+        await ClusterFixture.WaitForAsync(() =>
+        {
+            var snapshot = f.Cache.Snapshot();
+            return snapshot.Ingresses.SingleOrDefault()?.Status?.LoadBalancer?.Ingress?.Count > 0 &&
+                   snapshot.GatewayClasses.SingleOrDefault()?.Status?.Conditions?.Count > 0 &&
+                   snapshot.Gateways.SingleOrDefault()?.Status?.Conditions?.Count > 0 &&
+                   snapshot.HttpRoutes.SingleOrDefault()?.Status?.Parents?.Count > 0;
+        });
         var before = f.Api.Writes.Count;
 
         var outcome = await f.Reconciler.ReconcileOnceAsync(CancellationToken.None);
