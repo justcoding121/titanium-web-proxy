@@ -1887,7 +1887,8 @@ public class H1InlineOriginTlsCoverageTests
         Assert.IsFalse(platform.IsOriginTlsWsEligible(eligible));
 
         using var h2 = new ProxyServer(false, false, false) { EnableHttp2 = true, UseManagedTlsStack = true };
-        Assert.IsFalse(h2.IsOriginTlsWsEligible(eligible));
+        Assert.IsTrue(h2.IsOriginTlsWsEligible(eligible),
+            "the inline origin-TLS dial pins HTTP/1.1 ALPN, so a server-level HTTP/2 preference does not block it");
 
         var sslAuth = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
         {

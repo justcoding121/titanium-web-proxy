@@ -61,6 +61,13 @@ public partial class ProxyServer
             return false;
         }
 
+        // A connection that negotiated h2 (or an unknown protocol) belongs to the HTTP/2 session handler. Decline
+        // before detaching keys or consuming any bytes so the session path receives the stream untouched.
+        if (clientConnection is null || !InlineAdmitsProtocol(clientConnection.NegotiatedApplicationProtocol))
+        {
+            return false;
+        }
+
         var socket = clientConnection.ClientSocket;
         if (socket is null)
         {
