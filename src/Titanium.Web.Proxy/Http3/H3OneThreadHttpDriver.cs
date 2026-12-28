@@ -15,6 +15,7 @@ using Titanium.Http3;
 using Titanium.Quic;
 using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
@@ -189,7 +190,7 @@ internal sealed class H3OneThreadHttpDriver
         if (!H3OneThreadGate.OnLoop
             || H3OneThreadGate.CurrentLoop is not ManagedQuicListener.OneThreadLoop loop
             || !H3FlatRequestRunner.CanAttempt(connection.ServerForRunner, connection.EndPointForRunner, connection.AuthForRunner)
-            || connection.AuthForRunner.UpstreamHttpProtocol != UpstreamHttpProtocol.Http11)
+            || connection.AuthForRunner.UpstreamHttpProtocol is not (UpstreamHttpProtocol.Http11 or UpstreamHttpProtocol.Http2))
         {
             return false;
         }
@@ -270,6 +271,10 @@ internal sealed class H3OneThreadHttpDriver
         _relayHeld = 0;
         _pendingWrite = null;
         _pendingPlain = null;
+        _h2Request = null;
+        _h2Owner = null;
+        _h2PoolKey = null;
+        _h2Loop = null;
         _bound = true;
         unchecked
         {
@@ -589,7 +594,148 @@ internal sealed class H3OneThreadHttpDriver
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
             _connection.EndPointForRunner, authority, _isHttps, _connection.AuthorityCache);
+        if (_connection.AuthForRunner.UpstreamHttpProtocol == UpstreamHttpProtocol.Http2)
+        {
+            StartH2OnLoop();
+            return;
+        }
+
         OpenOrigin();
+    }
+
+    private void StartH2OnLoop()
+    {
+        if (!_target.IsHttps)
+        {
+            HandoffToFlatBeforeWrite("h2-cleartext");
+            return;
+        }
+
+        var server = _connection.ServerForRunner;
+        var endPoint = _connection.EndPointForRunner;
+        var auth = _connection.AuthForRunner;
+        var key = Titanium.Web.Proxy.Http2.Http2OriginConnectionPool.BuildPoolKey(
+            server, endPoint, auth.CustomUpStreamProxy, server.UpStreamEndPoint,
+            _target.Host, _target.Port, _target.ConnectHost, _target.ConnectPort);
+        var pool = H3OneThreadH2Pools.For(_loop);
+        _h2PoolKey = key;
+        _h2Loop = new H3OneThreadH2LoopAdapter(_loop);
+        if (pool.TryRent(key, out var owner) && owner != null)
+        {
+            var request = new H3OneThreadH2Request(
+                _h2Loop, _stream, _token, OnH2Completed, OnH2Failed);
+            var scheme = _isHttps ? "https" : "http";
+            if (owner.Connection.TryOpenStream(
+                _method, scheme, _authority, _path, _headers!, request, out var streamId))
+            {
+                _h2Owner = owner;
+                _h2Request = request;
+                request.Bind(streamId, owner);
+                owner.TryFlushOutput();
+                return;
+            }
+
+            request.Dispose();
+        }
+
+        EnsureH2Dial(pool, key, server, endPoint, auth);
+        HandoffToFlatBeforeWrite("h2-cold");
+    }
+
+    private void EnsureH2Dial(
+        H3OneThreadH2Pool pool,
+        string key,
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        BeforeQuicAuthenticateEventArgs auth)
+    {
+        if (!pool.TryBeginDial(key))
+        {
+            return;
+        }
+
+        var loop = _loop;
+        var target = _target;
+        var client = _connection.ClientConnection;
+        var token = _token;
+        _ = Task.Run(async () =>
+        {
+            var (dialed, tls, nonDetachable) = await H3OneThreadH2Dialer.DialAsync(
+                server, client, endPoint, target, auth, token).ConfigureAwait(false);
+            loop.Post(() =>
+            {
+                if (dialed == null || tls == null)
+                {
+                    pool.EndDial(key, nonDetachable);
+                    return;
+                }
+
+                if (!loop.IsCurrent)
+                {
+                    tls.Dispose();
+                    Http3OriginBridge.ReleaseFlatOrigin(server, dialed, close: true);
+                    pool.EndDial(key, false);
+                    return;
+                }
+
+                H3OneThreadH2Origin? origin = null;
+                try
+                {
+                    var limit = server.MaxDecodedHeaderListBytes > 0
+                        ? server.MaxDecodedHeaderListBytes
+                        : H3OneThreadH2Connection.BufferBytes;
+                    origin = new H3OneThreadH2Origin(
+                        new H3OneThreadH2LoopAdapter(loop), pool, key, server, dialed, tls, limit);
+                    if (!pool.Add(key, origin) || !origin.Start())
+                    {
+                        pool.EndDial(key, false);
+                        origin.Close();
+                        return;
+                    }
+                }
+                catch (Exception)
+                {
+                    pool.EndDial(key, false);
+                    if (origin != null)
+                    {
+                        origin.Close();
+                    }
+                    else
+                    {
+                        tls.Dispose();
+                        Http3OriginBridge.ReleaseFlatOrigin(server, dialed, close: true);
+                    }
+                }
+            });
+        }, CancellationToken.None);
+    }
+
+    private void OnH2Completed(H3OneThreadH2Request request)
+    {
+        if (_returned != 0 || !ReferenceEquals(_h2Request, request) || _settled != 0)
+        {
+            return;
+        }
+
+        _h2Request = null;
+        _h2Owner = null;
+        _h2PoolKey = null;
+        _h2Loop = null;
+        Succeed();
+    }
+
+    private void OnH2Failed(H3OneThreadH2Request request, Exception ex)
+    {
+        if (_returned != 0 || !ReferenceEquals(_h2Request, request) || _settled != 0)
+        {
+            return;
+        }
+
+        _h2Request = null;
+        _h2Owner = null;
+        _h2PoolKey = null;
+        _h2Loop = null;
+        Fail(ex);
     }
 
     private void OpenOrigin()
@@ -881,6 +1027,10 @@ internal sealed class H3OneThreadHttpDriver
 
     private byte[]? _pendingWrite;
     private byte[]? _pendingPlain;
+    private H3OneThreadH2Request? _h2Request;
+    private IH3OneThreadH2Owner? _h2Owner;
+    private string? _h2PoolKey;
+    private IH3OneThreadH2Loop? _h2Loop;
 
     private void OnOriginWritable(uint events)
     {
@@ -1932,6 +2082,18 @@ internal sealed class H3OneThreadHttpDriver
         _writePending = false;
         _pendingWrite = null;
         _pendingPlain = null;
+        var h2Request = _h2Request;
+        var h2Owner = _h2Owner;
+        _h2Request = null;
+        _h2Owner = null;
+        _h2PoolKey = null;
+        _h2Loop = null;
+        if (h2Request != null)
+        {
+            h2Owner?.CancelStream(h2Request.StreamId);
+            h2Request.Dispose();
+        }
+
         if (_buf.Length > 16 * 1024)
         {
             ArrayPool<byte>.Shared.Return(_buf);

@@ -2115,6 +2115,72 @@ public sealed class H3OneThreadLoopHttpTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task H2Origin_WarmRequests_StayOnTheOneThreadLoopAndMultiplex()
+    {
+        await using var origin = H2TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost",
+            upstreamProtocol: UpstreamHttpProtocol.Http2);
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var first = await client.SendAsync("GET", authority, "/warm");
+        Assert.AreEqual(200, first.StatusCode, first.TextBody);
+        Assert.AreEqual("ok-h2", first.TextBody, first.TextBody);
+        var warmDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (origin.Accepts < 2 && DateTime.UtcNow < warmDeadline)
+        {
+            await Task.Delay(25);
+        }
+
+        var before = H3OneThreadHttpDriver.LoopCompletions;
+        var second = await client.SendAsync("GET", authority, "/warm-2");
+        Assert.AreEqual(200, second.StatusCode, second.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions > before,
+            "a warm H3 to H2 HTTPS GET must finish on the one-thread loop: " + Counters(""));
+        var acceptsAfterWarm = origin.Accepts;
+        var requests = new List<Task<QuicHttp3Response>>();
+        for (var i = 0; i < 8; i++)
+        {
+            requests.Add(client.SendAsync("GET", authority, "/mux-" + i));
+        }
+
+        var responses = await Task.WhenAll(requests);
+        foreach (var response in responses)
+        {
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("ok-h2", response.TextBody, response.TextBody);
+        }
+
+        Assert.AreEqual(acceptsAfterWarm, origin.Accepts, "multiplexed GETs must reuse the loop origin connection");
+        Assert.IsTrue(H3OneThreadHttpDriver.LoopCompletions >= before + 9,
+            "every warm multiplexed GET must finish on the loop: " + Counters(""));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task H2Origin_PostFallsBackToFlatRunner()
+    {
+        await using var origin = H2TlsOrigin.Start();
+        using var started = StartProxy(origin.Port, forwardCleartext: false, forwardHost: "localhost",
+            upstreamProtocol: UpstreamHttpProtocol.Http2);
+        await using var client = await Connect(started.Port);
+        var authority = "localhost:" + origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var warm = await client.SendAsync("GET", authority, "/warm");
+        Assert.AreEqual(200, warm.StatusCode, warm.TextBody);
+        var warmDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (origin.Accepts < 2 && DateTime.UtcNow < warmDeadline)
+        {
+            await Task.Delay(25);
+        }
+
+        var beforeHandoffs = H3OneThreadHttpDriver.HandoffsBeforeWrite;
+        var post = await client.SendAsync("POST", authority, "/post", "hello"u8.ToArray());
+        Assert.AreEqual(200, post.StatusCode, post.TextBody);
+        Assert.IsTrue(H3OneThreadHttpDriver.HandoffsBeforeWrite > beforeHandoffs,
+            "a POST must fall back to the flat runner: " + Counters(""));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task HttpsOrigin_KeyUpdate_StaysOnTheLoop()
     {
         await using var origin = ManagedTlsOrigin.Start(keyUpdate: true);
@@ -3658,7 +3724,8 @@ public sealed class H3OneThreadLoopHttpTests
         int maxCachedConnections = 0,
         bool accessLog = false,
         int requestTimeoutSeconds = 0,
-        bool managedTls = true)
+        bool managedTls = true,
+        UpstreamHttpProtocol upstreamProtocol = UpstreamHttpProtocol.Http11)
     {
         var quicEp = new TransparentQuicProxyEndPoint(IPAddress.Loopback, 0)
         {
@@ -3668,7 +3735,7 @@ public sealed class H3OneThreadLoopHttpTests
         };
         quicEp.BeforeQuicAuthenticate += (_, args) =>
         {
-            args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+            args.UpstreamHttpProtocol = upstreamProtocol;
             args.AllowHttpProtocolTranslation = true;
             return Task.CompletedTask;
         };
@@ -4408,6 +4475,173 @@ public sealed class H3OneThreadLoopHttpTests
 
         private static Task Write(NetworkStream stream, string text) =>
             stream.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
+    }
+
+    private sealed class H2TlsOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private int _accepts;
+
+        private H2TlsOrigin(TcpListener listener)
+        {
+            _listener = listener;
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoop);
+        }
+
+        internal int Port { get; }
+
+        internal int Accepts => Volatile.Read(ref _accepts);
+
+        internal static H2TlsOrigin Start()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return new H2TlsOrigin(listener);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            await Task.Yield();
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoop()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+
+                Interlocked.Increment(ref _accepts);
+                _ = Task.Run(() => Serve(client));
+            }
+        }
+
+        private async Task Serve(TcpClient client)
+        {
+            using (client)
+            await using (var ssl = new SslStream(client.GetStream(), false))
+            {
+                try
+                {
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = TestCertificateAuthority.ServerCertificate,
+                        ApplicationProtocols = [SslApplicationProtocol.Http2],
+                    }, _cts.Token);
+
+                    var preface = new byte[24];
+                    await ReadExactAsync(ssl, preface, _cts.Token);
+                    await WriteFrameAsync(ssl, 4, 0, 0, ReadOnlyMemory<byte>.Empty, _cts.Token);
+
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var header = new byte[9];
+                        if (!await TryReadExactAsync(ssl, header, _cts.Token))
+                        {
+                            return;
+                        }
+
+                        var length = (header[0] << 16) | (header[1] << 8) | header[2];
+                        var type = header[3];
+                        var flags = header[4];
+                        var streamId = ((header[5] & 0x7f) << 24) | (header[6] << 16) | (header[7] << 8) | header[8];
+                        var payload = length > 0 ? new byte[length] : System.Array.Empty<byte>();
+                        if (length > 0)
+                        {
+                            await ReadExactAsync(ssl, payload, _cts.Token);
+                        }
+
+                        if (type == 4 && (flags & 1) == 0)
+                        {
+                            await WriteFrameAsync(ssl, 4, 1, 0, ReadOnlyMemory<byte>.Empty, _cts.Token);
+                            continue;
+                        }
+
+                        if (type != 1 || streamId == 0)
+                        {
+                            continue;
+                        }
+
+                        await WriteFrameAsync(ssl, 1, 4, streamId, H2ResponseHeaders(), _cts.Token);
+                        await WriteFrameAsync(ssl, 0, 1, streamId, "ok-h2"u8.ToArray(), _cts.Token);
+                    }
+                }
+                catch (Exception)
+                {
+                    // The proxy dropped the test connection.
+                }
+            }
+        }
+
+        private static byte[] H2ResponseHeaders()
+        {
+            var header = H2ResponseHeadersBlock();
+            var index = header.Length;
+            header[index++] = 0x00;
+            header[index++] = 14;
+            Encoding.ASCII.GetBytes("content-length").CopyTo(header, index);
+            index += 14;
+            header[index++] = 1;
+            header[index] = (byte)'5';
+            return header;
+        }
+
+        private static byte[] H2ResponseHeadersBlock()
+        {
+            var block = new byte[1 + 1 + 1 + 14 + 1 + 1];
+            block[0] = 0x88;
+            return block;
+        }
+
+        private static async Task WriteFrameAsync(SslStream ssl, byte type, byte flags, int streamId,
+            ReadOnlyMemory<byte> payload, CancellationToken token)
+        {
+            var buffer = new byte[9 + payload.Length];
+            buffer[0] = (byte)((payload.Length >> 16) & 0xff);
+            buffer[1] = (byte)((payload.Length >> 8) & 0xff);
+            buffer[2] = (byte)(payload.Length & 0xff);
+            buffer[3] = type;
+            buffer[4] = flags;
+            buffer[5] = (byte)((streamId >> 24) & 0x7f);
+            buffer[6] = (byte)((streamId >> 16) & 0xff);
+            buffer[7] = (byte)((streamId >> 8) & 0xff);
+            buffer[8] = (byte)(streamId & 0xff);
+            payload.Span.CopyTo(buffer.AsSpan(9));
+            await ssl.WriteAsync(buffer, token);
+            await ssl.FlushAsync(token);
+        }
+
+        private static async Task<bool> TryReadExactAsync(SslStream ssl, byte[] buffer, CancellationToken token)
+        {
+            var filled = 0;
+            while (filled < buffer.Length)
+            {
+                var read = await ssl.ReadAsync(buffer.AsMemory(filled), token);
+                if (read == 0)
+                {
+                    return false;
+                }
+
+                filled += read;
+            }
+
+            return true;
+        }
+
+        private static Task ReadExactAsync(SslStream ssl, byte[] buffer, CancellationToken token) =>
+            TryReadExactAsync(ssl, buffer, token);
     }
 
     private sealed class TlsOrigin : IAsyncDisposable

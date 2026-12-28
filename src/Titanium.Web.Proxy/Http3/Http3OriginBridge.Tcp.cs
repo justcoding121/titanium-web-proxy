@@ -675,6 +675,43 @@ internal static partial class Http3OriginBridge
             target.ConnectHost, target.ConnectPort, key);
     }
 
+    internal static Task<TcpServerConnection?> DialInlineHttp2OriginAsync(
+        ProxyServer server, QuicClientConnection client, ProxyEndPoint endPoint,
+        FlatOriginTarget target, BeforeQuicAuthenticateEventArgs authArgs, CancellationToken cancellationToken)
+    {
+        var external = authArgs.CustomUpStreamProxy
+            ?? (target.IsHttps ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy);
+        var protocols = target.IsHttps ? SslExtensions.Http2ProtocolAsList : null;
+        return DialInlineHttp2OriginWithCallbacksAsync(
+            server, client, endPoint, target, external, protocols, cancellationToken);
+    }
+
+    private static async Task<TcpServerConnection?> DialInlineHttp2OriginWithCallbacksAsync(
+        ProxyServer server, QuicClientConnection client, ProxyEndPoint endPoint,
+        FlatOriginTarget target, IExternalProxy? external, List<System.Net.Security.SslApplicationProtocol>? protocols,
+        CancellationToken cancellationToken)
+    {
+        var stub = new CancellationTokenSource();
+        var placeholder = new HttpClientStream(server, client, Stream.Null, server.BufferPool,
+            CancellationToken.None, rentReadBuffer: false);
+        var session = new SessionEventArgs(server, endPoint, placeholder, null, stub) { IsFastPath = true };
+        try
+        {
+            return await server.TcpConnectionFactory.GetServerConnection(
+                server, target.Host, target.Port, HttpHeader.Version20, target.IsHttps,
+                protocols, false, session, server.UpStreamEndPoint, external,
+                noCache: true, prefetch: false, cancellationToken,
+                target.ConnectHost, target.ConnectPort,
+                server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6, null, null).ConfigureAwait(false);
+        }
+        finally
+        {
+            session.Dispose();
+            stub.Dispose();
+            await placeholder.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
     private static async Task<TcpServerConnection?> DialFlatOriginWithCertificateCallbacksAsync(
         ProxyServer server, QuicClientConnection client, ProxyEndPoint endPoint, FlatOriginTarget target,
         IExternalProxy? external, string? poolKey, CancellationToken cancellationToken)

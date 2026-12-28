@@ -22,6 +22,8 @@ internal interface IH3OneThreadH2StreamSink
     void OnData(int streamId, ReadOnlySpan<byte> payload, bool endStream);
 
     void OnReset(int streamId, long errorCode);
+
+    bool IsWriteBlocked => false;
 }
 
 /// <summary>
@@ -42,6 +44,8 @@ internal sealed class H3OneThreadH2Connection : IDisposable
     private const long ErrorFlowControl = 3;
     private const long ErrorFrameSize = 6;
     private const long ErrorRefusedStream = 7;
+    internal const long ErrorInternal = 2;
+    internal const long ErrorCancel = 8;
 
     internal static ReadOnlySpan<byte> ClientPreface => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8;
 
@@ -88,6 +92,49 @@ internal sealed class H3OneThreadH2Connection : IDisposable
 
     internal long StreamSendWindow(int streamId) =>
         _streams.TryGetValue(streamId, out var state) ? state.SendWindow : 0;
+
+    internal bool AnyStreamWriteBlocked()
+    {
+        foreach (var state in _streams.Values)
+        {
+            if (state.Sink.IsWriteBlocked)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Cancels one origin stream and queues the RST_STREAM frame for the peer.</summary>
+    internal bool TryCancelStream(int streamId, long errorCode)
+    {
+        ThrowIfDisposed();
+        if (!_streams.Remove(streamId, out var state))
+        {
+            return false;
+        }
+
+        state.Capture.Abandon();
+        Span<byte> payload = stackalloc byte[4];
+        payload[0] = (byte)((errorCode >> 24) & 0x7f);
+        payload[1] = (byte)((errorCode >> 16) & 0xff);
+        payload[2] = (byte)((errorCode >> 8) & 0xff);
+        payload[3] = (byte)(errorCode & 0xff);
+        QueueControl(Http2FrameType.RstStream, 0, streamId, payload);
+        return true;
+    }
+
+    /// <summary>Fails every active stream and queues GOAWAY after a transport or protocol failure.</summary>
+    internal void Abort(long errorCode)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        FailConnection(errorCode);
+    }
 
     /// <summary>Queues the client preface and the connection SETTINGS frame.</summary>
     internal void Start()
