@@ -4233,7 +4233,8 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
-    public void TryHandOffManagedTlsToInline_WithHttp2Enabled_GatesOnNegotiatedAlpn()
+    [Timeout(30_000)]
+    public async Task TryHandOffManagedTlsToInline_WithHttp2Enabled_GatesOnNegotiatedAlpn()
     {
         if (!RequireInlineHost())
         {
@@ -4279,7 +4280,7 @@ public class H1InlineReactorTests
                 EnabledSslProtocols = SslProtocols.Tls13,
                 ApplicationProtocols = [SslApplicationProtocol.Http11],
             });
-            Task.WhenAll(serverAuth, clientAuth).GetAwaiter().GetResult();
+            await Task.WhenAll(serverAuth, clientAuth);
 
             // h2 (or an unknown protocol) is declined before keys are detached or bytes consumed; a subsequent
             // h1.1 handoff still succeeds, which proves the h2 check did not detach the traffic keys.
