@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
@@ -179,6 +180,177 @@ public sealed class TitaniumHttpHandlerTests
         Assert.IsTrue(handler.EnableAltSvc);
         Assert.IsTrue(handler.AllowManagedStackUnderFips);
         Assert.AreSame(cookies, handler.CookieContainer);
+    }
+
+    [TestMethod]
+    public void SocketsHandlerPropertiesMatchDefaultsAndRoundTrip()
+    {
+        using SocketsHttpHandler reference = new();
+        using TitaniumHttpHandler defaults = new();
+        Assert.AreEqual(reference.EnableMultipleHttp2Connections, defaults.EnableMultipleHttp2Connections);
+        Assert.AreEqual(reference.EnableMultipleHttp3Connections, defaults.EnableMultipleHttp3Connections);
+        Assert.AreEqual(reference.KeepAlivePingDelay, defaults.KeepAlivePingDelay);
+        Assert.AreEqual(reference.KeepAlivePingTimeout, defaults.KeepAlivePingTimeout);
+        Assert.AreEqual(reference.KeepAlivePingPolicy, defaults.KeepAlivePingPolicy);
+        Assert.AreEqual(reference.Expect100ContinueTimeout, defaults.Expect100ContinueTimeout);
+        Assert.AreEqual(reference.MaxResponseHeadersLength, defaults.MaxResponseHeadersLength);
+        Assert.AreEqual(reference.MaxResponseDrainSize, defaults.MaxResponseDrainSize);
+        Assert.AreEqual(reference.ResponseDrainTimeout, defaults.ResponseDrainTimeout);
+        Assert.AreEqual(reference.InitialHttp2StreamWindowSize, defaults.InitialHttp2StreamWindowSize);
+        Assert.AreEqual(reference.Credentials, defaults.Credentials);
+        Assert.AreEqual(reference.DefaultProxyCredentials, defaults.DefaultProxyCredentials);
+        Assert.AreEqual(reference.PreAuthenticate, defaults.PreAuthenticate);
+        Assert.AreSame(reference.ActivityHeadersPropagator, defaults.ActivityHeadersPropagator);
+
+        NetworkCredential credentials = new("user", "secret");
+        NetworkCredential proxyCredentials = new("proxy", "secret");
+        DistributedContextPropagator propagator = DistributedContextPropagator.CreateDefaultPropagator();
+        using TitaniumHttpHandler handler = new()
+        {
+            EnableMultipleHttp2Connections = true,
+            EnableMultipleHttp3Connections = true,
+            KeepAlivePingDelay = TimeSpan.FromSeconds(5),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(15),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
+            Expect100ContinueTimeout = TimeSpan.FromSeconds(2),
+            MaxResponseHeadersLength = 128,
+            MaxResponseDrainSize = 4096,
+            ResponseDrainTimeout = TimeSpan.FromSeconds(5),
+            InitialHttp2StreamWindowSize = 131072,
+            Credentials = credentials,
+            DefaultProxyCredentials = proxyCredentials,
+            PreAuthenticate = true,
+            ActivityHeadersPropagator = propagator,
+        };
+
+        Assert.IsTrue(handler.EnableMultipleHttp2Connections);
+        Assert.IsTrue(handler.EnableMultipleHttp3Connections);
+        Assert.AreEqual(TimeSpan.FromSeconds(5), handler.KeepAlivePingDelay);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), handler.KeepAlivePingTimeout);
+        Assert.AreEqual(HttpKeepAlivePingPolicy.WithActiveRequests, handler.KeepAlivePingPolicy);
+        Assert.AreEqual(TimeSpan.FromSeconds(2), handler.Expect100ContinueTimeout);
+        Assert.AreEqual(128, handler.MaxResponseHeadersLength);
+        Assert.AreEqual(4096, handler.MaxResponseDrainSize);
+        Assert.AreEqual(TimeSpan.FromSeconds(5), handler.ResponseDrainTimeout);
+        Assert.AreEqual(131072, handler.InitialHttp2StreamWindowSize);
+        Assert.AreSame(credentials, handler.Credentials);
+        Assert.AreSame(proxyCredentials, handler.DefaultProxyCredentials);
+        Assert.IsTrue(handler.PreAuthenticate);
+        Assert.AreSame(propagator, handler.ActivityHeadersPropagator);
+
+        handler.Credentials = null;
+        handler.DefaultProxyCredentials = null;
+        handler.ActivityHeadersPropagator = null;
+        Assert.IsNull(handler.Credentials);
+        Assert.IsNull(handler.DefaultProxyCredentials);
+        Assert.IsNull(handler.ActivityHeadersPropagator);
+    }
+
+    [TestMethod]
+    public void CopySslOptionsPreservesEveryOptionAndAllowTlsResume()
+    {
+        RemoteCertificateValidationCallback remote = static (_, _, _, _) => true;
+        LocalCertificateSelectionCallback local = static (_, _, _, _, _) => null!;
+        X509CertificateCollection certificates = new();
+        X509ChainPolicy chainPolicy = new();
+        CipherSuitesPolicy? cipherSuites = OperatingSystem.IsWindows()
+            ? null
+            : new CipherSuitesPolicy([TlsCipherSuite.TLS_AES_128_GCM_SHA256]);
+        SslClientAuthenticationOptions source = new()
+        {
+            TargetHost = "source.example",
+            ClientCertificates = certificates,
+            CertificateRevocationCheckMode = X509RevocationMode.Offline,
+            CertificateChainPolicy = chainPolicy,
+            EncryptionPolicy = EncryptionPolicy.RequireEncryption,
+            EnabledSslProtocols = SslProtocols.Tls13,
+            RemoteCertificateValidationCallback = remote,
+            LocalCertificateSelectionCallback = local,
+            CipherSuitesPolicy = cipherSuites,
+            AllowTlsResume = true,
+        };
+        List<SslApplicationProtocol> protocols = [SslApplicationProtocol.Http11];
+
+        SslClientAuthenticationOptions copy = TitaniumHttpHandler.CopySslOptions(source, "target.example", allowTlsResume: true, protocols);
+
+        Assert.AreEqual("target.example", copy.TargetHost);
+        Assert.AreSame(certificates, copy.ClientCertificates);
+        Assert.AreEqual(X509RevocationMode.Offline, copy.CertificateRevocationCheckMode);
+        Assert.AreSame(chainPolicy, copy.CertificateChainPolicy);
+        Assert.AreEqual(EncryptionPolicy.RequireEncryption, copy.EncryptionPolicy);
+        Assert.AreEqual(SslProtocols.Tls13, copy.EnabledSslProtocols);
+        Assert.AreSame(remote, copy.RemoteCertificateValidationCallback);
+        Assert.AreSame(local, copy.LocalCertificateSelectionCallback);
+        Assert.AreSame(cipherSuites, copy.CipherSuitesPolicy);
+        Assert.IsTrue(copy.AllowTlsResume);
+        Assert.IsFalse(copy.AllowRenegotiation);
+        Assert.AreSame(protocols, copy.ApplicationProtocols);
+
+        Assert.IsFalse(TitaniumHttpHandler.CopySslOptions(source, "target.example", allowTlsResume: false, protocols).AllowTlsResume);
+        source.AllowTlsResume = false;
+        Assert.IsFalse(TitaniumHttpHandler.CopySslOptions(source, "target.example", allowTlsResume: true, protocols).AllowTlsResume);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task RedirectEnabledGetAndHeadWithEmptyContentAreNotBuffered()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            static app => app.MapMethods("/echo", ["GET", "HEAD"], async context =>
+            {
+                using StreamReader reader = new(context.Request.Body);
+                string body = await reader.ReadToEndAsync();
+                await context.Response.WriteAsync(context.Request.Method + ":" + body);
+            }),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        string address = "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/echo";
+
+        ObservedContent getContent = new([]);
+        using (HttpRequestMessage get = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = getContent,
+        })
+        using (HttpResponseMessage response = await client.SendAsync(get))
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("GET:", await response.Content.ReadAsStringAsync());
+        }
+
+        Assert.IsFalse(getContent.SawBufferStream, "an empty GET body must not be buffered for redirects");
+
+        ObservedContent headContent = new([]);
+        using (HttpRequestMessage head = new(HttpMethod.Head, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = headContent,
+        })
+        using (HttpResponseMessage response = await client.SendAsync(head))
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        Assert.IsFalse(headContent.SawBufferStream, "an empty HEAD body must not be buffered for redirects");
+
+        ObservedContent getWithBody = new("payload"u8.ToArray());
+        using (HttpRequestMessage withBody = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = getWithBody,
+        })
+        using (HttpResponseMessage response = await client.SendAsync(withBody))
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("GET:payload", await response.Content.ReadAsStringAsync());
+        }
+
+        Assert.IsTrue(getWithBody.SawBufferStream, "a GET with a body must stay buffered so a redirect can replay it");
     }
 
     [TestMethod]
@@ -18923,6 +19095,39 @@ public sealed class TitaniumHttpHandlerTests
         byte[] frame = new byte[payload.Length + 16];
         int written = Http3FrameCodec.Write(frame, type, payload);
         await stream.WriteAsync(frame.AsMemory(0, written), cancellationToken);
+    }
+
+    private sealed class ObservedContent : HttpContent
+    {
+        private readonly byte[] _bytes;
+
+        public ObservedContent(byte[] bytes) => _bytes = bytes;
+
+        public bool SawBufferStream { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => WriteAsync(stream);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken) => WriteAsync(stream);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _bytes.Length;
+            return true;
+        }
+
+        private static bool IsBufferStream(Stream stream) =>
+            stream is MemoryStream
+            || stream.GetType().Name is "LimitArrayPoolWriteStream" or "LimitMemoryStream";
+
+        private async Task WriteAsync(Stream stream)
+        {
+            if (IsBufferStream(stream))
+            {
+                SawBufferStream = true;
+            }
+
+            await stream.WriteAsync(_bytes.AsMemory(), CancellationToken.None);
+        }
     }
 
     private sealed class UnseekableReadStream : Stream
