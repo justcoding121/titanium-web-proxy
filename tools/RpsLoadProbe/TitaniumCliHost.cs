@@ -1561,14 +1561,18 @@ internal sealed class TitaniumCliHost : IDisposable
     // and lost the twp-cli-plus-jwt-http1 arm, failing the edition gate for a harness reason.
     private static readonly HashSet<int> ReservedPorts = new();
 
-    private static int GetFreeTcpPort()
+    internal static int GetFreeTcpPort(Func<int, bool>? isLoopbackUdpPortFree = null)
     {
+        var udpPortFree = isLoopbackUdpPortFree ?? IsLoopbackUdpPortFree;
         for (var attempt = 0; attempt < 64; attempt++)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             listener.Stop();
+
+            if (!udpPortFree(port))
+                continue;
 
             lock (ReservedPorts)
             {
@@ -1581,6 +1585,33 @@ internal sealed class TitaniumCliHost : IDisposable
 
         throw new InvalidOperationException(
             "Could not obtain a unique loopback port after 64 attempts; another arm is holding them.");
+    }
+
+    /// <summary>
+    ///     True when both loopback families a managed QUIC listener binds (127.0.0.1, and ::1 when IPv6 is
+    ///     present) can bind <paramref name="port"/> over UDP right now. Windows TCP and UDP port spaces are
+    ///     independent, so a TCP-free port can still sit on a busy UDP socket or UDP exclusion range.
+    /// </summary>
+    internal static bool IsLoopbackUdpPortFree(int port)
+    {
+        if (!CanBindLoopbackUdp(IPAddress.Loopback, port))
+            return false;
+
+        return !Socket.OSSupportsIPv6 || CanBindLoopbackUdp(IPAddress.IPv6Loopback, port);
+    }
+
+    private static bool CanBindLoopbackUdp(IPAddress address, int port)
+    {
+        try
+        {
+            using var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(address, port));
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
     }
 
     public void Dispose()
