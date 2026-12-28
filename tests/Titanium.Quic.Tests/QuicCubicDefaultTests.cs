@@ -7,8 +7,8 @@ namespace Titanium.Quic.Tests;
 
 /// <summary>
 /// CUBIC is the controller a connection uses by default, and a connection on it recovers from a dropped datagram and keeps
-/// delivering. The lossy cells are why: one loss costs a recovery round, and CUBIC keeps 70% of the bytes in flight where
-/// NewReno halves them, so the window it grows back from is 40% wider on the burst that follows.
+/// delivering. The lossy cells are why: one loss costs a recovery round, and CUBIC keeps 70% of its congestion window where
+/// NewReno halves it, so the window it grows back from is 40% wider on the burst that follows.
 /// </summary>
 [TestClass]
 public sealed class QuicCubicDefaultTests
@@ -42,7 +42,7 @@ public sealed class QuicCubicDefaultTests
             controller.OnLost(1200, Now, Now, persistentCongestion: false);
         }
 
-        Assert.AreEqual(14000, cubic.CongestionWindow, "CUBIC keeps beta 0.7 of the bytes in flight");
+        Assert.AreEqual(8400, cubic.CongestionWindow, "CUBIC keeps beta 0.7 of its 12 KiB initial window");
         Assert.AreEqual(6000, reno.CongestionWindow, "NewReno halves the window");
         Assert.IsTrue(cubic.CongestionWindow > reno.CongestionWindow);
     }
