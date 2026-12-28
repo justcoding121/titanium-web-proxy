@@ -134,12 +134,16 @@ internal interface IH1InlineKernel
 internal sealed class H1InlineRelayTarget
 {
     internal H1InlineRelayTarget(H1FlatWireRelay.InlineRelayLane lane, TransparentBaseProxyEndPoint endPoint,
-        Func<int> dialOrigin)
+        Func<int> dialOrigin, InlineRouteTable? routes = null)
     {
         Lane = lane;
         EndPoint = endPoint;
         DialOrigin = dialOrigin;
+        Routes = routes;
     }
+
+    /// <summary>The precomputed static route snapshot, or null when the listener has no configured routes.</summary>
+    internal InlineRouteTable? Routes { get; }
 
     /// <summary>
     ///     The single-destination lane the session path would serve for this listener, computed once at listener start

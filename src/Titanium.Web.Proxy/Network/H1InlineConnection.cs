@@ -28,6 +28,7 @@ internal enum H1InlineHandoffReason : byte
     SplitHead = 9,
     PartialBody = 10,
     OriginUnavailable = 11,
+    NoInlineRoute = 12,
 }
 
 /// <summary>How the byte count of the current response body is delimited.</summary>
@@ -1695,6 +1696,12 @@ internal sealed class H1InlineConnection
                 HandOff(H1InlineHandoffReason.SplitHead);
             }
 
+            return;
+        }
+
+        if (_target.Routes is { } routes && !routes.AllowsRequest(head, _clientRead.AsSpan(0, peeked)))
+        {
+            HandOff(H1InlineHandoffReason.NoInlineRoute);
             return;
         }
 

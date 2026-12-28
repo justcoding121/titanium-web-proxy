@@ -297,7 +297,7 @@ internal sealed class H1InlineReactor
             _index = index;
             Kernel = new LinuxEpollKernel(this);
             Target = new H1InlineRelayTarget(reactor._endpoint.Lane, reactor._endpoint.EndPoint,
-                reactor._endpoint.TryDialOrigin);
+                reactor._endpoint.TryDialOrigin, reactor._endpoint.RouteTable);
             _events = new byte[LinuxEpollNative.WaitSlots * LinuxEpollNative.EventStride];
         }
 

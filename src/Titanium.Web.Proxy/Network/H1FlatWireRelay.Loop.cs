@@ -3174,6 +3174,12 @@ internal static partial class H1FlatWireRelay
         if (server.ReverseProxy?.Routes is not { Count: > 0 } routes)
             return true;
 
+        var routeTable = InlineRouteTable.For(server, transparent);
+        if (routeTable is not null)
+        {
+            return routeTable.HasEligibleRoute && !routeTable.HasUnmatchableRoute;
+        }
+
         return ReverseProxyFastPath.IsForwardHostEquivalentCached(
             endPoint,
             routes,

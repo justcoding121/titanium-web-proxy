@@ -21,6 +21,7 @@ internal sealed class MacH1InlineEndpoint
         _endPoint = endPoint;
         Owner = owner;
         Lane = lane;
+        RouteTable = InlineRouteTable.For(owner, endPoint);
         MacKqueueInterop.WriteAddress(_originAddress, originAddress, originPort);
 
         _listenAddress = new byte[MacKqueueInterop.SockAddrInBytes];
@@ -38,6 +39,9 @@ internal sealed class MacH1InlineEndpoint
     ///     because it cannot change while the listener lives.
     /// </summary>
     internal H1FlatWireRelay.InlineRelayLane Lane { get; }
+
+    /// <summary>The static route snapshot this listener was admitted with, or null for a plain forward listener.</summary>
+    internal InlineRouteTable? RouteTable { get; }
 
     internal TransparentBaseProxyEndPoint EndPoint => _endPoint;
 
@@ -69,7 +73,8 @@ internal sealed class MacH1InlineEndpoint
         }
 
         return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane, allowOriginTls: Lane.OriginHttps)
-               && lane.SameBytesAs(Lane);
+               && lane.SameBytesAs(Lane)
+               && ReferenceEquals(InlineRouteTable.For(Owner, _endPoint), RouteTable);
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>

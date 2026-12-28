@@ -24,6 +24,7 @@ internal sealed class H1InlineEndpoint
         _endPoint = endPoint;
         Owner = owner;
         Lane = lane;
+        RouteTable = InlineRouteTable.For(owner, endPoint);
         H1InlineNative.WriteAddress(_originAddress, originAddress, originPort);
 
         // The listener binds the address the endpoint asked for, so 0.0.0.0 and a specific NIC both work.
@@ -44,6 +45,9 @@ internal sealed class H1InlineEndpoint
     ///     connection on the session path instead.
     /// </summary>
     internal H1FlatWireRelay.InlineRelayLane Lane { get; }
+
+    /// <summary>The static route snapshot this listener was admitted with, or null for a plain forward listener.</summary>
+    internal InlineRouteTable? RouteTable { get; }
 
     /// <summary>
     ///     Adopts the port the first shard actually bound, so an ephemeral listener (port 0) is one port for
@@ -194,7 +198,8 @@ internal sealed class H1InlineEndpoint
         }
 
         return H1FlatWireRelay.TryGetInlineRelayLane(Owner, _endPoint, out var lane, allowOriginTls: Lane.OriginHttps)
-               && lane.SameBytesAs(Lane);
+               && lane.SameBytesAs(Lane)
+               && ReferenceEquals(InlineRouteTable.For(Owner, _endPoint), RouteTable);
     }
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
