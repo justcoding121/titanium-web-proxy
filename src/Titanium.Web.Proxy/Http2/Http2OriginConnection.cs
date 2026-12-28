@@ -193,8 +193,22 @@ internal sealed partial class Http2OriginConnection : IDisposable
     /// </summary>
     private void AttachExclusiveFrameWriter()
     {
-        frameWriter = new Http2FrameWriter(socket);
+        var writer = new Http2FrameWriter(socket);
+        writer.AttachFaultHandler(OnFrameWriterFault);
+        frameWriter = writer;
         stream = new WriteForbiddenStream(socket);
+    }
+
+    private void OnFrameWriterFault(Exception fault)
+    {
+        Fail(fault);
+        try
+        {
+            connectionCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     internal void Touch() => Volatile.Write(ref lastUsedUtcTicks, DateTime.UtcNow.Ticks);

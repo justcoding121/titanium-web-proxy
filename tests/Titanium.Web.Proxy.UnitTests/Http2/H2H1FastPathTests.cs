@@ -1292,6 +1292,44 @@ public class H2H1FastPathTests
     ///     an aborted response must not strand a pooled slab or keep reading the origin.
     /// </summary>
     [TestMethod]
+    [Timeout(15000)]
+    public async Task BulkResponse_WriterQueueOverflow_TearsDownConnectionAndReturnsSlots()
+    {
+        const int bodyBytes = 256 * 1024;
+        var body = new string('F', bodyBytes);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var stall = new FrameWriteStallStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: stall);
+        harness.State.ClientSendFlow.OnInitialWindowSizeChanged(8 * 1024 * 1024);
+        harness.State.ClientSendFlow.OnWindowUpdate(0, 8 * 1024 * 1024);
+        var rentsBefore = H2H1SessionlessFastPath.BulkSlotRents;
+        var returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+
+        var primer = ArrayPool<byte>.Shared.Rent(32);
+        harness.Writer.EnqueueRented(primer, 32);
+        await stall.WriteStarted.WaitAsync(TimeSpan.FromSeconds(5));
+        for (var i = 0; i < Http2FrameWriter.MaxQueuedFrames; i++)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(32);
+            harness.Writer.EnqueueRented(rented, 32);
+        }
+
+        Assert.IsNotNull(harness.Try(GetBlock(), 1, true));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsInstanceOfType(harness.Writer.WriterFault, typeof(IOException));
+        Assert.IsNotNull(harness.State.WriterFault);
+        Assert.IsTrue(harness.State.CancellationTokenSource.IsCancellationRequested,
+            "a faulted bulk writer must abort the owning connection");
+
+        var rents = H2H1SessionlessFastPath.BulkSlotRents - rentsBefore;
+        var returns = H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore;
+        Assert.AreEqual(rents, returns, "fault teardown must return every bulk slot it rented");
+    }
+
+    [TestMethod]
     public async Task StreamingContentLengthResponse_CancelMidBodyReturnsBothSlots()
     {
         const int bodyBytes = 512 * 1024;
@@ -1982,6 +2020,38 @@ public class H2H1FastPathTests
         }
     }
 
+    private sealed class FrameWriteStallStream : Stream
+    {
+        private readonly TaskCompletionSource _started =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task WriteStarted => _started.Task;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) =>
+            WriteAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private sealed class RecordingStream : Stream
     {
         private readonly MemoryStream _bytes = new();
@@ -2035,15 +2105,18 @@ public class H2H1FastPathTests
     private sealed class FastHarness : IAsyncDisposable
     {
         private readonly ProxyServer _proxy;
-        private readonly CancellationTokenSource _cts = new();
+        private readonly CancellationTokenSource _cts;
         private readonly Http2FrameWriter _writer;
         public Http2ConnectionState State { get; }
+        public Http2FrameWriter Writer => _writer;
 
-        private FastHarness(ProxyServer proxy, Http2ConnectionState state, Http2FrameWriter writer)
+        private FastHarness(ProxyServer proxy, Http2ConnectionState state, Http2FrameWriter writer,
+            CancellationTokenSource cts)
         {
             _proxy = proxy;
             State = state;
             _writer = writer;
+            _cts = cts;
         }
 
         public static FastHarness Start(int port, bool settingsRelayed = true, Action<ProxyServer>? configure = null, Stream? frameCapture = null)
@@ -2062,7 +2135,7 @@ public class H2H1FastPathTests
             state.SessionlessH2H1 = context;
             var writer = new Http2FrameWriter(frameCapture ?? Stream.Null);
             state.ClientFrameWriter = writer;
-            return new FastHarness(proxy, state, writer);
+            return new FastHarness(proxy, state, writer, cts);
         }
 
         public async Task FlushFrames()

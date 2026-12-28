@@ -24,6 +24,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
     private readonly ProxyResourceLimits resourceLimits;
     private readonly int maxDecodedHeaderListBytes;
     private readonly ILogger logger;
+    private readonly Action<Exception>? onWriterFault;
     private readonly CancellationTokenSource poolCts = new();
     private int rrCursor;
     private int disposed;
@@ -65,12 +66,14 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         ProxyResourceLimits resourceLimits,
         ILogger logger,
         SemaphoreSlim primaryWriteLock,
-        int maxDecodedHeaderListBytes = 64 * 1024)
+        int maxDecodedHeaderListBytes = 64 * 1024,
+        Action<Exception>? onWriterFault = null)
     {
         this.openOriginAsync = openOriginAsync;
         this.resourceLimits = resourceLimits;
         this.maxDecodedHeaderListBytes = maxDecodedHeaderListBytes > 0 ? maxDecodedHeaderListBytes : 64 * 1024;
         this.logger = logger;
+        this.onWriterFault = onWriterFault;
         legs.Add(CreateLeg(primary, primaryWriteLock, ownsWriteLock: false));
     }
 
@@ -305,7 +308,10 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
 
     private OriginLeg CreateLeg(TcpServerConnection connection, SemaphoreSlim writeLock, bool ownsWriteLock)
     {
-        return new OriginLeg(connection, new Http2FrameWriter(connection.Stream, writeLock), writeLock, ownsWriteLock,
+        var writer = new Http2FrameWriter(connection.Stream, writeLock);
+        if (onWriterFault != null)
+            writer.AttachFaultHandler(onWriterFault);
+        return new OriginLeg(connection, writer, writeLock, ownsWriteLock,
             resourceLimits.MaxDeferredOutboundBytesPerStream, resourceLimits.Http2WindowUpdateTimeoutSeconds);
     }
 

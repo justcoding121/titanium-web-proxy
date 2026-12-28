@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -1054,6 +1055,7 @@ internal static partial class H2H1SessionlessFastPath
         var remaining = contentLength;
         var flow = connectionState.ClientSendFlow;
         var writer = Writer(connectionState);
+        ThrowIfWriterFaulted(connectionState, writer);
         // A slot is a whole TLS record group, so the batch payload per slot stops at four frames.
         var slotPayload = Math.Min(batchPayload, BulkSlotFrames * framePayload);
 
@@ -1135,6 +1137,7 @@ internal static partial class H2H1SessionlessFastPath
                 // Ownership of the slot's buffer stays with the slot (the completion keeps the writer from
                 // returning it), so the loop can refill it the moment the write finishes.
                 slot.Enqueue(writer, cursor);
+                ThrowIfWriterFaulted(connectionState, writer);
                 prefix = 0;
                 remaining -= produced;
                 sent += produced;
@@ -1165,6 +1168,7 @@ internal static partial class H2H1SessionlessFastPath
     private sealed class BulkBatchSlot : Http2FrameWriter.IBatchWriteCompletion, IValueTaskSource<bool>
     {
         private readonly bool ownsBuffer;
+        private Http2FrameWriter? writer;
         // A class-held core: ValueTask<bool> takes the slot itself as the source, so no boxing per wait.
         private ManualResetValueTaskSourceCore<bool> written;
 
@@ -1202,6 +1206,7 @@ internal static partial class H2H1SessionlessFastPath
         public void Enqueue(Http2FrameWriter writer, int length)
         {
             Enqueued = true;
+            this.writer = writer;
             writer.EnqueueRentedSlice(Buffer!, 0, length, flushImmediately: false, completeBatch: true,
                 completion: this);
         }
@@ -1231,9 +1236,20 @@ internal static partial class H2H1SessionlessFastPath
             {
                 return false;
             }
+            catch (Exception)
+            {
+                Enqueued = false;
+                return true;
+            }
         }
 
-        public void OnBatchWritten() => written.SetResult(true);
+        public void OnBatchWritten()
+        {
+            if (writer?.WriterFault is { } fault)
+                written.SetException(fault);
+            else
+                written.SetResult(true);
+        }
 
         /// <summary>Returns this slot's rented buffer to the pool once its batch is known to be written.</summary>
         public void Release()
@@ -1796,7 +1812,9 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         origin.Stream.ConsumeUnread(head.Consumed + bodyLen);
-        Writer(connectionState).EnqueueRented(buf, total, flushImmediately: true);
+        var writer = Writer(connectionState);
+        writer.EnqueueRented(buf, total, flushImmediately: true);
+        AbortOnWriterFault(connectionState, writer);
         status = head.StatusCode;
         bytesOut = bodyLen;
         canPool = !head.ConnectionClose;
@@ -1847,7 +1865,9 @@ internal static partial class H2H1SessionlessFastPath
         var framed = FrameHeadersAndBody(streamId, hpack, hpackLength, body, bodyLength, maxFrame, out var framedLength);
         if (framed != null)
         {
-            Writer(connectionState).EnqueueRented(framed, framedLength, flushImmediately: true);
+            var writer = Writer(connectionState);
+            writer.EnqueueRented(framed, framedLength, flushImmediately: true);
+            ThrowIfWriterFaulted(connectionState, writer);
             return;
         }
 
@@ -1933,7 +1953,12 @@ internal static partial class H2H1SessionlessFastPath
         if (body.Length == 0)
         {
             if (endStream && !ResponseAborted(state))
-                Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, ReadOnlyMemory<byte>.Empty, true, max);
+            {
+                var w = Writer(connectionState);
+                Http2Helper.EnqueueDataFrames(w, streamId, ReadOnlyMemory<byte>.Empty, true, max);
+                ThrowIfWriterFaulted(connectionState, w);
+            }
+
             return 0;
         }
 
@@ -1941,6 +1966,8 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (ResponseAborted(state))
                 return offset;
+            var writer = Writer(connectionState);
+            ThrowIfWriterFaulted(connectionState, writer);
             var batch = Http2Helper.PlanDataBatch(max, body.Length - offset, int.MaxValue).Payload;
             var want = batch > 0 ? batch : max;
             if (want > body.Length - offset)
@@ -1956,7 +1983,8 @@ internal static partial class H2H1SessionlessFastPath
             }
 
             var last = endStream && offset + reserved >= body.Length;
-            Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, body.Slice(offset, reserved), last, max, flushImmediately);
+            Http2Helper.EnqueueDataFrames(writer, streamId, body.Slice(offset, reserved), last, max, flushImmediately);
+            ThrowIfWriterFaulted(connectionState, writer);
             offset += reserved;
         }
 
@@ -2001,7 +2029,9 @@ internal static partial class H2H1SessionlessFastPath
     private static void EnqueueBlock(Http2ConnectionState connectionState, int streamId, ReadOnlySpan<byte> block, bool endStream)
     {
         var framed = FrameBlock(streamId, block, endStream, MaxFrame(connectionState), out var length);
-        Writer(connectionState).EnqueueRented(framed, length);
+        var writer = Writer(connectionState);
+        writer.EnqueueRented(framed, length);
+        AbortOnWriterFault(connectionState, writer);
     }
 
     private static byte[] FrameBlock(int streamId, ReadOnlySpan<byte> block, bool endStream, int maxFrame, out int length)
@@ -2069,6 +2099,20 @@ internal static partial class H2H1SessionlessFastPath
     {
         var size = connectionState.ClientSettings.MaxFrameSize;
         return size >= 16384 ? size : 16384;
+    }
+
+    private static void AbortOnWriterFault(Http2ConnectionState connectionState, Http2FrameWriter writer)
+    {
+        if (writer.WriterFault is { } fault)
+            connectionState.AbortForWriterFault(fault);
+    }
+
+    private static void ThrowIfWriterFaulted(Http2ConnectionState connectionState, Http2FrameWriter writer)
+    {
+        if (writer.WriterFault is not { } fault)
+            return;
+        connectionState.AbortForWriterFault(fault);
+        ExceptionDispatchInfo.Capture(fault).Throw();
     }
 
     private static Http2FrameWriter Writer(Http2ConnectionState connectionState) =>
