@@ -212,23 +212,37 @@ internal static partial class Http3OriginBridge
             // HEADERS are on the wire — client DATA may be consumed next; retry is no longer safe.
             requestSent = true;
 
-            if (pendingCopy != null)
+            try
             {
-                await pendingCopy(originStream, cancellationToken);
+                if (pendingCopy != null)
+                {
+                    await pendingCopy(originStream, cancellationToken);
+                }
+                else if (body is { Length: > 0 })
+                {
+                    await Http3Frame.WriteAsync(originStream, Http3FrameType.Data, body, cancellationToken,
+                        completeWrites: true);
+                }
+
+                // Http3QuicStream WriteAsync may buffer; without Flush the peer can see the request hundreds of
+                // ms late, so always Flush on every OS (skipping it on macOS measurably lowered RPS). When HEADERS/DATA
+                // already packed STREAM+FIN via completeWrites:true, CompleteWrites is a no-op / throw —
+                // only finish the write side if it is still open (body copy path).
+                await originStream.FlushAsync(cancellationToken);
+                if (originStream.CanWrite)
+                    originStream.CompleteWrites();
             }
-            else if (body is { Length: > 0 })
+            catch (Exception uploadEx) when (IsPeerStreamAbort(uploadEx, originStream))
             {
-                await Http3Frame.WriteAsync(originStream, Http3FrameType.Data, body, cancellationToken,
-                    completeWrites: true);
+                // The origin rejected the upload with STOP_SENDING but may still have sent an early
+                // response (413, 401, ...) on the read side of this same stream. Read it instead of
+                // tearing down the shared origin connection and turning the exchange into a 502.
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug(uploadEx,
+                        "Origin stopped reading the HTTP/3 upload for {Host}:{Port}; reading its early response.",
+                        sniHost, port);
             }
 
-            // Http3QuicStream WriteAsync may buffer; without Flush the peer can see the request hundreds of
-            // ms late, so always Flush on every OS (skipping it on macOS measurably lowered RPS). When HEADERS/DATA
-            // already packed STREAM+FIN via completeWrites:true, CompleteWrites is a no-op / throw —
-            // only finish the write side if it is still open (body copy path).
-            await originStream.FlushAsync(cancellationToken);
-            if (originStream.CanWrite)
-                originStream.CompleteWrites();
             sessionArgs.Timing?.MarkRequestSent();
 
             var maxInterimResponses = server.ResourceLimits.MaxInterimResponses;
@@ -762,6 +776,17 @@ internal static partial class Http3OriginBridge
     /// </summary>
     private static bool QuicStatusRetryEligible(Request request, bool requestSent) =>
         !requestSent || !request.HasBody || (request.IsBodyRead && request.BodyAvailable);
+
+    /// <summary>
+    ///     True when the origin stopped the request send side of this stream (STOP_SENDING / stream abort)
+    ///     rather than the QUIC connection failing. Its response read side may still carry an early response.
+    /// </summary>
+    internal static bool IsPeerStreamAbort(Exception exception, Http3QuicStream stream) =>
+        stream.WriteStoppedByPeer
+        && exception.GetBaseException() is QuicException
+        {
+            QuicError: QuicError.OperationAborted or QuicError.StreamAborted
+        };
 
     // ────────────────────────────────────────────────────────────────────────────────────────
     // H3 → H2 (TLS ALPN h2, or cleartext h2c when ForwardCleartext)

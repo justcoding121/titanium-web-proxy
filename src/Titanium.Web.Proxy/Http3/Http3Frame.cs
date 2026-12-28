@@ -6,6 +6,7 @@ using System.Net.Quic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Quic;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Options;
@@ -489,6 +490,10 @@ internal sealed class Http3Frame
             return completeWrites
                 ? quic.WriteAsync(buffer, completeWrites: true, cancellationToken)
                 : quic.WriteCore(buffer, cancellationToken);
+        if (stream is ManagedQuicStream managed)
+            return completeWrites
+                ? managed.WriteAsync(buffer, completeWrites: true, cancellationToken)
+                : managed.WriteAsync(buffer, cancellationToken);
         return stream.WriteAsync(buffer, cancellationToken);
     }
 
