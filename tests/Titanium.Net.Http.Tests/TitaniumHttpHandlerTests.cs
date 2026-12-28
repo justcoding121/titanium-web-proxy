@@ -3343,7 +3343,7 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
-    public async Task Http3SeventeenthRequestOpensAnotherConnection()
+    public async Task Http3SequentialRequestsReuseOneConnectionPastPeerLimit()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();
         await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
@@ -3366,7 +3366,7 @@ public sealed class TitaniumHttpHandlerTests
         using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
         Task<ManagedQuicConnection> firstAccepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         ManagedQuicConnection firstServer = null!;
-        for (int i = 0; i < Http3Pool.StreamCap; i++)
+        for (int i = 0; i < 20; i++)
         {
             using HttpRequestMessage request = Request(address);
             Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
@@ -3380,13 +3380,92 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         }
 
+        using var late = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        try
+        {
+            ManagedQuicConnection extra = await listener.AcceptConnectionAsync(late.Token);
+            await extra.DisposeAsync();
+            Assert.Fail("A second HTTP/3 connection was opened for sequential requests.");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        await firstServer.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3ConcurrentRequestsBeyondPeerLimitOpenAnotherConnection()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            AllowManagedStackUnderFips = true,
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                AllowManagedStackUnderFips = true,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        string address = "https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/hello";
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        Task<ManagedQuicConnection> firstAccepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         Task<ManagedQuicConnection> secondAccepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        using HttpRequestMessage extra = Request(address);
-        Task<HttpResponseMessage> extraPending = client.SendAsync(extra, cancel.Token);
-        ManagedQuicConnection secondServer = await secondAccepted.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-        await ReplyAsync(secondServer, cancel.Token);
-        using HttpResponseMessage extraResponse = await extraPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-        Assert.AreEqual(HttpStatusCode.OK, extraResponse.StatusCode);
+        using var serving = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+
+        static async Task ServeAsync(ManagedQuicConnection server, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    ManagedQuicStream stream = await server.AcceptInboundStreamAsync(token);
+                    await ReplyOnAcceptedAsync(stream, token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        const int Concurrent = 20;
+        Task<HttpResponseMessage>[] pending = new Task<HttpResponseMessage>[Concurrent];
+        for (int i = 0; i < Concurrent; i++)
+        {
+            pending[i] = client.SendAsync(Request(address), cancel.Token);
+        }
+
+        ManagedQuicConnection firstServer = await firstAccepted.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        Task firstServe = ServeAsync(firstServer, serving.Token);
+        ManagedQuicConnection secondServer = await secondAccepted.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        Task secondServe = ServeAsync(secondServer, serving.Token);
+
+        HttpResponseMessage[] responses = await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
+        foreach (HttpResponseMessage response in responses)
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            response.Dispose();
+        }
+
+        Assert.AreEqual(2, handler.Pool.ConnectionCount);
+        serving.Cancel();
+        try
+        {
+            await Task.WhenAll(firstServe, secondServe).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
         await firstServer.DisposeAsync();
         await secondServer.DisposeAsync();
     }
@@ -3416,28 +3495,23 @@ public sealed class TitaniumHttpHandlerTests
         handler.MaxConnectionsPerServer = 1;
         using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
         Task<ManagedQuicConnection> firstAccepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        ManagedQuicConnection firstServer = null!;
-        for (int i = 0; i < Http3Pool.StreamCap - 1; i++)
+        Task<HttpResponseMessage>[] heldTasks = new Task<HttpResponseMessage>[16];
+        for (int i = 0; i < heldTasks.Length; i++)
         {
-            using HttpRequestMessage request = Request(address);
-            Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
-            if (i == 0)
-            {
-                firstServer = await firstAccepted;
-            }
-
-            await ReplyAsync(firstServer, cancel.Token);
-            using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            heldTasks[i] = client.SendAsync(Request(address), cancel.Token);
         }
 
-        using HttpRequestMessage heldRequest = Request(address);
-        Task<HttpResponseMessage> heldPending = client.SendAsync(heldRequest, cancel.Token);
-        ManagedQuicStream held = await firstServer.AcceptInboundStreamAsync(cancel.Token);
-        using var probe = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
-        Task<ManagedQuicConnection> refused = listener.AcceptConnectionAsync(probe.Token).AsTask();
+        ManagedQuicConnection firstServer = await firstAccepted.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        ManagedQuicStream[] heldStreams = new ManagedQuicStream[heldTasks.Length];
+        for (int i = 0; i < heldStreams.Length; i++)
+        {
+            heldStreams[i] = await firstServer.AcceptInboundStreamAsync(cancel.Token);
+        }
+
         using HttpRequestMessage extra = Request(address);
         Task<HttpResponseMessage> extraPending = client.SendAsync(extra, cancel.Token);
+        using var probe = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        Task<ManagedQuicConnection> refused = listener.AcceptConnectionAsync(probe.Token).AsTask();
         try
         {
             ManagedQuicConnection unexpected = await refused;
@@ -3448,16 +3522,32 @@ public sealed class TitaniumHttpHandlerTests
         {
         }
 
-        Task<ManagedQuicConnection> replacement = listener.AcceptConnectionAsync(cancel.Token).AsTask();
-        await ReplyOnAcceptedAsync(held, cancel.Token);
-        using HttpResponseMessage heldResponse = await heldPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        await ReplyOnAcceptedAsync(heldStreams[0], cancel.Token);
+        Task<HttpResponseMessage> completed = await Task.WhenAny(heldTasks).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        using HttpResponseMessage heldResponse = await completed.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, heldResponse.StatusCode);
-        ManagedQuicConnection secondServer = await replacement.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-        await ReplyAsync(secondServer, cancel.Token);
+
+        ManagedQuicStream extraStream = await firstServer.AcceptInboundStreamAsync(cancel.Token);
+        await ReplyOnAcceptedAsync(extraStream, cancel.Token);
         using HttpResponseMessage extraResponse = await extraPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, extraResponse.StatusCode);
+
+        for (int i = 1; i < heldStreams.Length; i++)
+        {
+            await ReplyOnAcceptedAsync(heldStreams[i], cancel.Token);
+        }
+
+        HttpResponseMessage[] remaining = await Task.WhenAll(heldTasks).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        foreach (HttpResponseMessage response in remaining)
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            if (!ReferenceEquals(response, heldResponse))
+            {
+                response.Dispose();
+            }
+        }
+
         await firstServer.DisposeAsync();
-        await secondServer.DisposeAsync();
     }
 
     [TestMethod]
@@ -3625,6 +3715,130 @@ public sealed class TitaniumHttpHandlerTests
         Assert.AreEqual(downloadHash, Convert.ToHexString(got.GetHashAndReset()));
         Assert.AreSame(request, response.RequestMessage);
         await writing;
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3StreamsALargeSingleDataFrame()
+    {
+        byte[] download = Pattern(256 * 1024 + 13);
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            AllowManagedStackUnderFips = true,
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                AllowManagedStackUnderFips = true,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = Request("https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/large");
+        Task<HttpResponseMessage> pending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        byte[] block = QpackEncoder.Encode([(":status", "200")]);
+        await WriteFrameAsync(inbound, Http3FrameType.Headers, block, cancel.Token);
+        await WriteFrameAsync(inbound, Http3FrameType.Data, download, cancel.Token);
+        await inbound.CompleteWritesAsync(cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        byte[] received = await response.Content.ReadAsByteArrayAsync(cancel.Token);
+        CollectionAssert.AreEqual(download, received);
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3LargeRequestHeaderUsesTheSeparateHeaderWritePath()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            AllowManagedStackUnderFips = true,
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                AllowManagedStackUnderFips = true,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        string address = "https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/large-header";
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using HttpRequestMessage request = Request(address);
+            request.Headers.TryAddWithoutValidation("X-Large", new string('a', 70000));
+            Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+            ManagedQuicConnection server = await accepted;
+            await ReplyAsync(server, cancel.Token);
+            using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            if (attempt == 0)
+            {
+                accepted = Task.FromResult(server);
+            }
+        }
+
+        await accepted.Result.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3OversizedMetadataFrameIsRejectedBeforeReading()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            AllowManagedStackUnderFips = true,
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                AllowManagedStackUnderFips = true,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = Request("https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/oversized");
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        byte[] header = new byte[16];
+        int written = Http3FrameCodec.WriteHeader(header, Http3FrameType.Headers, 70000);
+        await inbound.WriteAsync(header.AsMemory(0, written), cancel.Token);
+        HttpRequestException error = await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        Assert.AreEqual("The HTTP/3 metadata frame is longer than the pooled limit.", error.Message);
         await server.DisposeAsync();
     }
 

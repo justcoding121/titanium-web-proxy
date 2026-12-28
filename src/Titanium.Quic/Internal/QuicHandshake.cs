@@ -702,6 +702,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal ulong PeerBidirectionalStreamLimit => _flow.PeerMaxBidirectional;
 
+    internal ulong PeerInitialBidirectionalStreamLimit => _flow.PeerInitialBidirectional;
+
     internal ulong PeerUnidirectionalStreamLimit => _flow.PeerMaxUnidirectional;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

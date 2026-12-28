@@ -45,6 +45,13 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Test hook. How many bidirectional streams the client may still open on the peer's current credit.</summary>
     internal int InitialBidirectionalStreamCreditForTest() => (int)_session.PeerBidirectionalStreamCreditForTest();
 
+    /// <summary>The peer's initial <c>initial_max_streams_bidi</c> transport parameter.</summary>
+    internal int InitialPeerBidirectionalStreams()
+    {
+        ulong limit = _session.PeerInitialBidirectionalStreamLimit();
+        return limit > int.MaxValue ? int.MaxValue : (int)limit;
+    }
+
     /// <summary>How many more bidirectional streams the client may open. Null until the peer advertises a limit.</summary>
     internal long? ClientBidirectionalCreditRemaining() => _session.ClientBidirectionalCreditRemaining();
 

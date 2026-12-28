@@ -1,5 +1,7 @@
 #pragma warning disable CA1416 // QuicException and QuicStreamType are the BCL names. This client does not start the platform QUIC stack.
 using System;
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -23,6 +25,10 @@ internal static class Http3Client
     internal const uint TableCapacity = 4096;
 
     internal const long MaxDecompressedBytes = 64L * 1024L * 1024L;
+
+    private const int MaxMetadataFrameBytes = 64 * 1024;
+
+    private const int FrameHeaderBytes = 16;
 
     private static readonly SslApplicationProtocol H3 = new("h3");
 
@@ -192,9 +198,10 @@ internal static class Http3Client
 
     private static async Task<ManagedQuicStream> WritePrefaceAsync(ManagedQuicConnection connection, CancellationToken cancellationToken)
     {
-        await WriteStreamTypeAsync(connection, Http3StreamType.Control, SettingsFrame(), cancellationToken).ConfigureAwait(false);
-        ManagedQuicStream encoder = await WriteStreamTypeAsync(connection, Http3StreamType.QpackEncoder, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
-        await WriteStreamTypeAsync(connection, Http3StreamType.QpackDecoder, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+        ManagedQuicStream control = await WriteStreamTypeAsync(connection, Http3StreamType.Control, cancellationToken).ConfigureAwait(false);
+        await WriteFrameAsync(control, Http3FrameType.Settings, SettingsPayload(), completeWrites: false, cancellationToken).ConfigureAwait(false);
+        ManagedQuicStream encoder = await WriteStreamTypeAsync(connection, Http3StreamType.QpackEncoder, cancellationToken).ConfigureAwait(false);
+        await WriteStreamTypeAsync(connection, Http3StreamType.QpackDecoder, cancellationToken).ConfigureAwait(false);
         return encoder;
     }
 
@@ -265,23 +272,32 @@ internal static class Http3Client
         Func<Task> onSettings,
         CancellationToken cancellationToken)
     {
-        while (await ReadFrameAsync(stream, cancellationToken).ConfigureAwait(false) is Frame frame)
+        while (await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false) is FrameHeader header)
         {
-            if (frame.Type == Http3FrameType.Settings)
+            if (header.Type == Http3FrameType.Settings)
             {
-                Http3Settings settings = Http3Settings.Parse(frame.Payload);
-                qpack.MaxTableCapacityFromPeer = settings.QpackMaxTableCapacity;
-                qpack.BlockedStreamsFromPeer = settings.QpackBlockedStreams;
-                if (settings.QpackMaxTableCapacity == 0)
+                PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    qpack.DisableOutboundTable();
+                    Http3Settings settings = Http3Settings.Parse(payload.Bytes.Span);
+                    qpack.MaxTableCapacityFromPeer = settings.QpackMaxTableCapacity;
+                    qpack.BlockedStreamsFromPeer = settings.QpackBlockedStreams;
+                    if (settings.QpackMaxTableCapacity == 0)
+                    {
+                        qpack.DisableOutboundTable();
+                    }
+                }
+                finally
+                {
+                    payload.Return();
                 }
 
                 await onSettings().ConfigureAwait(false);
                 continue;
             }
 
-            if (frame.Type == Http3FrameType.GoAway)
+            await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+            if (header.Type == Http3FrameType.GoAway)
             {
                 await onGoAway().ConfigureAwait(false);
             }
@@ -290,10 +306,17 @@ internal static class Http3Client
 
     private static async Task DrainPeerStreamAsync(Stream stream, CancellationToken cancellationToken)
     {
-        byte[] buffer = new byte[8192];
-        while (await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
+        try
         {
-            // The payload is discarded. Reading it advances the peer flow-control window.
+            while (await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
+            {
+                // The payload is discarded. Reading it advances the peer flow-control window.
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -325,29 +348,28 @@ internal static class Http3Client
         }
     }
 
-    private static ReadOnlyMemory<byte> SettingsFrame()
+    private static byte[] SettingsPayload()
     {
         Http3Settings settings = new();
         settings.SetQpackMaxTableCapacity(TableCapacity);
-        byte[] payload = settings.Serialize();
-        byte[] frame = new byte[payload.Length + 16];
-        int written = Http3FrameCodec.Write(frame, Http3FrameType.Settings, payload);
-        return frame.AsMemory(0, written);
+        return settings.Serialize();
     }
 
     private static async Task<ManagedQuicStream> WriteStreamTypeAsync(
         ManagedQuicConnection connection,
         ulong streamType,
-        ReadOnlyMemory<byte> rest,
         CancellationToken cancellationToken)
     {
         ManagedQuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cancellationToken).ConfigureAwait(false);
-        byte[] prefix = new byte[8];
-        int length = Http3VarInt.Write(prefix, streamType);
-        await stream.WriteAsync(prefix.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
-        if (!rest.IsEmpty)
+        byte[] prefix = ArrayPool<byte>.Shared.Rent(8);
+        try
         {
-            await stream.WriteAsync(rest, cancellationToken).ConfigureAwait(false);
+            int length = Http3VarInt.Write(prefix, streamType);
+            await stream.WriteAsync(prefix.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(prefix);
         }
 
         return stream;
@@ -386,30 +408,34 @@ internal static class Http3Client
 
         byte[] block = await EncodeRequestAsync(fields, qpack, encoder, cancellationToken).ConfigureAwait(false);
 
-        byte[]? body = null;
-        if (request.Content is not null)
-        {
-            using var buffered = new MemoryStream();
-            await request.Content.CopyToAsync(buffered, cancellationToken).ConfigureAwait(false);
-            body = buffered.ToArray();
-        }
-
-        if (body is not { Length: > 0 })
+        bool hasBody = request.Content is not null
+            && request.Method != HttpMethod.Get
+            && request.Method != HttpMethod.Head
+            && request.Content.Headers.ContentLength != 0;
+        if (!hasBody)
         {
             await WriteFrameAsync(stream, Http3FrameType.Headers, block, completeWrites: true, cancellationToken).ConfigureAwait(false);
             return;
         }
 
+        using var buffered = new MemoryStream();
+        await request.Content!.CopyToAsync(buffered, cancellationToken).ConfigureAwait(false);
+        int bodyLength = (int)buffered.Length;
+        if (bodyLength == 0)
+        {
+            await WriteFrameAsync(stream, Http3FrameType.Headers, block, completeWrites: true, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        byte[] body = buffered.GetBuffer();
         await WriteFrameAsync(stream, Http3FrameType.Headers, block, completeWrites: false, cancellationToken).ConfigureAwait(false);
 
-        byte[] chunk = new byte[Http3FrameCodec.RelayUnitBytes];
         int offset = 0;
-        int remaining = body.Length;
+        int remaining = bodyLength;
         while (remaining > 0)
         {
-            int count = Math.Min(chunk.Length, remaining);
-            body.AsSpan(offset, count).CopyTo(chunk);
-            await WriteFrameAsync(stream, Http3FrameType.Data, chunk.AsMemory(0, count), completeWrites: remaining == count, cancellationToken).ConfigureAwait(false);
+            int count = Math.Min(Http3FrameCodec.RelayUnitBytes, remaining);
+            await WriteFrameAsync(stream, Http3FrameType.Data, body.AsMemory(offset, count), completeWrites: remaining == count, cancellationToken).ConfigureAwait(false);
             offset += count;
             remaining -= count;
         }
@@ -423,19 +449,30 @@ internal static class Http3Client
         CancellationToken cancellationToken)
     {
         var response = new HttpResponseMessage();
-        while (await ReadFrameAsync(stream, cancellationToken).ConfigureAwait(false) is Frame frame)
+        while (await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false) is FrameHeader header)
         {
-            if (frame.Type == Http3FrameType.Data)
+            if (header.Type == Http3FrameType.Data)
             {
                 throw new HttpRequestException("The HTTP/3 response sent a body before headers.");
             }
 
-            if (frame.Type != Http3FrameType.Headers)
+            if (header.Type != Http3FrameType.Headers)
             {
+                await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            List<(string Name, string Value)> fields = await QpackDecoder.DecodeAsync(frame.Payload, qpack, cancellationToken).ConfigureAwait(false);
+            PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+            List<(string Name, string Value)> fields;
+            try
+            {
+                fields = await QpackDecoder.DecodeAsync(payload.Payload, qpack, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                payload.Return();
+            }
+
             response.StatusCode = (HttpStatusCode)RequireStatus(fields);
             Stream body = new Http3ResponseBody(stream, response, release, qpack);
             body = Decompress(body, fields, decompression);
@@ -464,36 +501,127 @@ internal static class Http3Client
         }
     }
 
-    private static async Task<Frame?> ReadFrameAsync(Stream stream, CancellationToken cancellationToken)
+    private static async ValueTask<FrameHeader?> ReadFrameHeaderAsync(Stream stream, CancellationToken cancellationToken)
     {
-        ulong? type = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-        if (type is null)
+        byte[] scratch = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes);
+        try
         {
-            return null;
-        }
+            ulong? type = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+            if (type is null)
+            {
+                return null;
+            }
 
-        ulong? length = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-        byte[] payload = new byte[(int)EnsureFrameLength(length)];
-        int read = 0;
-        while (read < payload.Length)
-        {
-            int count = await stream.ReadAsync(payload.AsMemory(read), cancellationToken).ConfigureAwait(false);
-            if (count == 0)
+            ulong? length = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+            if (length is null)
             {
                 throw new HttpRequestException("The HTTP/3 frame ended early.");
             }
 
-            read += count;
+            return new FrameHeader(type.Value, length.Value);
         }
-
-        return new Frame(type.Value, payload);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
     }
 
-    private static Task WriteFrameAsync(ManagedQuicStream stream, ulong type, ReadOnlyMemory<byte> payload, bool completeWrites, CancellationToken cancellationToken)
+    private static async Task<PooledPayload> ReadPayloadAsync(Stream stream, ulong declaredLength, CancellationToken cancellationToken)
     {
-        byte[] frame = new byte[payload.Length + 16];
-        int written = Http3FrameCodec.Write(frame, type, payload.Span);
-        return stream.WriteAsync(frame.AsMemory(0, written), completeWrites, cancellationToken).AsTask();
+        int length = (int)EnsureFrameLength(declaredLength);
+        if (length > MaxMetadataFrameBytes)
+        {
+            throw new HttpRequestException("The HTTP/3 metadata frame is longer than the pooled limit.");
+        }
+
+        if (length == 0)
+        {
+            return new PooledPayload(null, 0);
+        }
+
+        byte[] payload = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            int read = 0;
+            while (read < length)
+            {
+                int count = await stream.ReadAsync(payload.AsMemory(read, length - read), cancellationToken).ConfigureAwait(false);
+                if (count == 0)
+                {
+                    throw new HttpRequestException("The HTTP/3 frame ended early.");
+                }
+
+                read += count;
+            }
+
+            return new PooledPayload(payload, length);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(payload);
+            throw;
+        }
+    }
+
+    private static async Task SkipPayloadAsync(Stream stream, ulong declaredLength, CancellationToken cancellationToken)
+    {
+        long remaining = (long)EnsureFrameLength(declaredLength);
+        if (remaining == 0)
+        {
+            return;
+        }
+
+        byte[] scratch = ArrayPool<byte>.Shared.Rent((int)Math.Min(remaining, Http3FrameCodec.RelayUnitBytes));
+        try
+        {
+            while (remaining > 0)
+            {
+                int count = (int)Math.Min(remaining, scratch.Length);
+                int read = await stream.ReadAsync(scratch.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new HttpRequestException("The HTTP/3 frame ended early.");
+                }
+
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
+    private static async Task WriteFrameAsync(ManagedQuicStream stream, ulong type, ReadOnlyMemory<byte> payload, bool completeWrites, CancellationToken cancellationToken)
+    {
+        const int headerCap = FrameHeaderBytes;
+        if (payload.Length <= 65536 - headerCap)
+        {
+            byte[] frame = ArrayPool<byte>.Shared.Rent(headerCap + payload.Length);
+            try
+            {
+                int written = Http3FrameCodec.Write(frame, type, payload.Span);
+                await stream.WriteAsync(frame.AsMemory(0, written), completeWrites, cancellationToken).AsTask().ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(frame);
+            }
+
+            return;
+        }
+
+        byte[] header = ArrayPool<byte>.Shared.Rent(headerCap);
+        try
+        {
+            int written = Http3FrameCodec.WriteHeader(header, type, (ulong)payload.Length);
+            await stream.WriteAsync(header.AsMemory(0, written), false, cancellationToken).AsTask().ConfigureAwait(false);
+            await stream.WriteAsync(payload, completeWrites, cancellationToken).AsTask().ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
     }
 
     private static async Task<byte[]> EncodeRequestAsync(
@@ -705,6 +833,8 @@ internal static class Http3Client
         return null;
     }
 
+    private static readonly ConcurrentDictionary<string, string> LowerNames = new(StringComparer.Ordinal);
+
     private static void AddHeaders(List<(string Name, string Value)> fields, HttpHeaders headers)
     {
         foreach (KeyValuePair<string, IEnumerable<string>> header in headers)
@@ -714,11 +844,47 @@ internal static class Http3Client
                 continue;
             }
 
+            string name = LowerHeaderName(header.Key);
             foreach (string value in header.Value)
             {
-                fields.Add((header.Key.ToLowerInvariant(), value));
+                fields.Add((name, value));
             }
         }
+    }
+
+    private static string LowerHeaderName(string name)
+    {
+        if (IsLowerAscii(name))
+        {
+            return name;
+        }
+
+        if (LowerNames.TryGetValue(name, out string? cached))
+        {
+            return cached;
+        }
+
+        string lower = name.ToLowerInvariant();
+        if (LowerNames.Count < 256)
+        {
+            LowerNames.TryAdd(name, lower);
+        }
+
+        return lower;
+    }
+
+    private static bool IsLowerAscii(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c > 127 || (c is >= 'A' and <= 'Z'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsConnectionHeader(string name) =>
@@ -729,17 +895,46 @@ internal static class Http3Client
         || name.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase)
         || name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase);
 
-    private readonly struct Frame
+    private readonly struct FrameHeader
     {
-        internal Frame(ulong type, byte[] payload)
+        internal FrameHeader(ulong type, ulong length)
         {
             Type = type;
-            Payload = payload;
+            Length = length;
         }
 
         internal ulong Type { get; }
 
-        internal byte[] Payload { get; }
+        internal ulong Length { get; }
+    }
+
+    private struct PooledPayload
+    {
+        private byte[]? _buffer;
+
+        internal PooledPayload(byte[]? buffer, int length)
+        {
+            _buffer = buffer;
+            Length = length;
+        }
+
+        internal byte[]? Buffer => _buffer;
+
+        internal int Length { get; }
+
+        internal ReadOnlyMemory<byte> Bytes => _buffer is null ? ReadOnlyMemory<byte>.Empty : _buffer.AsMemory(0, Length);
+
+        internal ReadOnlyMemory<byte> Payload => Bytes;
+
+        internal void Return()
+        {
+            byte[]? buffer = _buffer;
+            _buffer = null;
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
     }
 
     private sealed class Http3ResponseBody : Stream
@@ -748,8 +943,7 @@ internal static class Http3Client
         private readonly HttpResponseMessage _response;
         private readonly Func<Task> _release;
         private readonly QpackContext _qpack;
-        private byte[]? _pending;
-        private int _offset;
+        private long _dataRemaining;
         private int _finished;
 
         internal Http3ResponseBody(ManagedQuicStream stream, HttpResponseMessage response, Func<Task> release, QpackContext qpack)
@@ -787,53 +981,78 @@ internal static class Http3Client
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ReadCoreAsync(buffer, cancellationToken);
+
+        private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
-            while (true)
+            try
             {
-                if (_pending is not null && _offset < _pending.Length)
+                while (true)
                 {
-                    int count = Math.Min(buffer.Length, _pending.Length - _offset);
-                    _pending.AsSpan(_offset, count).CopyTo(buffer.Span);
-                    _offset += count;
-                    return count;
-                }
+                    if (_dataRemaining > 0)
+                    {
+                        if (buffer.IsEmpty)
+                        {
+                            return 0;
+                        }
 
-                if (_finished != 0)
-                {
-                    return 0;
-                }
+                        int count = (int)Math.Min(buffer.Length, _dataRemaining);
+                        int read = await _stream.ReadAsync(buffer[..count], cancellationToken).ConfigureAwait(false);
+                        if (read == 0)
+                        {
+                            throw new HttpRequestException("The HTTP/3 frame ended early.");
+                        }
 
-                Frame? frame;
-                try
-                {
-                    frame = await ReadFrameAsync(_stream, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException exception) when (exception is not TaskCanceledException)
-                {
-                    // A cancelled body read is reported the way the HTTP/1.1 and HTTP/2 arms report it, and the way
-                    // HttpClient callers expect: TaskCanceledException. The QUIC stream reports a bare
-                    // OperationCanceledException, which it must keep for its own callers.
-                    throw new TaskCanceledException("The HTTP/3 body read was cancelled.", exception, cancellationToken);
-                }
+                        _dataRemaining -= read;
+                        return read;
+                    }
 
-                if (frame is null)
-                {
-                    await FinishAsync().ConfigureAwait(false);
-                    return 0;
-                }
+                    if (_finished != 0)
+                    {
+                        return 0;
+                    }
 
-                if (frame.Value.Type == Http3FrameType.Headers)
-                {
-                    AddFields(_response.TrailingHeaders, null, await QpackDecoder.DecodeAsync(frame.Value.Payload, _qpack, cancellationToken).ConfigureAwait(false));
-                    continue;
-                }
+                    FrameHeader? header = await ReadFrameHeaderAsync(_stream, cancellationToken).ConfigureAwait(false);
+                    if (header is null)
+                    {
+                        await FinishAsync().ConfigureAwait(false);
+                        return 0;
+                    }
 
-                if (frame.Value.Type == Http3FrameType.Data && frame.Value.Payload.Length > 0)
-                {
-                    _pending = frame.Value.Payload;
-                    _offset = 0;
+                    if (header.Value.Type == Http3FrameType.Headers)
+                    {
+                        PooledPayload payload = await ReadPayloadAsync(_stream, header.Value.Length, cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            AddFields(
+                                _response.TrailingHeaders,
+                                null,
+                                await QpackDecoder.DecodeAsync(payload.Bytes, _qpack, cancellationToken).ConfigureAwait(false));
+                        }
+                        finally
+                        {
+                            payload.Return();
+                        }
+
+                        continue;
+                    }
+
+                    if (header.Value.Type == Http3FrameType.Data)
+                    {
+                        _dataRemaining = (long)EnsureFrameLength(header.Value.Length);
+                        continue;
+                    }
+
+                    await SkipPayloadAsync(_stream, header.Value.Length, cancellationToken).ConfigureAwait(false);
                 }
+            }
+            catch (OperationCanceledException exception) when (exception is not TaskCanceledException)
+            {
+                // A cancelled body read is reported the way the HTTP/1.1 and HTTP/2 arms report it, and the way
+                // HttpClient callers expect: TaskCanceledException. The QUIC stream reports a bare
+                // OperationCanceledException, which it must keep for its own callers.
+                throw new TaskCanceledException("The HTTP/3 body read was cancelled.", exception, cancellationToken);
             }
         }
 

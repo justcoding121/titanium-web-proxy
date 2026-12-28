@@ -1,7 +1,8 @@
 #pragma warning disable CA1416 // QuicException is the BCL name. This pool does not start the platform QUIC stack.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
+using System.Globalization;
 using System.Net.Quic;
 using System.Net.Http;
 using System.Threading;
@@ -12,22 +13,21 @@ using Titanium.Quic;
 namespace Titanium.Net.Http;
 
 /// <summary>
-/// Keeps one HTTP/3 connection per authority.
-/// A connection accepts 16 request streams, which is the stream limit this stack advertises.
-/// The next request opens another connection, up to <see cref="TitaniumHttpHandler.MaxConnectionsPerServer"/>.
+/// Keeps pooled HTTP/3 connections per authority.
+/// A connection accepts up to the peer's initial stream limit (capped at the RFC-standard 100) concurrent request streams.
+/// A further request opens another connection, up to <see cref="TitaniumHttpHandler.MaxConnectionsPerServer"/>, and waits asynchronously when that cap is reached.
 /// A GOAWAY on the peer's control stream stops new requests on that connection and closes it once nothing is in flight.
 /// The dynamic table is capped at <see cref="Http3Client.TableCapacity"/> bytes.
 /// </summary>
 internal sealed class Http3Pool : IDisposable
 {
-    internal const int StreamCap = 16;
+    internal const int StreamCap = 100;
 
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly Dictionary<string, List<Entry>> _byAuthority = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AuthorityBucket> _byAuthority = new(StringComparer.Ordinal);
     private readonly TaskCompletionSource _goAway = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _insert = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _settings = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private bool _disposed;
+    private int _disposed;
 
     /// <summary>Completes when a peer GOAWAY has been read.</summary>
     internal Task GoAwayObserved => _goAway.Task;
@@ -43,21 +43,13 @@ internal sealed class Http3Pool : IDisposable
     {
         get
         {
-            _gate.Wait();
-            try
+            int count = 0;
+            foreach (KeyValuePair<string, AuthorityBucket> pair in _byAuthority)
             {
-                int count = 0;
-                foreach (List<Entry> list in _byAuthority.Values)
-                {
-                    count += list.Count;
-                }
+                count += pair.Value.Entries.Count;
+            }
 
-                return count;
-            }
-            finally
-            {
-                _gate.Release();
-            }
+            return count;
         }
     }
 
@@ -68,7 +60,7 @@ internal sealed class Http3Pool : IDisposable
         int port,
         CancellationToken cancellationToken)
     {
-        string authority = uri.IdnHost + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string authority = uri.IdnHost + ":" + port.ToString(CultureInfo.InvariantCulture);
         int retries = 0;
         while (true)
         {
@@ -106,37 +98,43 @@ internal sealed class Http3Pool : IDisposable
 
     public void Dispose()
     {
-        List<Entry> entries = new();
-        _gate.Wait();
-        try
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            _disposed = true;
-            foreach (List<Entry> list in _byAuthority.Values)
+            return;
+        }
+
+        List<Entry> entries = new();
+        foreach (KeyValuePair<string, AuthorityBucket> pair in _byAuthority)
+        {
+            AuthorityBucket bucket = pair.Value;
+            bucket.Slow.Wait();
+            try
             {
-                foreach (Entry entry in list)
+                foreach (KeyValuePair<Entry, byte> inner in bucket.Entries)
                 {
-                    entry.Retired = true;
+                    Entry entry = inner.Key;
+                    entry.Retire();
                     if (entry.TryMarkDisposed())
                     {
                         entries.Add(entry);
                     }
                 }
+
+                bucket.Entries.Clear();
+            }
+            finally
+            {
+                bucket.Slow.Release();
             }
 
-            _byAuthority.Clear();
-        }
-        finally
-        {
-            _gate.Release();
+            bucket.SignalWaiters(int.MaxValue);
+            bucket.Dispose();
         }
 
         foreach (Entry entry in entries)
         {
-            entry.Connection.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            entry.DisposeQpack();
+            DisposeEntry(entry);
         }
-
-        _gate.Dispose();
     }
 
     private async Task<Entry> RentAsync(
@@ -146,41 +144,82 @@ internal sealed class Http3Pool : IDisposable
         int port,
         CancellationToken cancellationToken)
     {
+        AuthorityBucket bucket = _byAuthority.GetOrAdd(authority, static _ => new AuthorityBucket());
+        TimeSpan lifetime = handler.PooledConnectionLifetime;
+        TimeSpan idle = handler.PooledConnectionIdleTimeout;
         while (true)
         {
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, typeof(TitaniumHttpHandler));
+            long now = Environment.TickCount64;
+            if (TryAcquire(bucket, lifetime, idle, now, out Entry entry))
+            {
+                return entry;
+            }
+
+            Entry? rented = null;
+            bool wait = false;
+            List<Entry> toDispose = new();
             try
             {
-                ObjectDisposedException.ThrowIf(_disposed, typeof(TitaniumHttpHandler));
-
-                DropExpired(handler, authority);
-                Entry? entry = Find(authority);
-                if (entry is null)
+                await bucket.Slow.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    if (!MakeRoom(handler, authority))
+                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, typeof(TitaniumHttpHandler));
+                    now = Environment.TickCount64;
+                    DropExpired(bucket, lifetime, idle, now, toDispose);
+                    if (TryAcquire(bucket, lifetime, idle, now, out entry))
                     {
-                        // Every connection for this authority is at the stream cap and still busy.
+                        rented = entry;
+                    }
+                    else if (CountLive(bucket) < MaxConnections(handler))
+                    {
+                        rented = await OpenAsync(handler, uri, authority, port, bucket, cancellationToken).ConfigureAwait(false);
+                        bucket.SignalWaiters(Volatile.Read(ref bucket.Waiters));
                     }
                     else
                     {
-                        entry = await OpenAsync(handler, uri, authority, port, cancellationToken).ConfigureAwait(false);
+                        Interlocked.Increment(ref bucket.Waiters);
+                        if (TryAcquire(bucket, lifetime, idle, now, out entry))
+                        {
+                            Interlocked.Decrement(ref bucket.Waiters);
+                            rented = entry;
+                        }
+                        else
+                        {
+                            wait = true;
+                        }
                     }
                 }
-
-                if (entry is not null)
+                finally
                 {
-                    entry.StreamsOpened++;
-                    entry.InFlight++;
-                    entry.LastUsed = DateTimeOffset.UtcNow;
-                    return entry;
+                    bucket.Slow.Release();
                 }
             }
             finally
             {
-                _gate.Release();
+                if (toDispose.Count > 0)
+                {
+                    await DisposeEntriesAsync(toDispose).ConfigureAwait(false);
+                }
             }
 
-            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            if (rented is not null)
+            {
+                return rented;
+            }
+
+            if (wait)
+            {
+                try
+                {
+                    await bucket.Available.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref bucket.Waiters);
+                }
+            }
         }
     }
 
@@ -189,17 +228,14 @@ internal sealed class Http3Pool : IDisposable
         Uri uri,
         string authority,
         int port,
+        AuthorityBucket bucket,
         CancellationToken cancellationToken)
     {
         (ManagedQuicConnection connection, ManagedQuicStream encoder) = await Http3Client.ConnectAsync(handler, uri, port, cancellationToken).ConfigureAwait(false);
-        Entry entry = new(connection, encoder, new QpackContext(Http3Client.TableCapacity));
-        if (!_byAuthority.TryGetValue(authority, out List<Entry>? list))
-        {
-            list = new List<Entry>();
-            _byAuthority.Add(authority, list);
-        }
-
-        list.Add(entry);
+        int streamLimit = ResolveStreamCap(connection);
+        Entry entry = new(connection, encoder, new QpackContext(Http3Client.TableCapacity), bucket, streamLimit);
+        entry.AcquireInitial();
+        bucket.Entries.TryAdd(entry, 0);
         _ = Http3Client.WatchPeerStreamsAsync(
             connection,
             entry.Qpack,
@@ -208,6 +244,17 @@ internal sealed class Http3Pool : IDisposable
             NoteSettingsAsync,
             entry.Lifetime.Token);
         return entry;
+    }
+
+    private static int ResolveStreamCap(ManagedQuicConnection connection)
+    {
+        int peerLimit = connection.InitialPeerBidirectionalStreams();
+        if (peerLimit <= 0)
+        {
+            return StreamCap;
+        }
+
+        return peerLimit < StreamCap ? peerLimit : StreamCap;
     }
 
     private Task NoteInsertAsync()
@@ -222,182 +269,221 @@ internal sealed class Http3Pool : IDisposable
         return Task.CompletedTask;
     }
 
-    private async Task NoteGoAwayAsync(Entry entry)
+    private Task NoteGoAwayAsync(Entry entry)
     {
         bool dispose = false;
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        if (entry.Retire() && entry.TryMarkDisposed())
         {
-            entry.Retired = true;
-            dispose = entry.InFlight == 0 && entry.TryMarkDisposed();
-            if (dispose)
+            entry.Bucket.Entries.TryRemove(entry, out _);
+            dispose = true;
+        }
+
+        entry.Bucket.SignalCapacity();
+        _goAway.TrySetResult();
+        return dispose ? DisposeEntryAsync(entry) : Task.CompletedTask;
+    }
+
+    private static void DropExpired(
+        AuthorityBucket bucket,
+        TimeSpan lifetime,
+        TimeSpan idle,
+        long nowMs,
+        List<Entry> toDispose)
+    {
+        long lifeLimitMs = ToMilliseconds(lifetime);
+        long idleLimitMs = ToMilliseconds(idle);
+        foreach (KeyValuePair<Entry, byte> pair in bucket.Entries)
+        {
+            Entry entry = pair.Key;
+            if (entry.IsRetired)
             {
-                Remove(entry);
+                if (entry.InFlight == 0 && entry.TryMarkDisposed())
+                {
+                    bucket.Entries.TryRemove(entry, out _);
+                    toDispose.Add(entry);
+                }
+
+                continue;
             }
 
-            _goAway.TrySetResult();
+            if (!entry.IsExpired(nowMs, lifeLimitMs, idleLimitMs))
+            {
+                continue;
+            }
+
+            bool dispose = entry.Retire();
+            if (dispose && entry.TryMarkDisposed())
+            {
+                bucket.Entries.TryRemove(entry, out _);
+                toDispose.Add(entry);
+            }
         }
-        finally
+    }
+
+    private static bool TryAcquire(
+        AuthorityBucket bucket,
+        TimeSpan lifetime,
+        TimeSpan idle,
+        long nowMs,
+        out Entry entry)
+    {
+        long lifeLimitMs = ToMilliseconds(lifetime);
+        long idleLimitMs = ToMilliseconds(idle);
+        foreach (KeyValuePair<Entry, byte> pair in bucket.Entries)
         {
-            _gate.Release();
+            Entry candidate = pair.Key;
+            if (candidate.TryAcquireStream(nowMs, lifeLimitMs, idleLimitMs))
+            {
+                entry = candidate;
+                return true;
+            }
         }
 
+        entry = null!;
+        return false;
+    }
+
+    private static int CountLive(AuthorityBucket bucket)
+    {
+        int live = 0;
+        foreach (KeyValuePair<Entry, byte> pair in bucket.Entries)
+        {
+            if (!pair.Key.IsRetired)
+            {
+                live++;
+            }
+        }
+
+        return live;
+    }
+
+    private static int MaxConnections(TitaniumHttpHandler handler)
+    {
+        int max = handler.MaxConnectionsPerServer;
+        return max < 1 ? 1 : max;
+    }
+
+    private static long ToMilliseconds(TimeSpan limit)
+    {
+        if (limit <= TimeSpan.Zero || limit == Timeout.InfiniteTimeSpan)
+        {
+            return long.MaxValue;
+        }
+
+        double milliseconds = Math.Ceiling(limit.TotalMilliseconds);
+        return milliseconds >= long.MaxValue ? long.MaxValue : (long)milliseconds;
+    }
+
+    private static Task RetireAsync(Entry entry)
+    {
+        bool dispose = entry.Retire() && entry.TryMarkDisposed();
         if (dispose)
         {
-            await entry.Connection.DisposeAsync().ConfigureAwait(false);
-            entry.DisposeQpack();
+            entry.Bucket.Entries.TryRemove(entry, out _);
         }
+
+        entry.Bucket.SignalCapacity();
+        return dispose ? DisposeEntryAsync(entry) : Task.CompletedTask;
     }
 
-    private bool MakeRoom(TitaniumHttpHandler handler, string authority)
-    {
-        if (!_byAuthority.TryGetValue(authority, out List<Entry>? list))
-        {
-            return true;
-        }
-
-        int live = 0;
-        Entry? victim = null;
-        foreach (Entry entry in list)
-        {
-            if (entry.Retired)
-            {
-                continue;
-            }
-
-            live++;
-            if (entry.InFlight == 0 && (victim is null || entry.StreamsOpened > victim.StreamsOpened))
-            {
-                victim = entry;
-            }
-        }
-
-        int max = handler.MaxConnectionsPerServer < 1 ? 1 : handler.MaxConnectionsPerServer;
-        if (live < max)
-        {
-            return true;
-        }
-
-        if (victim is null)
-        {
-            return false;
-        }
-
-        victim.Retired = true;
-        if (victim.TryMarkDisposed())
-        {
-            list.Remove(victim);
-            victim.Connection.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            victim.DisposeQpack();
-        }
-
-        return true;
-    }
-
-    private void DropExpired(TitaniumHttpHandler handler, string authority)
-    {
-        if (!_byAuthority.TryGetValue(authority, out List<Entry>? list))
-        {
-            return;
-        }
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        for (int i = list.Count - 1; i >= 0; i--)
-        {
-            Entry entry = list[i];
-            if (entry.Retired)
-            {
-                continue;
-            }
-
-            bool lifeEnded = Expired(handler.PooledConnectionLifetime, now - entry.Created);
-            bool idle = entry.InFlight == 0 && Expired(handler.PooledConnectionIdleTimeout, now - entry.LastUsed);
-            if (!lifeEnded && !idle)
-            {
-                continue;
-            }
-
-            entry.Retired = true;
-            if (entry.InFlight == 0 && entry.TryMarkDisposed())
-            {
-                list.RemoveAt(i);
-                entry.Connection.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                entry.DisposeQpack();
-            }
-        }
-    }
-
-    private static bool Expired(TimeSpan limit, TimeSpan age) =>
-        limit > TimeSpan.Zero && limit != Timeout.InfiniteTimeSpan && age >= limit;
-
-    private Entry? Find(string authority)
-    {
-        if (!_byAuthority.TryGetValue(authority, out List<Entry>? list))
-        {
-            return null;
-        }
-
-        foreach (Entry entry in list)
-        {
-            if (!entry.Retired && entry.StreamsOpened < StreamCap && entry.InFlight < StreamCap)
-            {
-                return entry;
-            }
-        }
-
-        return null;
-    }
-
-    private async Task RetireAsync(Entry entry)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            entry.Retired = true;
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    private async Task ReleaseAsync(Entry entry, Flight flight)
+    private static async Task ReleaseAsync(Entry entry, Flight flight)
     {
         if (!flight.TryClaim())
         {
             return;
         }
 
-        bool dispose = false;
-        await _gate.WaitAsync().ConfigureAwait(false);
+        bool dispose = entry.ReleaseStream() && entry.TryMarkDisposed();
+        if (dispose)
+        {
+            entry.Bucket.Entries.TryRemove(entry, out _);
+        }
+
+        entry.Bucket.SignalCapacity();
+        if (dispose)
+        {
+            await DisposeEntryAsync(entry).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task DisposeEntriesAsync(List<Entry> entries)
+    {
+        foreach (Entry entry in entries)
+        {
+            await DisposeEntryAsync(entry).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task DisposeEntryAsync(Entry entry)
+    {
         try
         {
-            entry.InFlight--;
-            dispose = entry.Retired && entry.InFlight == 0 && entry.TryMarkDisposed();
-            if (dispose)
-            {
-                Remove(entry);
-            }
+            await entry.Connection.DisposeAsync().ConfigureAwait(false);
         }
         finally
         {
-            _gate.Release();
-        }
-
-        if (dispose)
-        {
-            await entry.Connection.DisposeAsync().ConfigureAwait(false);
             entry.DisposeQpack();
         }
     }
 
-    private void Remove(Entry entry)
+    private static void DisposeEntry(Entry entry)
     {
-        _ = _byAuthority.Values.Any(list => list.Remove(entry));
+        try
+        {
+            entry.Connection.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        finally
+        {
+            entry.DisposeQpack();
+        }
     }
 
     private static bool IsStreamLimit(QuicException exception) =>
         string.Equals(exception.Message, "The peer's stream limit is exhausted.", StringComparison.Ordinal);
+
+    private sealed class AuthorityBucket : IDisposable
+    {
+        internal readonly SemaphoreSlim Slow = new(1, 1);
+
+        internal readonly ConcurrentDictionary<Entry, byte> Entries = new();
+
+        internal readonly SemaphoreSlim Available = new(0, int.MaxValue);
+
+        internal int Waiters;
+
+        public void Dispose()
+        {
+            Slow.Dispose();
+            Available.Dispose();
+        }
+
+        internal void SignalCapacity()
+        {
+            if (Volatile.Read(ref Waiters) > 0)
+            {
+                SignalWaiters(1);
+            }
+        }
+
+        internal void SignalWaiters(int count)
+        {
+            int waiting = Volatile.Read(ref Waiters);
+            int remaining = count < waiting ? count : waiting;
+            while (remaining > 0)
+            {
+                try
+                {
+                    Available.Release();
+                }
+                catch (SemaphoreFullException)
+                {
+                    break;
+                }
+
+                remaining--;
+            }
+        }
+    }
 
     private sealed class Flight
     {
@@ -408,16 +494,29 @@ internal sealed class Http3Pool : IDisposable
 
     private sealed class Entry
     {
+        private const int RetiredFlag = 1 << 30;
+        private const int CountMask = RetiredFlag - 1;
+        private int _state;
         private int _disposed;
         private int _qpackDisposed;
+        private readonly int _streamLimit;
+        private readonly long _createdMs;
+        private long _lastUsedMs;
 
-        internal Entry(ManagedQuicConnection connection, ManagedQuicStream encoder, QpackContext qpack)
+        internal Entry(
+            ManagedQuicConnection connection,
+            ManagedQuicStream encoder,
+            QpackContext qpack,
+            AuthorityBucket bucket,
+            int streamLimit)
         {
             Connection = connection;
             Encoder = encoder;
             Qpack = qpack;
-            Created = DateTimeOffset.UtcNow;
-            LastUsed = Created;
+            Bucket = bucket;
+            _streamLimit = streamLimit < 1 ? 1 : streamLimit;
+            _createdMs = Environment.TickCount64;
+            _lastUsedMs = _createdMs;
         }
 
         internal ManagedQuicConnection Connection { get; }
@@ -426,17 +525,93 @@ internal sealed class Http3Pool : IDisposable
 
         internal QpackContext Qpack { get; }
 
+        internal AuthorityBucket Bucket { get; }
+
         internal CancellationTokenSource Lifetime { get; } = new();
 
-        internal int StreamsOpened { get; set; }
+        internal int InFlight => Volatile.Read(ref _state) & CountMask;
 
-        internal int InFlight { get; set; }
+        internal bool IsRetired => (Volatile.Read(ref _state) & RetiredFlag) != 0;
 
-        internal DateTimeOffset Created { get; }
+        internal void AcquireInitial()
+        {
+            Volatile.Write(ref _state, 1);
+            Volatile.Write(ref _lastUsedMs, Environment.TickCount64);
+        }
 
-        internal DateTimeOffset LastUsed { get; set; }
+        internal bool TryAcquireStream(long nowMs, long lifeLimitMs, long idleLimitMs)
+        {
+            long age = nowMs - _createdMs;
+            if (lifeLimitMs != long.MaxValue && age >= lifeLimitMs)
+            {
+                return false;
+            }
 
-        internal bool Retired { get; set; }
+            while (true)
+            {
+                int state = Volatile.Read(ref _state);
+                if ((state & RetiredFlag) != 0)
+                {
+                    return false;
+                }
+
+                int inFlight = state & CountMask;
+                if (inFlight >= _streamLimit)
+                {
+                    return false;
+                }
+
+                if (inFlight == 0
+                    && idleLimitMs != long.MaxValue
+                    && nowMs - Volatile.Read(ref _lastUsedMs) >= idleLimitMs)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _state, state + 1, state) == state)
+                {
+                    Volatile.Write(ref _lastUsedMs, nowMs);
+                    return true;
+                }
+            }
+        }
+
+        internal bool IsExpired(long nowMs, long lifeLimitMs, long idleLimitMs)
+        {
+            if (lifeLimitMs != long.MaxValue && nowMs - _createdMs >= lifeLimitMs)
+            {
+                return true;
+            }
+
+            return InFlight == 0
+                && idleLimitMs != long.MaxValue
+                && nowMs - Volatile.Read(ref _lastUsedMs) >= idleLimitMs;
+        }
+
+        /// <summary>Marks the entry retired. True when it had no in-flight stream and can be disposed now.</summary>
+        internal bool Retire()
+        {
+            while (true)
+            {
+                int state = Volatile.Read(ref _state);
+                if ((state & RetiredFlag) != 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _state, state | RetiredFlag, state) == state)
+                {
+                    return (state & CountMask) == 0;
+                }
+            }
+        }
+
+        /// <summary>Releases one stream slot. True when the entry is retired and this was the last stream.</summary>
+        internal bool ReleaseStream()
+        {
+            int state = Interlocked.Decrement(ref _state);
+            return (state & CountMask) == 0 && (state & RetiredFlag) != 0;
+        }
 
         internal bool TryMarkDisposed()
         {
@@ -457,7 +632,11 @@ internal sealed class Http3Pool : IDisposable
             }
 
             Lifetime.Cancel();
-            Qpack.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            ValueTask disposing = Qpack.DisposeAsync();
+            if (!disposing.IsCompletedSuccessfully)
+            {
+                disposing.AsTask().GetAwaiter().GetResult();
+            }
         }
     }
 }
