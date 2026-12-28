@@ -380,16 +380,38 @@ internal sealed class InlineRouteTable
         if (host.Length > 0 && host[0] == (byte)'[')
         {
             var close = host.IndexOf((byte)']');
-            return close > 0 ? host.Slice(0, close + 1) : host;
+            return close > 1 ? host.Slice(1, close - 1) : host;
         }
 
         var colon = host.LastIndexOf((byte)':');
         if (colon > 0 && host.Slice(0, colon).IndexOf((byte)':') < 0)
         {
-            return host.Slice(0, colon);
+            var suffix = host.Slice(colon + 1);
+            if (IsAsciiDigits(suffix))
+            {
+                return host.Slice(0, colon);
+            }
         }
 
         return host;
+    }
+
+    private static bool IsAsciiDigits(ReadOnlySpan<byte> value)
+    {
+        if (value.Length == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (value[i] is < (byte)'0' or > (byte)'9')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static int CompareSpecificity(in Entry candidate, in Entry current)

@@ -279,15 +279,34 @@ public class InlineRouteTableTests
 
         var manager = await ManagerAsync(Cluster("c", Destination()));
         server.ReverseProxy = Options(manager,
-            Route("broad", "c", new RouteMatch { Host = "[::1]", Path = "/", PathKind = PathMatchKind.Prefix }),
-            Route("narrow", "c", new RouteMatch { Host = "[::1]", Path = "/api", PathKind = PathMatchKind.Prefix }));
+            Route("broad", "c", new RouteMatch { Host = "::1", Path = "/", PathKind = PathMatchKind.Prefix }),
+            Route("narrow", "c", new RouteMatch { Host = "::1", Path = "/api", PathKind = PathMatchKind.Prefix }));
         var table = InlineRouteTable.For(server, plain)!;
         Assert.IsTrue(table.HasEligibleRoute);
         Assert.IsTrue(table.AllowsRequest(Head("GET", "/api/x", "[::1]:8080", out var message), message));
         Assert.IsTrue(table.AllowsRequest(Head("GET", "/other", "[::1]", out message), message));
 
+        server.ReverseProxy = Options(manager,
+            Route("bracketed", "c", new RouteMatch { Host = "[::1]", Path = "/", PathKind = PathMatchKind.Prefix }));
+        var bracketed = InlineRouteTable.For(server, plain)!;
+        Assert.IsFalse(bracketed.AllowsRequest(Head("GET", "/other", "[::1]:8080", out message), message),
+            "a bracketed route host does not match the unbracketed host-only value");
+
         var badHost = new H1FlatRequestHead { TargetOffset = -1, TargetLength = 1 };
         Assert.IsFalse(table.AllowsRequest(badHost, message));
+    }
+
+    [TestMethod]
+    public async Task Table_DoesNotStripANonNumericColonSuffixFromTheHost()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var manager = await ManagerAsync(Cluster("c", Destination()));
+        server.ReverseProxy = Options(manager,
+            Route("r", "c", new RouteMatch { Host = "example.test", Path = "/", PathKind = PathMatchKind.Prefix }));
+        var table = InlineRouteTable.For(server, Listener())!;
+        Assert.IsTrue(table.AllowsRequest(Head("GET", "/x", "example.test:8080", out var message), message));
+        Assert.IsFalse(table.AllowsRequest(Head("GET", "/x", "example.test:http", out message), message),
+            "a non-numeric colon suffix is not a port and must not be stripped");
     }
 
     [TestMethod]

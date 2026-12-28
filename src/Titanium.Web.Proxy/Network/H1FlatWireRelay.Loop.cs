@@ -3221,21 +3221,11 @@ internal static partial class H1FlatWireRelay
 
     private static bool ForwardTargetIsStable(ProxyServer server, ProxyEndPoint endPoint, TransparentBaseProxyEndPoint transparent)
     {
-        if (server.ReverseProxy?.Routes is not { Count: > 0 } routes)
+        if (server.ReverseProxy?.Routes is not { Count: > 0 })
             return true;
 
         var routeTable = InlineRouteTable.For(server, transparent);
-        if (routeTable is not null)
-        {
-            return routeTable.HasEligibleRoute && !routeTable.HasUnmatchableRoute;
-        }
-
-        return ReverseProxyFastPath.IsForwardHostEquivalentCached(
-            endPoint,
-            routes,
-            server.ReverseProxy.ClusterManager?.Snapshot,
-            transparent.ForwardHost,
-            transparent.ForwardPort ?? 80);
+        return routeTable is not null && routeTable.HasEligibleRoute && !routeTable.HasUnmatchableRoute;
     }
 
     private static H1FlatModeKind ResolveMode(ProxyEndPoint endPoint, ConnectRequest? connectRequest, bool originIsHttps)
