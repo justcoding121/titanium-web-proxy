@@ -200,8 +200,9 @@ public partial class ProxyServer
             keysTransferred = true;
             var recordStream = new TlsRecordLayerStream(detach);
             clientStream = new HttpClientStream(this, clientConnection, recordStream, BufferPool, cancellationToken);
+            var isHttps = endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
             await HandleHttpSessionRequest(endPoint, clientStream, cancellationTokenSource,
-                prefetchConnectionTask: null, isHttps: false, upstreamHttpProtocol: null);
+                prefetchConnectionTask: null, isHttps: isHttps, upstreamHttpProtocol: null);
         }
         catch (Exception ex)
         {
