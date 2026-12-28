@@ -222,6 +222,46 @@ public sealed class TcpConnectionPoolStressTests
     }
 
     [TestMethod]
+    [Timeout(10000)]
+    public async Task ImmediateForceClose_DisposesSocketAndBufferWithoutTheOneSecondDelay()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        proxy.EnableConnectionPool = true;
+        var factory = proxy.TcpConnectionFactory;
+        var (local, peer) = Pair();
+        try
+        {
+            var stream = new HttpServerStream(proxy, new NetworkStream(local, ownsSocket: true), proxy.BufferPool, CancellationToken.None);
+            var connection = new LeaseProbe(proxy, local, stream, "pool-immediate");
+            await factory.Release(connection, close: true, immediateClose: true);
+
+            Assert.AreEqual(1, connection.DisposeCount);
+            Assert.IsTrue(connection.IsClosed, "the force-closed origin stream is closed synchronously");
+            Assert.IsFalse(factory.TryRentPooled(proxy, "pool-immediate", null, out _));
+
+            peer.ReceiveTimeout = 500;
+            var observedClosed = false;
+            try
+            {
+                observedClosed = peer.Receive(new byte[1], SocketFlags.None) == 0;
+            }
+            catch (SocketException)
+            {
+                observedClosed = true;
+            }
+
+            Assert.IsTrue(observedClosed, "the peer observes the closed socket immediately");
+            Assert.AreEqual(1, connection.DisposeCount, "a later sweep must not dispose the connection twice");
+            factory.EvictStalePooledConnections();
+            factory.ClearPools();
+        }
+        finally
+        {
+            peer.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task DefensivePoolBranchesDisposeExactlyOnce()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);

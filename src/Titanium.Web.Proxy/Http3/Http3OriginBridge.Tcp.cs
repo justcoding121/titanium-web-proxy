@@ -641,7 +641,7 @@ internal static partial class Http3OriginBridge
     {
         if (connection == null)
             return;
-        var pending = server.TcpConnectionFactory.Release(connection, close);
+        var pending = server.TcpConnectionFactory.Release(connection, close, immediateClose: close);
         if (!pending.IsCompleted)
             pending.GetAwaiter().GetResult();
     }

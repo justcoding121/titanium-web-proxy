@@ -2398,7 +2398,7 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     /// <param name="connection">The Tcp server connection to return.</param>
     /// <param name="close">Should we just close the connection instead of reusing?</param>
-    internal Task Release(TcpServerConnection? connection, bool close = false)
+    internal Task Release(TcpServerConnection? connection, bool close = false, bool immediateClose = false)
     {
         if (connection == null) return Task.CompletedTask;
 
@@ -2410,7 +2410,10 @@ internal partial class TcpConnectionFactory : IDisposable
 
         if (close || _shuttingDown || !CanReturnToPool(connection))
         {
-            ScheduleDisposal(connection);
+            if (immediateClose)
+                DisposeImmediately(connection);
+            else
+                ScheduleDisposal(connection);
             return Task.CompletedTask;
         }
 
@@ -2749,6 +2752,19 @@ internal partial class TcpConnectionFactory : IDisposable
         }
 
         disposalBag.Add(connection);
+    }
+
+    private static void DisposeImmediately(TcpServerConnection connection)
+    {
+        if (!connection.TryScheduleDisposal())
+        {
+            return;
+        }
+
+        // The caller is already finished with this origin connection (dead, reset, or aborted), so
+        // there is no graceful FIN to wait for: close the socket and return the parse buffer now
+        // instead of retaining it in the three-second disposal bag.
+        connection.DisposeImmediate();
     }
 
     private void DrainDisposalBag()

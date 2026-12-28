@@ -241,6 +241,13 @@ public sealed class H3ZeroRentFramingTests
         Assert.IsTrue(H3FlatRequestRunner.ChunkFramingOverhead + H3FlatRequestRunner.MaxInlineChunkPayload <= 65_536,
             "the inline chunk scratch must stay on the SOH");
         Assert.IsTrue(H3FlatRequestRunner.ChunkHeaderMax >= 10, "8 hex digits plus CRLF");
+
+        // The request-body coalescing buffer is smaller so each in-flight POST holds 16 KiB instead of 64 KiB.
+        Assert.AreEqual(16 * 1024, H3FlatRequestRunner.RequestCoalescedBytes);
+        Assert.AreEqual(H3FlatRequestRunner.RequestCoalescedBytes - H3FlatRequestRunner.ChunkFramingOverhead,
+            H3FlatRequestRunner.MaxRequestInlineChunkPayload);
+        Assert.IsTrue(H3FlatRequestRunner.ChunkHeaderMax + H3FlatRequestRunner.MaxRequestInlineChunkPayload
+            <= H3FlatRequestRunner.RequestCoalescedBytes, "the request coalescing buffer stays on the SOH");
     }
 
     [TestMethod]

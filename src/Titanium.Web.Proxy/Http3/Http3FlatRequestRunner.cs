@@ -1127,6 +1127,15 @@ internal sealed class H3FlatRequestRunner
             if (pump.IsFaulted && pump.Exception?.GetBaseException() is Http3StreamException streamError)
                 throw streamError;
 
+            if (Volatile.Read(ref _responseReady) != 0)
+            {
+                // The response already reached the client and the upload ended in a peer reset:
+                // settle cleanly and force-close the half-written origin so no request-body desync
+                // can ever reuse it. No drain read, no Fail(), no stream abort.
+                _closeOrigin = true;
+                return;
+            }
+
             if (!_responseWritten)
                 await WriteH3StatusAsync(502).ConfigureAwait(false);
             if (!pump.IsCompletedSuccessfully)
@@ -1312,6 +1321,8 @@ internal sealed class H3FlatRequestRunner
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             _closeOrigin = true;
+            if (Volatile.Read(ref _responseReady) != 0 || _stream.ClientResetObserved)
+                return;
             throw;
         }
     }
@@ -1344,7 +1355,7 @@ internal sealed class H3FlatRequestRunner
         var origin = _origin?.Stream.Transport;
         if (origin == null)
             return;
-        var pending = ArrayPool<byte>.Shared.Rent(CoalescedResponseBytes);
+        var pending = ArrayPool<byte>.Shared.Rent(RequestCoalescedBytes);
         var filled = 0;
         try
         {
@@ -1388,7 +1399,7 @@ internal sealed class H3FlatRequestRunner
                 if (_frameLength > 0)
                 {
                     var payload = _buf.AsMemory(_frameHeader, _frameLength);
-                    if (payload.Length > MaxInlineChunkPayload)
+                    if (payload.Length > MaxRequestInlineChunkPayload)
                     {
                         if (filled > 0)
                         {
@@ -1401,7 +1412,7 @@ internal sealed class H3FlatRequestRunner
                     }
                     else
                     {
-                        if (filled > 0 && filled + payload.Length > MaxInlineChunkPayload)
+                        if (filled > 0 && filled + payload.Length > MaxRequestInlineChunkPayload)
                         {
                             await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                             await origin.FlushAsync(token).ConfigureAwait(false);
@@ -1410,7 +1421,7 @@ internal sealed class H3FlatRequestRunner
 
                         payload.CopyTo(pending.AsMemory(ChunkHeaderMax + filled));
                         filled += payload.Length;
-                        if (filled >= MaxInlineChunkPayload)
+                        if (filled >= MaxRequestInlineChunkPayload)
                         {
                             await WriteCoalescedChunkAsync(origin, pending, filled).ConfigureAwait(false);
                             await origin.FlushAsync(token).ConfigureAwait(false);
@@ -1441,6 +1452,8 @@ internal sealed class H3FlatRequestRunner
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             _closeOrigin = true;
+            if (Volatile.Read(ref _responseReady) != 0 || _stream.ClientResetObserved)
+                return;
             throw;
         }
         finally
@@ -1451,23 +1464,36 @@ internal sealed class H3FlatRequestRunner
 
     private async Task DrainH3RequestAsync()
     {
-        while (!_token.IsCancellationRequested)
-        {
-            if (!TryTakeFrame(1024 * 1024))
-            {
-                var mem = Writable();
-                if (mem.Length == 0)
-                    return;
-                var n = await _stream.ReadCore(mem, _token).ConfigureAwait(false);
-                if (n == 0)
-                    return;
-                _filled += n;
-                continue;
-            }
+        if (_stream.IsAtReadEnd || _stream.ClientResetObserved)
+            return;
 
-            ConsumeFrameBytes();
-            if (_stream.IsAtReadEnd && _filled == 0)
-                return;
+        try
+        {
+            while (!_token.IsCancellationRequested)
+            {
+                if (!TryTakeFrame(1024 * 1024))
+                {
+                    var mem = Writable();
+                    if (mem.Length == 0)
+                        return;
+                    var n = await _stream.ReadCore(mem, _token).ConfigureAwait(false);
+                    if (n == 0)
+                        return;
+                    _filled += n;
+                    continue;
+                }
+
+                ConsumeFrameBytes();
+                if (_stream.IsAtReadEnd && _filled == 0)
+                    return;
+                if (_stream.ClientResetObserved)
+                    return;
+            }
+        }
+        catch (Exception ex) when (ex is QuicException or IOException or SocketException
+            or ObjectDisposedException or OperationCanceledException)
+        {
+            _closeOrigin = true;
         }
     }
 
@@ -1636,9 +1662,11 @@ internal sealed class H3FlatRequestRunner
     // the LOH. The chunk framing (hex length line + trailing CRLF) is reserved out of the same
     // budget so a coalesced chunk is written from one buffer with no second copy.
     internal const int CoalescedResponseBytes = 64 * 1024;
+    internal const int RequestCoalescedBytes = 16 * 1024;
     internal const int ChunkHeaderMax = 10; // 8 hex digits + CRLF
     internal const int ChunkFramingOverhead = ChunkHeaderMax + 2; // + trailing CRLF
     internal const int MaxInlineChunkPayload = CoalescedResponseBytes - ChunkFramingOverhead;
+    internal const int MaxRequestInlineChunkPayload = RequestCoalescedBytes - ChunkFramingOverhead;
 
     private async Task WriteH3HeadersAsync(bool completeWrites)
     {
@@ -2404,6 +2432,13 @@ internal sealed class H3FlatRequestRunner
 
         _connection = null!;
         _stream = null!;
+        if (_wide)
+        {
+            ArrayPool<byte>.Shared.Return(_buf);
+            _buf = new byte[4096];
+            _wide = false;
+        }
+
         _headers = null;
         _origin = null;
         _qpack = null;
