@@ -78,7 +78,7 @@ public sealed class QuicTimerWakeTests
         IPEndPoint writerDestination = writerIsServer ? client.LocalEndPoint : listener.LocalEndPoint;
         await WaitUntilQuiet(writer, idle, cancel.Token);
         int expectWait = idle <= TimeSpan.Zero ? 1 : 2;
-        await WaitUntilParked(listener, writer, writerIsServer, expectWait, cancel.Token);
+        await WaitUntilParked(listener, writer, writerIsServer, expectWait, idle <= TimeSpan.Zero, cancel.Token);
 
         var hold = new SemaphoreSlim(0, 1);
         peer.HoldForTest = hold;
@@ -181,13 +181,23 @@ public sealed class QuicTimerWakeTests
         QuicConnectionSession writer,
         bool writerIsServer,
         int expectWait,
+        bool expectNoDeadline,
         CancellationToken cancellationToken)
     {
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(3);
         while (DateTimeOffset.UtcNow < limit)
         {
             int wait = writerIsServer ? listener.ReceiveWaitForTest : writer.ReceiveWaitForTest;
-            if (wait == expectWait)
+            if (expectNoDeadline)
+            {
+                // A wait armed for an earlier deadline keeps reporting 2 until it is consumed, even after the
+                // session has no real deadline left. Any parked wait with no armed deadline is the state under test.
+                if (wait != 0 && writer.NextTimeout() is null)
+                {
+                    return;
+                }
+            }
+            else if (wait == expectWait)
             {
                 return;
             }
@@ -198,7 +208,8 @@ public sealed class QuicTimerWakeTests
         throw new AssertFailedException(
             "The receive loop was not parked before the write. wait="
             + (writerIsServer ? listener.ReceiveWaitForTest : writer.ReceiveWaitForTest)
-            + " expect=" + expectWait);
+            + " expect=" + expectWait
+            + " next=" + (writer.NextTimeout()?.ToString("o") ?? "none"));
     }
 
     private static (ManagedQuicListener Listener, FaultOnceTransport Transport) ListenWithTransport(X509Certificate2 certificate)
