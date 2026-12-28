@@ -15,6 +15,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Tcp;
 
@@ -1144,9 +1145,9 @@ public class H1InlineReactorTests
     }
 
     private static (ProxyServer Proxy, TransparentProxyEndPoint Endpoint) StartTlsInline(int originPort,
-        X509Certificate2 cert)
+        X509Certificate2 cert, bool enableHttp2 = false)
     {
-        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = enableHttp2 };
         var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
         {
             ForwardHost = "127.0.0.1",
@@ -1159,13 +1160,21 @@ public class H1InlineReactorTests
         return (proxy, endpoint);
     }
 
-    private static async Task<(TcpClient Tcp, SslStream Ssl)> ConnectTlsAsync(int port)
+    private static async Task<(TcpClient Tcp, SslStream Ssl)> ConnectTlsAsync(int port,
+        List<SslApplicationProtocol>? applicationProtocols = null)
     {
         var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, port);
         var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: true,
             static (_, _, _, _) => true);
-        await ssl.AuthenticateAsClientAsync("localhost");
+        if (applicationProtocols is null)
+            await ssl.AuthenticateAsClientAsync("localhost");
+        else
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                ApplicationProtocols = applicationProtocols,
+            });
         return (tcp, ssl);
     }
 
@@ -4040,9 +4049,10 @@ public class H1InlineReactorTests
             },
             out _, out _, out _));
 
-        // A re-encrypting listener on a server that negotiates HTTP/2 to the origin keeps the session path.
+        // A re-encrypting listener on a server that negotiates HTTP/2 to the origin is still admitted for the
+        // origin-TLS WebSocket path: the inline origin dial pins HTTP/1.1 ALPN.
         using var h2Reencrypt = new ProxyServer(false, false, false) { EnableHttp2 = true };
-        Assert.IsFalse(H1InlineEndpoint.IsEligible(h2Reencrypt,
+        Assert.AreEqual(IsInlineHost, H1InlineEndpoint.IsEligible(h2Reencrypt,
             new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
             {
                 ForwardHost = "127.0.0.1",
@@ -4089,7 +4099,7 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
-    public void IsEligible_RejectsAReencryptingListenerAndAnHttp2Origin()
+    public void IsEligible_AdmitsAnHttp1OriginLaneWhenHttp2IsEnabled()
     {
         if (!IsInlineHost)
         {
@@ -4109,16 +4119,24 @@ public class H1InlineReactorTests
             },
             out _, out _, out _));
 
-        // A server that negotiates HTTP/2 to the origin needs an h2 handshake the relay does not own either.
+        // A server that enables HTTP/2 still admits an HTTP/1 origin lane: the inline relay builds only HTTP/1.1
+        // and the session path owns the client's h2 ALPN / h2c handshake.
         using var h2Server = new ProxyServer(false, false, false) { EnableHttp2 = true };
-        Assert.IsFalse(H1InlineEndpoint.IsEligible(h2Server,
-            new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
-            {
-                ForwardHost = "127.0.0.1",
-                ForwardPort = 80,
-                ForwardCleartext = true,
-            },
-            out _, out _, out _));
+        var cleartext = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(h2Server, cleartext, out var host, out var port, out var lane),
+            "an HTTP/1 origin lane is admitted while EnableHttp2 is true");
+        Assert.AreEqual("127.0.0.1", host);
+        Assert.AreEqual(80, port);
+        Assert.IsFalse(lane.OriginHttps);
+
+        // Origin lanes that force h2 or h3 still keep the session path.
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(h2Server, cleartext, null, UpstreamHttpProtocol.Http2));
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(h2Server, cleartext, null, UpstreamHttpProtocol.Http3));
     }
 
     [TestMethod]
@@ -4189,14 +4207,394 @@ public class H1InlineReactorTests
     }
 
     [TestMethod]
-    public void HasInlineBlockingFeature_IncludesAnHttp2OriginPreference()
+    public void HasInlineBlockingFeature_DoesNotIncludeAnHttp2OriginPreference()
     {
         using var server = new ProxyServer(false, false, false) { EnableHttp2 = true };
-        Assert.IsTrue(server.HasInlineBlockingFeature,
-            "an HTTP/2 origin preference is not something the relay builds, so it blocks inline");
+        Assert.IsFalse(server.HasInlineBlockingFeature,
+            "the ALPN gate decides per connection, so EnableHttp2 alone no longer blocks inline");
 
         using var plain = new ProxyServer(false, false, false) { EnableHttp2 = false };
         Assert.IsFalse(plain.HasInlineBlockingFeature);
+
+        // A real blocking feature still keeps the session path.
+        server.BeforeRequest += static (_, _) => Task.CompletedTask;
+        Assert.IsTrue(server.HasInlineBlockingFeature);
+    }
+
+    [TestMethod]
+    public void InlineAdmitsProtocol_AdmitsHttp11AndNoAlpnAndRefusesEverythingElse()
+    {
+        Assert.IsTrue(ProxyServer.InlineAdmitsProtocol(SslApplicationProtocol.Http11));
+        Assert.IsTrue(ProxyServer.InlineAdmitsProtocol(default),
+            "no ALPN negotiated means cleartext HTTP/1 or a TLS client that omitted the extension");
+        Assert.IsFalse(ProxyServer.InlineAdmitsProtocol(SslApplicationProtocol.Http2));
+        Assert.IsFalse(ProxyServer.InlineAdmitsProtocol(SslApplicationProtocol.Http3));
+        Assert.IsFalse(ProxyServer.InlineAdmitsProtocol(new SslApplicationProtocol("spdy/3")));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TryHandOffManagedTlsToInline_WithHttp2Enabled_GatesOnNegotiatedAlpn()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        server.AddEndPoint(endpoint);
+        server.Start();
+        Socket? acceptedClient = null;
+        var handedOff = false;
+        try
+        {
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            var acceptedSocket = pairListener.AcceptSocket();
+            acceptedClient = acceptedSocket;
+            using var connection = new TcpClientConnection(server, acceptedSocket);
+            var serverTransport = connection.GetStream();
+            using var managed = new TlsStream(serverTransport, leaveInnerStreamOpen: false);
+            using var clientSsl = new SslStream(pairClient.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+            });
+            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            // h2 (or an unknown protocol) is declined before keys are detached or bytes consumed; a subsequent
+            // h1.1 handoff still succeeds, which proves the h2 check did not detach the traffic keys.
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http2;
+            Assert.IsFalse(server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out var fallback));
+            Assert.IsNull(fallback);
+
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http11;
+            handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out fallback);
+            Assert.IsTrue(handedOff,
+                "an http/1.1 connection proceeds past the ALPN gate and hands off");
+            Assert.IsNull(fallback);
+
+            // The reactor now owns the client descriptor; disposing the invalidated Socket after the transfer
+            // spins in the runtime's socket close path until its ref drops, so the test must leave it alone.
+        }
+        finally
+        {
+            if (acceptedClient is not null && !handedOff)
+            {
+                acceptedClient.Dispose();
+            }
+
+            server.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task TryHandOffManagedTlsToInline_PeekWrapperWithHttp2Alpn_LeavesStreamUntouched()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        server.AddEndPoint(endpoint);
+        server.Start();
+        try
+        {
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            using var pairAccepted = pairListener.AcceptTcpClient();
+            using var connection = new TcpClientConnection(server, pairAccepted.Client);
+            var transport = connection.GetStream();
+            var peek = new HttpClientStream(server, connection, transport, server.BufferPool,
+                CancellationToken.None);
+            using var managed = new TlsStream(peek, leaveInnerStreamOpen: false);
+            using var clientSsl = new SslStream(pairClient.GetStream(), leaveInnerStreamOpen: false,
+                static (_, _, _, _) => true);
+            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            });
+            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            byte[] payload = "GET /h2 HTTP/1.1\r\nHost: localhost\r\n\r\n"u8.ToArray();
+            await clientSsl.WriteAsync(payload);
+            await clientSsl.FlushAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(await peek.PeekByteAsync(0, cts.Token) > 0,
+                "the client's first record should sit unread in the peek wrapper");
+            Assert.IsTrue(peek.DataAvailable);
+
+            connection.NegotiatedApplicationProtocol = managed.NegotiatedApplicationProtocol;
+            Assert.AreEqual(SslApplicationProtocol.Http2, connection.NegotiatedApplicationProtocol);
+            Assert.IsFalse(server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out var fallback),
+                "an h2 connection belongs to the HTTP/2 session handler and must not be handed off");
+            Assert.IsNull(fallback);
+            Assert.IsTrue(peek.DataAvailable, "a declined h2 handoff must not consume buffered bytes");
+
+            byte[] got = new byte[payload.Length];
+            int filled = 0;
+            while (filled < got.Length)
+            {
+                int read = await managed.ReadAsync(got.AsMemory(filled), cts.Token);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                filled += read;
+            }
+
+            Assert.AreEqual(payload.Length, filled, "the h2 session path must still decrypt the record");
+            CollectionAssert.AreEqual(payload, got);
+        }
+        finally
+        {
+            server.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task TryHandOffManagedTlsToInline_PeekWrapperDecline_PreservesBufferedCiphertext()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("The epoll handoff reactor is Linux-only.");
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        Assert.IsTrue(H1InlineEndpoint.IsEligible(proxy, endpoint, out var host, out var port, out var lane));
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Parse(host), port, lane);
+        var reactor = CreateUnstartedReactor(proxy, inlineEndpoint, createWake: false);
+        SetInlineReactor(proxy, reactor);
+        (Socket clientSocket, Socket serverSocket) = PairSockets();
+        using var connection = new TcpClientConnection(proxy, serverSocket);
+        try
+        {
+            var transport = connection.GetStream();
+            var peek = new HttpClientStream(proxy, connection, transport, proxy.BufferPool, CancellationToken.None);
+            using var serverTls = new TlsStream(peek, leaveInnerStreamOpen: false);
+            using var clientNetwork = new NetworkStream(clientSocket, ownsSocket: true);
+            using var clientSsl = new SslStream(clientNetwork, leaveInnerStreamOpen: true,
+                static (_, _, _, _) => true);
+            var serverAuth = serverTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+            });
+            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            byte[] payload = "GET /decline HTTP/1.1\r\nHost: localhost\r\n\r\n"u8.ToArray();
+            await clientSsl.WriteAsync(payload);
+            await clientSsl.FlushAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(await peek.PeekByteAsync(0, cts.Token) > 0,
+                "the client's first record should sit unread in the peek wrapper");
+
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http11;
+            Assert.IsFalse(proxy.TryHandOffManagedTlsToInline(endpoint, connection, serverTls, out var fallback),
+                "a reactor with no wake event declines the handoff");
+            Assert.IsNotNull(fallback, "a declined handoff returns a record-layer fallback stream");
+            byte[] got = new byte[payload.Length];
+            int filled = 0;
+            while (filled < got.Length)
+            {
+                int read = await fallback.ReadAsync(got.AsMemory(filled), cts.Token);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                filled += read;
+            }
+
+            Assert.AreEqual(payload.Length, filled,
+                "the fallback must decrypt the bytes buffered in the peek wrapper");
+            CollectionAssert.AreEqual(payload, got);
+            await fallback.DisposeAsync();
+        }
+        finally
+        {
+            CloseReactor(reactor);
+            clientSocket.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task TlsHttp11Client_IsRelayedInlineWhenHttp2Enabled()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        using var cert = CreateOriginCert();
+        await using var origin = await InlineOrigin.Start();
+        var (proxy, endpoint) = StartTlsInline(origin.Port, cert, enableHttp2: true);
+        try
+        {
+            ResetCounters();
+            var (tcp, ssl) = await ConnectTlsAsync(endpoint.Port,
+                new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 });
+            using (tcp)
+            await using (ssl)
+            {
+                Assert.AreEqual(SslApplicationProtocol.Http11, ssl.NegotiatedApplicationProtocol);
+                await WriteAsync(ssl, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                var response = await ReadResponseAsync(ssl);
+                Assert.AreEqual(200, response.Status);
+                Assert.AreEqual("ping", Encoding.ASCII.GetString(response.Body));
+            }
+
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+                $"a TLS HTTP/1.1 connection must be relayed inline when EnableHttp2 is true, saw {H1InlineReactor.Exchanges}");
+            Assert.AreEqual(0, H1InlineReactor.Handoffs);
+            Assert.AreEqual(1, origin.RequestCount);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Http11Client_IsRelayedInlineWhenHttp2Enabled()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port, enableHttp2: true);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = await ReadResponseAsync(stream);
+        Assert.AreEqual(200, response.Status);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "a cleartext HTTP/1 connection must still be relayed inline when EnableHttp2 is true");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CleartextH2cUpgrade_IsHandedOffWhenHttp2Enabled()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port, enableHttp2: true);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream,
+            "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\n" +
+            "HTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "an h2c upgrade must be handed off to the session path, never relayed as HTTP/1");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CleartextHttp2PriorKnowledgePreface_IsHandedOffWhenHttp2Enabled()
+    {
+        if (!RequireInlineHost())
+        {
+            return;
+        }
+
+        await using var origin = await InlineOrigin.Start();
+        using var proxy = StartInline(origin.Port, enableHttp2: true);
+        ResetCounters();
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        await using var stream = client.GetStream();
+
+        await WriteAsync(stream, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
+            "the HTTP/2 prior-knowledge preface must be handed off to the session path");
+        Assert.AreEqual(0, H1InlineReactor.Exchanges);
     }
 
     [TestMethod]
@@ -5439,9 +5837,9 @@ public class H1InlineReactorTests
         return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
     }
 
-    private static StartedInlineProxy StartInline(int originPort)
+    private static StartedInlineProxy StartInline(int originPort, bool enableHttp2 = false)
     {
-        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = enableHttp2 };
         var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
         {
             ForwardHost = "127.0.0.1",

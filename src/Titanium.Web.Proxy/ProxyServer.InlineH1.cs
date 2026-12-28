@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -55,11 +56,7 @@ public partial class ProxyServer
         || ProxyAuthenticationRequired
         || LiteAccessLogSink != null
         || UpStreamHttpProxy != null
-        || UpStreamHttpsProxy != null
-        // The relay builds a cleartext HTTP/1 request head and nothing else, so an origin HTTP/2 preference on the
-        // server means the session path owns every exchange. Without this a listener started with HTTP/2 enabled
-        // relayed plaintext to an origin that expected h2, and the client waited for a response that never came.
-        || EnableHttp2;
+        || UpStreamHttpsProxy != null;
 
     /// <summary>
     ///     True when this listener's own configuration puts it outside the inline relay. These conditions live on the
@@ -76,14 +73,22 @@ public partial class ProxyServer
         || endPoint.HasBeforeHttpAuthenticateHandlers;
 
     /// <summary>
+    ///     True when the negotiated application protocol can be served by the inline HTTP/1 relay: ALPN
+    ///     <c>http/1.1</c>, or no ALPN negotiated (cleartext HTTP/1, or a TLS client that omitted the extension).
+    ///     Any <c>h2</c> or unknown protocol returns false so the connection keeps the session path untouched.
+    /// </summary>
+    internal static bool InlineAdmitsProtocol(SslApplicationProtocol negotiated) =>
+        negotiated == SslApplicationProtocol.Http11 || negotiated == default;
+
+    /// <summary>
     ///     True when a re-encrypting listener can run the origin-TLS WebSocket path inline: it terminates TLS on the
-    ///     managed stack, does not negotiate HTTP/2 to the origin, and carries no per-request authenticate callback.
+    ///     managed stack and carries no per-request authenticate callback. The origin leg pins HTTP/1.1 ALPN for the
+    ///     inline dial, so a server-level HTTP/2 preference does not change what this path negotiates.
     /// </summary>
     internal bool IsOriginTlsWsEligible(TransparentBaseProxyEndPoint endPoint) =>
         !endPoint.ForwardCleartext
         && endPoint.DecryptSsl
         && UseManagedTlsStack
-        && !EnableHttp2
         && !endPoint.HasBeforeSslAuthenticateHandlers
         && !endPoint.HasBeforeHttpAuthenticateHandlers;
 

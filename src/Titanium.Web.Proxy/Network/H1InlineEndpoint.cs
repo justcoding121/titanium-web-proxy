@@ -162,10 +162,10 @@ internal sealed class H1InlineEndpoint
 
     private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent)
     {
-        // A server that negotiates HTTP/2 to the origin would need an h2 handshake this state machine does not build.
-        // A per-request authenticate callback needs a seam this path does not have, so it also keeps the session path.
-        if (server.EnableHttp2
-            || transparent.HasBeforeSslAuthenticateHandlers
+        // A per-request authenticate callback needs a seam this path does not have, so it keeps the session path.
+        // HTTP/2 is decided per connection by the ALPN gate on TLS handoff and by the cleartext upgrade/preface
+        // checks, so a server with EnableHttp2 enabled still admits its HTTP/1-origin lanes here.
+        if (transparent.HasBeforeSslAuthenticateHandlers
             || transparent.HasBeforeHttpAuthenticateHandlers)
         {
             return false;

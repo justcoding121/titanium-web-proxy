@@ -61,6 +61,13 @@ public partial class ProxyServer
             return false;
         }
 
+        // A connection that negotiated h2 (or an unknown protocol) belongs to the HTTP/2 session handler. Decline
+        // before detaching keys or consuming any bytes so the session path receives the stream untouched.
+        if (clientConnection is null || !InlineAdmitsProtocol(clientConnection.NegotiatedApplicationProtocol))
+        {
+            return false;
+        }
+
         var socket = clientConnection.ClientSocket;
         if (socket is null)
         {
@@ -73,12 +80,23 @@ public partial class ProxyServer
             return false;
         }
 
+        // The EnableHttp2 TLS path peeks the ClientHello through an HttpClientStream wrapper. Detach its
+        // unread read-ahead and raw transport so the reactor starts at the same byte boundary the TLS
+        // stream did, and so the epoll/io_uring release targets the real socket transport underneath.
+        byte[] wrapperBuffered = Array.Empty<byte>();
+        var transport = detach.Transport;
+        if (transport is HttpStream peekStream)
+        {
+            transport = peekStream.DetachTransportForHandoff(out wrapperBuffered);
+        }
+
         // Hand the original descriptor to the reactor rather than a dup. The reactor owns and closes it
         // when the connection ends; the session path relinquishes ownership below so it never closes the
         // shared socket out from under the reactor.
         var fd = (int)socket.Handle;
-        var cipher = new byte[detach.CiphertextTail.Length];
+        var cipher = new byte[detach.CiphertextTail.Length + wrapperBuffered.Length];
         detach.CiphertextTail.Span.CopyTo(cipher);
+        wrapperBuffered.AsSpan().CopyTo(cipher.AsSpan(detach.CiphertextTail.Length));
         var plain = new byte[detach.PlaintextTail.Length];
         detach.PlaintextTail.Span.CopyTo(plain);
 
@@ -87,7 +105,7 @@ public partial class ProxyServer
         // descriptor, or io_uring would consume the client's next record and the reactor would never see
         // readiness. The held bytes arrived after CiphertextTail, so they follow it in the handoff.
         byte[] drained = Array.Empty<byte>();
-        if (detach.Transport is LinuxIoUringStream uring)
+        if (transport is LinuxIoUringStream uring)
         {
             uring.ReleaseRegistrationForHandoff(out drained);
         }
@@ -118,13 +136,24 @@ public partial class ProxyServer
             // original socket through the detached record layer. If the io_uring registration was already
             // released for the handoff, re-open a transport over the still-open socket and re-inject the
             // read-ahead bytes so the record layer decrypts from the correct boundary.
-            if (detach.Transport is LinuxIoUringStream)
+            if (transport is LinuxIoUringStream)
             {
                 detach.ReplaceTransport(TcpTransportFactory.CreateTcpTransport(
                     socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers()));
             }
+            else if (!ReferenceEquals(transport, detach.Transport))
+            {
+                detach.ReplaceTransport(transport);
+            }
 
-            detach.PrependCiphertext(drained);
+            if (wrapperBuffered.Length + drained.Length > 0)
+            {
+                var pending = new byte[wrapperBuffered.Length + drained.Length];
+                wrapperBuffered.AsSpan().CopyTo(pending);
+                drained.AsSpan().CopyTo(pending.AsSpan(wrapperBuffered.Length));
+                detach.PrependCiphertext(pending);
+            }
+
             fallbackStream = new TlsRecordLayerStream(detach);
             return false;
         }
@@ -134,7 +163,7 @@ public partial class ProxyServer
         // socket (disposing an invalidated Socket hangs).
         clientConnection.SocketOwnershipTransferred = true;
         socket.SafeHandle.SetHandleAsInvalid();
-        if (detach.Transport is LinuxEpollStream epoll)
+        if (transport is LinuxEpollStream epoll)
         {
             epoll.ReleaseRegistrationForHandoff();
         }

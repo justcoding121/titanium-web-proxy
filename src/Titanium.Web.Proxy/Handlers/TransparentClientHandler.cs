@@ -470,8 +470,17 @@ public partial class ProxyServer
                                 Certificates.ClientCertificateHandshake.Capture(clientStream.Connection, managed.RemoteCertificate, managedCertMode);
                                 RecordClientHandshakeSuccess(httpsHostName);
                                 clientStream.Connection.NegotiatedApplicationProtocol = managed.NegotiatedApplicationProtocol;
-                                clientStream = new HttpClientStream(this, clientStream.Connection, managed, BufferPool,
-                                    cancellationToken);
+                                clientStream.Connection.SslProtocol = managed.SslProtocol;
+                                var managedConnection = clientStream.Connection;
+                                if (TryHandOffManagedTlsToInline(endPoint, managedConnection, managed,
+                                        out var peekInlineFallback))
+                                {
+                                    await managed.DisposeAsync();
+                                    return;
+                                }
+
+                                clientStream = new HttpClientStream(this, managedConnection,
+                                    peekInlineFallback ?? (Stream)managed, BufferPool, cancellationToken);
                                 isHttps = !endPoint.ForwardCleartext;
                             }
                             catch
