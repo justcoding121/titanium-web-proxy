@@ -4089,7 +4089,20 @@ public sealed class H3OneThreadLoopHttpTests
                     }
                 }
 
-                var buf = new byte[_slowRead ? 512 : 8192];
+                if (_slowRead)
+                {
+                    // Keep the window small so the proxy's large request write blocks and resumes,
+                    // and drain in 4 KiB reads so the slow path stays well below the 30 s QUIC idle timeout.
+                    try
+                    {
+                        client.Client.ReceiveBufferSize = 32 * 1024;
+                    }
+                    catch (SocketException)
+                    {
+                    }
+                }
+
+                var buf = new byte[_slowRead ? 4096 : 8192];
                 var filled = 0;
                 var served = 0;
                 while (true)
@@ -4112,7 +4125,7 @@ public sealed class H3OneThreadLoopHttpTests
                         await Task.Delay(2, _cts.Token);
                     }
 
-                    var readWindow = _slowRead ? Math.Min(512, buf.Length - filled) : buf.Length - filled;
+                    var readWindow = _slowRead ? Math.Min(4096, buf.Length - filled) : buf.Length - filled;
                     var n = await stream.ReadAsync(buf.AsMemory(filled, readWindow), _cts.Token);
                     if (n == 0)
                     {
