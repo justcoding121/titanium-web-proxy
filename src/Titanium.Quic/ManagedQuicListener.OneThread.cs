@@ -30,6 +30,9 @@ public sealed partial class ManagedQuicListener
 
     private OneThreadLoop[]? _oneThreadLoops;
 
+    // Read once when the loops start. The loop checks it every 32 turns, and an env lookup per check costs a lock in the runtime.
+    private string? _loopCountsPath;
+
     /// <summary>Test hook. True when this listener is running the one-thread loops.</summary>
     internal bool OneThreadActiveForTest => _oneThreadLoops is not null;
 
@@ -98,6 +101,7 @@ public sealed partial class ManagedQuicListener
         }
 
         var loops = new OneThreadLoop[_shards.Length];
+        _loopCountsPath = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
         try
         {
             for (int i = 0; i < _shards.Length; i++)
@@ -157,9 +161,9 @@ public sealed partial class ManagedQuicListener
         }
     }
 
-    private static void DumpLoopCounts(OneThreadLoop[] loops)
+    private void DumpLoopCounts(OneThreadLoop[] loops)
     {
-        string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
+        string? path = _loopCountsPath;
         if (string.IsNullOrEmpty(path))
         {
             return;
@@ -1856,7 +1860,7 @@ public sealed partial class ManagedQuicListener
                     QuicConnectionSession session = _scratchProgress[i];
                     if (_pausedBySession.TryGetValue(session, out List<Action>? writers) && writers.Count > 0)
                     {
-                        ran |= ResumeSessionWriters(writers);
+                        ran |= ResumeSessionWriters(session, writers);
                     }
                 }
             }
@@ -1900,12 +1904,13 @@ public sealed partial class ManagedQuicListener
             }
         }
 
-        private bool ResumeSessionWriters(List<Action> writers)
+        private bool ResumeSessionWriters(QuicConnectionSession session, List<Action> writers)
         {
             _scratchPausedWriters.Clear();
             _scratchPausedWriters.AddRange(writers);
             writers.Clear();
             _pausedWriterCount -= _scratchPausedWriters.Count;
+            session.NoteLoopPausedWriter(-_scratchPausedWriters.Count);
             try
             {
                 for (int i = 0; i < _scratchPausedWriters.Count; i++)
@@ -2230,6 +2235,14 @@ public sealed partial class ManagedQuicListener
         {
             DateTimeOffset now = TimeProvider.System.GetUtcNow();
             long nowTicks = now.UtcTicks;
+            if (Volatile.Read(ref _deadlineDirty) == 0
+                && Volatile.Read(ref _cachedMin) > nowTicks
+                && Volatile.Read(ref _cleanupDirty) == 0)
+            {
+                // Fast path: a clean, future deadline cache means no timer can be due. The gate is only needed when it changes.
+                return;
+            }
+
             lock (_deadlineGate)
             {
                 Interlocked.Increment(ref _deadlineGateAcquires);
