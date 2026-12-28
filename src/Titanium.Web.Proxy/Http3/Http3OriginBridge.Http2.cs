@@ -211,6 +211,11 @@ internal static partial class Http3OriginBridge
         Func<SessionEventArgs> coldOpenSessionFactory,
         CancellationToken cancellationToken)
     {
+        // Warm pool hit: return before building the cold-open async closure/delegate, so a warm
+        // request allocates neither the closure nor the Task state machine for the open lambda.
+        if (server.Http2OriginConnectionPool.TryRentWarm(target.PoolKey) is { } warm)
+            return warm;
+
         return await server.Http2OriginConnectionPool.RentAsync(target.PoolKey, async ct =>
         {
             // Cold open only: build a throwaway SessionEventArgs for TcpConnectionFactory cert hooks.

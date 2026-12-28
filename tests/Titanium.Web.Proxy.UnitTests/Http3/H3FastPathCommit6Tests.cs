@@ -344,6 +344,43 @@ public class H3FastPathCommit6Tests
     }
 
     [TestMethod]
+    public void DirectCapture_ByteSpanHeaders_EncodeStaticAndLiteralNames()
+    {
+        var capture = new H3H2QpackCapture();
+        capture.Begin(default);
+        Add(capture, ":status", "200");
+        Add(capture, "content-type", "text/css");
+        Add(capture, "content-length", "2");
+        Add(capture, "x-byte-span", "value-from-bytes");
+        capture.Finish();
+
+        var headers = QpackDecoder.Decode(capture.Block);
+        Assert.AreEqual("200", Value(headers, ":status"));
+        Assert.AreEqual("text/css", headers.First(h => h.Name == "content-type").Value);
+        Assert.AreEqual("2", headers.First(h => h.Name == "content-length").Value);
+        Assert.AreEqual("value-from-bytes", headers.First(h => h.Name == "x-byte-span").Value);
+        Assert.AreEqual(2, capture.ContentLength);
+
+        var builder = QpackEncoder.RentResponseBlockBuilder(200, context: null);
+        try
+        {
+            builder.AddHeader("content-type"u8, "text/plain"u8);
+            builder.AddHeader("x-span"u8, "literal-value"u8);
+            builder.AddHeader("cache-control"u8, "no-store");
+            builder.AddHeader("x-span-string"u8, "patched");
+            var decoded = QpackDecoder.Decode(builder.Finish());
+            Assert.AreEqual("text/plain", decoded.First(h => h.Name == "content-type").Value);
+            Assert.AreEqual("literal-value", decoded.First(h => h.Name == "x-span").Value);
+            Assert.AreEqual("no-store", decoded.First(h => h.Name == "cache-control").Value);
+            Assert.AreEqual("patched", decoded.First(h => h.Name == "x-span-string").Value);
+        }
+        finally
+        {
+            builder.Dispose();
+        }
+    }
+
+    [TestMethod]
     public void DirectCapture_SetAndAppendReplaceAPresentHeader_AndRejectsABadLength()
     {
         var bad = new H3H2QpackCapture();

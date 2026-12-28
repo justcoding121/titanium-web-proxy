@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace Titanium.Http3;
 
@@ -119,6 +120,7 @@ public static class QpackStaticTable
 
     private static readonly Dictionary<(string Name, string Value), int> ExactIndex = BuildExactIndex();
     private static readonly Dictionary<string, int> NameOnlyIndex = BuildNameOnlyIndex();
+    private static readonly (byte[] Utf8, int Index)[] NameOnlyUtf8 = BuildNameOnlyUtf8();
 
     private static Dictionary<(string, string), int> BuildExactIndex()
     {
@@ -136,6 +138,20 @@ public static class QpackStaticTable
         return names;
     }
 
+    private static (byte[] Utf8, int Index)[] BuildNameOnlyUtf8()
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var names = new List<(byte[] Utf8, int Index)>(NameOnlyIndex.Count);
+        for (var i = 0; i < Entries.Length; i++)
+        {
+            if (!seen.Add(Entries[i].Name))
+                continue;
+            names.Add((Encoding.ASCII.GetBytes(Entries[i].Name), i));
+        }
+
+        return names.ToArray();
+    }
+
     /// <summary>Exact static-table index, or -1.</summary>
     public static int FindExact(string name, string value) =>
         ExactIndex.TryGetValue((name, value), out var i) ? i : -1;
@@ -143,4 +159,16 @@ public static class QpackStaticTable
     /// <summary>First static-table index for <paramref name="name"/>, or -1.</summary>
     public static int FindName(string name) =>
         NameOnlyIndex.TryGetValue(name, out var i) ? i : -1;
+
+    /// <summary>First static-table index for an ASCII header name without allocating a string, or -1.</summary>
+    internal static int FindName(ReadOnlySpan<byte> name)
+    {
+        foreach (var (utf8, index) in NameOnlyUtf8)
+        {
+            if (utf8.Length == name.Length && name.SequenceEqual(utf8))
+                return index;
+        }
+
+        return -1;
+    }
 }

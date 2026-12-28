@@ -250,7 +250,23 @@ internal sealed partial class Http2OriginConnection
 
     private static async Task<H3H2DirectResult> CollectDirectAsync(PendingStream pending, CancellationToken cancellationToken)
     {
-        await pending.HeadersReceived.Task.WaitAsync(cancellationToken);
+        // Headers usually land before the caller collects. Skip Task.WaitAsync's per-request
+        // CancellationPromise on that fast path; otherwise register the token against the TCS directly.
+        var headersTask = pending.HeadersReceived.Task;
+        if (!headersTask.IsCompletedSuccessfully)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                await headersTask.ConfigureAwait(false);
+            }
+            else
+            {
+                using var registration = cancellationToken.UnsafeRegister(
+                    static (state, ct) => ((PendingStream)state!).CancelHeaders(ct), pending);
+                await headersTask.ConfigureAwait(false);
+            }
+        }
+
         var status = pending.DirectStatus == 0 ? 502 : pending.DirectStatus;
         var qpack = pending.DirectQpackBlock ?? QpackEncoder.Encode(
             [(":status", Titanium.Http3.QpackEncoder.StatusCodeToString(status))]);

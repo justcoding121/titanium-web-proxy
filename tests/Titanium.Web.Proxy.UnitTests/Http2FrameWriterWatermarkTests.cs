@@ -12,6 +12,39 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class Http2FrameWriterWatermarkTests
 {
     [TestMethod]
+    public async Task DisposeAsync_AfterIdleDrain_WaitsWithCancellationTokenNoneAndCompletesCleanly()
+    {
+        await using var output = new RecordingStream();
+        var writer = new Http2FrameWriter(output);
+
+        // Let the drain park in WaitToReadAsync before shutdown.
+        await Task.Delay(50);
+        var dispose = writer.DisposeAsync().AsTask();
+        var completed = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(5)));
+
+        Assert.AreSame(dispose, completed, "clean shutdown must not hang on the idle channel wait");
+        await dispose;
+        Assert.IsTrue(writer.Completion.IsCompleted, "the drain must finish on clean shutdown");
+        Assert.AreEqual(0, writer.PendingFrameCount);
+    }
+
+    [TestMethod]
+    public async Task DisposeAsync_FlushesQueuedFrameBeforeCleanShutdown()
+    {
+        await using var output = new RecordingStream();
+        var writer = new Http2FrameWriter(output);
+        var rented = ArrayPool<byte>.Shared.Rent(8);
+        rented.AsSpan(0, 3).Fill(7);
+        writer.EnqueueRented(rented, 3, flushImmediately: true);
+
+        await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsTrue(writer.Completion.IsCompletedSuccessfully, "the drain must exit cleanly after flushing");
+        Assert.AreEqual(3, output.Written.Length);
+        Assert.AreEqual(0, writer.PendingFrameCount);
+    }
+
+    [TestMethod]
     public async Task EnqueueAgainstStalledDrain_RaisesHighWaterPastSoftThreshold()
     {
         await using var stall = new StallStream();

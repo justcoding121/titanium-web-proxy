@@ -2045,21 +2045,6 @@ internal sealed class H3FlatRequestRunner
             request.IsBodyReceived = true;
         }
 
-        var originAuthorityHost = _authority!;
-        if (originAuthorityHost.Length > 0 && originAuthorityHost[0] == '[')
-        {
-            // Bracketed IPv6 authority, with or without a port: [::1] or [::1]:8080.
-            var closing = originAuthorityHost.IndexOf(']');
-            if (closing > 0)
-                originAuthorityHost = originAuthorityHost[1..closing];
-        }
-        else
-        {
-            var colon = originAuthorityHost.LastIndexOf(':');
-            if (colon > 0 && int.TryParse(originAuthorityHost.AsSpan(colon + 1), out _))
-                originAuthorityHost = originAuthorityHost[..colon];
-        }
-
         var fwd = _h2Fwd ??= new H3H2FastForward();
         fwd.Reset();
         fwd.Request = request;
@@ -2067,7 +2052,6 @@ internal sealed class H3FlatRequestRunner
         fwd.CustomUpStreamProxy = auth.CustomUpStreamProxy;
         fwd.UpStreamEndPoint = server.UpStreamEndPoint;
         fwd.MaxBufferedBodyBytes = server.MaxBufferedBodyBytes;
-        fwd.OriginAuthorityHost = originAuthorityHost;
         fwd.SmallBody = body;
         Interlocked.Increment(ref H3SessionlessDispatch.Exchanges);
         if (body != null)

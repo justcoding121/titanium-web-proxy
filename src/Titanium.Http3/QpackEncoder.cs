@@ -124,6 +124,14 @@ internal static class QpackEncoder
         internal void AddHeader(string lowerName, ReadOnlySpan<byte> value) =>
             EncodeOne(body, outboundTable, ref maxRequiredInsertCount, lowerName, value);
 
+        /// <summary>Encode a static response header name and value straight from wire spans.</summary>
+        internal void AddHeader(ReadOnlySpan<byte> lowerName, ReadOnlySpan<byte> value) =>
+            EncodeOne(body, outboundTable, ref maxRequiredInsertCount, lowerName, value);
+
+        /// <summary>Encode a static response header name from a wire span with a patched string value.</summary>
+        internal void AddHeader(ReadOnlySpan<byte> lowerName, string value) =>
+            EncodeOne(body, outboundTable, ref maxRequiredInsertCount, lowerName, value);
+
         internal byte[] Finish()
         {
             ObjectDisposedException.ThrowIf(returned, nameof(ResponseBlockBuilder));
@@ -235,6 +243,40 @@ internal static class QpackEncoder
     /// </summary>
     internal static void EncodeOne(MemoryStream body, QpackDynamicTable? outboundTable,
         ref ulong maxRequiredInsertCount, string lowerName, ReadOnlySpan<byte> value)
+    {
+        _ = outboundTable;
+        _ = maxRequiredInsertCount;
+        var nameOnlyStaticIndex = QpackStaticTable.FindName(lowerName);
+        if (nameOnlyStaticIndex >= 0)
+        {
+            WriteLiteralWithStaticNameRef(body, (ulong)nameOnlyStaticIndex, value);
+            return;
+        }
+
+        WriteLiteralNewName(body, lowerName, value);
+    }
+
+    /// <summary>
+    ///     Span name + span value path: avoids per-header ASCII string allocations from the wire window.
+    /// </summary>
+    internal static void EncodeOne(MemoryStream body, QpackDynamicTable? outboundTable,
+        ref ulong maxRequiredInsertCount, ReadOnlySpan<byte> lowerName, ReadOnlySpan<byte> value)
+    {
+        _ = outboundTable;
+        _ = maxRequiredInsertCount;
+        var nameOnlyStaticIndex = QpackStaticTable.FindName(lowerName);
+        if (nameOnlyStaticIndex >= 0)
+        {
+            WriteLiteralWithStaticNameRef(body, (ulong)nameOnlyStaticIndex, value);
+            return;
+        }
+
+        WriteLiteralNewName(body, lowerName, value);
+    }
+
+    /// <summary>Span name + patched string value path.</summary>
+    internal static void EncodeOne(MemoryStream body, QpackDynamicTable? outboundTable,
+        ref ulong maxRequiredInsertCount, ReadOnlySpan<byte> lowerName, string value)
     {
         _ = outboundTable;
         _ = maxRequiredInsertCount;
@@ -400,6 +442,20 @@ internal static class QpackEncoder
         var nameBytes = Encoding.Latin1.GetBytes(name);
         WritePrefixedInt(buf, 0x20, 3, (ulong)nameBytes.Length);
         buf.Write(nameBytes, 0, nameBytes.Length);
+        WriteStringLiteral(buf, value);
+    }
+
+    private static void WriteLiteralNewName(MemoryStream buf, ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
+    {
+        WritePrefixedInt(buf, 0x20, 3, (ulong)name.Length);
+        buf.Write(name);
+        WriteStringLiteral(buf, value);
+    }
+
+    private static void WriteLiteralNewName(MemoryStream buf, ReadOnlySpan<byte> name, string value)
+    {
+        WritePrefixedInt(buf, 0x20, 3, (ulong)name.Length);
+        buf.Write(name);
         WriteStringLiteral(buf, value);
     }
 

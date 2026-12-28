@@ -1193,6 +1193,64 @@ public class SonarNewCodeCoverageTests
     }
 
     [TestMethod]
+    public async Task Http2OriginPool_TryRentWarm_ReusesOfferedMemberWithoutSnapshotOrOpen()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var pool = proxy.Http2OriginConnectionPool;
+        var ep = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false);
+        var key = Http2OriginConnectionPool.BuildPoolKey(
+            proxy, ep, null, null, "127.0.0.1", 443, null, null);
+
+        Assert.IsNull(pool.TryRentWarm(key), "a missing authority must miss the warm pick");
+
+        using var shell = await CreateShellAsync(proxy);
+        pool.Offer(key, shell);
+
+        // Warm the call site before measuring: the warm pick must not snapshot the member list.
+        Assert.AreSame(shell, pool.TryRentWarm(key));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var warm = pool.TryRentWarm(key);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.AreSame(shell, warm, "a warm rent must return the offered member");
+        Assert.AreEqual(0, allocated, "the warm pool pick must allocate neither a snapshot array nor a closure");
+
+        pool.Invalidate(key, shell);
+        Assert.IsNull(pool.TryRentWarm(key), "an emptied authority must miss the warm pick");
+
+        await pool.DrainAsync();
+        Assert.ThrowsException<ObjectDisposedException>(() => pool.TryRentWarm(key));
+    }
+
+    [TestMethod]
+    public void DiagPickStats_RefreshEnabledForTest_TogglesCachedFlag()
+    {
+        var previous = Environment.GetEnvironmentVariable("TWP_DIAG_POOL_PICK");
+        try
+        {
+            Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", null);
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
+            Assert.IsFalse(Http2OriginConnectionPool.DiagPickStats.IsEnabled);
+
+            Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", "1");
+            Assert.IsFalse(Http2OriginConnectionPool.DiagPickStats.IsEnabled,
+                "changing the environment variable must not bypass the cached flag");
+
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
+            Assert.IsTrue(Http2OriginConnectionPool.DiagPickStats.IsEnabled);
+
+            var rentBefore = Volatile.Read(ref Http2OriginConnectionPool.DiagPickStats.RentCalls);
+            Http2OriginConnectionPool.DiagPickStats.OnRent();
+            Assert.AreEqual(rentBefore + 1, Volatile.Read(ref Http2OriginConnectionPool.DiagPickStats.RentCalls));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TWP_DIAG_POOL_PICK", previous);
+            Http2OriginConnectionPool.DiagPickStats.RefreshEnabledForTest();
+        }
+    }
+
+    [TestMethod]
     public void CreateH1TerminateLiteColdSession_AndCanUseLiteGates()
     {
         using var proxy = new ProxyServer(false, false, false);

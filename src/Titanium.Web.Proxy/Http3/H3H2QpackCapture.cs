@@ -84,7 +84,7 @@ internal sealed class H3H2QpackCapture : IHeaderListener
             return;
 
         NoteLength(n, v);
-        EnsureBuilder().AddHeader(Ascii(n), v);
+        EnsureBuilder().AddHeader(n, v);
     }
 
     public void Finish()
@@ -153,16 +153,16 @@ internal sealed class H3H2QpackCapture : IHeaderListener
                 if (!string.IsNullOrEmpty(op.Value))
                 {
                     NoteLength(name, op.Value);
-                    EnsureBuilder().AddHeader(Ascii(name), op.Value);
+                    EnsureBuilder().AddHeader(name, op.Value);
                 }
 
                 return true;
             }
 
             NoteLength(name, value);
-            EnsureBuilder().AddHeader(Ascii(name), value);
+            EnsureBuilder().AddHeader(name, value);
             if (op.Kind == HeaderWireOpKind.Append && !string.IsNullOrEmpty(op.Value))
-                EnsureBuilder().AddHeader(Ascii(name), op.Value);
+                EnsureBuilder().AddHeader(name, op.Value);
             return true;
         }
 

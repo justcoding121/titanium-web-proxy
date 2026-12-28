@@ -2026,6 +2026,10 @@ internal sealed partial class Http2OriginConnection : IDisposable
         internal readonly TaskCompletionSource<bool> HeadersReceived =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>Marks the header wait canceled with the caller token (no CancellationPromise allocation).</summary>
+        internal void CancelHeaders(CancellationToken cancellationToken) =>
+            HeadersReceived.TrySetCanceled(cancellationToken);
+
         /// <summary>
         ///     Inbound DATA payloads for an RFC 8441 tunnel. Null for ordinary request/response streams,
         ///     which use <see cref="EnsureBodyPipe" /> or <see cref="InlineBody" /> instead.

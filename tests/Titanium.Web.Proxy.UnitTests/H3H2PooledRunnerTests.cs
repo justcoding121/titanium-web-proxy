@@ -291,6 +291,80 @@ public sealed class H3H2PooledRunnerTests
     }
 
     [TestMethod]
+    public async Task H3ToH2_NormalRelease_ReusesPooledSessionCts()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var cts);
+        try
+        {
+            var first = await CaptureSessionCtsAsync(connection, peer, cts.Token, "/reuse-cts-1");
+            var second = await CaptureSessionCtsAsync(connection, peer, cts.Token, "/reuse-cts-2");
+
+            Assert.IsNotNull(first, "the first H2 request must own a rented session CTS");
+            Assert.AreSame(first, second,
+                "a normal H2 release must return the session CTS to the pool for the next request");
+            Assert.AreEqual(2, proxy.SessionCtsReturnCountForTest,
+                "both normal H2 releases must return their session CTS exactly once");
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task H3ToH2_ClientCancellation_PropagatesToRentedSessionToken()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.HoldOpen);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, peer.Port, out var connectionCts);
+        using var clientCts = new CancellationTokenSource();
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", "/cancel-h2-cts"));
+
+            var sink = new MemoryStream();
+            await sink.WriteAsync(request.ToArray());
+            sink.Position = 0;
+            var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
+            var completions = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(stream, clientCts.Token);
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (peer.RequestCount == 0 && DateTime.UtcNow < deadline)
+                await Task.Delay(10);
+            Assert.IsTrue(peer.RequestCount >= 1, "the origin must receive the H2 request before cancellation");
+
+            var runner = H3FlatRequestRunner.LastStartedForTest;
+            Assert.IsNotNull(runner, "the flat runner must be active while the H2 request is in flight");
+            var sessionCts = GetRunnerSessionCts(runner!);
+            Assert.IsNotNull(sessionCts, "the runner must hold a rented session CTS for the in-flight H2 request");
+
+            clientCts.Cancel();
+            Assert.IsTrue(sessionCts!.IsCancellationRequested,
+                "client cancellation must cancel the rented session CTS");
+
+            await connection.DrainBackgroundForTest();
+
+            Assert.AreEqual(0, H3FlatRequestRunner.Completions - completions,
+                "a client-cancelled H2 request must fail rather than complete");
+            Assert.IsTrue(stream.IsDisposedForTest, "the cancelled client stream must be released");
+            Assert.AreEqual(1, proxy.SessionCtsReturnCountForTest,
+                "the abnormal cancellation path must return the session CTS exactly once");
+        }
+        finally
+        {
+            connectionCts.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task H3ToH2_ConnectionTeardown_ReturnsSessionCtsExactlyOnce()
     {
         await using var peer = await H2Peer.Start(H2Peer.Mode.HoldOpen);
@@ -659,6 +733,43 @@ public sealed class H3H2PooledRunnerTests
         {
             cts.Dispose();
         }
+    }
+
+    private static async Task<CancellationTokenSource?> CaptureSessionCtsAsync(
+        Http3Connection connection, H2Peer peer, CancellationToken token, string path)
+    {
+        CancellationTokenSource? captured = null;
+        H3FlatRequestRunner.AfterForwardForTest = _ =>
+        {
+            var runner = H3FlatRequestRunner.LastStartedForTest;
+            captured = runner is null ? null : GetRunnerSessionCts(runner);
+        };
+        try
+        {
+            var request = new MemoryStream();
+            await WriteHeadersFrame(request, true,
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{peer.Port}"),
+                (":path", path));
+            var (response, completions, handoffs) = await DispatchAsync(connection, request.ToArray(), token);
+            Assert.AreEqual(1, completions);
+            Assert.AreEqual(0, handoffs);
+            Assert.AreEqual(200, await ReadStatusAsync(response));
+        }
+        finally
+        {
+            H3FlatRequestRunner.AfterForwardForTest = null;
+        }
+
+        return captured;
+    }
+
+    private static CancellationTokenSource? GetRunnerSessionCts(H3FlatRequestRunner runner)
+    {
+        var field = typeof(H3FlatRequestRunner).GetField("_h2Cts",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        return field?.GetValue(runner) as CancellationTokenSource;
     }
 
     private static async Task<byte[]> SmallPostWithExtraAsync(byte[] extra)

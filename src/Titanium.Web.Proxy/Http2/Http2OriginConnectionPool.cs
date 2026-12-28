@@ -204,6 +204,59 @@ internal sealed class Http2OriginConnectionPool : IAsyncDisposable
     }
 
     /// <summary>
+    ///     Zero-allocation warm-pick fast path: prunes unusable members and picks the least-active usable
+    ///     member below its soft stream capacity directly under one <see cref="AuthorityEntry.Gate"/> lock
+    ///     (no snapshot array). Returns <see langword="null"/> on a miss so the caller can take the
+    ///     cold-open path.
+    /// </summary>
+    internal Http2OriginConnection? TryRentWarm(string poolKey)
+    {
+        ObjectDisposedException.ThrowIf(draining, nameof(Http2OriginConnectionPool));
+
+        if (!pool.TryGetValue(poolKey, out var entry))
+            return null;
+
+        lock (entry.Gate)
+        {
+            ObjectDisposedException.ThrowIf(draining, nameof(Http2OriginConnectionPool));
+            PruneUnusableUnderLock(entry);
+            if (entry.Connections.Count == 0)
+                return null;
+
+            Http2OriginConnection? best = null;
+            var bestActive = int.MaxValue;
+            var activeSum = 0;
+            var softCapSample = 0;
+            foreach (var c in entry.Connections)
+            {
+                if (!c.IsUsable || c.IsNearStreamIdExhaustion)
+                    continue;
+
+                var soft = c.SoftStreamCapacity;
+                softCapSample = soft;
+                var active = c.ActiveStreamCount;
+                activeSum += active;
+                if (active >= soft)
+                    continue;
+
+                if (active < bestActive)
+                {
+                    best = c;
+                    bestActive = active;
+                }
+            }
+
+            if (best == null)
+                return null;
+
+            DiagPickStats.OnRent();
+            DiagPickStats.OnTryPick(entry.Connections.Count, softCapSample, activeSum, hit: true);
+            best.Touch();
+            return best;
+        }
+    }
+
+    /// <summary>
     ///     Returns an already-pooled origin connection that advertised
     ///     <c>SETTINGS_ENABLE_CONNECT_PROTOCOL=1</c>, without opening a new TCP session. Used by
     ///     HTTP/3 extended CONNECT Auto leg selection (RFC 9220 → RFC 8441).
