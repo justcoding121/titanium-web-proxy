@@ -57,9 +57,6 @@ internal static partial class H1InlineNative
     /// <summary><c>POLLOUT</c>: the descriptor is writable, which for a connecting socket means the dial finished.</summary>
     internal const short PollOut = 0x0004;
 
-    /// <summary>How long a non-blocking origin dial may wait for the kernel to finish the handshake.</summary>
-    internal const int ConnectTimeoutMilliseconds = 2000;
-
     /// <summary>
     ///     True when an <c>epoll_ctl(DEL)</c> error means the entry is not there. <c>ENOENT</c> is documented and
     ///     <c>EINVAL</c> is what an older kernel answers for a descriptor it never registered; both are the state a

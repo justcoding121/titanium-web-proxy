@@ -102,6 +102,18 @@ internal static partial class MacKqueueInterop
     /// <summary>Darwin's <c>EAGAIN</c>; <c>EWOULDBLOCK</c> is the same value.</summary>
     internal const int EAgain = 35;
 
+    /// <summary>Darwin's <c>EINPROGRESS</c>: a non-blocking connect is still in flight.</summary>
+    internal const int EInProgress = 36;
+
+    /// <summary>Darwin's <c>EALREADY</c>: a non-blocking connect is already in flight.</summary>
+    internal const int EAlready = 37;
+
+    /// <summary>Darwin's <c>SO_ERROR</c>, the pending socket error a completed non-blocking connect reports.</summary>
+    internal const int SoError = 0x1007;
+
+    /// <summary><c>POLLOUT</c>: writable means the non-blocking dial finished.</summary>
+    internal const short PollOut = 0x0004;
+
     /// <summary>The identity the per-shard wake event is registered under, which no descriptor can collide with.</summary>
     internal const int WakeIdent = 0x4B51;
 
@@ -220,6 +232,21 @@ internal static partial class MacKqueueInterop
 
     [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
     internal static partial int Close(int descriptor);
+
+    /// <summary><c>struct pollfd</c> for the bounded non-blocking connect wait.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PollFd
+    {
+        internal int Fd;
+        internal short Events;
+        internal short Revents;
+    }
+
+    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
+    internal static partial int Poll(ref PollFd fds, nuint nfds, int timeout);
+
+    [LibraryImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
+    internal static partial int GetSockOpt(int descriptor, int level, int name, ref int value, ref uint length);
 
     /// <summary>Duplicates a descriptor so the reactor owns its own handle to the same socket.</summary>
     [LibraryImport("libc", EntryPoint = "dup", SetLastError = true)]
