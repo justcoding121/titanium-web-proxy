@@ -944,42 +944,69 @@ internal sealed class H3FlatRequestRunner
                 var handedOff = false;
                 try
                 {
-                    var filled = 0;
-                    while (true)
+                    if (chunked)
                     {
-                        var read = await limited.ReadAsync(
-                            buffer.AsMemory(H3DataWire.HeaderReserve + filled, frameBytes - filled), ct)
-                            .ConfigureAwait(false);
-                        if (read == 0)
+                        // A chunked body is a series of latency points: flush every read immediately so a small
+                        // event-stream chunk is never held until a 16 KiB frame or EOF. A large read still goes out
+                        // as one DATA frame up to the relay unit without a copy.
+                        while (true)
                         {
-                            if (filled > 0)
+                            var read = await limited.ReadAsync(buffer.AsMemory(H3DataWire.HeaderReserve, frameBytes), ct)
+                                .ConfigureAwait(false);
+                            if (read == 0)
+                                break;
+                            if (read >= OwnedRelayWriteThreshold)
                             {
-                                if (filled >= OwnedRelayWriteThreshold)
+                                handedOff = true;
+                                await WriteOwnedRelayAsync(buffer, read, returnBuffer, ct).ConfigureAwait(false);
+                                buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                                handedOff = false;
+                            }
+                            else
+                            {
+                                await WriteRelayDataAsync(buffer, read, ct).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var filled = 0;
+                        while (true)
+                        {
+                            var read = await limited.ReadAsync(
+                                buffer.AsMemory(H3DataWire.HeaderReserve + filled, frameBytes - filled), ct)
+                                .ConfigureAwait(false);
+                            if (read == 0)
+                            {
+                                if (filled > 0)
                                 {
-                                    handedOff = true;
-                                    await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
-                                    buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
-                                    handedOff = false;
+                                    if (filled >= OwnedRelayWriteThreshold)
+                                    {
+                                        handedOff = true;
+                                        await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                                        buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                                        handedOff = false;
+                                    }
+                                    else
+                                    {
+                                        await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
+                                    }
                                 }
-                                else
-                                {
-                                    await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
-                                }
+
+                                break;
                             }
 
-                            break;
-                        }
+                            filled += read;
+                            if (filled == frameBytes)
+                            {
+                                // A full frame is at least OwnedRelayWriteThreshold, so it always takes the owned-relay path.
+                                handedOff = true;
+                                await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
+                                buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
+                                handedOff = false;
 
-                        filled += read;
-                        if (filled == frameBytes)
-                        {
-                            // A full frame is at least OwnedRelayWriteThreshold, so it always takes the owned-relay path.
-                            handedOff = true;
-                            await WriteOwnedRelayAsync(buffer, filled, returnBuffer, ct).ConfigureAwait(false);
-                            buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
-                            handedOff = false;
-
-                            filled = 0;
+                                filled = 0;
+                            }
                         }
                     }
 
@@ -1593,25 +1620,14 @@ internal sealed class H3FlatRequestRunner
             var buffer = server.BufferPool.GetBuffer(H3DataWire.BufferBytes);
             try
             {
-                var filled = 0;
                 while (true)
                 {
                     var read = await limited.ReadAsync(
-                        buffer.AsMemory(H3DataWire.HeaderReserve + filled, frameBytes - filled), ct)
+                        buffer.AsMemory(H3DataWire.HeaderReserve, frameBytes), ct)
                         .ConfigureAwait(false);
                     if (read == 0)
-                    {
-                        if (filled > 0)
-                            await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
                         break;
-                    }
-
-                    filled += read;
-                    if (filled == frameBytes)
-                    {
-                        await WriteRelayDataAsync(buffer, filled, ct).ConfigureAwait(false);
-                        filled = 0;
-                    }
+                    await WriteRelayDataAsync(buffer, read, ct).ConfigureAwait(false);
                 }
 
                 await limited.Finish().ConfigureAwait(false);

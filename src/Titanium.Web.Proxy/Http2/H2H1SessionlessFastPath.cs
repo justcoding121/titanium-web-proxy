@@ -911,38 +911,29 @@ internal static partial class H2H1SessionlessFastPath
         if (headers.IsChunked || headers.ContentLength < 0)
         {
             // A chunked or unknown-length body is a series of latency points, and the head is the first of them: it leaves
-            // on its own immediate write, and every chunk after it keeps its own immediate flush.
+            // on its own immediate write, and every origin read flushes at once so a small event-stream chunk is never
+            // held until a full-batch frame or EOF. A large read still fills up to readCap in one DATA batch.
             EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
             using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
                 headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
             var buffer = ArrayPool<byte>.Shared.Rent(readCap);
             try
             {
-                var filled = 0;
                 while (true)
                 {
                     if (ResponseAborted(state))
                         return sent;
-                    var n = await limited.ReadAsync(buffer.AsMemory(filled, readCap - filled), cancellationToken)
+                    var n = await limited.ReadAsync(buffer.AsMemory(0, readCap), cancellationToken)
                         .ConfigureAwait(false);
                     if (n == 0)
                     {
-                        if (filled > 0)
-                            sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), true, cancellationToken, flushImmediately: true)
-                                .ConfigureAwait(false);
-                        else
-                            sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken, flushImmediately: true)
-                                .ConfigureAwait(false);
+                        sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken, flushImmediately: true)
+                            .ConfigureAwait(false);
                         break;
                     }
 
-                    filled += n;
-                    if (filled == readCap)
-                    {
-                        sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken, flushImmediately: true)
-                            .ConfigureAwait(false);
-                        filled = 0;
-                    }
+                    sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, n), false, cancellationToken, flushImmediately: true)
+                        .ConfigureAwait(false);
                 }
             }
             finally
