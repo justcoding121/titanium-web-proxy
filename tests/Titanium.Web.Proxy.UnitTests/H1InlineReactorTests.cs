@@ -1178,6 +1178,31 @@ public class H1InlineReactorTests
         return (tcp, ssl);
     }
 
+    private static async Task AuthenticatePairedAsync(TcpClient client,
+        Func<CancellationToken, Task> serverAuth, Func<CancellationToken, Task> clientAuth)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task serverTask = serverAuth(timeout.Token);
+        Task clientTask = clientAuth(timeout.Token);
+        Task first = await Task.WhenAny(serverTask, clientTask);
+        if (first.IsFaulted || first.IsCanceled)
+        {
+            // A failed side cannot complete the flight the peer awaits; close the transport so the peer
+            // observes EOF instead of blocking for the rest of its test timeout.
+            client.Close();
+        }
+
+        try
+        {
+            await Task.WhenAll(serverTask, clientTask).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+            client.Close();
+            throw;
+        }
+    }
+
     [TestMethod]
     [Timeout(60_000)]
     public async Task TlsClient_ConnectionCloseResponse_ClosesInlineConnectionAndClearsLinger()
@@ -4355,21 +4380,23 @@ public class H1InlineReactorTests
             using var connection = new TcpClientConnection(server, acceptedSocket);
             var serverTransport = connection.GetStream();
             using var managed = new TlsStream(serverTransport, leaveInnerStreamOpen: false);
-            using var clientSsl = new SslStream(pairClient.GetStream(), leaveInnerStreamOpen: false,
-                static (_, _, _, _) => true);
-            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-            {
-                ServerCertificate = cert,
-                EnabledSslProtocols = SslProtocols.Tls13,
-                ApplicationProtocols = [SslApplicationProtocol.Http11],
-            });
-            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-            {
-                TargetHost = "localhost",
-                EnabledSslProtocols = SslProtocols.Tls13,
-                ApplicationProtocols = [SslApplicationProtocol.Http11],
-            });
-            await Task.WhenAll(serverAuth, clientAuth);
+            // Use the managed stack as the client too: .NET SslStream faults a pinned TLS 1.3 handshake on macOS,
+            // leaving the managed server waiting for the next flight until the test timeout.
+            using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+            await AuthenticatePairedAsync(pairClient,
+                token => managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                }, token),
+                token => clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                }, token));
 
             // h2 (or an unknown protocol) is declined before keys are detached or bytes consumed; a subsequent
             // h1.1 handoff still succeeds, which proves the h2 check did not detach the traffic keys.
@@ -4432,25 +4459,27 @@ public class H1InlineReactorTests
             var peek = new HttpClientStream(server, connection, transport, server.BufferPool,
                 CancellationToken.None);
             using var managed = new TlsStream(peek, leaveInnerStreamOpen: false);
-            using var clientSsl = new SslStream(pairClient.GetStream(), leaveInnerStreamOpen: false,
-                static (_, _, _, _) => true);
-            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-            {
-                ServerCertificate = cert,
-                EnabledSslProtocols = SslProtocols.Tls13,
-                ApplicationProtocols = [SslApplicationProtocol.Http2],
-            });
-            var clientAuth = clientSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-            {
-                TargetHost = "localhost",
-                EnabledSslProtocols = SslProtocols.Tls13,
-                ApplicationProtocols = [SslApplicationProtocol.Http2],
-            });
-            await Task.WhenAll(serverAuth, clientAuth);
+            // Use the managed stack as the client too: .NET SslStream faults a pinned TLS 1.3 handshake on macOS,
+            // leaving the managed server waiting for the next flight until the test timeout.
+            using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+            await AuthenticatePairedAsync(pairClient,
+                token => managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http2],
+                }, token),
+                token => clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http2],
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                }, token));
 
             byte[] payload = "GET /h2 HTTP/1.1\r\nHost: localhost\r\n\r\n"u8.ToArray();
-            await clientSsl.WriteAsync(payload);
-            await clientSsl.FlushAsync();
+            await clientTls.WriteAsync(payload);
+            await clientTls.FlushAsync();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             Assert.IsTrue(await peek.PeekByteAsync(0, cts.Token) > 0,
                 "the client's first record should sit unread in the peek wrapper");
