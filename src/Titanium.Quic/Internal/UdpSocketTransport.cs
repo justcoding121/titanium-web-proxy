@@ -1491,6 +1491,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             batch = PlainReceiveBatch.Rent();
         }
 
+        bool handedOff = false;
         try
         {
             int count = batch.Fill(_socket, PlainReceiveBatch.Capacity, SocketFlags.None, out int reads, out int stops);
@@ -1509,13 +1510,30 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             {
                 _macWakeBatch = batch;
                 _macWakeIndex = 0;
+                handedOff = true;
                 return TryTakeMacWakeLocked(buffer, out received);
             }
         }
         catch
         {
-            PlainReceiveBatch.Return(batch);
+            if (!handedOff)
+            {
+                PlainReceiveBatch.Return(batch);
+            }
+
             throw;
+        }
+    }
+
+    // True while the wake batch still holds datagrams past the one just taken, so another parked reader can be served.
+    private bool HasMacWakeBuffered
+    {
+        get
+        {
+            lock (_groGate)
+            {
+                return _macWakeBatch is not null && _macWakeIndex < _macWakeBatch.Count;
+            }
         }
     }
 
@@ -1828,6 +1846,18 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // reuses is never reported to a shard for a socket that has closed.
         _kqueue?.Dispose();
         _socket.Dispose();
+        PlainReceiveBatch? wake;
+        lock (_groGate)
+        {
+            wake = _macWakeBatch;
+            _macWakeBatch = null;
+            _macWakeIndex = 0;
+        }
+
+        if (wake is not null)
+        {
+            PlainReceiveBatch.Return(wake);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2193,11 +2223,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
         /// <summary>A datagram arrived on the shard thread. The drain runs there so the loop is resumed with the bytes.</summary>
-        void IKqueueWaiter.OnReadable()
+        bool IKqueueWaiter.OnReadable()
         {
             if (Interlocked.Exchange(ref _macSettled, 1) != 0)
             {
-                return;
+                return false;
             }
 
             UdpReceived received = default;
@@ -2217,7 +2247,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                     if (!PumpKqueue(out received, out error))
                     {
                         // Parked again: the next report owns the operation.
-                        return;
+                        return false;
                     }
                 }
             }
@@ -2227,6 +2257,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             }
 
             Publish(received, error);
+
+            // One recvmsg_x drained a run of datagrams, but only this reader was handed one. Tell the shard to serve the
+            // next parked reader at once: the kernel queue is now empty, so no further kqueue report will wake it.
+            return _owner.HasMacWakeBuffered;
         }
 
         /// <summary>The wait was cancelled. Release the park so the slot does not hold a reader that has gone.</summary>

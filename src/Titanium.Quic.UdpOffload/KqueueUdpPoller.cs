@@ -10,8 +10,11 @@ namespace Titanium.Quic.UdpOffload;
 /// </summary>
 internal interface IKqueueWaiter
 {
-    /// <summary>The descriptor reported readable. Runs on the shard thread.</summary>
-    void OnReadable();
+    /// <summary>
+    ///     The descriptor reported readable. Runs on the shard thread. Returns true when the callback left datagrams
+    ///     buffered for another parked reader, so the shard serves the next waiter without waiting for another report.
+    /// </summary>
+    bool OnReadable();
 
     /// <summary>
     ///     No report will come: the registration is going away (its socket is closing) or the shard stopped. A parked
@@ -211,32 +214,40 @@ internal sealed class KqueueUdpRegistration : IDisposable
     /// </summary>
     internal void Deliver()
     {
-        IKqueueWaiter? waiter;
-        lock (_gate)
+        while (true)
         {
-            if (_waiters.Count == 0)
+            IKqueueWaiter? waiter;
+            lock (_gate)
             {
-                Volatile.Write(ref _pending, 1);
-                return;
+                if (_waiters.Count == 0)
+                {
+                    Volatile.Write(ref _pending, 1);
+                    return;
+                }
+
+                waiter = _waiters.Dequeue();
+
+                // Recorded while it is being served, so a retirement caused by this very callback can fail it too. The waiter
+                // that threw has already left the queue, and without this it would be the one reader a fault never reaches.
+                // It is deliberately not cleared on the way out: the unwinding path is exactly the one that needs it, and
+                // Retire clears it once it has failed the reader.
+                _inFlight = waiter;
             }
 
-            waiter = _waiters.Dequeue();
+            Shard.NoteUnparked();
+            bool more = waiter.OnReadable();
 
-            // Recorded while it is being served, so a retirement caused by this very callback can fail it too. The waiter
-            // that threw has already left the queue, and without this it would be the one reader a fault never reaches.
-            // It is deliberately not cleared on the way out: the unwinding path is exactly the one that needs it, and
-            // Retire clears it once it has failed the reader.
-            _inFlight = waiter;
-        }
-
-        Shard.NoteUnparked();
-        waiter.OnReadable();
-
-        lock (_gate)
-        {
-            if (ReferenceEquals(_inFlight, waiter))
+            lock (_gate)
             {
-                _inFlight = null;
+                if (ReferenceEquals(_inFlight, waiter))
+                {
+                    _inFlight = null;
+                }
+            }
+
+            if (!more)
+            {
+                return;
             }
         }
     }

@@ -631,6 +631,29 @@ public sealed class KqueueUdpPollerTests
     }
 
     [TestMethod]
+    public void AReportWithMoreBufferedDatagramsServesTheNextParkedReaderOnTheSameWake()
+    {
+        // One recvmsg_x drains a run of datagrams into the transport, leaving the kernel queue empty so no further kqueue
+        // report will come. The callback that took the first datagram reports the rest as buffered, and the shard must serve
+        // the next parked reader without waiting for a report that cannot arrive.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(73)!;
+        registration.ClearPending();
+        var first = new RecordingWaiter { MoreOnReadable = true };
+        var second = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(first));
+        Assert.IsTrue(registration.TryPark(second));
+
+        registration.Deliver();
+        Assert.AreEqual(1, first.ReadableCount);
+        Assert.AreEqual(1, second.ReadableCount, "the buffered datagram wakes the next parked reader on the same wake");
+        Assert.AreEqual(0, shard.Parked);
+        Assert.IsFalse(registration.HasBuffered, "no datagram is left and no waiter stays parked");
+        registration.Dispose();
+    }
+
+    [TestMethod]
     public void TheFixedParkRaisesTheCountBeforeTheShardCanTakeTheWaiter()
     {
         // The invariant the fix guarantees: after TryPark returns true, the count is at least the number of queued readers,
@@ -852,12 +875,13 @@ public sealed class KqueueUdpPollerTests
 
         internal int FaultedCount => Volatile.Read(ref _faulted);
 
-        public void OnReadable()
+        public bool OnReadable()
         {
             Interlocked.Increment(ref _readable);
             // The drain found the socket empty and the armed filter will report the next arrival, so the reader parks again.
             _registration.ClearPending();
             _ = _registration.TryPark(this);
+            return false;
         }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
@@ -891,13 +915,18 @@ public sealed class KqueueUdpPollerTests
         /// <summary>When set, the report throws, which is a connection continuation that faults on the shard thread.</summary>
         internal bool ThrowOnReadable { get; init; }
 
-        public void OnReadable()
+        /// <summary>When set, the report leaves another datagram buffered for the next parked reader.</summary>
+        internal bool MoreOnReadable { get; init; }
+
+        public bool OnReadable()
         {
             Interlocked.Increment(ref _readable);
             if (ThrowOnReadable)
             {
                 throw new InvalidOperationException("a continuation faulted");
             }
+
+            return MoreOnReadable;
         }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
