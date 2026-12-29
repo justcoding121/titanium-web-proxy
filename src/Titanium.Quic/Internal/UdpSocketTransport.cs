@@ -134,6 +134,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // Storage for the non-blocking drain on Windows and macOS. Null when that drain is not holding datagrams.
     private PlainReceiveBatch? _plainBatch;
 
+    // Datagrams one kqueue wake drained with recvmsg_x. The first is published at once and the rest are handed out
+    // synchronously by the following receives, so one wake serves the whole run.
+    private PlainReceiveBatch? _macWakeBatch;
+
+    private int _macWakeIndex;
+
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
@@ -1270,7 +1276,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             }
 
             // A test probe stands in for recvfrom so this drain runs on every operating system.
-            if (MacUdp.ReceivePathActive && TryReceiveMac(buffer.Span, out UdpReceived macReady))
+            if (MacUdp.ReceivePathActive && TryTakeMacWake(buffer.Span, out UdpReceived macReady))
+            {
+                return new ValueTask<UdpReceived>(macReady);
+            }
+
+            if (MacUdp.ReceivePathActive && TryReceiveMac(buffer.Span, out macReady))
             {
                 return new ValueTask<UdpReceived>(macReady);
             }
@@ -1419,6 +1430,93 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         received = new UdpReceived(count, EndpointFor(address.Slice(0, addressBytes), port));
         return true;
+    }
+
+    // Takes the next datagram already drained from a kqueue wake. Returns false when nothing is buffered.
+    private bool TryTakeMacWake(Span<byte> buffer, out UdpReceived received)
+    {
+        lock (_groGate)
+        {
+            return TryTakeMacWakeLocked(buffer, out received);
+        }
+    }
+
+    private bool TryTakeMacWakeLocked(Span<byte> buffer, out UdpReceived received)
+    {
+        received = default;
+        PlainReceiveBatch? batch = _macWakeBatch;
+        if (batch is null)
+        {
+            return false;
+        }
+
+        if (_macWakeIndex >= batch.Count)
+        {
+            _macWakeBatch = null;
+            PlainReceiveBatch.Return(batch);
+            return false;
+        }
+
+        int index = _macWakeIndex++;
+        ReadOnlySpan<byte> datagram = batch.Datagram(index);
+        int count = Math.Min(datagram.Length, buffer.Length);
+        datagram[..count].CopyTo(buffer);
+        NoteReceived(count);
+        Span<byte> raw = stackalloc byte[16];
+        int port = batch.RemoteAddress(index, raw);
+        bool v6 = _family == AddressFamily.InterNetworkV6;
+        received = new UdpReceived(count, EndpointFor(raw[..(v6 ? 16 : 4)], port));
+        if (_macWakeIndex >= batch.Count)
+        {
+            _macWakeBatch = null;
+            PlainReceiveBatch.Return(batch);
+        }
+
+        return true;
+    }
+
+    // Drains the run a kqueue report covers with one recvmsg_x (or the single-datagram loop when it is unavailable),
+    // publishes the first datagram and keeps the rest for the following synchronous receives.
+    private bool TryReceiveMacWake(Span<byte> buffer, out UdpReceived received)
+    {
+        received = default;
+        PlainReceiveBatch batch;
+        lock (_groGate)
+        {
+            if (TryTakeMacWakeLocked(buffer, out received))
+            {
+                return true;
+            }
+
+            batch = PlainReceiveBatch.Rent();
+        }
+
+        try
+        {
+            int count = batch.Fill(_socket, PlainReceiveBatch.Capacity, SocketFlags.None, out int reads, out int stops);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReceiveFrom(reads, stops);
+            }
+
+            if (count == 0)
+            {
+                PlainReceiveBatch.Return(batch);
+                return false;
+            }
+
+            lock (_groGate)
+            {
+                _macWakeBatch = batch;
+                _macWakeIndex = 0;
+                return TryTakeMacWakeLocked(buffer, out received);
+            }
+        }
+        catch
+        {
+            PlainReceiveBatch.Return(batch);
+            throw;
+        }
     }
 
     public int ReceiveQueued(int limit)
@@ -2033,6 +2131,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                     return true;
                 }
 
+                if (_owner.TryTakeMacWake(_buffer.Span, out received))
+                {
+                    return true;
+                }
+
                 if (_owner.TryReceiveMac(_buffer.Span, out received))
                 {
                     return true;
@@ -2103,7 +2206,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             {
                 KqueueUdpRegistration? registration = _macRegistration;
                 registration?.ClearPending();
-                if (!_owner.TryReceiveMac(_buffer.Span, out received))
+                if (!_owner.TryTakeMacWake(_buffer.Span, out received) && !_owner.TryReceiveMacWake(_buffer.Span, out received))
                 {
                     // The report was spent by another reader on this socket, or the datagram was dropped between the
                     // report and the drain. Re-park rather than resume the loop with nothing.
@@ -2263,7 +2366,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// </summary>
     private sealed class PlainReceiveBatch
     {
-        private const int Capacity = LinuxUdp.ReceiveBatch.Capacity;
+        internal const int Capacity = LinuxUdp.ReceiveBatch.Capacity;
 
         // One datagram per slot. This path does not coalesce, and the path-MTU ceiling is under 1500 bytes, so 2048
         // keeps a 32-wide batch in one 64 KiB buffer instead of a 2 MiB slab.
@@ -2317,6 +2420,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 }
             }
         }
+
+        internal int Count => _count;
 
         internal ReadOnlySpan<byte> Datagram(int index) => _storage.AsSpan(index * SliceBytes, _lengths[index]);
 

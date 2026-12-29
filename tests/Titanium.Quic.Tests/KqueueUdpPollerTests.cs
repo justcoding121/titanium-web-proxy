@@ -164,6 +164,17 @@ public sealed class KqueueUdpPollerTests
     }
 
     [TestMethod]
+    public void AnIdleShardBlocksOnTheQueueWithALongTimeoutInsteadOfPolling()
+    {
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(7)!;
+        Assert.IsTrue(SpinWait.SpinUntil(() => hook.LastWaitTimeout >= 100, TimeSpan.FromSeconds(3)),
+            "an idle shard waits on the queue with a long timeout rather than a short polling interval");
+        registration.Dispose();
+    }
+
+    [TestMethod]
     public void ADisposedRegistrationTellsItsParkedReaderAndLeavesNothingBehind()
     {
         var hook = new FakeKqueueHook();
@@ -925,6 +936,10 @@ public sealed class KqueueUdpPollerTests
 
         private int _negativeWaitsLeft;
 
+        private int _lastWaitTimeout;
+
+        internal int LastWaitTimeout => Volatile.Read(ref _lastWaitTimeout);
+
         /// <summary>Makes the next <paramref name="count"/> waits throw, the way an interrupted or failing syscall would.</summary>
         internal void FaultWaits(int count) => Interlocked.Exchange(ref _faultsLeft, count);
 
@@ -972,6 +987,7 @@ public sealed class KqueueUdpPollerTests
         public int Wait(int queue, Span<MacKevent> events, int timeoutMilliseconds, out int error)
         {
             error = 0;
+            Volatile.Write(ref _lastWaitTimeout, timeoutMilliseconds);
             if (Interlocked.Decrement(ref _negativeWaitsLeft) >= 0)
             {
                 // A real kevent reports failure as a negative return with the errno set, not an exception.
