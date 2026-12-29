@@ -174,7 +174,7 @@ public class ProxyProtocolSessionSurfaceTests
             Assert.IsNotNull(connection.ClientProxyProtocolHeader);
             Assert.AreEqual("h2", connection.ClientProxyProtocolHeader!.Alpn);
             Assert.AreEqual("api.example.com", connection.ClientProxyProtocolHeader.Authority);
-            Assert.IsTrue(connection.ClientProxyProtocolHeader.ClientUsedTls is false);
+            Assert.AreEqual(false, connection.ClientProxyProtocolHeader.ClientUsedTls);
         }
 
         listener.Stop();

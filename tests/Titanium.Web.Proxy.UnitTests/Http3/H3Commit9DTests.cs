@@ -55,14 +55,14 @@ public class H3Commit9DTests
         var oneRead = await single.Transport.ReadAsync(oneWindow);
         single.CommitDirectFill(oneRead);
         Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(single));
-        var oneStatus = single.ReadResponseStatus();
-        Assert.IsTrue(oneStatus.IsCompletedSuccessfully);
-        Assert.IsTrue(oneStatus.Result.HasValue);
-        Assert.AreEqual(200, oneStatus.Result.Value.StatusCode);
-        var oneParsed = H3H1QpackResponseReader.TryReadAsync(single, 200, qpackContext: null, CancellationToken.None);
-        Assert.IsTrue(oneParsed.IsCompletedSuccessfully);
-        Assert.IsTrue(oneParsed.Result.HasValue);
-        Assert.AreEqual(4, oneParsed.Result.Value.ContentLength);
+        var oneStatusTask = single.ReadResponseStatus().AsTask();
+        Assert.IsTrue(oneStatusTask.IsCompletedSuccessfully);
+        Assert.IsTrue(oneStatusTask.Result.HasValue);
+        Assert.AreEqual(200, oneStatusTask.Result.Value.StatusCode);
+        var oneParsedTask = H3H1QpackResponseReader.TryReadAsync(single, 200, qpackContext: null, CancellationToken.None).AsTask();
+        Assert.IsTrue(oneParsedTask.IsCompletedSuccessfully);
+        Assert.IsTrue(oneParsedTask.Result.HasValue);
+        Assert.AreEqual(4, oneParsedTask.Result.Value.ContentLength);
         Assert.IsTrue(single.UnreadCount >= 4);
 
         var split = new HttpServerStream(
@@ -74,13 +74,13 @@ public class H3Commit9DTests
         split.CommitDirectFill(await split.Transport.ReadAsync(splitWindow));
         Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(split));
         Assert.IsTrue(await Http3OriginBridge.FillUntilHeaderBlockAsync(split, CancellationToken.None));
-        var splitStatus = split.ReadResponseStatus();
-        Assert.IsTrue(splitStatus.IsCompletedSuccessfully);
-        Assert.IsTrue(splitStatus.Result.HasValue);
-        var splitParsed = H3H1QpackResponseReader.TryReadAsync(split, 200, null, CancellationToken.None);
-        Assert.IsTrue(splitParsed.IsCompletedSuccessfully);
-        Assert.IsTrue(splitParsed.Result.HasValue);
-        Assert.AreEqual(4, splitParsed.Result.Value.ContentLength);
+        var splitStatusTask = split.ReadResponseStatus().AsTask();
+        Assert.IsTrue(splitStatusTask.IsCompletedSuccessfully);
+        Assert.IsTrue(splitStatusTask.Result.HasValue);
+        var splitParsedTask = H3H1QpackResponseReader.TryReadAsync(split, 200, null, CancellationToken.None).AsTask();
+        Assert.IsTrue(splitParsedTask.IsCompletedSuccessfully);
+        Assert.IsTrue(splitParsedTask.Result.HasValue);
+        Assert.AreEqual(4, splitParsedTask.Result.Value.ContentLength);
 
         var reset = new HttpServerStream(
             proxy,
@@ -348,10 +348,10 @@ public class H3Commit9DTests
             CancellationToken.None);
         Assert.IsTrue(closedAfterHead.TryPrepareFill(out var closedWindow));
         closedAfterHead.CommitDirectFill(await closedAfterHead.Transport.ReadAsync(closedWindow));
-        var closedStatus = closedAfterHead.ReadResponseStatus();
-        Assert.IsTrue(closedStatus.IsCompletedSuccessfully);
-        Assert.IsTrue(closedStatus.Result.HasValue);
-        Assert.AreEqual(200, closedStatus.Result.Value.StatusCode);
+        var closedStatusTask = closedAfterHead.ReadResponseStatus().AsTask();
+        Assert.IsTrue(closedStatusTask.IsCompletedSuccessfully);
+        Assert.IsTrue(closedStatusTask.Result.HasValue);
+        Assert.AreEqual(200, closedStatusTask.Result.Value.StatusCode);
 
         var lfOnly = new HttpServerStream(
             proxy, new ScriptedStream("HTTP/1.1 200 OK\nContent-Length: 0\n\n"u8.ToArray()), proxy.BufferPool, CancellationToken.None);
@@ -390,7 +390,8 @@ public class H3Commit9DTests
         Assert.AreSame(first, second, "the shard that parked the driver must hand the same instance back");
         second.ReturnToPoolForTest();
         Assert.IsTrue(H3OneThreadHttpDriver.DriverPooled >= 1);
-        Assert.IsTrue(H3OneThreadHttpDriver.PoolCapacity >= 128);
+        var poolCapacity = H3OneThreadHttpDriver.PoolCapacity;
+        Assert.IsTrue(poolCapacity >= 128);
     }
 
     [TestMethod]
@@ -519,7 +520,7 @@ public class H3Commit9DTests
         var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var headers = new List<(string Name, string Value)> { ("content-length", "4") };
-        await Assert.ThrowsExceptionAsync<ProxyHttpException>(async () =>
+        await Assert.ThrowsExactlyAsync<ProxyHttpException>(async () =>
             await Http3OriginBridge.ForwardOverTcpFlatAsync(
                 ep, "POST", $"127.0.0.1:{port}", "/", false, headers, "ping"u8.ToArray(),
                 proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port)));

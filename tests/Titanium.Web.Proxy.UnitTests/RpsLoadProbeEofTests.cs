@@ -36,7 +36,7 @@ public class RpsLoadProbeEofTests
         var target = new Uri("http://127.0.0.1:1/");
         var body = new byte[1024];
 
-        var ex = await Assert.ThrowsExceptionAsync<EndOfStreamException>(
+        var ex = await Assert.ThrowsExactlyAsync<EndOfStreamException>(
             () => connection.RunOverlappedPostAsync(target, body, earlyAfter: 16, CancellationToken.None));
 
         Assert.AreEqual("EOF before HTTP headers.", ex.Message);
@@ -59,7 +59,7 @@ public class RpsLoadProbeEofTests
         var target = new Uri("http://127.0.0.1:1/");
         var body = new byte[1024];
 
-        var ex = await Assert.ThrowsExceptionAsync<EndOfStreamException>(
+        var ex = await Assert.ThrowsExactlyAsync<EndOfStreamException>(
             () => connection.RunOverlappedPostAsync(target, body, earlyAfter: 16, CancellationToken.None));
 
         Assert.AreEqual("EOF before HTTP headers.", ex.Message);
@@ -78,11 +78,13 @@ public class RpsLoadProbeEofTests
     [TestMethod]
     public async Task RunOverlappedPostAsync_Succeeds_WhenBodyDrainReadThrowsEndOfStream()
     {
-        using var connection = new Http1OverlapLoadGenerator.Connection(new HeaderThenThrowingEofStream());
+        var stream = new HeaderThenThrowingEofStream();
+        using var connection = new Http1OverlapLoadGenerator.Connection(stream);
         var target = new Uri("http://127.0.0.1:1/");
         var body = new byte[1024];
 
         await connection.RunOverlappedPostAsync(target, body, earlyAfter: 16, CancellationToken.None);
+        Assert.IsTrue(stream.Reads >= 2, "the body drain attempted a read after the headers");
     }
 
     [TestMethod]
@@ -215,6 +217,8 @@ public class RpsLoadProbeEofTests
     {
         private bool _headerSent;
 
+        public int Reads { get; private set; }
+
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
@@ -229,6 +233,7 @@ public class RpsLoadProbeEofTests
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            Reads++;
             if (_headerSent)
                 return ValueTask.FromException<int>(new EndOfStreamException());
             _headerSent = true;

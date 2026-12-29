@@ -361,6 +361,6 @@ public class DigestAuthenticationHelperTests
 
         Assert.AreEqual(16, first.Length);
         Assert.AreNotEqual(first, second);
-        Assert.IsTrue(Encoding.UTF8.GetByteCount(first) == first.Length, "client nonce must be ASCII hex");
+        Assert.AreEqual(first.Length, Encoding.UTF8.GetByteCount(first), "client nonce must be ASCII hex");
     }
 }

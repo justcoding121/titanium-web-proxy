@@ -139,12 +139,18 @@ public class LinuxOriginalDestinationResolverTests
     [TestMethod]
     public void Constants_MatchTheLinuxKernelValues()
     {
-        Assert.AreEqual(80, LinuxOriginalDestinationResolver.SoOriginalDst);
-        Assert.AreEqual(80, LinuxOriginalDestinationResolver.Ip6tSoOriginalDst);
-        Assert.AreEqual(19, LinuxOriginalDestinationResolver.IpTransparent);
-        Assert.AreEqual(20, LinuxOriginalDestinationResolver.IpRecvOrigDstAddr);
-        Assert.AreEqual(75, LinuxOriginalDestinationResolver.Ipv6Transparent);
-        Assert.AreEqual(74, LinuxOriginalDestinationResolver.Ipv6RecvOrigDstAddr);
+        var actual1 = LinuxOriginalDestinationResolver.SoOriginalDst;
+        Assert.AreEqual(80, actual1);
+        var actual2 = LinuxOriginalDestinationResolver.Ip6tSoOriginalDst;
+        Assert.AreEqual(80, actual2);
+        var actual3 = LinuxOriginalDestinationResolver.IpTransparent;
+        Assert.AreEqual(19, actual3);
+        var actual4 = LinuxOriginalDestinationResolver.IpRecvOrigDstAddr;
+        Assert.AreEqual(20, actual4);
+        var actual5 = LinuxOriginalDestinationResolver.Ipv6Transparent;
+        Assert.AreEqual(75, actual5);
+        var actual6 = LinuxOriginalDestinationResolver.Ipv6RecvOrigDstAddr;
+        Assert.AreEqual(74, actual6);
     }
 
     [TestMethod]
@@ -157,6 +163,7 @@ public class LinuxOriginalDestinationResolverTests
         _ = LinuxOriginalDestinationResolver.EnableTransparent(socket);
         _ = LinuxOriginalDestinationResolver.EnableReceiveOriginalDestination(socket);
         _ = LinuxOriginalDestinationResolver.HasUdpTransparentPrivilege();
+        Assert.IsTrue(socket.Handle != IntPtr.Zero, "probing socket options leaves the socket usable");
     }
 
     [TestMethod]
@@ -176,8 +183,10 @@ public class MacOsPfOriginalDestinationResolverTests
     public void DiocNatLook_IsTheDerivedBsdControlCode()
     {
         // _IOWR('D', 23, 0x54) = 0xC0000000 | (0x54 << 16) | ('D' << 8) | 23
-        Assert.AreEqual(0xC0544400u | 23u, MacOsPfOriginalDestinationResolver.DiocNatLook);
-        Assert.AreEqual(0x54, MacOsPfOriginalDestinationResolver.NatLookStructSize);
+        var actual7 = MacOsPfOriginalDestinationResolver.DiocNatLook;
+        Assert.AreEqual(0xC0544400u | 23u, actual7);
+        var actual8 = MacOsPfOriginalDestinationResolver.NatLookStructSize;
+        Assert.AreEqual(0x54, actual8);
     }
 
     [TestMethod]
@@ -336,7 +345,8 @@ public class MacOsPfOriginalDestinationResolverTests
     [TestMethod]
     public void PfDevicePath_IsTheSystemPath()
     {
-        Assert.AreEqual("/dev/pf", MacOsPfOriginalDestinationResolver.PfDevicePath);
+        var actual9 = MacOsPfOriginalDestinationResolver.PfDevicePath;
+        Assert.AreEqual("/dev/pf", actual9);
     }
 }
 

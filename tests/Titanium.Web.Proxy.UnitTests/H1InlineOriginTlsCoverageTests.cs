@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -1419,7 +1419,7 @@ public class H1InlineOriginTlsCoverageTests
                     Assert.AreEqual(1, kernel.CloseCount,
                         "the unsupported origin descriptor is closed");
                     Assert.AreEqual(-1, connection.Origin, "no unsupported origin stays attached");
-                    Assert.ThrowsException<ObjectDisposedException>(() =>
+                    Assert.ThrowsExactly<ObjectDisposedException>(() =>
                             originRead.Protect(23, "x"u8.ToArray(), new byte[64]),
                         "the unsupported origin keys are disposed");
                 }
@@ -1576,7 +1576,7 @@ public class H1InlineOriginTlsCoverageTests
 
             connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
             Assert.AreEqual(1, kernel.CloseCount, "the origin descriptor is closed when the client is gone");
-            Assert.ThrowsException<ObjectDisposedException>(() =>
+            Assert.ThrowsExactly<ObjectDisposedException>(() =>
                 originRead.Protect(23, "x"u8.ToArray(), new byte[64]),
                 "the origin keys are disposed when the client is gone");
         }
@@ -1921,8 +1921,8 @@ public class H1InlineOriginTlsCoverageTests
             new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
             Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
         handoff.DisposeKeys();
-        Assert.ThrowsException<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]));
-        Assert.ThrowsException<ObjectDisposedException>(() => write.Protect(23, "x"u8.ToArray(), new byte[64]));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => write.Protect(23, "x"u8.ToArray(), new byte[64]));
     }
 
     [TestMethod]
@@ -1987,7 +1987,7 @@ public class H1InlineOriginTlsCoverageTests
                 "a shard with a wake event accepts the origin intake");
 
             CloseReactor(reactor);
-            Assert.ThrowsException<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]),
+            Assert.ThrowsExactly<ObjectDisposedException>(() => read.Protect(23, "x"u8.ToArray(), new byte[64]),
                 "a stranded origin intake disposes its keys on shutdown");
         }
     }
