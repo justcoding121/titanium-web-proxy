@@ -187,11 +187,15 @@ namespace Titanium.Web.Proxy.Http2
                 }
             }
 
-            // Grants back flow-control credit consumed by reading DATA frames. Batched at
-            // ReceiveCreditBatchThreshold (half of the 2 MiB stream window) so every DATA frame
-            // does not take the write lock for two WINDOW_UPDATE frames. Flushed on END_STREAM / stream
-            // removal and when the threshold is crossed.
+            // Grants back flow-control credit consumed by reading DATA frames. Batched at half the
+            // receive window for this direction: client uploads (2 MiB window, 1 MiB threshold) versus
+            // origin responses (256 KiB window, 128 KiB threshold) so every DATA frame does not take the
+            // write lock for two WINDOW_UPDATE frames. Flushed on END_STREAM / stream removal and when
+            // the threshold is crossed.
             int pendingConnectionReceiveCredit = 0;
+            var receiveCreditBatchThreshold = isClient
+                ? ReceiveCreditBatchThreshold
+                : OriginResponseReceiveCreditBatchThreshold;
             var pendingStreamReceiveCredit = new FastStreamIntTable();
             var settingsFlushArmed = 0;
             // SETTINGS-completion flush runs on a continuation thread; gate pending mutations.
@@ -243,10 +247,10 @@ namespace Titanium.Web.Proxy.Http2
                         return default;
                     }
 
-                    var flushConnection = forceFlush || pendingConnectionReceiveCredit >= ReceiveCreditBatchThreshold;
+                    var flushConnection = forceFlush || pendingConnectionReceiveCredit >= receiveCreditBatchThreshold;
                     var flushStream = streamId != 0 && (forceFlush
                         || (pendingStreamReceiveCredit.TryGetValue(streamId, out var pendingForStream)
-                            && pendingForStream >= ReceiveCreditBatchThreshold));
+                            && pendingForStream >= receiveCreditBatchThreshold));
 
                     if (!flushConnection && !flushStream)
                         return default;
@@ -619,7 +623,7 @@ namespace Titanium.Web.Proxy.Http2
                                 if (length > 0)
                                     pendingConnectionReceiveCredit += length;
                                 pendingStreamReceiveCredit.Remove(creditStreamId);
-                                if (pendingConnectionReceiveCredit >= ReceiveCreditBatchThreshold)
+                                if (pendingConnectionReceiveCredit >= receiveCreditBatchThreshold)
                                 {
                                     connBytes = pendingConnectionReceiveCredit;
                                     pendingConnectionReceiveCredit = 0;
@@ -1557,7 +1561,7 @@ namespace Titanium.Web.Proxy.Http2
                             if (length > 0)
                                 pendingConnectionReceiveCredit += length;
                             pendingStreamReceiveCredit.Remove(creditStreamId);
-                            if (pendingConnectionReceiveCredit >= ReceiveCreditBatchThreshold)
+                            if (pendingConnectionReceiveCredit >= receiveCreditBatchThreshold)
                             {
                                 connBytes = pendingConnectionReceiveCredit;
                                 pendingConnectionReceiveCredit = 0;
@@ -1711,7 +1715,7 @@ namespace Titanium.Web.Proxy.Http2
                             if (length > 0)
                                 pendingConnectionReceiveCredit += length;
                             pendingStreamReceiveCredit.Remove(sessionCreditStreamId);
-                            if (pendingConnectionReceiveCredit >= ReceiveCreditBatchThreshold)
+                            if (pendingConnectionReceiveCredit >= receiveCreditBatchThreshold)
                             {
                                 connBytes = pendingConnectionReceiveCredit;
                                 pendingConnectionReceiveCredit = 0;
@@ -2373,17 +2377,20 @@ namespace Titanium.Web.Proxy.Http2
                                     invalidSettingsError = Http2ErrorCode.FlowControlError;
                                 }
 
-                                if (!suppressConnectionFrameRelay && value < ClientInitialStreamWindowSize)
+                                var advertised = isClient
+                                    ? OriginResponseStreamWindowSize
+                                    : ClientInitialStreamWindowSize;
+                                if (!suppressConnectionFrameRelay && value < advertised)
                                 {
                                     // Raise only the stream window *advertised to the other leg* (wire rewrite),
-                                    // in both directions. Toward the client this lifts upload throughput; toward
-                                    // the origin it is required for liveness: receive credit is batched at
-                                    // ReceiveCreditBatchThreshold (1 MiB), so an origin left at the RFC-default
-                                    // 65,535 window (e.g. relayed from an HttpClient) stalls a >64 KiB response
-                                    // body waiting for a WINDOW_UPDATE the batching will never flush.
-                                    // Do not change the send flow controller above — that must reflect the
-                                    // peer's real grant for writes toward it.
-                                    var advertised = ClientInitialStreamWindowSize;
+                                    // in both directions. Toward the client this lifts upload throughput (2 MiB
+                                    // window, 1 MiB credit threshold); toward the origin it bounds parked
+                                    // response DATA to the 256 KiB origin-response window, with receive credit
+                                    // batched at 128 KiB. Toward the origin it is still required for liveness
+                                    // so an origin left at the RFC-default 65,535 window does not stall a
+                                    // >64 KiB response body waiting for a WINDOW_UPDATE the batching will
+                                    // never flush. Do not change the send flow controller above — that must
+                                    // reflect the peer's real grant for writes toward it.
                                     buffer[valueOffset] = (byte)((advertised >> 24) & 0xff);
                                     buffer[valueOffset + 1] = (byte)((advertised >> 16) & 0xff);
                                     buffer[valueOffset + 2] = (byte)((advertised >> 8) & 0xff);
@@ -2596,11 +2603,14 @@ namespace Titanium.Web.Proxy.Http2
                     if (!suppressConnectionFrameRelay && !sawInitialWindowSize && (flags & Http2FrameFlag.Ack) == 0 &&
                         length + 6 <= buffer.Length)
                     {
-                        // Peer omitted SETTINGS_INITIAL_WINDOW_SIZE (RFC default 65535). Inject the
-                        // 768 KiB stream window onto the wire toward the other leg — required toward
-                        // the origin for the same batched-receive-credit liveness reason as the in-place
-                        // rewrite above.
-                        var window = ClientInitialStreamWindowSize;
+                            // Peer omitted SETTINGS_INITIAL_WINDOW_SIZE (RFC default 65535). Inject the
+                            // direction's stream window onto the wire toward the other leg: 2 MiB toward
+                            // the client (uploads), 256 KiB toward the origin (responses) — required
+                            // toward the origin for the same batched-receive-credit liveness reason as
+                            // the in-place rewrite above.
+                            var window = isClient
+                                ? OriginResponseStreamWindowSize
+                                : ClientInitialStreamWindowSize;
                         buffer[length] = (byte)(((int)Http2SettingsId.InitialWindowSize >> 8) & 0xff);
                         buffer[length + 1] = (byte)((int)Http2SettingsId.InitialWindowSize & 0xff);
                         buffer[length + 2] = (byte)((window >> 24) & 0xff);
@@ -3345,7 +3355,7 @@ namespace Titanium.Web.Proxy.Http2
                         Interlocked.CompareExchange(ref connectionState.InitialOriginWindowUpdateSent, 1, 0) == 0)
                     {
                         await LockedWindowUpdateAsync(outputWriteLock, cancellationToken, frameHeader, frameHeaderBuffer, 0,
-                            InitialConnectionWindowIncrement, output);
+                            OriginResponseConnectionWindowIncrement, output);
                     }
                 }
 

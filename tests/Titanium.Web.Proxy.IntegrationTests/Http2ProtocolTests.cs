@@ -124,7 +124,7 @@ public class Http2ProtocolTests
         Assert.AreEqual(Http2FrameType.WindowUpdate, firstFrames[1].Type,
             "Chrome-sized connection WINDOW_UPDATE must immediately follow the browser SETTINGS.");
         Assert.AreEqual(0, firstFrames[1].StreamId);
-        Assert.AreEqual(Http2Helper.InitialConnectionWindowIncrement,
+        Assert.AreEqual(Http2Helper.OriginResponseConnectionWindowIncrement,
             BinaryPrimitives.ReadInt32BigEndian(firstFrames[1].Payload));
     }
 

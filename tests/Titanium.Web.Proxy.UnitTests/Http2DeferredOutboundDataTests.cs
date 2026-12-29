@@ -230,7 +230,9 @@ public class Http2DeferredOutboundDataTests
     [TestMethod]
     public void TryEnqueue_HardCap_Rejects()
     {
-        var deferred = new Http2DeferredOutboundData();
+        var deferred = new Http2DeferredOutboundData(
+            Http2DeferredOutboundData.HardMaxDeferredBytesPerStream,
+            Http2DeferredOutboundData.HardMaxDeferredBytesPerStream * 2);
         const int frame = 16 * 1024;
         var fit = Http2DeferredOutboundData.HardMaxDeferredBytesPerStream / frame;
         for (var i = 0; i < fit; i++)
@@ -747,6 +749,115 @@ public class Http2DeferredOutboundDataTests
             "END_STREAM must drop the sticky route with the withheld credit.");
         await writer.DisposeAsync();
         await creditWriter.DisposeAsync();
+    }
+
+    [TestMethod]
+    public void ConnectionBudget_RejectsExcessAcrossStreams_AndReleasesOnCancel()
+    {
+        var deferred = new Http2DeferredOutboundData(1024, 2000);
+        var a = ArrayPool<byte>.Shared.Rent(1000);
+        var b = ArrayPool<byte>.Shared.Rent(1000);
+        var c = ArrayPool<byte>.Shared.Rent(1);
+
+        Assert.IsTrue(deferred.TryEnqueue(1, a, 0, 1000, endStream: false));
+        Assert.IsTrue(deferred.TryEnqueue(3, b, 0, 1000, endStream: false));
+        Assert.AreEqual(1000, deferred.QueuedBytes(1));
+        Assert.AreEqual(2000, deferred.TotalQueuedBytes);
+
+        Assert.IsFalse(deferred.TryEnqueue(5, c, 0, 1, endStream: false),
+            "Connection-wide deferred budget must reject bytes past 2000.");
+        ArrayPool<byte>.Shared.Return(c);
+
+        deferred.CancelStream(1);
+        Assert.AreEqual(0, deferred.QueuedBytes(1));
+        Assert.AreEqual(1000, deferred.TotalQueuedBytes);
+
+        var d = ArrayPool<byte>.Shared.Rent(1);
+        Assert.IsTrue(deferred.TryEnqueue(5, d, 0, 1, endStream: false));
+        Assert.AreEqual(1001, deferred.TotalQueuedBytes);
+        deferred.CancelStream(3);
+        deferred.CancelStream(5);
+        Assert.AreEqual(0, deferred.TotalQueuedBytes);
+    }
+
+    [TestMethod]
+    public async Task QueuedBytes_TracksEnqueueSplitDrainAndEndStream()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        // Leave exactly 8192 bytes of stream credit (>= PartialDataFrameFloor).
+        Assert.AreEqual(65535 - 8192, flow.TryReservePartial(1, 65535 - 8192));
+
+        var deferred = new Http2DeferredOutboundData();
+        var body = ArrayPool<byte>.Shared.Rent(16384);
+        Assert.IsTrue(deferred.TryEnqueue(1, body, 0, 16384, endStream: false));
+        Assert.AreEqual(16384, deferred.QueuedBytes(1));
+        Assert.AreEqual(16384, deferred.TotalQueuedBytes);
+
+        await using var ms = new MemoryStream();
+        await using var writer = new Http2FrameWriter(ms);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(8192, deferred.QueuedBytes(1), "Split drain must subtract only the forwarded bytes.");
+        Assert.AreEqual(8192, deferred.TotalQueuedBytes);
+
+        flow.OnWindowUpdate(0, 16384);
+        flow.OnWindowUpdate(1, 16384);
+        var end = Array.Empty<byte>();
+        Assert.IsTrue(deferred.TryEnqueue(1, end, 0, 0, endStream: true));
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(0, deferred.QueuedBytes(1));
+        Assert.AreEqual(0, deferred.TotalQueuedBytes);
+        Assert.AreEqual(0, deferred.PendingCount(1));
+        await writer.DisposeAsync();
+    }
+
+    [TestMethod]
+    public async Task EndStreamOrdering_IsPreservedBehindDeferredData()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        flow.OnWindowUpdate(0, 1_000_000);
+        flow.OnWindowUpdate(1, 1_000_000);
+
+        var deferred = new Http2DeferredOutboundData();
+        var body = ArrayPool<byte>.Shared.Rent(16);
+        body.AsSpan(0, 10).Fill(0x5A);
+        Assert.IsTrue(deferred.TryEnqueue(1, body, 0, 10, endStream: false));
+        Assert.IsTrue(deferred.TryEnqueue(1, Array.Empty<byte>(), 0, 0, endStream: true));
+
+        await using var ms = new MemoryStream();
+        await using var writer = new Http2FrameWriter(ms);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        await writer.DisposeAsync();
+
+        var wire = ms.ToArray();
+        Assert.AreEqual(9 + 10 + 9, wire.Length);
+        Assert.AreEqual(10, (wire[0] << 16) | (wire[1] << 8) | wire[2]);
+        Assert.AreEqual(0, wire[4] & (byte)Http2FrameFlag.EndStream);
+        Assert.AreEqual(0, (wire[19] << 16) | (wire[20] << 8) | wire[21]);
+        Assert.AreEqual((byte)Http2FrameType.Data, wire[22]);
+        Assert.AreNotEqual(0, wire[23] & (byte)Http2FrameFlag.EndStream,
+            "END_STREAM must follow the parked DATA frame.");
+    }
+
+    [TestMethod]
+    public void ParkedResponseBytesStayWithinOriginWindow_AndExcessIsRejected()
+    {
+        var window = Http2Helper.OriginResponseStreamWindowSize;
+        var deferred = new Http2DeferredOutboundData(window);
+        var frame = 16 * 1024;
+        for (var i = 0; i < window / frame; i++)
+        {
+            var buf = ArrayPool<byte>.Shared.Rent(frame);
+            Assert.IsTrue(deferred.TryEnqueue(1, buf, 0, frame, endStream: false));
+        }
+
+        Assert.AreEqual(window, deferred.QueuedBytes(1));
+        var overflow = ArrayPool<byte>.Shared.Rent(frame);
+        Assert.IsFalse(deferred.TryEnqueue(1, overflow, 0, frame, endStream: false));
+        ArrayPool<byte>.Shared.Return(overflow);
+        deferred.CancelStream(1);
+        Assert.AreEqual(0, deferred.TotalQueuedBytes);
     }
 
     private static int ReadStreamId(byte[] buf, int offset) =>

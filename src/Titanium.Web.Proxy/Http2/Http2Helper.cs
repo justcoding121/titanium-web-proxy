@@ -74,6 +74,33 @@ namespace Titanium.Web.Proxy.Http2
         internal const int ReceiveCreditBatchThreshold = ClientInitialStreamWindowSize / 2;
 
         /// <summary>
+        ///     Origin-response stream receive window advertised to the origin (256 KiB). Bounds how much
+        ///     response DATA one stream can push at the proxy before the client-side send window drains it,
+        ///     keeping parked response bytes per stream small. The client-facing upload window stays at
+        ///     <see cref="ClientInitialStreamWindowSize"/>.
+        /// </summary>
+        internal const int OriginResponseStreamWindowSize = 256 * 1024;
+
+        /// <summary>
+        ///     2 MiB connection receive window for origin responses. Sent as a connection-level
+        ///     WINDOW_UPDATE increment of <see cref="OriginResponseConnectionWindowIncrement"/>.
+        /// </summary>
+        internal const int OriginResponseConnectionWindowSize = 2 * 1024 * 1024;
+
+        /// <summary>
+        ///     Connection WINDOW_UPDATE increment toward the origin: 2 MiB minus the RFC default 65535.
+        /// </summary>
+        internal const int OriginResponseConnectionWindowIncrement =
+            OriginResponseConnectionWindowSize - Http2FlowController.InitialConnectionWindow;
+
+        /// <summary>
+        ///     Batch threshold for receive-side WINDOW_UPDATE toward the origin (half of
+        ///     <see cref="OriginResponseStreamWindowSize"/>, 128 KiB). Must stay at or below half the
+        ///     advertised stream window or a &gt;256 KiB response stalls waiting for credit.
+        /// </summary>
+        internal const int OriginResponseReceiveCreditBatchThreshold = OriginResponseStreamWindowSize / 2;
+
+        /// <summary>
         ///     Writes initial client SETTINGS (ENABLE_PUSH=0) and a Chrome-sized connection WINDOW_UPDATE onto
         ///     a proxy-owned origin stream that has just received the HTTP/2 connection preface
         ///     (<see cref="Http2OriginConnection"/> / protocol bridges). The H2↔H2 MITM path must not call
@@ -94,10 +121,10 @@ namespace Titanium.Web.Proxy.Http2
             var frameHeaderBuffer = new byte[9];
 
             // SETTINGS: ENABLE_PUSH=0 + HEADER_TABLE_SIZE=0 (static-table-only for compressed relay /
-            // origin connections the proxy owns) + the 768 KiB INITIAL_WINDOW_SIZE +
-            // MAX_HEADER_LIST_SIZE = decode cap. The stream window must be at least
-            // ReceiveCreditBatchThreshold or the batched receive-credit grants never flush and a
-            // >64 KiB response body deadlocks on the RFC-default 65,535 window.
+            // origin connections the proxy owns) + the 256 KiB origin-response INITIAL_WINDOW_SIZE +
+            // MAX_HEADER_LIST_SIZE = decode cap. The stream window is twice
+            // OriginResponseReceiveCreditBatchThreshold so batched receive-credit grants flush before
+            // the window empties and a >256 KiB response body cannot stall.
             var lim = maxDecodedHeaderListBytes > 0 ? maxDecodedHeaderListBytes : 64 * 1024;
             frameHeader.StreamId = 0;
             frameHeader.Type = Http2FrameType.Settings;
@@ -112,7 +139,7 @@ namespace Titanium.Web.Proxy.Http2
             BinaryPrimitives.WriteUInt32BigEndian(settingsPayload.AsSpan(8, 4), 0);
             BinaryPrimitives.WriteUInt16BigEndian(settingsPayload.AsSpan(12, 2),
                 (ushort)Http2SettingsId.InitialWindowSize);
-            BinaryPrimitives.WriteUInt32BigEndian(settingsPayload.AsSpan(14, 4), ClientInitialStreamWindowSize);
+            BinaryPrimitives.WriteUInt32BigEndian(settingsPayload.AsSpan(14, 4), OriginResponseStreamWindowSize);
             BinaryPrimitives.WriteUInt16BigEndian(settingsPayload.AsSpan(18, 2),
                 (ushort)Http2SettingsId.MaxHeaderListSize);
             BinaryPrimitives.WriteUInt32BigEndian(settingsPayload.AsSpan(20, 4), (uint)lim);
@@ -120,7 +147,7 @@ namespace Titanium.Web.Proxy.Http2
             await originStream.WriteAsync(frameHeaderBuffer, cancellationToken);
             await originStream.WriteAsync(settingsPayload, cancellationToken);
 
-            await SendWindowUpdateAsync(frameHeader, frameHeaderBuffer, 0, InitialConnectionWindowIncrement,
+            await SendWindowUpdateAsync(frameHeader, frameHeaderBuffer, 0, OriginResponseConnectionWindowIncrement,
                 originStream);
             await originStream.FlushAsync(cancellationToken);
         }
