@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -176,7 +176,7 @@ public class Http3OriginBridgeSmallBodyTests
         ConfigurePost(session, 1, 16);
         session.Http3RequestBodyPump = (write, ct) => throw new InvalidOperationException("pump failed");
 
-        await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             async () => await (Task)ForwardOverTcpAsync().Invoke(null, [session, proxy, cts.Token, null, true])!);
     }
 

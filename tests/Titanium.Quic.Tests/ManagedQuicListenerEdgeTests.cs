@@ -370,6 +370,7 @@ public sealed class ManagedQuicListenerEdgeTests
         Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         Task connect = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
         await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.IsTrue(callbackStarted.Task.IsCompletedSuccessfully, "the stalled connection callback must start before disposal");
         try
         {
             // The callback ignores its token, so the listener loop cannot observe cancellation. Disposal must still

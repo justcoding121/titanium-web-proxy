@@ -68,7 +68,8 @@ public sealed class QuicCommit9HTests
     [TestMethod]
     public void ListenerDefersStandaloneAckWhenAStreamIsWaitingBelowTheBurst()
     {
-        Assert.AreEqual(2, ManagedQuicListener.StandaloneAckDeferLimit);
+        int deferLimit = ManagedQuicListener.StandaloneAckDeferLimit;
+        Assert.AreEqual(2, deferLimit);
         Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 2));
         Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 7));
@@ -177,14 +178,14 @@ public sealed class QuicCommit9HTests
         var core = new QuicConnectionCore();
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
         var unopened = session.RentStream(0, QuicStreamType.Bidirectional);
-        var rejected = Assert.ThrowsException<QuicException>(() =>
+        var rejected = Assert.ThrowsExactly<QuicException>(() =>
             unopened.WriteAsync(new byte[] { 9 }, completeWrites: true).AsTask().GetAwaiter().GetResult());
         Assert.AreEqual(QuicError.InternalError, rejected.QuicError);
         session.Close(1);
         var stream = session.RentStream(4, QuicStreamType.Bidirectional);
-        Assert.ThrowsException<QuicException>(() =>
+        Assert.ThrowsExactly<QuicException>(() =>
             stream.WriteAsync(new byte[] { 1, 2, 3 }, completeWrites: true).AsTask().GetAwaiter().GetResult());
-        Assert.ThrowsException<QuicException>(() =>
+        Assert.ThrowsExactly<QuicException>(() =>
             stream.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true).AsTask().GetAwaiter().GetResult());
         session.Dispose();
 
@@ -199,7 +200,7 @@ public sealed class QuicCommit9HTests
         outbound.WriteAsync(payload, completeWrites: false).AsTask().GetAwaiter().GetResult();
         outbound.WriteAsync(payload, completeWrites: true).AsTask().GetAwaiter().GetResult();
         outbound.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true).AsTask().GetAwaiter().GetResult();
-        Assert.ThrowsException<QuicException>(() =>
+        Assert.ThrowsExactly<QuicException>(() =>
             outbound.WriteAsync(payload, completeWrites: false).AsTask().GetAwaiter().GetResult());
         Assert.IsTrue(sink.Sends > 0);
         live.Dispose();
@@ -216,7 +217,7 @@ public sealed class QuicCommit9HTests
         var throwing = new ModeTransport(throwOnSend: true, gate: null);
         var failed = new QuicConnectionSession(clientCore, throwing, throwing.LocalEndpoint, remote, ownsTransport: false);
         var rejected = failed.RentStream(0, QuicStreamType.Bidirectional);
-        Assert.ThrowsException<System.IO.IOException>(() =>
+        Assert.ThrowsExactly<System.IO.IOException>(() =>
             rejected.WriteAsync(new byte[] { 1, 2, 3, 4 }, completeWrites: false).AsTask().GetAwaiter().GetResult());
         failed.Dispose();
 
@@ -254,11 +255,11 @@ public sealed class QuicCommit9HTests
         var outbound = live.RentStream(0, QuicStreamType.Bidirectional);
         Assert.IsTrue(outbound.StreamCreditTight((long)(QuicFlow.ReceiveWindowBytes / 2)));
         live.Close(0);
-        Assert.ThrowsException<QuicException>(() => live.Send(0, payload));
-        Assert.ThrowsException<QuicException>(() => live.Send(0, payload, completeWrites: true));
+        Assert.ThrowsExactly<QuicException>(() => live.Send(0, payload));
+        Assert.ThrowsExactly<QuicException>(() => live.Send(0, payload, completeWrites: true));
         bool completed = false;
         ulong written = 0;
-        Assert.ThrowsException<QuicException>(() =>
+        Assert.ThrowsExactly<QuicException>(() =>
             live.SendAndScheduleFlush(0, payload, completeWrites: false, ref completed, ref written));
         live.Dispose();
     }

@@ -28,6 +28,8 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class MacH1InlineReactorTests
 {
+    private static readonly int[] EvenShardCounts = new[] { 100, 100, 100, 100 };
+
     private static bool IsMac => OperatingSystem.IsMacOS();
 
     /// <summary>
@@ -50,20 +52,34 @@ public class MacH1InlineReactorTests
     [TestMethod]
     public void KeventConstants_MatchTheDarwinHeader()
     {
-        Assert.AreEqual(-1, (int)MacKqueueInterop.FilterRead);
-        Assert.AreEqual(-2, (int)MacKqueueInterop.FilterWrite);
-        Assert.AreEqual(-10, (int)MacKqueueInterop.FilterUser);
-        Assert.AreEqual(0x0001, (int)MacKqueueInterop.FlagAdd);
-        Assert.AreEqual(0x0004, (int)MacKqueueInterop.FlagEnable);
-        Assert.AreEqual(0x0008, (int)MacKqueueInterop.FlagDisable);
-        Assert.AreEqual(0x0010, (int)MacKqueueInterop.FlagOneShot);
-        Assert.AreEqual(0x0020, (int)MacKqueueInterop.FlagClear);
-        Assert.AreEqual(0x4000, (int)MacKqueueInterop.FlagError);
-        Assert.AreEqual(0x8000, (int)MacKqueueInterop.FlagEof);
-        Assert.AreEqual(0x01000000u, MacKqueueInterop.NoteTrigger);
-        Assert.AreEqual(0x0002, (int)MacKqueueInterop.FlagDelete, "EV_DELETE removes a filter from the queue");
-        Assert.AreEqual(1, MacKqueueInterop.ShutWr, "SHUT_WR sends a FIN and leaves the read side open");
-        Assert.AreEqual(0x0080, MacKqueueInterop.SoLinger, "Darwin's SO_LINGER, unlike Linux's 13");
+        var filterRead = (int)MacKqueueInterop.FilterRead;
+        var filterWrite = (int)MacKqueueInterop.FilterWrite;
+        var filterUser = (int)MacKqueueInterop.FilterUser;
+        var flagAdd = (int)MacKqueueInterop.FlagAdd;
+        var flagEnable = (int)MacKqueueInterop.FlagEnable;
+        var flagDisable = (int)MacKqueueInterop.FlagDisable;
+        var flagOneShot = (int)MacKqueueInterop.FlagOneShot;
+        var flagClear = (int)MacKqueueInterop.FlagClear;
+        var flagError = (int)MacKqueueInterop.FlagError;
+        var flagEof = (int)MacKqueueInterop.FlagEof;
+        var noteTrigger = MacKqueueInterop.NoteTrigger;
+        var flagDelete = (int)MacKqueueInterop.FlagDelete;
+        var shutWr = MacKqueueInterop.ShutWr;
+        var soLinger = MacKqueueInterop.SoLinger;
+        Assert.AreEqual(-1, filterRead);
+        Assert.AreEqual(-2, filterWrite);
+        Assert.AreEqual(-10, filterUser);
+        Assert.AreEqual(0x0001, flagAdd);
+        Assert.AreEqual(0x0004, flagEnable);
+        Assert.AreEqual(0x0008, flagDisable);
+        Assert.AreEqual(0x0010, flagOneShot);
+        Assert.AreEqual(0x0020, flagClear);
+        Assert.AreEqual(0x4000, flagError);
+        Assert.AreEqual(0x8000, flagEof);
+        Assert.AreEqual(0x01000000u, noteTrigger);
+        Assert.AreEqual(0x0002, flagDelete, "EV_DELETE removes a filter from the queue");
+        Assert.AreEqual(1, shutWr, "SHUT_WR sends a FIN and leaves the read side open");
+        Assert.AreEqual(0x0080, soLinger, "Darwin's SO_LINGER, unlike Linux's 13");
     }
 
     /// <summary>
@@ -163,14 +179,22 @@ public class MacH1InlineReactorTests
     [TestMethod]
     public void SocketConstants_MatchTheDarwinHeader()
     {
-        Assert.AreEqual(0xFFFF, MacKqueueInterop.SolSocket);
-        Assert.AreEqual(0x0004, MacKqueueInterop.SoReuseAddr);
-        Assert.AreEqual(0x0200, MacKqueueInterop.SoReusePort);
-        Assert.AreEqual(0x1022, MacKqueueInterop.SoNoSigPipe);
-        Assert.AreEqual(0x8004667eu, MacKqueueInterop.FionBio);
-        Assert.AreEqual(0x0080, MacKqueueInterop.MsgDontWait);
-        Assert.AreEqual(0x0002, MacKqueueInterop.MsgPeek);
-        Assert.AreEqual(16, MacKqueueInterop.SockAddrInBytes);
+        var solSocket = MacKqueueInterop.SolSocket;
+        var soReuseAddr = MacKqueueInterop.SoReuseAddr;
+        var soReusePort = MacKqueueInterop.SoReusePort;
+        var soNoSigPipe = MacKqueueInterop.SoNoSigPipe;
+        var fionBio = MacKqueueInterop.FionBio;
+        var msgDontWait = MacKqueueInterop.MsgDontWait;
+        var msgPeek = MacKqueueInterop.MsgPeek;
+        var sockAddrInBytes = MacKqueueInterop.SockAddrInBytes;
+        Assert.AreEqual(0xFFFF, solSocket);
+        Assert.AreEqual(0x0004, soReuseAddr);
+        Assert.AreEqual(0x0200, soReusePort);
+        Assert.AreEqual(0x1022, soNoSigPipe);
+        Assert.AreEqual(0x8004667eu, fionBio);
+        Assert.AreEqual(0x0080, msgDontWait);
+        Assert.AreEqual(0x0002, msgPeek);
+        Assert.AreEqual(16, sockAddrInBytes);
     }
 
     /// <summary>
@@ -883,7 +907,7 @@ public class MacH1InlineReactorTests
                 counts[reactor!.NextShardIndex()]++;
             }
 
-            CollectionAssert.AreEqual(new[] { 100, 100, 100, 100 }, counts,
+            CollectionAssert.AreEqual(EvenShardCounts, counts,
                 "400 clients over four shards is exactly 100 each, never a shard the kernel happened to favour");
         }
         finally

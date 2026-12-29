@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -117,7 +117,7 @@ public class HttpsUpstreamProxyAndDigestTests
 
         // The 407 is not answered as Basic-with-default-credentials, so the request fails rather than
         // silently re-authenticating as somebody else.
-        await Assert.ThrowsExceptionAsync<HttpRequestException>(() =>
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() =>
             client.GetStringAsync(server.ListeningHttpsUrl));
 
         Assert.IsTrue(upstreamProxy.ProxyAuthorizationValues.All(v => v.Length == 0 || !v.Contains("wrong")));

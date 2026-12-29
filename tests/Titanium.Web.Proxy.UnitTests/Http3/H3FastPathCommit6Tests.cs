@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -291,7 +291,7 @@ public class H3FastPathCommit6Tests
         var text = "NotAHeader" + new string('b', 9000) + "\r\n\r\n";
         await using var stream = new HttpStream(new ProxyServer(), new MemoryStream(Encoding.ASCII.GetBytes(text)),
             new DefaultBufferPool(), CancellationToken.None);
-        await Assert.ThrowsExceptionAsync<FormatException>(() =>
+        await Assert.ThrowsExactlyAsync<FormatException>(() =>
             H3H1QpackResponseReader.TryReadAsync(stream, 200, null, CancellationToken.None).AsTask());
     }
 

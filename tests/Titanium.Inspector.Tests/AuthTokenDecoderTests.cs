@@ -14,6 +14,9 @@ namespace Titanium.Inspector.Tests;
 public class AuthTokenDecoderTests
 {
     private const string AuthorizationName = "Authorization";
+    private static readonly string[] NegotiateNtlm = ["Negotiate", "NTLM"];
+    private static readonly string[] TitaniumApiAudience = ["titanium-api"];
+    private static readonly string[] ApiAudiences = ["api-a", "api-b"];
 
     [TestMethod]
     public void IsAuthHeaderName_CoversTheFourHeadersOnly()
@@ -49,7 +52,7 @@ public class AuthTokenDecoderTests
     public void SplitChallenges_SeparatesASchemeListButKeepsDigestParametersWhole()
     {
         var list = AuthTokenDecoder.SplitChallenges("Negotiate, NTLM");
-        CollectionAssert.AreEqual(new[] { "Negotiate", "NTLM" }, list.ToArray());
+        CollectionAssert.AreEqual(NegotiateNtlm, list.ToArray());
 
         var digest = AuthTokenDecoder.SplitChallenges(
             "Digest realm=\"a\", qop=\"auth,auth-int\", nonce=\"n\"");
@@ -137,7 +140,7 @@ public class AuthTokenDecoderTests
         Assert.AreEqual("key-1", jwt.KeyId);
         Assert.AreEqual("alice", jwt.Subject);
         Assert.AreEqual("https://issuer.example.com", jwt.Issuer);
-        CollectionAssert.AreEqual(new[] { "titanium-api" }, jwt.Audience.ToArray());
+        CollectionAssert.AreEqual(TitaniumApiAudience, jwt.Audience.ToArray());
         Assert.IsNotNull(jwt.ExpiresUtc);
         Assert.IsNotNull(jwt.NotBeforeUtc);
         Assert.IsNotNull(jwt.IssuedAtUtc);
@@ -358,7 +361,7 @@ public class AuthTokenDecoderTests
             Assert.IsTrue(kerberos.DecryptedWithKeyTab);
             Assert.AreEqual(AuthTokenFactory.ClientPrincipal, kerberos.ClientPrincipal);
             Assert.AreEqual(AuthTokenFactory.Realm, kerberos.ClientRealm);
-            Assert.AreEqual(true, kerberos.DelegationAllowed);
+            Assert.IsTrue(kerberos.DelegationAllowed);
             CollectionAssert.Contains(kerberos.TicketFlags.ToArray(), "OkAsDelegate");
             CollectionAssert.Contains(kerberos.TicketFlags.ToArray(), "Forwardable");
             CollectionAssert.AreEqual(AuthTokenFactory.PacGroupSids, kerberos.PacGroups.ToArray());
@@ -391,7 +394,7 @@ public class AuthTokenDecoderTests
                 keyTabPath);
 
             var kerberos = inspection.RequestHeaders[0].Kerberos!;
-            Assert.AreEqual(false, kerberos.DelegationAllowed);
+            Assert.IsFalse(kerberos.DelegationAllowed);
             Assert.IsTrue(kerberos.DecryptedWithKeyTab);
         }
         finally
@@ -693,7 +696,7 @@ public class AuthTokenDecoderTests
         var inspection = AuthTokenDecoder.DecodeHeader(
             "Authorization", "Bearer " + header + "." + payload + ".sig", AuthHeaderDirection.Request);
 
-        CollectionAssert.AreEqual(new[] { "api-a", "api-b" }, inspection.Jwt!.Audience.ToArray());
+        CollectionAssert.AreEqual(ApiAudiences, inspection.Jwt!.Audience.ToArray());
         StringAssert.Contains(inspection.Lines.First(l => l.StartsWith("Audience:", StringComparison.Ordinal)), "api-a, api-b");
     }
 

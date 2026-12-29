@@ -227,7 +227,8 @@ public sealed class MacUdpTests
             Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out int sent, out bool wouldBlock));
             Assert.AreEqual(0, sent);
             Assert.IsTrue(wouldBlock, "ENOBUFS waits for room exactly as EAGAIN does");
-            Assert.AreEqual(MacUdpNative.NoBuffers, MacUdp.NoBuffers);
+            int noBuffers = MacUdp.NoBuffers;
+            Assert.AreEqual(MacUdpNative.NoBuffers, noBuffers);
         }
         finally
         {
@@ -392,7 +393,7 @@ public sealed class MacUdpTests
             };
             ValueTask<int> inline = sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
             Assert.IsTrue(inline.IsCompletedSuccessfully);
-            Assert.AreEqual(4, inline.Result);
+            Assert.AreEqual(4, await inline);
             QuicPathCounters.Snapshot delta = QuicPathCounters.Read().Since(before);
             Assert.IsTrue(delta.SendCalls >= 1);
             Assert.IsTrue(delta.SentDatagrams >= 1);
@@ -593,8 +594,8 @@ public sealed class MacUdpTests
         var payload = new byte[] { 1 };
         var address = new byte[MacUdp.AddressLengthV4];
         var buffer = new byte[8];
-        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Send(1, payload, address, MacUdp.MessageDontWait, out _));
-        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Receive(1, buffer, address, MacUdp.MessageDontWait, out _, out _));
+        Assert.ThrowsExactly<DllNotFoundException>(() => MacUdpNative.Send(1, payload, address, MacUdp.MessageDontWait, out _));
+        Assert.ThrowsExactly<DllNotFoundException>(() => MacUdpNative.Receive(1, buffer, address, MacUdp.MessageDontWait, out _, out _));
     }
 
     [TestMethod]

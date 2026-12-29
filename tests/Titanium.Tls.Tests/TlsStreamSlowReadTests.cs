@@ -107,7 +107,7 @@ public sealed class TlsStreamSlowReadTests
         await using TlsStream server = pair.server;
         pair.transport.FailNext(new IOException("transport failed"));
 #pragma warning disable CA2022
-        await Assert.ThrowsExceptionAsync<IOException>(async () =>
+        await Assert.ThrowsExactlyAsync<IOException>(async () =>
         {
             int read = await server.ReadAsync(new byte[8]);
             Assert.Fail($"read returned {read}");
@@ -135,7 +135,7 @@ public sealed class TlsStreamSlowReadTests
         {
         }
 #pragma warning disable CA2022
-        IOException broken = await Assert.ThrowsExceptionAsync<IOException>(async () =>
+        IOException broken = await Assert.ThrowsExactlyAsync<IOException>(async () =>
         {
             int read = await server.ReadAsync(new byte[8]);
             Assert.Fail($"read returned {read}");
@@ -162,7 +162,7 @@ public sealed class TlsStreamSlowReadTests
         {
         }
 
-        IOException broken = await Assert.ThrowsExceptionAsync<IOException>(async () =>
+        IOException broken = await Assert.ThrowsExactlyAsync<IOException>(async () =>
         {
             int read = await server.ReadAsync(new byte[8]);
             Assert.Fail($"read returned {read}");
@@ -243,7 +243,7 @@ public sealed class TlsStreamSlowReadTests
         Assert.AreSame(readTask, finished);
         await dispose;
 #pragma warning disable CA2022
-        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () =>
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
         {
             int ignored = await server.ReadAsync(new byte[1]);
             Assert.Fail($"read returned {ignored}");
