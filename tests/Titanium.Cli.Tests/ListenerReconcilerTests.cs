@@ -77,6 +77,29 @@ public class ListenerReconcilerTests
     }
 
     [TestMethod]
+    public void Apply_UnchangedListeners_KeepEndpointsWithoutDroppingConnections()
+    {
+        var keep = new ListenerConfig { Host = "127.0.0.1", Port = 8080 };
+        var (running, oldEndpoint) = RunningWith(keep);
+        var binds = 0;
+        var removes = 0;
+
+        ListenerReconciler.Apply(
+            [new ListenerConfig { Host = "127.0.0.1", Port = 8080 }],
+            running,
+            _ =>
+            {
+                binds++;
+                return new ExplicitProxyEndPoint(IPAddress.Loopback, 8080, false);
+            },
+            _ => removes++);
+
+        Assert.AreEqual(0, binds, "an active reload with unchanged listeners binds nothing new");
+        Assert.AreEqual(0, removes, "an active reload never drops an existing listener endpoint");
+        Assert.AreSame(oldEndpoint, running[ListenerKey.From(keep)].Endpoint);
+    }
+
+    [TestMethod]
     public void Apply_FailedAdd_KeepsEveryRunningListener()
     {
         var keep = new ListenerConfig { Host = "127.0.0.1", Port = 8080 };

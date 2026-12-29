@@ -93,6 +93,102 @@ public class OverloadProtectionHostTests
     }
 
     [TestMethod]
+    public void Settings_CarriesEffectiveHardwareLimits()
+    {
+        var limits = new EffectiveHardwareLimits(3, 512L * 1024 * 1024);
+        var settings = OverloadProtectionHost.Settings.From(
+            new OverloadConfig
+            {
+                Enabled = true,
+                HeapPercent = new OverloadSignalConfig { Elevated = 50, Critical = 80 },
+            },
+            limits);
+
+        Assert.AreEqual(limits, settings.Limits);
+        Assert.AreEqual(3, settings.Limits.EffectiveCpuCount);
+        Assert.AreEqual(512L * 1024 * 1024, settings.Limits.EffectiveMemoryBytes);
+    }
+
+    [TestMethod]
+    public async Task Apply_ReprobesHardwareLimitsOnActiveReloadWithoutStopping()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var limits = new EffectiveHardwareLimits(4, 1024L * 1024 * 1024);
+        var probes = 0;
+        await using var host = new OverloadProtectionHost(proxy, probeHardwareLimits: () =>
+        {
+            probes++;
+            return limits;
+        });
+
+        host.Apply(new OverloadConfig { Enabled = false });
+        Assert.AreEqual(0, probes, "a disabled config does not need a hardware probe");
+        Assert.IsNull(host.CurrentLimits);
+
+        host.Apply(new OverloadConfig { Enabled = true, IntervalMs = 10_000 });
+        Assert.IsTrue(host.IsRunning);
+        Assert.AreEqual(1, probes);
+        Assert.AreEqual(limits, host.CurrentLimits);
+
+        limits = new EffectiveHardwareLimits(2, 256L * 1024 * 1024);
+        host.Apply(new OverloadConfig { Enabled = true, IntervalMs = 10_000, RetryAfterSeconds = 3 });
+        Assert.IsTrue(host.IsRunning, "the reload reconfigures the running loop instead of restarting it");
+        Assert.AreEqual(2, probes);
+        Assert.AreEqual(limits, host.CurrentLimits);
+
+        host.Apply(null);
+        Assert.IsFalse(host.IsRunning);
+        Assert.IsNull(host.CurrentLimits);
+        Assert.AreEqual(2, probes, "stopping does not probe");
+    }
+
+    [TestMethod]
+    public async Task Apply_AfterDispose_DoesNotProbeOrStart()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var probes = 0;
+        var host = new OverloadProtectionHost(proxy, probeHardwareLimits: () =>
+        {
+            probes++;
+            return new EffectiveHardwareLimits(1, 1024);
+        });
+        await host.DisposeAsync();
+
+        host.Apply(new OverloadConfig { Enabled = true, IntervalMs = 10_000 });
+
+        Assert.AreEqual(0, probes);
+        Assert.IsFalse(host.IsRunning);
+        Assert.IsNull(host.CurrentLimits);
+    }
+
+    [TestMethod]
+    public void ComputeHeapPercent_PrefersEffectiveLimitAndFallsBackToRuntimeMemory()
+    {
+        Assert.AreEqual(50.0, OverloadProtectionHost.ComputeHeapPercent(512, 1024, 4096));
+        Assert.AreEqual(25.0, OverloadProtectionHost.ComputeHeapPercent(512, 0, 2048));
+        Assert.IsNull(OverloadProtectionHost.ComputeHeapPercent(512, 0, 0));
+    }
+
+    [TestMethod]
+    [Timeout(5_000)]
+    public async Task SamplingLoop_RunsWithEffectiveLimits_AndStopsCleanly()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        await using var host = new OverloadProtectionHost(
+            proxy,
+            probeHardwareLimits: () => new EffectiveHardwareLimits(2, 512L * 1024 * 1024));
+
+        host.Apply(new OverloadConfig { Enabled = true, IntervalMs = 100 });
+        for (var i = 0; i < 100 && !proxy.OverloadProtectionEnabled; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.IsTrue(proxy.OverloadProtectionEnabled, "the sampler ticks and publishes runtime overload state");
+        Assert.AreEqual(0, proxy.OverloadLevel);
+    }
+
+    [TestMethod]
     public void Readiness_OverloadProbe_AddsReasonAndRecovers()
     {
         var state = new ReadinessState();
