@@ -67,6 +67,7 @@ public sealed class QuicSoakTests
             {
                 continue;
             }
+            PruneCompleted(servers);
             int current = Interlocked.Increment(ref inFlight);
             int seen = Volatile.Read(ref maxInFlight);
             while (current > seen && Interlocked.CompareExchange(ref maxInFlight, current, seen) != seen)
@@ -138,15 +139,24 @@ public sealed class QuicSoakTests
         {
         }
 
+        Task[] pending = servers.ToArray();
         try
         {
-            await Task.WhenAll(servers.ToArray());
+            await Task.WhenAll(pending);
         }
         catch (Exception ex) when (Expected(ex))
         {
         }
 
+        Array.Clear(pending);
+        pending = null!;
+        while (servers.TryTake(out _))
+        {
+        }
+
         await listener.DisposeAsync();
+        // Leave the busy loop frame before measuring so JIT-spilled locals from the ramp are not counted.
+        await Task.Yield();
         GC.Collect();
         GC.WaitForPendingFinalizers();
         long after = GC.GetTotalMemory(true);
@@ -158,6 +168,23 @@ public sealed class QuicSoakTests
         Assert.IsTrue(aborted > 0, counts);
         Assert.IsTrue(reset > 0, counts);
         Assert.IsTrue(after < baseline + (64L * 1024L * 1024L), after + " against " + baseline);
+    }
+
+    private static void PruneCompleted(ConcurrentBag<Task> servers)
+    {
+        int count = servers.Count;
+        for (int i = 0; i < count; i++)
+        {
+            if (!servers.TryTake(out Task? task))
+            {
+                return;
+            }
+
+            if (!task.IsCompleted)
+            {
+                servers.Add(task);
+            }
+        }
     }
 
     private static async Task AcceptLoop(ManagedQuicListener listener, ConcurrentQueue<string> errors, ConcurrentBag<Task> servers, CancellationToken token)
@@ -177,6 +204,7 @@ public sealed class QuicSoakTests
                 }
 
                 servers.Add(Serve(server, errors, token));
+                server = null!;
             }
         }
         catch (Exception ex) when (Expected(ex))
@@ -186,11 +214,12 @@ public sealed class QuicSoakTests
 
     private static async Task Serve(ManagedQuicConnection server, ConcurrentQueue<string> errors, CancellationToken token)
     {
+        ManagedQuicStream? inbound = null;
         try
         {
-            await using (server)
+            try
             {
-                ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(token);
+                inbound = await server.AcceptInboundStreamAsync(token);
                 var buffer = new byte[256];
                 while (true)
                 {
@@ -203,6 +232,10 @@ public sealed class QuicSoakTests
 
                 await server.CloseAsync(0, token);
             }
+            finally
+            {
+                await server.DisposeAsync();
+            }
         }
         catch (Exception ex) when (Expected(ex))
         {
@@ -210,6 +243,11 @@ public sealed class QuicSoakTests
         catch (Exception ex)
         {
             errors.Enqueue(ex.ToString());
+        }
+        finally
+        {
+            inbound = null;
+            server = null!;
         }
     }
 
