@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Tasks;
 using Titanium.Net.Http;
+using Titanium.Quic;
 using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
@@ -387,6 +388,7 @@ internal static class EmbeddedLoadGenerator
             : null;
         if (UseManagedClientTls)
         {
+            var fipsMode = FipsModeOption.FromEnvironment();
             var managed = new TitaniumHttpHandler
             {
                 MaxConnectionsPerServer = pinOneConnection ? 1 : keepAlive ? 256 : 1024,
@@ -397,6 +399,15 @@ internal static class EmbeddedLoadGenerator
                 // as well as on SslOptions: without this the managed client keeps offering a PSK and
                 // nc-tiny measures a resumed handshake too.
                 AllowTlsResume = allowTlsResume,
+                AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode),
+                AllowManagedStackUnderFips = FipsModeOption.IsFips(fipsMode),
+                QuicOptions = FipsModeOption.IsFips(fipsMode)
+                    ? new ManagedQuicClientConnectionOptions
+                    {
+                        AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode),
+                        AllowManagedStackUnderFips = true
+                    }
+                    : null,
                 SslOptions = new SslClientAuthenticationOptions
                 {
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true,

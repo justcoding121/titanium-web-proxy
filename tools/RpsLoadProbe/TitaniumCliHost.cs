@@ -566,10 +566,24 @@ internal sealed class TitaniumCliHost : IDisposable
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(configPath);
         // An explicit probe choice wins over the file. Unset leaves the product default (managed on).
-        if (PlatformStackRequested)
+        var fipsMode = FipsModeOption.FromEnvironment();
+        if (FipsModeOption.ForcesPlatformStack(fipsMode))
+        {
             psi.ArgumentList.Add("--managed-stack=false");
-        else if (ManagedStackRequested)
+        }
+        else if (FipsModeOption.ForcesManagedStack(fipsMode))
+        {
             psi.ArgumentList.Add("--managed-stack");
+            psi.Environment["TITANIUM_MANAGED_STACK_FIPS_OVERRIDE"] = "1";
+        }
+        else if (PlatformStackRequested)
+        {
+            psi.ArgumentList.Add("--managed-stack=false");
+        }
+        else if (ManagedStackRequested)
+        {
+            psi.ArgumentList.Add("--managed-stack");
+        }
         if (ResolveLinuxTransport() is { } linuxTransport)
         {
             psi.ArgumentList.Add("--linux-transport");

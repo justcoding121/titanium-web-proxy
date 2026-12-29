@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using Titanium.Net.Http;
+using Titanium.Tls;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -37,6 +38,7 @@ internal static class SelfTest
             CheckPeerUpstreamMinimumFollowsTheOrigin(failures);
             CheckWindowCpuDelta(failures);
             CheckLossyTeardownKeepsTheResponse(failures);
+            CheckFipsModeParsingAndPolicy(failures);
         }
         catch (Exception ex)
         {
@@ -212,6 +214,53 @@ internal static class SelfTest
 
         Check("a zero-length window produces no sample",
             ProcessResourceSampler.FromWindow(before, after, TimeSpan.Zero) is null, failures);
+    }
+
+    /// <summary>
+    /// <c>--fips-mode</c> must parse case-insensitively, reject unknown values, and map to the
+    /// shipping policy and stack choices: off leaves everything unchanged, fips keeps the managed
+    /// stacks on FIPS-approved algorithms, and strict-fips selects the platform stacks.
+    /// </summary>
+    private static void CheckFipsModeParsingAndPolicy(List<string> failures)
+    {
+        Check("--fips-mode off parses", FipsModeOption.TryParse("off", out var off) && off == FipsMode.Off, failures);
+        Check("--fips-mode fips parses case-insensitively",
+            FipsModeOption.TryParse("FIPS", out var fips) && fips == FipsMode.Fips, failures);
+        Check("--fips-mode strict-fips parses case-insensitively",
+            FipsModeOption.TryParse("Strict-FIPS", out var strict) && strict == FipsMode.StrictFips, failures);
+        Check("--fips-mode rejects invalid values",
+            !FipsModeOption.TryParse("strict", out _)
+            && !FipsModeOption.TryParse("auto", out _)
+            && !FipsModeOption.TryParse("on", out _)
+            && !FipsModeOption.TryParse("fips-strict", out _)
+            && !FipsModeOption.TryParse("", out _)
+            && !FipsModeOption.TryParse(null, out _), failures);
+        Check("--fips-mode arguments round-trip",
+            FipsModeOption.TryParse(FipsModeOption.ToArgument(FipsMode.Off), out var roundOff)
+            && roundOff == FipsMode.Off
+            && FipsModeOption.TryParse(FipsModeOption.ToArgument(FipsMode.Fips), out var roundFips)
+            && roundFips == FipsMode.Fips
+            && FipsModeOption.TryParse(FipsModeOption.ToArgument(FipsMode.StrictFips), out var roundStrict)
+            && roundStrict == FipsMode.StrictFips, failures);
+
+        Check("off keeps the ordinary algorithm policy",
+            FipsModeOption.AlgorithmPolicyFor(FipsMode.Off) == TlsAlgorithmPolicy.Default, failures);
+        Check("fips maps to FipsApprovedOnly",
+            FipsModeOption.AlgorithmPolicyFor(FipsMode.Fips) == TlsAlgorithmPolicy.FipsApprovedOnly, failures);
+        Check("strict-fips maps to FipsApprovedOnly",
+            FipsModeOption.AlgorithmPolicyFor(FipsMode.StrictFips) == TlsAlgorithmPolicy.FipsApprovedOnly, failures);
+        Check("off is not a FIPS mode", !FipsModeOption.IsFips(FipsMode.Off), failures);
+        Check("fips and strict-fips are FIPS modes",
+            FipsModeOption.IsFips(FipsMode.Fips) && FipsModeOption.IsFips(FipsMode.StrictFips), failures);
+        Check("fips forces the managed stacks", FipsModeOption.ForcesManagedStack(FipsMode.Fips), failures);
+        Check("strict-fips forces the platform stacks", FipsModeOption.ForcesPlatformStack(FipsMode.StrictFips), failures);
+        Check("off forces neither stack",
+            !FipsModeOption.ForcesManagedStack(FipsMode.Off) && !FipsModeOption.ForcesPlatformStack(FipsMode.Off),
+            failures);
+        Check("fips and strict-fips never force the same stack",
+            !(FipsModeOption.ForcesManagedStack(FipsMode.Fips) && FipsModeOption.ForcesPlatformStack(FipsMode.Fips))
+            && !(FipsModeOption.ForcesManagedStack(FipsMode.StrictFips) && FipsModeOption.ForcesPlatformStack(FipsMode.StrictFips)),
+            failures);
     }
 
     /// <summary>
