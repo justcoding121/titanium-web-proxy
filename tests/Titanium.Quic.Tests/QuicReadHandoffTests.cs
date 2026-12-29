@@ -684,7 +684,7 @@ public sealed class QuicReadHandoffTests
         Assert.IsNotNull(spare, "the rented slab is kept for the next pre-pull");
 
         stream.Abort(QuicAbortDirection.Read, 0);
-        await Assert.ThrowsExceptionAsync<QuicException>(async () => await read);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await read);
         session.RetireStream(stream);
     }
 
@@ -721,7 +721,7 @@ public sealed class QuicReadHandoffTests
         Assert.AreEqual(0, newOffset);
         Assert.IsFalse(countPositive);
         woken.Wake();
-        await Assert.ThrowsExceptionAsync<QuicException>(async () => await read);
+        await Assert.ThrowsExactlyAsync<QuicException>(async () => await read);
         session.RetireStream(stream);
     }
 

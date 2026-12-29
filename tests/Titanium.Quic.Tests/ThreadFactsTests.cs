@@ -66,7 +66,7 @@ public sealed class ThreadFactsTests
             done.Set();
         });
         Assert.IsTrue(done.Wait(TimeSpan.FromSeconds(10)));
-        Assert.AreEqual(true, pooled);
+        Assert.IsTrue(pooled == true);
         Assert.IsTrue(id > 0);
     }
 }

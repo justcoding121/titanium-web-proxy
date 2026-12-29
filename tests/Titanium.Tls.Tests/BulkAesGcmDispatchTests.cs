@@ -41,7 +41,8 @@ public sealed class BulkAesGcmDispatchTests
     [TestMethod]
     public void ThresholdIsFourKilobytesOfInnerPlaintext()
     {
-        Assert.AreEqual(4096, BulkAesGcmPolicy.Threshold);
+        int threshold = BulkAesGcmPolicy.Threshold;
+        Assert.AreEqual(4096, threshold);
         ForceManagedWithDispatch(true);
 
         byte[] key = Random(16);

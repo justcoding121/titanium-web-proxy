@@ -191,7 +191,7 @@ public sealed class QuicBulkHandoffTests
 
             MethodInfo drainAfterFlush = typeof(ManagedQuicListener)
                 .GetMethod("DrainAfterFlush", BindingFlags.NonPublic | BindingFlags.Static)!;
-            drainAfterFlush.Invoke(null, [queue, new byte[queue.Batch.Length][], 0, ValueTask.FromCanceled(new CancellationToken(canceled: true))]);
+            drainAfterFlush.Invoke(null, DrainArguments(queue, ValueTask.FromCanceled(new CancellationToken(canceled: true))));
 
             Assert.AreEqual(0, queue.DeferredBulk.Count, "the cancelled drain finished its deferred bulk list");
             Assert.AreEqual(0, BulkDeferred(stream), "the deferred flag is cleared");
@@ -206,6 +206,9 @@ public sealed class QuicBulkHandoffTests
             session.RetireStream(stream);
         }
     }
+
+    private static object?[] DrainArguments(ManagedQuicListener.ShortHeaderQueue queue, ValueTask flush) =>
+        [queue, new byte[queue.Batch.Length][], 0, flush];
 
     private static int BulkDeferred(ManagedQuicStream stream) =>
         (int)typeof(ManagedQuicStream)

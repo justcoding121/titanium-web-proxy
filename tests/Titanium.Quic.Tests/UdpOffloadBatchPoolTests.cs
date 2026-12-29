@@ -21,7 +21,8 @@ public sealed class UdpOffloadBatchPoolTests
     {
         // Bug class: the slots array was 32 wide, so a process could pin 64 MiB of slabs with no traffic to justify it. The
         // pool is now bounded to the readers that can be draining at once.
-        Assert.AreEqual(8, UdpOffloadBatch.MaxPooledBatches);
+        int maxPooledBatches = UdpOffloadBatch.MaxPooledBatches;
+        Assert.AreEqual(8, maxPooledBatches);
 
         var rented = new LinuxUdp.ReceiveBatch[UdpOffloadBatch.MaxPooledBatches + 4];
         try
@@ -121,10 +122,12 @@ public sealed class UdpOffloadBatchPoolTests
     {
         // Each batch slot is one pinned slab. A 64 KiB slot is the largest that stays off the large-object heap: raising it
         // for a jumbo datagram would put every batch on the LOH instead.
-        Assert.AreEqual(65_536, LinuxUdp.ReceiveBatch.SliceBytes);
-        Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes <= 65_536,
+        int sliceBytes = LinuxUdp.ReceiveBatch.SliceBytes;
+        int capacity = LinuxUdp.ReceiveBatch.Capacity;
+        Assert.AreEqual(65_536, sliceBytes);
+        Assert.IsTrue(sliceBytes <= 65_536,
             "a batch slot above 64 KiB would land on the large-object heap");
-        Assert.AreEqual(32, LinuxUdp.ReceiveBatch.Capacity);
+        Assert.AreEqual(32, capacity);
     }
 
     [TestMethod]

@@ -171,7 +171,7 @@ public sealed class QuicOwnedBufferRealConnectionTests
         int returned = 0;
         byte[] rented = ArrayPool<byte>.Shared.Rent(8192);
         client.SessionForTest.CoreForTest.SendStreamOwnedThrowForTest = 1;
-        await Assert.ThrowsExceptionAsync<InvalidOperationException>(async () =>
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
             await outbound.WriteOwnedAsync(
                 rented,
                 0,

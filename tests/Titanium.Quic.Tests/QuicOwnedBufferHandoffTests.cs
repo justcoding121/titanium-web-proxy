@@ -152,7 +152,7 @@ public sealed class QuicOwnedBufferHandoffTests
         using (var cts = new CancellationTokenSource())
         {
             cts.Cancel();
-            await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () =>
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
                 await stream.WriteOwnedAsync(cancelled, 0, 8, completeWrites: false, returned.Add, cts.Token));
         }
 
@@ -171,7 +171,7 @@ public sealed class QuicOwnedBufferHandoffTests
         Assert.AreSame(afterComplete, returned[2]);
 
         byte[] afterCompleteNoFin = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+        await Assert.ThrowsExactlyAsync<QuicException>(async () =>
             await stream.WriteOwnedAsync(afterCompleteNoFin, 0, 8, completeWrites: false, returned.Add));
         Assert.AreEqual(4, returned.Count);
         Assert.AreSame(afterCompleteNoFin, returned[3]);
@@ -188,7 +188,7 @@ public sealed class QuicOwnedBufferHandoffTests
 
         var returned = new List<byte[]>();
         byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+        await Assert.ThrowsExactlyAsync<QuicException>(async () =>
             await stream.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add));
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
@@ -207,7 +207,7 @@ public sealed class QuicOwnedBufferHandoffTests
 
         var returned = new List<byte[]>();
         byte[] rented = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+        await Assert.ThrowsExactlyAsync<QuicException>(async () =>
             await stream.WriteOwnedAsync(rented, 0, 8, completeWrites: false, returned.Add));
         Assert.AreEqual(1, returned.Count);
         Assert.AreSame(rented, returned[0]);
@@ -227,7 +227,7 @@ public sealed class QuicOwnedBufferHandoffTests
         Assert.AreNotEqual(epoch, session.PeerAbortEpoch);
         Assert.IsTrue(stream.PeerStoppedSending);
 
-        QuicException error = await Assert.ThrowsExceptionAsync<QuicException>(async () =>
+        QuicException error = await Assert.ThrowsExactlyAsync<QuicException>(async () =>
             await stream.WriteCore(new byte[] { 1 }, completeWrites: false));
         Assert.AreEqual(QuicError.OperationAborted, error.QuicError);
         Assert.AreEqual(42, error.ApplicationErrorCode);
@@ -269,7 +269,7 @@ public sealed class QuicOwnedBufferHandoffTests
         byte[] rented = ArrayPool<byte>.Shared.Rent(8192);
         int returned = 0;
         clientCore.SendStreamOwnedThrowForTest = 2;
-        Assert.ThrowsException<InvalidOperationException>(() =>
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
             stream.WriteOwnedAsync(
                 rented,
                 0,

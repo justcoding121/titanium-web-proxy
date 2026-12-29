@@ -33,8 +33,10 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual(8, Offset<MacTimespec>(nameof(MacTimespec.Nanoseconds)));
 
         // One shard's event buffer is 256 records of 32 bytes, so 8 KiB, and it is allocated once per shard.
-        Assert.AreEqual(8192, KqueueUdpPoller.EventBufferBytes);
-        Assert.AreEqual(256, KqueueUdpPoller.EventsPerShard);
+        int eventBufferBytes = KqueueUdpPoller.EventBufferBytes;
+        int eventsPerShard = KqueueUdpPoller.EventsPerShard;
+        Assert.AreEqual(8192, eventBufferBytes);
+        Assert.AreEqual(256, eventsPerShard);
     }
 
     [TestMethod]
@@ -46,7 +48,8 @@ public sealed class KqueueUdpPollerTests
         // A host that cannot report a physical count uses half its logical count rather than one shard per hyperthread.
         Assert.AreEqual(4, KqueuePollerSet.ShardCountFor(logical: 8, physical: 0));
         Assert.AreEqual(1, KqueuePollerSet.ShardCountFor(logical: 1, physical: 0));
-        Assert.AreEqual(KqueueUdpPoller.MaxShards, KqueueUdpPoller.MaxShards);
+        int maxShards = KqueueUdpPoller.MaxShards;
+        Assert.AreEqual(8, maxShards);
         Assert.IsTrue(KqueuePollerSet.RecommendedShardCount() is >= 1 and <= KqueueUdpPoller.MaxShards);
     }
 
@@ -285,7 +288,7 @@ public sealed class KqueueUdpPollerTests
     {
         if (!OperatingSystem.IsMacOS())
         {
-            Assert.IsTrue(KqueuePollerSet.Install() is null, "a host without kqueue installs no shard set");
+            Assert.IsNull(KqueuePollerSet.Install(), "a host without kqueue installs no shard set");
             return;
         }
 
@@ -473,7 +476,7 @@ public sealed class KqueueUdpPollerTests
                 Assert.AreEqual(1, cancelled.KqueueRegistration!.ParkedWaiters);
 
                 token.Cancel();
-                await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await parked);
+                await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await parked);
                 Assert.AreEqual(0, cancelled.KqueueRegistration!.ParkedWaiters,
                     "a cancelled wait takes its park back so the slot does not hold a reader that has gone");
             }
@@ -486,7 +489,7 @@ public sealed class KqueueUdpPollerTests
 
                 // Closing the socket under a parked read tells that read the slot is gone; it must not be left waiting.
                 disposed.Dispose();
-                await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await parked);
+                await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await parked);
             }
         }
         finally
