@@ -1040,7 +1040,7 @@ public partial class Http3ManagedOriginFailureStatusTests
                 {
                     // Expected: the proxy or origin ends the request side once the early response is sent.
                 }
-            }, token);
+            }, CancellationToken.None);
 
             try
             {
