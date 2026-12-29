@@ -234,7 +234,7 @@ public partial class ProxyServer
     internal static string ResolveOriginTargetSpn(Request request, WinAuthCredentials? credentials)
     {
         // An explicit override is passed through verbatim: the operator owns the exact SPN form.
-        if (!string.IsNullOrWhiteSpace(credentials?.TargetSpn)) return credentials!.TargetSpn!;
+        if (!string.IsNullOrWhiteSpace(credentials?.TargetSpn)) return credentials.TargetSpn;
 
         var (host, _) = request.GetOriginHostPort(443);
         if (host.Length == 0) host = request.Host ?? string.Empty;
@@ -590,7 +590,7 @@ public partial class ProxyServer
             return;
         }
 
-        EnforceTokenSize(token!, maxTokenBytes, args.HttpClient.Data);
+        EnforceTokenSize(token, maxTokenBytes, args.HttpClient.Data);
 
         // The provider returns the bare token; the header carries the scheme followed by one space.
         request.Headers.SetOrAddHeaderValue(KnownHeaders.Authorization, string.Concat(scheme, " ", token));
@@ -788,7 +788,7 @@ public partial class ProxyServer
     ///     name/password credentials. Unlike Negotiate this needs no per-socket context, so a single
     ///     recomputed header is enough; returns false when no Digest challenge was present.
     /// </summary>
-    private bool TryHandleUpstreamDigestChallenge(SessionEventArgs args, IExternalProxy upstreamProxy,
+    private static bool TryHandleUpstreamDigestChallenge(SessionEventArgs args, IExternalProxy upstreamProxy,
         List<HttpHeader> authHeaders)
     {
         string? challengeParameters = null;

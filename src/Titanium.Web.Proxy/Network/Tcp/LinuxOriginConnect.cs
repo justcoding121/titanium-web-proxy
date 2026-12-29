@@ -48,6 +48,7 @@ internal static class LinuxOriginConnect
             }
             catch (SocketException ex) when (IsInProgress(ex.SocketErrorCode))
             {
+                // Non-blocking in-progress: fall through to the poll loop below.
             }
 
             if (FailRegisterForTest
@@ -96,6 +97,7 @@ internal static class LinuxOriginConnect
             }
             catch (Exception)
             {
+                // Best-effort dispose on the failure path; the original failure is rethrown below.
             }
 
             throw;
@@ -111,6 +113,7 @@ internal static class LinuxOriginConnect
             }
             catch (ObjectDisposedException)
             {
+                // The socket was disposed while unwinding; no blocking mode left to restore.
             }
         }
     }

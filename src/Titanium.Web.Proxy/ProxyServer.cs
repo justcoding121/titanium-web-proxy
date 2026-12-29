@@ -549,8 +549,8 @@ public partial class ProxyServer : IDisposable
         var targetName = string.IsNullOrWhiteSpace(credentials?.TargetSpn)
             ? string.IsNullOrWhiteSpace(proxy.TargetSpn)
                 ? "HTTP/" + proxy.HostName
-                : proxy.TargetSpn!
-            : credentials!.TargetSpn!;
+                : proxy.TargetSpn
+            : credentials.TargetSpn;
 
         return challenge == null
             ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data, credentials)

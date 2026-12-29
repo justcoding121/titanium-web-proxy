@@ -2100,8 +2100,8 @@ internal partial class TcpConnectionFactory : IDisposable
                 handshakeBudget,
                 () =>
                 {
-                    try { sslStream.Dispose(); } catch { }
-                    try { networkStream.Dispose(); } catch { }
+                    try { sslStream.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
+                    try { networkStream.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
                 },
                 proxy.HostName, proxy.Port, configuredTimeout, effectiveTimeoutSecs);
             return sslStream;
@@ -2131,7 +2131,7 @@ internal partial class TcpConnectionFactory : IDisposable
             handshakeBudget,
             () =>
             {
-                try { stream.Dispose(); } catch { }
+                try { stream.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
             },
             proxy.HostName, proxy.Port, configuredTimeout, effectiveTimeoutSecs);
     }

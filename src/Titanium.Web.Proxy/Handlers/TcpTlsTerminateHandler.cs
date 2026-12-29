@@ -471,9 +471,9 @@ public partial class ProxyServer
                     handshakeBudget,
                     () =>
                     {
-                        try { managed.Dispose(); } catch { }
-                        try { transport.Dispose(); } catch { }
-                        try { socket.Dispose(); } catch { }
+                        try { managed.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
+                        try { transport.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
+                        try { socket.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
                     },
                     host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
                 transport = null;
@@ -503,9 +503,9 @@ public partial class ProxyServer
                 platformHandshakeBudget,
                 () =>
                 {
-                    try { ssl.Dispose(); } catch { }
-                    try { transport.Dispose(); } catch { }
-                    try { socket.Dispose(); } catch { }
+                    try { ssl.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
+                    try { transport.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
+                    try { socket.Dispose(); } catch { /* Best-effort cleanup after an aborted handshake. */ }
                 },
                 host, port, handshakeTimeout, effectiveTimeoutSecs).ConfigureAwait(false);
             transport = null;

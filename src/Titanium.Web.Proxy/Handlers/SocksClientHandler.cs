@@ -376,7 +376,7 @@ public partial class ProxyServer
     }
 
     /// <summary>Reads the RFC 1928 request and answers it, or reports what the relay must do next.</summary>
-    private async Task<SocksRequest?> ReadSocks5RequestFrameAsync(SocksProxyEndPoint endPoint, Stream stream,
+    private static async Task<SocksRequest?> ReadSocks5RequestFrameAsync(SocksProxyEndPoint endPoint, Stream stream,
         CancellationToken cancellationToken)
     {
         var header = ArrayPool<byte>.Shared.Rent(4);

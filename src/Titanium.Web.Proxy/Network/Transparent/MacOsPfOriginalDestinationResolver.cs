@@ -46,7 +46,6 @@ public sealed class MacOsPfOriginalDestinationResolver : IOriginalDestinationRes
     private const int DaddrOffset = 16;
     private const int RsaddrOffset = 32;
     private const int RdaddrOffset = 48;
-    private const int RdomainOffset = 64;
     private const int SidxOffset = 66;
     private const int DidxOffset = 68;
     private const int AfOffset = 70;

@@ -322,8 +322,6 @@ public partial class ProxyServer
         return true;
     }
 
-    private const string BasicPrefix = "Basic ";
-
     private static bool HeaderListsToken(string? value, string token)
     {
         if (value is null)
