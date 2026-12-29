@@ -76,14 +76,19 @@ internal static class NoProxyMatcher
         if (candidate.Length == 0) return false;
 
         // A CIDR entry is an address-range test, never a name test.
-        if (candidate.IndexOf('/') >= 0)
-        {
-            return literal is not null &&
-                   CidrPrefix.TryParse(candidate, out var prefix) &&
-                   prefix!.Contains(literal) &&
-                   PortMatches(entryPort, port);
-        }
+        if (candidate.Contains('/')) return MatchesCidr(candidate, literal, entryPort, port);
 
+        return MatchesNameOrAddress(candidate, name, literal, entryPort, port);
+    }
+
+    private static bool MatchesCidr(string candidate, IPAddress? literal, int entryPort, int port) =>
+        literal is not null &&
+        CidrPrefix.TryParse(candidate, out var prefix) &&
+        prefix!.Contains(literal) &&
+        PortMatches(entryPort, port);
+
+    private static bool MatchesNameOrAddress(string candidate, string name, IPAddress? literal, int entryPort, int port)
+    {
         var suffixEntry = candidate[0] is '.' or '*';
         if (suffixEntry)
         {
@@ -99,7 +104,6 @@ internal static class NoProxyMatcher
         }
 
         if (!PortMatches(entryPort, port)) return false;
-
         if (name.Equals(candidate, StringComparison.OrdinalIgnoreCase)) return true;
 
         return suffixEntry &&

@@ -159,14 +159,23 @@ internal abstract class SystemUpstreamProxyResolverBase : ISystemUpstreamProxyRe
     protected virtual IReadOnlyList<SystemProxyCandidate> BuildStaticCandidates(SystemProxyConfiguration snapshot,
         Uri destination)
     {
-        var isHttps = destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var isHttps = IsHttpsDestination(destination);
         var staticProxy = snapshot.FindStatic(isHttps);
         if (staticProxy is null) return Direct;
 
-        var port = destination.IsDefaultPort ? (isHttps ? 443 : 80) : destination.Port;
+        var port = GetDestinationPort(destination, isHttps);
         if (snapshot.Bypass.IsBypassed(destination.Host, port)) return Direct;
 
         return [staticProxy];
+    }
+
+    private static bool IsHttpsDestination(Uri destination) =>
+        destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+
+    private static int GetDestinationPort(Uri destination, bool isHttps)
+    {
+        if (!destination.IsDefaultPort) return destination.Port;
+        return isHttps ? 443 : 80;
     }
 
     /// <summary>
@@ -181,9 +190,7 @@ internal abstract class SystemUpstreamProxyResolverBase : ISystemUpstreamProxyRe
     protected async ValueTask<IReadOnlyList<SystemProxyCandidate>> ResolveFromScriptAsync(Uri scriptUri,
         Uri destination, SystemProxyBypass bypass, CancellationToken cancellationToken)
     {
-        var port = destination.IsDefaultPort
-            ? destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ? 443 : 80
-            : destination.Port;
+        var port = GetDestinationPort(destination, IsHttpsDestination(destination));
         if (bypass.IsBypassed(destination.Host, port)) return [];
 
         var loaded = await EnsureEvaluatorAsync(scriptUri, cancellationToken).ConfigureAwait(false);
@@ -202,9 +209,7 @@ internal abstract class SystemUpstreamProxyResolverBase : ISystemUpstreamProxyRe
     protected async ValueTask<IReadOnlyList<SystemProxyCandidate>> ResolveFromWpadAsync(Uri destination,
         SystemProxyBypass bypass, CancellationToken cancellationToken)
     {
-        var port = destination.IsDefaultPort
-            ? destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ? 443 : 80
-            : destination.Port;
+        var port = GetDestinationPort(destination, IsHttpsDestination(destination));
         if (bypass.IsBypassed(destination.Host, port)) return [];
 
         var client = new WpadDiscoveryClient(timeout: scriptTimeout ?? TimeSpan.FromSeconds(3));

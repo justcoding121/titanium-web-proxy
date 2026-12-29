@@ -530,7 +530,7 @@ internal static class LinuxIoUringEngine
             }
 
             Volatile.Write(ref _stop, 1);
-            WakeForStop();
+            Wake();
             NotifyWaiters();
             if (_thread is not null && _thread != Thread.CurrentThread)
             {
@@ -1096,12 +1096,10 @@ internal static class LinuxIoUringEngine
         private void Wake()
         {
             // A cancel queued while the reactor is between its idle check and io_uring_enter never sees _asleep == 1.
-            // Always write the eventfd, matching WakeForStop, or that cancel waits out the idle enter timeout.
+            // Always write the eventfd, or that cancel waits out the idle enter timeout.
             Volatile.Write(ref _asleep, 0);
             _ring?.Poke();
         }
-
-        private void WakeForStop() => Wake();
 
         /// <summary>
         /// Records that the kernel refused this receive with <c>-ENOBUFS</c>: no provided buffer was free.
@@ -2686,15 +2684,13 @@ internal static class LinuxIoUringEngine
             return true;
         }
 
+        // Completes the read, posting the consumer continuation unless allowInline permits it to run
+        // here and the inline depth allows it. The reactor passes false: it is the single issuer and the
+        // only thread that reaps the cancels releasing socket descriptors, so a continuation that blocks
+        // there (a lock, a synchronous wait, Dispose) would stall the shard and leave the cancelled socket
+        // inode open.
         internal bool TrySucceed(int value) => Finish(value, null, allowInline: true);
 
-        /// <summary>
-        ///     Completes the read, posting the consumer continuation unless <paramref name="allowInline" />
-        ///     permits it to run here and the inline depth allows it. The reactor passes
-        ///     <see langword="false" />: it is the single issuer and the only thread that reaps the cancels
-        ///     releasing socket descriptors, so a continuation that blocks there (a lock, a synchronous
-        ///     wait, <c>Dispose</c>) would stall the shard and leave the cancelled socket inode open.
-        /// </summary>
         internal bool TrySucceed(int value, bool allowInline) => Finish(value, null, allowInline);
 
         internal bool TryFail(Exception error) => Finish(0, error, allowInline: true);

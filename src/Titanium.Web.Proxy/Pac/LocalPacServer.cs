@@ -117,8 +117,12 @@ public sealed class LocalPacServer : IAsyncDisposable, IDisposable
             var loopToken = loopSource.Token;
             acceptLoop = Task.Run(() => AcceptLoopAsync(socket, loopToken), CancellationToken.None);
 
-            logger.LogInformation("Local PAC server listening on {Address}:{Port}; clients use {PacUrl}",
-                options.ListenAddress, Port, options.PacUrl);
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation("Local PAC server listening on {Address}:{Port}; clients use {PacUrl}",
+                    options.ListenAddress, Port, options.PacUrl);
+            }
+
             return options.PacUrl;
         }
     }

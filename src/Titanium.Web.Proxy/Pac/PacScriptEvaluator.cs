@@ -224,7 +224,7 @@ public sealed class PacScriptEvaluator
                     throw new PacScriptException(
                         $"Proxy auto-configuration script '{scriptUri}' exceeds the {maxLength}-byte limit.");
 
-                buffer.Write(chunk, 0, read);
+                await buffer.WriteAsync(chunk.AsMemory(0, read), bounded.Token).ConfigureAwait(false);
             }
 
             return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
@@ -269,33 +269,40 @@ public static class PacAddress
         var parts = addresses.Split(';', StringSplitOptions.RemoveEmptyEntries);
         var v4 = new List<IPAddress>();
         var v6 = new List<IPAddress>();
-        foreach (var part in parts)
-        {
-            if (!IPAddress.TryParse(part.Trim(), out var address)) return addresses;
-            var normalized = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
-            if (normalized.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) v4.Add(normalized);
-            else v6.Add(normalized);
-        }
+        if (!TryCollectAddresses(parts, v4, v6)) return addresses;
 
-        Comparison<IPAddress> compare = (left, right) =>
-        {
-            var a = left.GetAddressBytes();
-            var b = right.GetAddressBytes();
-            for (var i = 0; i < Math.Min(a.Length, b.Length); i++)
-            {
-                var diff = a[i].CompareTo(b[i]);
-                if (diff != 0) return diff;
-            }
-
-            return a.Length.CompareTo(b.Length);
-        };
-
-        v4.Sort(compare);
-        v6.Sort(compare);
+        v4.Sort(CompareAddresses);
+        v6.Sort(CompareAddresses);
 
         var ordered = new List<string>(v4.Count + v6.Count);
         foreach (var address in v4) ordered.Add(address.ToString());
         foreach (var address in v6) ordered.Add(address.ToString());
         return string.Join(";", ordered);
+    }
+
+    private static bool TryCollectAddresses(string[] parts, List<IPAddress> v4, List<IPAddress> v6)
+    {
+        foreach (var part in parts)
+        {
+            if (!IPAddress.TryParse(part.Trim(), out var address)) return false;
+            var normalized = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+            if (normalized.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) v4.Add(normalized);
+            else v6.Add(normalized);
+        }
+
+        return true;
+    }
+
+    private static int CompareAddresses(IPAddress left, IPAddress right)
+    {
+        var a = left.GetAddressBytes();
+        var b = right.GetAddressBytes();
+        for (var i = 0; i < Math.Min(a.Length, b.Length); i++)
+        {
+            var diff = a[i].CompareTo(b[i]);
+            if (diff != 0) return diff;
+        }
+
+        return a.Length.CompareTo(b.Length);
     }
 }

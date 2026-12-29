@@ -39,11 +39,11 @@ internal sealed class JsDate
 }
 
 /// <summary>A script-visible function: either a native helper or a script-declared closure.</summary>
-internal abstract class JsFunction
+internal interface JsFunction
 {
-    public abstract int ParameterCount { get; }
+    int ParameterCount { get; }
 
-    public abstract string Name { get; }
+    string Name { get; }
 }
 
 /// <summary>A native (host-implemented) function such as <c>shExpMatch</c>.</summary>
@@ -58,9 +58,9 @@ internal sealed class JsNativeFunction : JsFunction
         this.body = body;
     }
 
-    public override int ParameterCount { get; }
+    public int ParameterCount { get; }
 
-    public override string Name { get; }
+    public string Name { get; }
 
     public JsValue Invoke(JsValue[] arguments) => body(arguments);
 }
