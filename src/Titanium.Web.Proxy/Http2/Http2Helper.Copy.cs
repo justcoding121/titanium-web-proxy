@@ -85,20 +85,19 @@ namespace Titanium.Web.Proxy.Http2
                 connectionState.ServerSettings.UpdateHeaderTableSize(0);
             }
 
-            // Mixed-transport passthrough (inbound h2c client → TLS origin, or TLS-terminated client →
-            // cleartext h2 origin): the verbatim compressed block still carries the client's ':scheme',
-            // and strict ASP.NET Core origins reset every stream whose :scheme does not match the
-            // origin transport with RST_STREAM(PROTOCOL_ERROR). Detect the mismatch once here; request
-            // blocks are then patched/re-encoded with the origin-transport scheme in
-            // RelayCompressedHeaderBlockAsync. Same-transport connections keep the zero-work verbatim
-            // relay (decode stays NoOp).
+            // The verbatim compressed block carries the client's ':scheme', and strict ASP.NET Core
+            // origins reset every stream whose :scheme does not match the origin transport with
+            // RST_STREAM(PROTOCOL_ERROR). The client's transport alone does not determine that scheme:
+            // a managed client rewrites https:// URIs to http:// behind a TLS stream and sends
+            // ':scheme http' over TLS, which mismatches a TLS origin just as an h2c client sending
+            // ':scheme https' mismatches a cleartext origin. Align every relayed request block with
+            // the origin transport; blocks that already carry the origin scheme stay verbatim
+            // (AlreadyMatching, no decode).
             // Apply whenever compressed blocks may be relayed: gate-off (useCompressedRelay) *and*
             // MITM unchanged-lite (forceStaticHpackTable) — the latter also calls
             // RelayCompressedHeaderBlockAsync with the captured client block.
             ByteString compressedRelaySchemeOverride = default;
-            if (forceStaticHpackTable && isClient && originConnection != null
-                && input is HttpClientStream { Connection: { } relayClientConnection }
-                && originConnection.IsHttps == relayClientConnection.Http2CleartextClient)
+            if (forceStaticHpackTable && isClient && originConnection != null)
             {
                 compressedRelaySchemeOverride = originConnection.IsHttps
                     ? ProxyServer.UriSchemeHttps8

@@ -217,17 +217,15 @@ namespace Titanium.Web.Proxy.Http2
         }
 
         /// <summary>
-        ///     Align origin-facing <c>:scheme</c> with the origin transport: cleartext origins expect
-        ///     <c>http</c> (TLS-terminate clients often send <c>https</c>); TLS origins expect <c>https</c>
-        ///     when the client spoke inbound h2c (<c>http</c>).
+        ///     Align origin-facing <c>:scheme</c> with the origin transport. The client's <c>:scheme</c>
+        ///     is not a reliable indicator of the origin transport (a managed client sends <c>:scheme http</c>
+        ///     over TLS, and an h2c client sends <c>:scheme https</c>), and strict origins reject a mismatch
+        ///     with <c>RST_STREAM(PROTOCOL_ERROR)</c>. Always derive the scheme from the bound origin.
         /// </summary>
-        private static void ApplyCleartextOriginScheme(Request request, TcpServerConnection? originConnection,
-            TcpClientConnection? clientConnection = null)
+        private static void ApplyOriginTransportScheme(Request request, TcpServerConnection? originConnection)
         {
-            if (originConnection is { IsHttps: false })
-                request.IsHttps = false;
-            else if (originConnection is { IsHttps: true } && clientConnection is { Http2CleartextClient: true })
-                request.IsHttps = true;
+            if (originConnection is not null)
+                request.IsHttps = originConnection.IsHttps;
         }
 
         private static bool IsAsciiDigit(byte b) => b is >= (byte)'0' and <= (byte)'9';
