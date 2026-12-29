@@ -114,7 +114,8 @@ namespace Titanium.Web.Proxy.Http2
                                 out var patchedFast, count))
                     {
                         case StaticSchemeOverrideResult.Patched:
-                            blockToRelay = patchedFast.AsMemory(0, count);
+                            blockToRelay = patchedFast.AsMemory(0,
+                                ReferenceEquals(patchedFast, compressed) ? count : patchedFast.Length);
                             break;
                         case StaticSchemeOverrideResult.AlreadyMatching:
                             break;
