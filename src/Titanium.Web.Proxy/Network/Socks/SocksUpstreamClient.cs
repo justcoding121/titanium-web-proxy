@@ -173,12 +173,12 @@ internal static class SocksUpstreamClient
         if (reply[1] != 0) throw new ProxyException("SOCKS5 username/password combination not accepted.");
     }
 
-    private static Task<NegotiateAuthentication?> AuthenticateGssapiAsync(Stream stream, IExternalProxy proxy,
+    private static Task<NegotiateAuthentication> AuthenticateGssapiAsync(Stream stream, IExternalProxy proxy,
         CancellationToken cancellationToken)
     {
         var targetName = string.IsNullOrWhiteSpace(proxy.TargetSpn)
             ? AuthGssapi.DefaultTargetName(proxy.HostName)
-            : proxy.TargetSpn!;
+            : proxy.TargetSpn;
 
         var options = new NegotiateAuthenticationClientOptions
         {
@@ -189,7 +189,7 @@ internal static class SocksUpstreamClient
             AllowedImpersonationLevel = System.Security.Principal.TokenImpersonationLevel.Identification
         };
 
-        return SocksGssapi.AuthenticateClientAsync(stream, options, cancellationToken)!;
+        return SocksGssapi.AuthenticateClientAsync(stream, options, cancellationToken);
     }
 
     /// <summary>

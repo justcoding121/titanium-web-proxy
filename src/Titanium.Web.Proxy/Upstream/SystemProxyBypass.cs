@@ -240,12 +240,6 @@ internal sealed class SystemProxyBypass
         }
 
         public IPAddress Value { get; }
-
-        public bool Equals(IPAddress other)
-        {
-            var normalized = other.IsIPv4MappedToIPv6 ? other.MapToIPv4() : other;
-            return Value.Equals(normalized);
-        }
     }
 
     private sealed class Entry

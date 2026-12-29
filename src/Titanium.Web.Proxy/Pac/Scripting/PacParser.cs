@@ -331,12 +331,6 @@ internal sealed class PacParser
 
     private Token Current => tokens[index];
 
-    private Token Peek(int offset)
-    {
-        var at = index + offset;
-        return at < tokens.Count ? tokens[at] : tokens[^1];
-    }
-
     private bool Match(string punctuator)
     {
         if (Current.Kind != TokKind.Punctuator || Current.Text != punctuator) return false;
@@ -465,7 +459,7 @@ internal sealed class PacParser
         return declarations.Count == 1 ? declarations[0] : new BlockNode(declarations);
     }
 
-    private Node ParseFunctionDecl()
+    private FunctionDeclNode ParseFunctionDecl()
     {
         index++; // function
         var name = Expect(TokKind.Identifier).Text;
@@ -485,7 +479,7 @@ internal sealed class PacParser
         return new FunctionDeclNode(name, parameters, body);
     }
 
-    private Node ParseIf()
+    private IfNode ParseIf()
     {
         index++; // if
         Expect("(");
@@ -499,7 +493,7 @@ internal sealed class PacParser
         return new IfNode(condition, then, otherwise);
     }
 
-    private Node ParseWhile()
+    private WhileNode ParseWhile()
     {
         index++; // while
         Expect("(");
@@ -509,7 +503,7 @@ internal sealed class PacParser
         return new WhileNode(condition, body);
     }
 
-    private Node ParseFor()
+    private ForNode ParseFor()
     {
         index++; // for
         Expect("(");
@@ -806,12 +800,7 @@ internal sealed class PacParser
                         // A member name may be a bare identifier, a keyword used as a name, or a string.
                         var nameToken = Current;
                         string memberName;
-                        if (nameToken.Kind is TokKind.Identifier or TokKind.Keyword)
-                        {
-                            index++;
-                            memberName = nameToken.Text;
-                        }
-                        else if (nameToken.Kind == TokKind.String)
+                        if (nameToken.Kind is TokKind.Identifier or TokKind.Keyword or TokKind.String)
                         {
                             index++;
                             memberName = nameToken.Text;
@@ -837,20 +826,17 @@ internal sealed class PacParser
         }
     }
 
-    private Node ParseNew()
+    private NewNode ParseNew()
     {
         var typeName = Expect(TokKind.Identifier).Text;
         var arguments = new List<Node>();
-        if (Match("("))
+        if (Match("(") && !Match(")"))
         {
-            if (!Match(")"))
+            while (true)
             {
-                while (true)
-                {
-                    arguments.Add(ParseAssignment());
-                    if (Match(")")) break;
-                    Expect(",");
-                }
+                arguments.Add(ParseAssignment());
+                if (Match(")")) break;
+                Expect(",");
             }
         }
 

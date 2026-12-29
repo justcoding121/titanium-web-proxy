@@ -411,7 +411,7 @@ internal sealed class Socks5Handler : SocksHandler
                         ? new AuthGssapi(Server, gssapiPackage ?? "Negotiate",
                             string.IsNullOrWhiteSpace(gssapiTargetName)
                                 ? AuthGssapi.DefaultTargetName(proxyHost)
-                                : gssapiTargetName!)
+                                : gssapiTargetName)
                         : new AuthNone(Server);
 
                 authenticate.BeginAuthenticate(OnAuthenticated);

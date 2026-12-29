@@ -49,7 +49,7 @@ internal sealed class AuthGssapi : AuthMethod
         {
             var options = new NegotiateAuthenticationClientOptions
             {
-                Package = string.IsNullOrWhiteSpace(Package) ? "Negotiate" : Package!,
+                Package = string.IsNullOrWhiteSpace(Package) ? "Negotiate" : Package,
                 TargetName = targetName,
                 Credential = CredentialCache.DefaultNetworkCredentials,
                 RequiredProtectionLevel = ProtectionLevel.None,

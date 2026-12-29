@@ -62,7 +62,7 @@ internal sealed class WinAuthHostMatcher
         var snapshot = entries;
         if (snapshot.Length == 0 || string.IsNullOrEmpty(host)) return false;
 
-        var candidate = Normalize(host!);
+        var candidate = Normalize(host);
         if (candidate.Length == 0) return false;
 
         foreach (var entry in snapshot)
@@ -96,7 +96,7 @@ internal sealed class WinAuthHostMatcher
 
         if (string.IsNullOrWhiteSpace(raw)) return false;
 
-        var value = raw!.Trim();
+        var value = raw.Trim();
 
         var scheme = value.IndexOf("://", StringComparison.Ordinal);
         if (scheme >= 0) value = value[(scheme + 3)..];

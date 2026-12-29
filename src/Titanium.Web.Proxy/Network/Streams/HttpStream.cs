@@ -1018,11 +1018,9 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
                 switch (_step)
                 {
                     case Step.Headers:
-                        if (stream.pendingHeaders != null)
-                        {
-                            if (Pause(stream.FlushPendingHeadersAsync(_token), Step.AfterHeaders))
-                                return;
-                        }
+                        if (stream.pendingHeaders != null &&
+                            Pause(stream.FlushPendingHeadersAsync(_token), Step.AfterHeaders))
+                            return;
 
                         _step = Step.AfterHeaders;
                         continue;

@@ -204,6 +204,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
             }
             catch
             {
+                // Best-effort transport cleanup; the handshake failure is rethrown below.
             }
 
             Observe(task);
@@ -285,6 +286,7 @@ internal sealed class ConnectHandshakeBudget : IDisposable
         }
         catch (ObjectDisposedException)
         {
+            // The budget was already disposed; cancellation is no longer meaningful.
         }
     }
 
