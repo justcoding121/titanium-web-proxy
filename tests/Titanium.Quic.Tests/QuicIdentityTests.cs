@@ -90,7 +90,7 @@ public sealed class QuicIdentityTests
         CollectionAssert.AreEqual(token, client.IssuedNewToken);
 
         using var next = new QuicConnectionCore();
-        next.StartClient(Path, ClientId, ServerId, Parameters(client: true, reset: false), token);
+        next.StartClient(Path, ClientId, ServerId, Parameters(client: true, reset: false), new QuicConnectionCore.ClientStartOptions { Token = token });
         byte[] buffer = new byte[16384];
         int count = next.PollTransmit(Now, buffer, out _);
         Assert.IsTrue(count > 0);

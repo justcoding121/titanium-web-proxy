@@ -35,7 +35,8 @@ public sealed class QuicConnectionSessionTests
         byte[] server = QuicConnectionSession.Parameters(client: false, id);
         Assert.IsTrue(client.Length > 0);
         Assert.IsTrue(server.Length > client.Length);
-        byte[] limited = QuicConnectionSession.Parameters(client: true, id, maxStreamsBidi: 0, maxStreamsUni: 3, idleTimeoutMs: 30_000);
+        var limitedOptions = new QuicConnectionSession.TransportParameterOptions(maxStreamsBidi: 0, maxStreamsUni: 3, idleTimeoutMs: 30_000);
+        byte[] limited = QuicConnectionSession.Parameters(client: true, id, in limitedOptions);
         Assert.IsTrue(QuicTransportParametersCodec.TryRead(limited, fromServer: false, retryReceived: false, out QuicTransportParameters read, out ulong error));
         Assert.AreEqual(0UL, error);
         Assert.AreEqual(0UL, read.InitialMaxStreamsBidi);

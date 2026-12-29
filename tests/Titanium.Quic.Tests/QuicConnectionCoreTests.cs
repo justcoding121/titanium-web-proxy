@@ -93,10 +93,11 @@ public sealed class QuicConnectionCoreTests
         var core = new QuicConnectionCore();
         var record = new QuicCompactSentRecord();
         byte[] destinationId = [0x51, 0x51, 0x51, 0x51];
-        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 0, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
-        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 9, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
-        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 4, 8, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
-        Assert.IsTrue(core.TryStageCompactSealed(Path, new byte[8], 0, 8, 1, in record, pmtu: false, shared: true, destinationId, keyPhase: false));
+        var info = new QuicConnectionCore.CompactSealedInfo(1, pmtu: false, shared: true, destinationId, keyPhase: false);
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 0, in record, in info));
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 0, 9, in record, in info));
+        Assert.IsFalse(core.TryStageCompactSealed(Path, new byte[8], 4, 8, in record, in info));
+        Assert.IsTrue(core.TryStageCompactSealed(Path, new byte[8], 0, 8, in record, in info));
         Assert.AreEqual(1, core.StagedLiveForTest);
         Assert.AreEqual(0, core.PollTransmit(Now, new byte[16], out _));
     }

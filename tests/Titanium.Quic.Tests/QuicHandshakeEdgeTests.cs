@@ -52,7 +52,7 @@ public sealed class QuicHandshakeEdgeTests
         var remote = new IPEndPoint(IPAddress.Loopback, 10);
         using var core = new QuicConnectionCore(new QuicCubic());
         byte[] id = QuicConnectionSession.NewConnectionId();
-        core.StartClient(QuicConnectionSession.PathOf(local, remote), id, id, QuicConnectionSession.Parameters(client: true, id), serverName: "example.test");
+        core.StartClient(QuicConnectionSession.PathOf(local, remote), id, id, QuicConnectionSession.Parameters(client: true, id), new QuicConnectionCore.ClientStartOptions { ServerName = "example.test" });
         Assert.AreEqual(string.Empty, core.PendingServerName);
         core.Close(0x1c);
         Assert.AreEqual(0x1cUL, core.CloseError);
@@ -71,7 +71,7 @@ public sealed class QuicHandshakeEdgeTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var named = new QuicConnectionCore();
         using var seen = new QuicConnectionCore();
-        named.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), serverName: "example.test");
+        named.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), new QuicConnectionCore.ClientStartOptions { ServerName = "example.test" });
         byte[] buffer = new byte[8192];
         Assert.AreEqual(1200, named.PollTransmit(Now, buffer, out PathInfo sent));
         seen.StartServer(serverId, certificate, Limits(serverId, idleMs: 60_000, server: true));
@@ -82,7 +82,7 @@ public sealed class QuicHandshakeEdgeTests
         plain.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false));
         Assert.AreEqual(1200, plain.PollTransmit(Now, buffer, out _));
         using var blank = new QuicConnectionCore();
-        blank.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), serverName: "");
+        blank.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), new QuicConnectionCore.ClientStartOptions { ServerName = "" });
         Assert.AreEqual(1200, blank.PollTransmit(Now, buffer, out _));
     }
 
@@ -97,7 +97,7 @@ public sealed class QuicHandshakeEdgeTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), serverName: "example.test", applicationProtocols: ["h3"]);
+        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), new QuicConnectionCore.ClientStartOptions { ServerName = "example.test", ApplicationProtocols = ["h3"] });
         server.StartServer(serverId, certificate: null, Limits(serverId, idleMs: 0, server: true));
         byte[] buffer = new byte[8192];
         int count = client.PollTransmit(Now, buffer, out PathInfo sent);
@@ -109,7 +109,7 @@ public sealed class QuicHandshakeEdgeTests
 
         using var again = new QuicConnectionCore();
         using var resumed = new QuicConnectionCore();
-        again.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), applicationProtocols: ["h3"]);
+        again.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), new QuicConnectionCore.ClientStartOptions { ApplicationProtocols = ["h3"] });
         resumed.StartServer(serverId, certificate: null, Limits(serverId, idleMs: 0, server: true));
         count = again.PollTransmit(Now, buffer, out sent);
         resumed.HandleDatagram(Now, buffer.AsSpan(0, count), sent);
@@ -129,7 +129,7 @@ public sealed class QuicHandshakeEdgeTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), applicationProtocols: ["dummy"]);
+        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), new QuicConnectionCore.ClientStartOptions { ApplicationProtocols = ["dummy"] });
         server.StartServer(serverId, certificate: null, Limits(serverId, idleMs: 0, server: true));
         byte[] buffer = new byte[8192];
         int count = client.PollTransmit(Now, buffer, out PathInfo sent);
@@ -150,7 +150,7 @@ public sealed class QuicHandshakeEdgeTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 60_000, server: false), serverName: "localhost");
+        client.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 60_000, server: false), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         server.StartServer(serverId, certificate, Limits(serverId, idleMs: 1, server: true));
         Pump(client, server);
         byte[] sink = new byte[8192];

@@ -387,80 +387,102 @@ internal sealed partial class QuicConnectionCore
     {
         _now = now;
         ConfirmServerHandshake();
-
-        if (HandshakeComplete && _idleDeadline is DateTimeOffset idle && now >= idle)
+        if (TryIdleTimeout(now))
         {
-            IdleTimedOut = true;
-            IsClosed = true;
-            _idleDeadline = null;
-            _keepAliveDeadline = null;
             return true;
         }
 
         SendDueAcknowledgement(now);
-        bool sentKeepAlive = false;
-        if (KeepAliveDue(now))
-        {
-            SendKeepAlive();
-            KeepAlivesSent++;
-            _keepAliveDeadline = now + _keepAliveInterval;
-            sentKeepAlive = true;
-        }
-        else
-        {
-            ArmKeepAlive();
-        }
-
+        bool sentKeepAlive = SendKeepAliveIfDue(now);
         if (_loss.Timeout is DateTimeOffset due && now >= due)
         {
-            int probes = _loss.PtoCount;
-            _loss.OnTimeout(now);
-            // RFC 9002 section 6.2.4: a probe should carry new data when any is available, even
-            // though that packet exceeds the congestion window. Retransmitting the oldest payload
-            // instead leaves bytes that already have stream credit unsent, so the peer never reads
-            // them and never extends the window.
-            if (_loss.PtoCount == probes || !StageCongestionProbe())
-            {
-                if (_loss.Pending.Count == 0 && (_loss.DatagramProbePending || PathMtuProbeInFlight))
-                {
-                    // RFC 9221 section 5: a lost DATAGRAM is not retransmitted. The probe is a new PING.
-                    // A path-MTU probe is likewise left in flight and skipped by loss recovery's oldest-packet
-                    // scan, so a timeout with only that probe outstanding must still send an ack-eliciting PING.
-                    SendKeepAlive();
-                }
-                else
-                {
-                    foreach (QuicRetransmit probe in _loss.Pending)
-                    {
-                        if (probe.Compact)
-                        {
-                            QuicCompactSentRecord probeRecord = probe.Record;
-                            RetransmitCompact(in probeRecord);
-                            if (probe.ReleaseAfterSeal)
-                            {
-                                probe.Record.Buffer?.ReleaseRange(probe.Record.Offset, probe.Record.Length);
-                            }
-                        }
-                        else
-                        {
-                            Retransmit(probe.Kind, probe.Payload!);
-                            if (probe.ReleaseAfterSeal)
-                            {
-                                probe.Payload!.Release(_buffers);
-                            }
-                        }
-                    }
-                }
-            }
-
-            _loss.DatagramProbePending = false;
-            _loss.Pending.Clear();
-
-            ObservePathMtu();
+            HandleLossTimeout(now);
             return true;
         }
 
         return sentKeepAlive || NextTimeout() is DateTimeOffset pace && now >= pace;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryIdleTimeout(DateTimeOffset now)
+    {
+        if (!HandshakeComplete || _idleDeadline is not DateTimeOffset idle || now < idle)
+        {
+            return false;
+        }
+
+        IdleTimedOut = true;
+        IsClosed = true;
+        _idleDeadline = null;
+        _keepAliveDeadline = null;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool SendKeepAliveIfDue(DateTimeOffset now)
+    {
+        if (!KeepAliveDue(now))
+        {
+            ArmKeepAlive();
+            return false;
+        }
+
+        SendKeepAlive();
+        KeepAlivesSent++;
+        _keepAliveDeadline = now + _keepAliveInterval;
+        return true;
+    }
+
+    private void HandleLossTimeout(DateTimeOffset now)
+    {
+        int probes = _loss.PtoCount;
+        _loss.OnTimeout(now);
+        // RFC 9002 section 6.2.4: a probe should carry new data when any is available, even
+        // though that packet exceeds the congestion window. Retransmitting the oldest payload
+        // instead leaves bytes that already have stream credit unsent, so the peer never reads
+        // them and never extends the window.
+        if (_loss.PtoCount == probes || !StageCongestionProbe())
+        {
+            if (_loss.Pending.Count == 0 && (_loss.DatagramProbePending || PathMtuProbeInFlight))
+            {
+                // RFC 9221 section 5: a lost DATAGRAM is not retransmitted. The probe is a new PING.
+                // A path-MTU probe is likewise left in flight and skipped by loss recovery's oldest-packet
+                // scan, so a timeout with only that probe outstanding must still send an ack-eliciting PING.
+                SendKeepAlive();
+            }
+            else
+            {
+                RetransmitPendingProbes();
+            }
+        }
+
+        _loss.DatagramProbePending = false;
+        _loss.Pending.Clear();
+        ObservePathMtu();
+    }
+
+    private void RetransmitPendingProbes()
+    {
+        foreach (QuicRetransmit probe in _loss.Pending)
+        {
+            if (probe.Compact)
+            {
+                QuicCompactSentRecord probeRecord = probe.Record;
+                RetransmitCompact(in probeRecord);
+                if (probe.ReleaseAfterSeal)
+                {
+                    probe.Record.Buffer?.ReleaseRange(probe.Record.Offset, probe.Record.Length);
+                }
+            }
+            else
+            {
+                Retransmit(probe.Kind, probe.Payload!);
+                if (probe.ReleaseAfterSeal)
+                {
+                    probe.Payload!.Release(_buffers);
+                }
+            }
+        }
     }
 
     internal void MarkAddressValidated(in PathInfo path)
@@ -558,6 +580,25 @@ internal sealed partial class QuicConnectionCore
         internal bool KeyPhase { get; init; }
     }
 
+    /// <summary>Fields for one compact 1-RTT STREAM send whose sealed buffer is already staged.</summary>
+    internal readonly struct CompactSealedInfo
+    {
+        internal readonly ulong Number;
+        internal readonly bool Pmtu;
+        internal readonly bool Shared;
+        internal readonly byte[] DestinationId;
+        internal readonly bool KeyPhase;
+
+        internal CompactSealedInfo(ulong number, bool pmtu, bool shared, byte[] destinationId, bool keyPhase)
+        {
+            Number = number;
+            Pmtu = pmtu;
+            Shared = shared;
+            DestinationId = destinationId;
+            KeyPhase = keyPhase;
+        }
+    }
+
     /// <summary>
     /// Stages a sealed packet without copying it: the rented buffer that the packet was sealed into becomes the staged buffer.
     /// On true the core owns the buffer (and the payload copy when it is pooled) and returns them after the send or when the connection closes.
@@ -567,29 +608,17 @@ internal sealed partial class QuicConnectionCore
     [SkipLocalsInit]
     internal bool TryStageSealed(in PathInfo path, byte[] sealedBuffer, int length, in SealedPacket sealedPacket)
     {
-        QuicPacketKind kind = sealedPacket.Kind;
-        ulong number = sealedPacket.Number;
-        QuicPlaintextSpans? payload = sealedPacket.Payload;
-        bool probe = sealedPacket.Probe;
-        bool pmtu = sealedPacket.Pmtu;
-        bool exempt = sealedPacket.Exempt;
-        bool unreliable = sealedPacket.Unreliable;
         int offset = sealedPacket.Offset;
-        bool shared = sealedPacket.Shared;
         if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
         {
             return false;
         }
 
-        QuicCompactSentRecord record = sealedPacket.Record;
-        StageSealedSlot(path, sealedBuffer, offset, length, kind, number, payload, sealedPacket.Compact, in record, probe, pmtu, exempt, unreliable, shared, sealedPacket.DestinationId, sealedPacket.KeyPhase);
+        StageSealedSlot(in path, sealedBuffer, length, in sealedPacket);
         return true;
     }
 
-    /// <summary>
-    /// Stages one compact 1-RTT STREAM packet. The compact send path already holds every field, so this skips the
-    /// intermediate <see cref="SealedPacket"/> copy.
-    /// </summary>
+    /// <summary>Stages one compact 1-RTT STREAM packet from the compact send path's record.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     internal bool TryStageCompactSealed(
@@ -597,19 +626,34 @@ internal sealed partial class QuicConnectionCore
         byte[] sealedBuffer,
         int offset,
         int length,
-        ulong number,
         in QuicCompactSentRecord record,
-        bool pmtu,
-        bool shared,
-        byte[] destinationId,
-        bool keyPhase)
+        in CompactSealedInfo info)
     {
         if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
         {
             return false;
         }
 
-        StageSealedSlot(path, sealedBuffer, offset, length, QuicPacketKind.OneRtt, number, payload: null, compact: true, in record, probe: false, pmtu, exempt: false, unreliable: false, shared, destinationId, keyPhase);
+        StageSealedSlot(
+            in path,
+            sealedBuffer,
+            length,
+            new SealedPacket
+            {
+                Kind = QuicPacketKind.OneRtt,
+                Number = info.Number,
+                Payload = null,
+                Compact = true,
+                Record = record,
+                Probe = false,
+                Pmtu = info.Pmtu,
+                Exempt = false,
+                Unreliable = false,
+                Offset = offset,
+                Shared = info.Shared,
+                DestinationId = info.DestinationId,
+                KeyPhase = info.KeyPhase,
+            });
         return true;
     }
 
@@ -618,20 +662,8 @@ internal sealed partial class QuicConnectionCore
     private void StageSealedSlot(
         in PathInfo path,
         byte[] sealedBuffer,
-        int offset,
         int length,
-        QuicPacketKind kind,
-        ulong number,
-        QuicPlaintextSpans? payload,
-        bool compact,
-        in QuicCompactSentRecord record,
-        bool probe,
-        bool pmtu,
-        bool exempt,
-        bool unreliable,
-        bool shared,
-        byte[]? destinationId,
-        bool keyPhase)
+        in SealedPacket packet)
     {
         if (_stagedCount == _staged.Length)
         {
@@ -644,7 +676,7 @@ internal sealed partial class QuicConnectionCore
             slot.Buffer = sealedBuffer;
         }
 
-        slot.Offset = offset;
+        slot.Offset = packet.Offset;
         slot.Length = length;
         int pathIndex = IndexOf(in path);
         if (slot.PathIndex != pathIndex || !slot.Path.Equals(path))
@@ -654,15 +686,16 @@ internal sealed partial class QuicConnectionCore
         }
 
         slot.Track = true;
-        slot.Probe = probe;
-        slot.Kind = kind;
-        slot.Number = number;
-        if (!ReferenceEquals(slot.Payload, payload))
+        slot.Probe = packet.Probe;
+        slot.Kind = packet.Kind;
+        slot.Number = packet.Number;
+        if (!ReferenceEquals(slot.Payload, packet.Payload))
         {
-            slot.Payload = payload;
+            slot.Payload = packet.Payload;
         }
 
-        slot.Compact = compact;
+        slot.Compact = packet.Compact;
+        QuicCompactSentRecord record = packet.Record;
         slot.Record.Number = record.Number;
         slot.Record.StreamId = record.StreamId;
         if (!ReferenceEquals(slot.Record.Buffer, record.Buffer))
@@ -673,28 +706,28 @@ internal sealed partial class QuicConnectionCore
         slot.Record.Offset = record.Offset;
         slot.Record.Length = record.Length;
         slot.Record.Flags = record.Flags;
-        slot.Pmtu = pmtu;
-        slot.Exempt = exempt;
-        slot.Unreliable = unreliable;
-        slot.Shared = shared;
-        if (!ReferenceEquals(slot.DestinationId, destinationId))
+        slot.Pmtu = packet.Pmtu;
+        slot.Exempt = packet.Exempt;
+        slot.Unreliable = packet.Unreliable;
+        slot.Shared = packet.Shared;
+        if (!ReferenceEquals(slot.DestinationId, packet.DestinationId))
         {
-            slot.DestinationId = destinationId;
+            slot.DestinationId = packet.DestinationId;
         }
 
-        slot.KeyPhase = keyPhase;
+        slot.KeyPhase = packet.KeyPhase;
         _stagedCount++;
-        bool counts = !probe && !exempt;
+        bool counts = !packet.Probe && !packet.Exempt;
         if (!counts)
         {
             _stagedExemptCount++;
         }
-        else if (!pmtu)
+        else if (!packet.Pmtu)
         {
             _stagedCountedBytes += length;
         }
 
-        if (shared)
+        if (packet.Shared)
         {
             _stagedSharedCount++;
         }
@@ -987,36 +1020,48 @@ internal sealed partial class QuicConnectionCore
         _ids.MarkUsed(destinationId ?? DestinationId());
         if (staged.Track && staged.Compact)
         {
-            int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnCompactPacketSent(staged.Number, accounted, _now, staged.Record, staged.Pmtu, staged.Unreliable);
-            if (staged.Kind == QuicPacketKind.OneRtt)
-            {
-                LastSentApplication = staged.Number;
-            }
-
-            if (!staged.Pmtu && !staged.Exempt)
-            {
-                NoteAckElicitingSend();
-                _pacer.OnSent(staged.Length, _now);
-            }
-
+            NoteCompactSent(in staged);
             return;
         }
-        else if (staged.Track && staged.Payload is not null)
-        {
-            int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
-            if (staged.Kind == QuicPacketKind.OneRtt)
-            {
-                LastSentApplication = staged.Number;
-            }
 
-            if (!staged.Pmtu && !staged.Exempt)
-            {
-                NoteAckElicitingSend();
-                // The bucket pays for every packet that counts against the window, so the next one waits its turn.
-                _pacer.OnSent(staged.Length, _now);
-            }
+        if (staged.Track && staged.Payload is not null)
+        {
+            NotePayloadSent(in staged);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteCompactSent(in Staged staged)
+    {
+        int accounted = staged.Exempt ? 0 : staged.Length;
+        _loss.OnCompactPacketSent(staged.Number, accounted, _now, staged.Record, staged.Pmtu, staged.Unreliable);
+        if (staged.Kind == QuicPacketKind.OneRtt)
+        {
+            LastSentApplication = staged.Number;
+        }
+
+        if (!staged.Pmtu && !staged.Exempt)
+        {
+            NoteAckElicitingSend();
+            _pacer.OnSent(staged.Length, _now);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NotePayloadSent(in Staged staged)
+    {
+        int accounted = staged.Exempt ? 0 : staged.Length;
+        _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.Unreliable));
+        if (staged.Kind == QuicPacketKind.OneRtt)
+        {
+            LastSentApplication = staged.Number;
+        }
+
+        if (!staged.Pmtu && !staged.Exempt)
+        {
+            NoteAckElicitingSend();
+            // The bucket pays for every packet that counts against the window, so the next one waits its turn.
+            _pacer.OnSent(staged.Length, _now);
         }
     }
 
@@ -1163,8 +1208,8 @@ internal sealed partial class QuicConnectionCore
         // RFC 9002 section 7.7: a window's worth of packets leaves spread over one round trip, not as one
         // queue-building burst, so a lossy path does not see a whole window dropped at once. The pacer
         // bypasses itself on a local path, before the first round-trip sample, and at a handshake-sized window.
-        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.MinRtt, _loss.HasRoundTripSample,
-                _loss.CongestionWindow, _loss.Controller.MinimumWindow, _loss.Controller.InSlowStart))
+        var window = new QuicPacer.Window(_loss.CongestionWindow, _loss.Controller.MinimumWindow, _loss.Controller.InSlowStart);
+        if (!_pacer.Allows(_now, staged.Length, _loss.SmoothedRtt, _loss.MinRtt, _loss.HasRoundTripSample, in window))
         {
             return -1;
         }

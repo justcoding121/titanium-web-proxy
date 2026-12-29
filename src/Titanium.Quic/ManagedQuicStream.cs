@@ -19,6 +19,8 @@ public sealed class ManagedQuicStream : Stream
 {
     private const string StreamAborted = "The stream was aborted.";
 
+    private const string WriteAlreadyWaiting = "A write is already waiting for send room on this stream.";
+
     internal static QuicException StreamAbortedException(long applicationError) =>
         new(QuicError.OperationAborted, applicationError, StreamAborted);
 
@@ -446,7 +448,7 @@ public sealed class ManagedQuicStream : Stream
 
         if (Volatile.Read(ref _sendPaused) != 0)
         {
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (buffer.IsEmpty && !completeWrites)
@@ -519,7 +521,7 @@ public sealed class ManagedQuicStream : Stream
         if (Volatile.Read(ref _sendPaused) != 0)
         {
             returnBuffer(buffer);
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (length <= 0 && !completeWrites)
@@ -920,36 +922,9 @@ public sealed class ManagedQuicStream : Stream
 
             if (slab is null)
             {
-                // Nothing buffered. The end of the stream, and a connection that is gone, are answered without the
-                // connection gate; anything else parks if the core ring was already drained at this generation, or pulls.
-                // A peer reset is not that end: the read that finds it throws the application error.
-                if (Volatile.Read(ref _peerReset) != 0)
-                {
-                    throw PeerResetException();
-                }
-
-                if (Volatile.Read(ref _readAheadClosed) != 0)
+                if (TryPrepareWithoutSlabLocked(fastClosed, out generation, out willPark))
                 {
                     return true;
-                }
-
-                if (Volatile.Read(ref _connClosed) != 0 && IsDisposed)
-                {
-                    return true;
-                }
-
-                bool abruptClose = Volatile.Read(ref _connClosed) != 0;
-                generation = _generation;
-                willPark = _generation == _drainedGeneration && !fastClosed && !abruptClose;
-                if (!willPark)
-                {
-                    _pulling++;
-                    Volatile.Write(ref _hasParkedSmall, 0);
-                    Volatile.Write(ref _hasParkedBulk, 0);
-                }
-                else
-                {
-                    UpdateCanPrePullLocked();
                 }
 
                 return false;
@@ -982,6 +957,47 @@ public sealed class ManagedQuicStream : Stream
         }
 
         return true;
+    }
+
+    private bool TryPrepareWithoutSlabLocked(bool fastClosed, out int generation, out bool willPark)
+    {
+        // Nothing buffered. The end of the stream, and a connection that is gone, are answered without the
+        // connection gate; anything else parks if the core ring was already drained at this generation, or pulls.
+        // A peer reset is not that end: the read that finds it throws the application error.
+        if (Volatile.Read(ref _peerReset) != 0)
+        {
+            throw PeerResetException();
+        }
+
+        if (Volatile.Read(ref _readAheadClosed) != 0)
+        {
+            generation = 0;
+            willPark = false;
+            return true;
+        }
+
+        if (Volatile.Read(ref _connClosed) != 0 && IsDisposed)
+        {
+            generation = 0;
+            willPark = false;
+            return true;
+        }
+
+        bool abruptClose = Volatile.Read(ref _connClosed) != 0;
+        generation = _generation;
+        willPark = _generation == _drainedGeneration && !fastClosed && !abruptClose;
+        if (!willPark)
+        {
+            _pulling++;
+            Volatile.Write(ref _hasParkedSmall, 0);
+            Volatile.Write(ref _hasParkedBulk, 0);
+        }
+        else
+        {
+            UpdateCanPrePullLocked();
+        }
+
+        return false;
     }
 
     private void EndPull()
@@ -1219,21 +1235,26 @@ public sealed class ManagedQuicStream : Stream
         }
 
         NoteBulkClose(parked, streamId, offset, newOffset, count, readClosed);
-        if (count == 0 && !readClosed && connectionClosed && !IsDisposed)
+        if (count == 0 && !readClosed && !IsDisposed)
         {
             parked.ArmPeerReset(ConnectionClosedException());
         }
 
+        AdvanceBulkGeneration(destination.Length, count);
+        return BulkCopy.Copied;
+    }
+
+    private void AdvanceBulkGeneration(int destinationLength, int count)
+    {
         _parked = null;
         _generation++;
-        if (count < destination.Length)
+        if (count < destinationLength)
         {
             // The ring gave less than the caller asked for, so the next ReadExactly iteration parks with no gate.
             _drainedGeneration = _generation;
         }
 
         UpdateCanPrePullLocked();
-        return BulkCopy.Copied;
     }
 
     private void NoteBulkClose(ReadOp parked, ulong streamId, long offset, long newOffset, int count, bool readClosed)
@@ -1374,6 +1395,17 @@ public sealed class ManagedQuicStream : Stream
     /// gate. The core copy runs while the gate is held so the drain does not take the gate twice per stream per batch and
     /// the state the copy was planned against cannot change underneath it. Caller holds the connection gate.
     /// </summary>
+    private bool EnsureCanPrePullLocked()
+    {
+        if (CanPrePullLocked())
+        {
+            return true;
+        }
+
+        UpdateCanPrePullLocked();
+        return false;
+    }
+
     internal bool TryPrePull(
         QuicConnectionCore core,
         ulong streamId,
@@ -1389,9 +1421,8 @@ public sealed class ManagedQuicStream : Stream
         countPositive = false;
         lock (_readGate)
         {
-            if (!CanPrePullLocked())
+            if (!EnsureCanPrePullLocked())
             {
-                UpdateCanPrePullLocked();
                 return false;
             }
 
@@ -1409,9 +1440,8 @@ public sealed class ManagedQuicStream : Stream
             }
 
             // An abort or dispose can set its flag without the gate, so the plan is re-checked before anything is installed.
-            if (!CanPrePullLocked())
+            if (!EnsureCanPrePullLocked())
             {
-                UpdateCanPrePullLocked();
                 return false;
             }
 
@@ -1493,7 +1523,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (_session.WriteShouldPause((ulong)Id, resume: false))
@@ -1501,22 +1531,8 @@ public sealed class ManagedQuicStream : Stream
             return ParkSendPause(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
         }
 
-        if (buffer.Length <= SmallWriteBytes && TryStageSmall(buffer.Span, completeWrites))
+        if (TryStageSmallWrite(buffer, completeWrites, ownedBuffer, returner))
         {
-            // TryStageSmall copied the bytes into the stream's stage buffer, so the owned buffer is free to return now.
-            if (ownedBuffer is not null)
-            {
-                returner!(ownedBuffer);
-            }
-
-            _written += (ulong)buffer.Length;
-            if (completeWrites)
-            {
-                _writesCompleted = true;
-            }
-
-            _session.EnqueueDirty(this);
-            _session.ScheduleFlush();
             return default;
         }
 
@@ -1553,6 +1569,30 @@ public sealed class ManagedQuicStream : Stream
         return WriteDirect(buffer, completeWrites, cancellationToken, ownedBuffer, returner, ownedOffset);
     }
 
+    private bool TryStageSmallWrite(ReadOnlyMemory<byte> buffer, bool completeWrites, byte[]? ownedBuffer, Action<byte[]>? returner)
+    {
+        if (buffer.Length > SmallWriteBytes || !TryStageSmall(buffer.Span, completeWrites))
+        {
+            return false;
+        }
+
+        // TryStageSmall copied the bytes into the stream's stage buffer, so the owned buffer is free to return now.
+        if (ownedBuffer is not null)
+        {
+            returner!(ownedBuffer);
+        }
+
+        _written += (ulong)buffer.Length;
+        if (completeWrites)
+        {
+            _writesCompleted = true;
+        }
+
+        _session.EnqueueDirty(this);
+        _session.ScheduleFlush();
+        return true;
+    }
+
     private bool TryCoalesceFin()
     {
         if (!_session.CoalesceWrites || _session.ActiveBidirectionalStreams <= 1 || !TryStageSmall(default, fin: true))
@@ -1577,7 +1617,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
@@ -1592,7 +1632,8 @@ public sealed class ManagedQuicStream : Stream
     {
         if (ownedBuffer is not null)
         {
-            return _session.SendAndScheduleFlushOwned(this, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
+            var owned = new QuicConnectionSession.OwnedWrite(ownedBuffer, ownedOffset, buffer.Length, returner!);
+            return _session.SendAndScheduleFlushOwned(this, in owned, completeWrites, ref _writesCompleted, ref _written);
         }
 
         return _session.SendAndScheduleFlush(this, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
@@ -1657,7 +1698,7 @@ public sealed class ManagedQuicStream : Stream
     {
         if (Volatile.Read(ref _sendPaused) != 0)
         {
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         _writeWait ??= new WriteWait(this);
@@ -1908,7 +1949,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         _pausedWrite = buffer;
@@ -2662,7 +2703,7 @@ public sealed class ManagedQuicStream : Stream
                 {
                     error = _owner.PeerResetException();
                 }
-                else if (!readClosed && connectionClosed && !_owner.IsDisposed)
+                else if (!readClosed && !_owner.IsDisposed)
                 {
                     error = ConnectionClosedException();
                 }

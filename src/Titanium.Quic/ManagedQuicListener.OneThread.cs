@@ -75,13 +75,19 @@ public sealed partial class ManagedQuicListener
     }
 
     /// <summary>Test hook. The next FinishOnLoop throws so exception isolation can be observed.</summary>
-    internal static bool ThrowOnNextFinishForTest;
+    internal static bool ThrowOnNextFinishForTest { get; set; }
 
     /// <summary>Test hook. The next pending-send flush throws so the walk cannot skip the following connection.</summary>
-    internal static bool ThrowOnNextPendingFlushForTest;
+    internal static bool ThrowOnNextPendingFlushForTest { get; set; }
 
     /// <summary>Test hook. The next epoll wait returns this errno instead of calling the kernel. Zero means off.</summary>
-    internal static int FailNextEpollWaitErrnoForTest;
+    private static int _failNextEpollWaitErrnoForTest;
+
+    internal static int FailNextEpollWaitErrnoForTest
+    {
+        get => Volatile.Read(ref _failNextEpollWaitErrnoForTest);
+        set => Volatile.Write(ref _failNextEpollWaitErrnoForTest, value);
+    }
 
     /// <summary>Test hook. The last loop fault errno, or 0.</summary>
     internal int LastOneThreadFaultForTest => Volatile.Read(ref _oneThreadFault);
@@ -126,7 +132,7 @@ public sealed partial class ManagedQuicListener
         }
 
         _oneThreadLoops = loops;
-        H3OneThreadGate.LoopCount = loops.Length;
+        H3OneThreadGate.SetLoopCount(loops.Length);
         for (int i = 0; i < _shards.Length; i++)
         {
             _shards[i].Loop = loops[i].Running;
@@ -143,7 +149,7 @@ public sealed partial class ManagedQuicListener
             return;
         }
 
-        H3OneThreadGate.LoopCount = 0;
+        H3OneThreadGate.SetLoopCount(0);
         DumpLoopCounts(loops);
 
         for (int i = 0; i < loops.Length; i++)
@@ -280,7 +286,7 @@ public sealed partial class ManagedQuicListener
         private readonly byte[] _shortLens = new byte[ShortCacheSlots];
         private readonly Dictionary<int, Action<uint>> _origins = new();
         private readonly List<Action> _shutdownCallbacks = new();
-        private readonly object _deadlineGate = new();
+        private readonly Lock _deadlineGate = new();
         private long _cachedMin = long.MaxValue;
         private Tracked? _minHolder;
         private int _deadlineDirty = 1;
@@ -847,8 +853,9 @@ public sealed partial class ManagedQuicListener
                 {
                     shutdown[i]();
                 }
-                catch (Exception)
+                catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
+                    _ = exception;
                 }
             }
 
@@ -1172,7 +1179,7 @@ public sealed partial class ManagedQuicListener
                     Interlocked.Increment(ref _epollWaits);
                     Interlocked.Add(ref _epollWaitTicks, Stopwatch.GetElapsedTime(waitStarted).Ticks);
 
-                    int forced = Interlocked.Exchange(ref FailNextEpollWaitErrnoForTest, 0);
+                    int forced = Interlocked.Exchange(ref _failNextEpollWaitErrnoForTest, 0);
                     if (forced != 0)
                     {
                         count = -1;
@@ -1740,32 +1747,6 @@ public sealed partial class ManagedQuicListener
             tracked.Session.FlushPeerAccept();
         }
 
-        private void AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
-        {
-            Tracked? tracked;
-            try
-            {
-                ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote);
-                tracked = pending.IsCompletedSuccessfully
-                    ? pending.Result
-                    : pending.AsTask().GetAwaiter().GetResult();
-            }
-            catch (Exception)
-            {
-                return;
-            }
-
-            if (tracked is null)
-            {
-                return;
-            }
-
-            if (!tracked.TurnNoted)
-            {
-                tracked.TurnNoted = true;
-                _turnTouched.Add(tracked);
-            }
-        }
 
         private void FinishOnLoop(Tracked tracked)
         {

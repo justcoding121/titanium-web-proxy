@@ -11,7 +11,7 @@ namespace Titanium.Quic;
 /// older than any reordering this connection tolerates. The mask is sixteen inline words, so
 /// a check or an update does not allocate.
 /// </summary>
-internal struct QuicPacketReplayWindow
+internal unsafe struct QuicPacketReplayWindow
 {
     internal const int Span = 1024;
 
@@ -21,7 +21,7 @@ internal struct QuicPacketReplayWindow
 
     private ulong? _largest;
 
-    private Mask _received;
+    private fixed ulong _received[WordCount];
 
     internal ulong? Largest => _largest;
 
@@ -138,11 +138,5 @@ internal struct QuicPacketReplayWindow
         }
 
         _received[0] |= 1;
-    }
-
-    [InlineArray(WordCount)]
-    private struct Mask
-    {
-        private ulong _element0;
     }
 }

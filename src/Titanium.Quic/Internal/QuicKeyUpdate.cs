@@ -246,43 +246,62 @@ internal sealed class QuicKeyUpdate : IDisposable
         }
     }
 
+    internal readonly struct ReceiveContext
+    {
+        internal readonly int PacketNumberOffset;
+        internal readonly ulong? Largest;
+        internal readonly DateTimeOffset Now;
+        internal readonly TimeSpan ProbeTimeout;
+        internal readonly QuicLossRecovery? Loss;
+
+        internal ReceiveContext(
+            int packetNumberOffset,
+            ulong? largest,
+            DateTimeOffset now,
+            TimeSpan probeTimeout,
+            QuicLossRecovery? loss = null)
+        {
+            PacketNumberOffset = packetNumberOffset;
+            Largest = largest;
+            Now = now;
+            ProbeTimeout = probeTimeout;
+            Loss = loss;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     internal bool TryReceive(
         ReadOnlySpan<byte> packet,
-        int packetNumberOffset,
-        ulong? largest,
         Span<byte> plaintext,
-        DateTimeOffset now,
-        TimeSpan probeTimeout,
-        out ReceiveOpen opened,
-        QuicLossRecovery? loss = null)
+        in ReceiveContext context,
+        out ReceiveOpen opened)
     {
         opened = default;
         // Previous keys stay until the discard deadline. With none live, skip the clock check.
         if (_previousRecv is not null)
         {
-            DiscardPrevious(now);
+            DiscardPrevious(context.Now);
         }
 
-        if (_recv!.OpenFrom(packet, packetNumberOffset, largest, out ulong packetNumber, plaintext, out int plaintextLength, out byte firstByte))
+        if (_recv!.OpenFrom(packet, context.PacketNumberOffset, context.Largest, out ulong packetNumber, plaintext, out int plaintextLength, out byte firstByte))
         {
-            NoteCurrentReceive(packetNumber, now, probeTimeout);
+            NoteCurrentReceive(packetNumber, context.Now, context.ProbeTimeout);
             opened = new ReceiveOpen(packetNumber, plaintextLength, firstByte, 0);
             return true;
         }
 
-        int copy = packetNumberOffset + 4;
+        int copy = context.PacketNumberOffset + 4;
         if (copy <= 128)
         {
             Span<byte> header = stackalloc byte[128];
-            return TryReceiveShort(packet, packetNumberOffset, largest, header[..copy], plaintext, now, probeTimeout, loss, out opened);
+            return TryReceiveShort(packet, header[..copy], plaintext, in context, out opened);
         }
 
         byte[] rented = ArrayPool<byte>.Shared.Rent(copy);
         try
         {
-            return TryReceiveShort(packet, packetNumberOffset, largest, rented.AsSpan(0, copy), plaintext, now, probeTimeout, loss, out opened);
+            return TryReceiveShort(packet, rented.AsSpan(0, copy), plaintext, in context, out opened);
         }
         finally
         {
@@ -293,13 +312,9 @@ internal sealed class QuicKeyUpdate : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryReceiveShort(
         ReadOnlySpan<byte> packet,
-        int packetNumberOffset,
-        ulong? largest,
         Span<byte> header,
         Span<byte> plaintext,
-        DateTimeOffset now,
-        TimeSpan probeTimeout,
-        QuicLossRecovery? loss,
+        in ReceiveContext context,
         out ReceiveOpen opened)
     {
         opened = default;
@@ -308,7 +323,7 @@ internal sealed class QuicKeyUpdate : IDisposable
         int plaintextLength = 0;
         byte firstByte = 0;
         ReceiveOpen Snap() => new(packetNumber, plaintextLength, firstByte, error);
-        if (!_recv!.ReadShortHeader(packet, packetNumberOffset, largest, header, out int headerLength, out packetNumber, out bool phase))
+        if (!_recv!.ReadShortHeader(packet, context.PacketNumberOffset, context.Largest, header, out int headerLength, out packetNumber, out bool phase))
         {
             packetNumber = 0;
             opened = Snap();
@@ -318,6 +333,8 @@ internal sealed class QuicKeyUpdate : IDisposable
         firstByte = header[0];
         bool previous = false;
         QuicPacketProtector? chosen = null;
+        TimeSpan probeTimeout = context.ProbeTimeout;
+        QuicLossRecovery? loss = context.Loss;
         if (phase != _recvPhase)
         {
             previous = _previousRecv is not null && (!_recvUsed || packetNumber < _firstRecv);
@@ -352,7 +369,7 @@ internal sealed class QuicKeyUpdate : IDisposable
             return true;
         }
 
-        PromoteNext(packetNumber, now, probeTimeout);
+        PromoteNext(packetNumber, context.Now, probeTimeout);
         opened = Snap();
         return true;
     }
