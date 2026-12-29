@@ -15798,7 +15798,7 @@ public sealed class TitaniumHttpHandlerTests
         listener.Start();
         using X509Certificate2 certificate = CreateTlsServerCertificate();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task<SslApplicationProtocol> server = ServeOneHttp2StatusAsync(listener, certificate, Http2Status200AndBody, release.Task, cancel.Token);
+        Task<SslApplicationProtocol> server = ServeOneHttp2StatusManagedAsync(listener, certificate, Http2Status200AndBody, release.Task, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -17614,6 +17614,35 @@ public sealed class TitaniumHttpHandlerTests
         await stream.FlushAsync(cancellationToken);
         await release.WaitAsync(cancellationToken);
         return protocol;
+    }
+
+    private static async Task<SslApplicationProtocol> ServeOneHttp2StatusManagedAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        byte[] statusFrame,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using NetworkStream stream = client.GetStream();
+        await using TlsStream tls = new(stream, new TlsStreamOptions { AlgorithmPolicy = TlsAlgorithmPolicy.FipsApprovedOnly });
+        await tls.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                ApplicationProtocols = new List<SslApplicationProtocol>
+                {
+                    SslApplicationProtocol.Http2,
+                    SslApplicationProtocol.Http11,
+                },
+            },
+            cancellationToken);
+        await ReadHttp2UntilHeadersAsync(tls, cancellationToken);
+        await tls.WriteAsync(statusFrame, cancellationToken);
+        await tls.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return tls.NegotiatedApplicationProtocol;
     }
 
     private static async Task<SslApplicationProtocol> ServeOneHttp2StatusAsync(

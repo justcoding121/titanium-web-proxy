@@ -11,14 +11,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Http3;
 using Titanium.Quic;
@@ -33,13 +25,34 @@ public sealed class TitaniumHttpHandlerFipsPolicyTests
     [Timeout(60000)]
     public async Task Http11SucceedsWithFipsApprovedOnlyPolicy()
     {
-        await using KestrelOrigin origin = await KestrelOrigin.StartAsync();
-        using TitaniumHttpHandler handler = Handler(TlsAlgorithmPolicy.FipsApprovedOnly);
-        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
-        using HttpRequestMessage request = Request(origin.Port, HttpVersion.Version11);
-        using HttpResponseMessage response = await client.SendAsync(request);
-        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-        Assert.AreEqual("ok", await response.Content.ReadAsStringAsync());
+        using X509Certificate2 certificate = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        Task serverTask = ServeOneHttp11Async(listener, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler(TlsAlgorithmPolicy.FipsApprovedOnly);
+            using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+            using HttpRequestMessage request = Request(port, HttpVersion.Version11);
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or AuthenticationException)
+            {
+            }
+        }
     }
 
 [TestMethod]
@@ -78,6 +91,44 @@ public sealed class TitaniumHttpHandlerFipsPolicyTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3SucceedsWithQuicOptionsFipsApprovedOnlyPolicy()
+    {
+        using X509Certificate2 certificate = CreateCertificate();
+        await using ManagedQuicListener listener = await ListenAsync(certificate);
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler(TlsAlgorithmPolicy.Default);
+        handler.QuicOptions = new ManagedQuicClientConnectionOptions
+        {
+            AlgorithmPolicy = TlsAlgorithmPolicy.FipsApprovedOnly,
+        };
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(
+            HttpMethod.Get,
+            "https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        await using ManagedQuicConnection server = await accepted.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        await using ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        byte[] block = QpackEncoder.Encode([(":status", "200")]);
+        await WriteFrameAsync(inbound, Http3FrameType.Headers, block, cancel.Token);
+        await WriteFrameAsync(inbound, Http3FrameType.Data, "ok"u8.ToArray(), cancel.Token);
+        await inbound.CompleteWritesAsync(cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual(3, response.Version.Major);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11FailsClosedWhenServerOffersOnlyChaCha20()
     {
         await AssertHandshakeFailsAsync(static () => new TlsStreamOptions { CipherSuites = [0x1303] });
@@ -88,6 +139,62 @@ public sealed class TitaniumHttpHandlerFipsPolicyTests
     public async Task Http11FailsClosedWhenServerOffersOnlyX25519()
     {
         await AssertHandshakeFailsAsync(static () => new TlsStreamOptions { Groups = [NamedGroup.X25519] });
+    }
+
+    private static async Task ServeOneHttp11Async(TcpListener listener, X509Certificate2 certificate, CancellationToken cancellationToken)
+    {
+        using TcpClient peer = await listener.AcceptTcpClientAsync(cancellationToken);
+        peer.NoDelay = true;
+        await using NetworkStream stream = peer.GetStream();
+        await using TlsStream tls = new(stream, new TlsStreamOptions { AlgorithmPolicy = TlsAlgorithmPolicy.FipsApprovedOnly });
+        await tls.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+            },
+            cancellationToken);
+        await ReadRequestHeadAsync(tls, cancellationToken);
+        await tls.WriteAsync(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray(),
+            cancellationToken);
+        await tls.FlushAsync(cancellationToken);
+    }
+
+    private static async Task ReadRequestHeadAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] window = new byte[4];
+        int filled = 0;
+        byte[] buffer = new byte[4096];
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, cancellationToken);
+            if (read == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < read; i++)
+            {
+                if (filled == 4)
+                {
+                    window[0] = window[1];
+                    window[1] = window[2];
+                    window[2] = window[3];
+                    filled = 3;
+                }
+
+                window[filled++] = buffer[i];
+                if (filled == 4
+                    && window[0] == (byte)'\r'
+                    && window[1] == (byte)'\n'
+                    && window[2] == (byte)'\r'
+                    && window[3] == (byte)'\n')
+                {
+                    return;
+                }
+            }
+        }
     }
 
     private static async Task AssertHandshakeFailsAsync(Func<TlsStreamOptions> serverOptions)
@@ -215,63 +322,5 @@ public sealed class TitaniumHttpHandlerFipsPolicyTests
         CertificateRequest request = new("CN=localhost", key, HashAlgorithmName.SHA256);
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
-    }
-
-    private sealed class KestrelOrigin : IAsyncDisposable
-    {
-        private readonly WebApplication _app;
-        private readonly X509Certificate2 _certificate;
-
-        private KestrelOrigin(WebApplication app, X509Certificate2 certificate, int port)
-        {
-            _app = app;
-            _certificate = certificate;
-            Port = port;
-        }
-
-        public int Port { get; }
-
-        public static async Task<KestrelOrigin> StartAsync()
-        {
-            X509Certificate2 certificate = CreateCertificate();
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
-            builder.Logging.ClearProviders();
-            builder.WebHost.ConfigureKestrel(options =>
-            {
-                options.Listen(IPAddress.Loopback, 0, listen =>
-                {
-                    listen.Protocols = HttpProtocols.Http1;
-                    listen.UseHttps(certificate);
-                });
-            });
-            WebApplication app = builder.Build();
-            app.MapGet("/hello", () => Results.Text("ok"));
-            await app.StartAsync();
-            IServerAddressesFeature? addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
-            string? address = null;
-            if (addresses is not null)
-            {
-                foreach (string candidate in addresses.Addresses)
-                {
-                    address = candidate;
-                }
-            }
-
-            if (address is null)
-            {
-                await app.DisposeAsync();
-                certificate.Dispose();
-                throw new InvalidOperationException("Kestrel did not publish an address.");
-            }
-
-            return new KestrelOrigin(app, certificate, new Uri(address).Port);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
-            _certificate.Dispose();
-        }
     }
 }
