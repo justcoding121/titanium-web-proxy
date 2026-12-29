@@ -5205,7 +5205,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     // A Windows receive that is already queued is taken on this thread. After this many in a row the loop yields, so one busy
     // connection does not keep the thread from a loss timer, cancellation, or other work. MsQuic inlines a short run the same way.
-    private const int MaxInlineReceives = 16;
+    private const int MaxInlineReceives = 64;
 
     internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
 
