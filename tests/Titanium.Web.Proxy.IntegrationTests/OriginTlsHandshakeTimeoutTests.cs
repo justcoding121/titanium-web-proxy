@@ -1,4 +1,4 @@
-#pragma warning disable CA1416
+﻿#pragma warning disable CA1416
 #pragma warning disable TWP001
 
 using System;
@@ -287,7 +287,7 @@ public class OriginTlsHandshakeTimeoutTests
     {
         using var origin = new SilentTlsOrigin();
         var elapsed = Stopwatch.StartNew();
-        var exception = await Assert.ThrowsExceptionAsync<ProxyTimeoutException>(() =>
+        var exception = await Assert.ThrowsExactlyAsync<ProxyTimeoutException>(() =>
             WebTransportOrigin.OpenHttp11Async("127.0.0.1", origin.Port, true, "/",
                 CancellationToken.None, managedTls, tlsOptions: null, connectTimeout: TimeSpan.FromSeconds(1)));
         elapsed.Stop();
@@ -633,7 +633,7 @@ public class OriginTlsHandshakeTimeoutTests
         using var budget = new ConnectHandshakeBudget(CancellationToken.None, timeout);
         var handshake = Task.Delay(Timeout.InfiniteTimeSpan, budget.Token);
 
-        var exception = await Assert.ThrowsExceptionAsync<ProxyTimeoutException>(() =>
+        var exception = await Assert.ThrowsExactlyAsync<ProxyTimeoutException>(() =>
             ConnectHandshakeBudget.AwaitHandshakeAsync(handshake, budget,
                 () => throw new InvalidOperationException("close failed"),
                 "127.0.0.1", 443, timeout, "0.05s"));

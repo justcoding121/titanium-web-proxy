@@ -199,7 +199,7 @@ public sealed class LinuxEpollStreamTests
         var (client, server) = Pair();
         await using var stream = new LinuxIoUringStream(client, ownsSocket: true);
         await using var peer = new NetworkStream(server, ownsSocket: true);
-        var probe = (IPendingByteSource)stream;
+        var probe = stream;
         Assert.IsFalse(probe.HasPendingBytes());
         await peer.WriteAsync(new byte[] { 9, 8, 7 });
         Assert.IsTrue(probe.HasPendingBytes());
@@ -485,7 +485,7 @@ public sealed class LinuxEpollStreamTests
         await pair.Server.WriteAsync(new byte[] { 9 });
         await observed;
 
-        Assert.IsInstanceOfType(caught, typeof(InvalidOperationException));
+        Assert.IsInstanceOfType<InvalidOperationException>(caught);
         StringAssert.Contains(caught!.Message, "reactor thread");
     }
 

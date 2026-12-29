@@ -272,6 +272,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         {
             var fast = _session.RentStream(claimed, type);
             _session.AddStream(fast);
+            _session.PullExistingInbound(fast);
             return ValueTask.FromResult(fast);
         }
 

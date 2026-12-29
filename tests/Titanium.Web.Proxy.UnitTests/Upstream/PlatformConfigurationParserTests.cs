@@ -12,6 +12,8 @@ namespace Titanium.Web.Proxy.UnitTests.UpstreamDiscovery;
 [TestClass]
 public class MacOsProxyConfigurationParserTests
 {
+    private static readonly string[] RawExceptions = new[] { " *.corp ", "", "10.0.0.0/8" };
+    private static readonly string[] ExpectedSplitExceptions = new[] { "a.example", "b.example", "c.example" };
     [TestMethod]
     public void Parse_ManualHttpAndHttps_ProducesStaticCandidates()
     {
@@ -178,7 +180,7 @@ public class MacOsProxyConfigurationParserTests
     [TestMethod]
     public void SplitExceptions_HandlesCommasAndSemicolons()
     {
-        CollectionAssert.AreEqual(new[] { "a.example", "b.example", "c.example" },
+        CollectionAssert.AreEqual(ExpectedSplitExceptions,
             System.Linq.Enumerable.ToArray(MacOsProxyConfigurationParser.SplitExceptions("a.example, b.example; c.example")));
         Assert.AreEqual(0, MacOsProxyConfigurationParser.SplitExceptions(null).Count);
     }
@@ -186,7 +188,7 @@ public class MacOsProxyConfigurationParserTests
     [TestMethod]
     public void FormatExceptions_RoundTripsThroughTheParser()
     {
-        var formatted = MacOsProxyConfigurationParser.FormatExceptions(new[] { " *.corp ", "", "10.0.0.0/8" });
+        var formatted = MacOsProxyConfigurationParser.FormatExceptions(RawExceptions);
         Assert.AreEqual("*.corp;10.0.0.0/8", formatted);
         Assert.IsTrue(SystemProxyBypass.Parse(formatted).IsBypassed("x.corp", 80));
     }
@@ -454,10 +456,14 @@ public class KdeProxyConfigurationParserTests
     [TestMethod]
     public void ProxyTypeConstants_MatchTheDocumentedValues()
     {
-        Assert.AreEqual(0, KdeProxyConfigurationParser.ProxyTypeNone);
-        Assert.AreEqual(1, KdeProxyConfigurationParser.ProxyTypeManual);
-        Assert.AreEqual(2, KdeProxyConfigurationParser.ProxyTypeAutoConfig);
-        Assert.AreEqual(3, KdeProxyConfigurationParser.ProxyTypeAutoDetect);
+        var actual1 = KdeProxyConfigurationParser.ProxyTypeNone;
+        Assert.AreEqual(0, actual1);
+        var actual2 = KdeProxyConfigurationParser.ProxyTypeManual;
+        Assert.AreEqual(1, actual2);
+        var actual3 = KdeProxyConfigurationParser.ProxyTypeAutoConfig;
+        Assert.AreEqual(2, actual3);
+        var actual4 = KdeProxyConfigurationParser.ProxyTypeAutoDetect;
+        Assert.AreEqual(3, actual4);
     }
 }
 
@@ -590,6 +596,7 @@ public class EnvironmentProxyParserTests
 [TestClass]
 public class WinInetProxyConfigurationReaderTests
 {
+    private static readonly string[] ExpectedBypassEntries = new[] { "a.example", "<-loopback>" };
     [TestMethod]
     public void ParseCurrentUser_BareHostPort_AppliesToBothProtocols()
     {
@@ -722,7 +729,7 @@ public class WinInetProxyConfigurationReaderTests
     [TestMethod]
     public void DescribeBypass_ListsEveryEntry()
     {
-        CollectionAssert.AreEqual(new[] { "a.example", "<-loopback>" },
+        CollectionAssert.AreEqual(ExpectedBypassEntries,
             System.Linq.Enumerable.ToArray(WinInetProxyConfigurationReader.DescribeBypass("a.example;<-loopback>")));
         Assert.AreEqual(0, WinInetProxyConfigurationReader.DescribeBypass(null).Count);
     }

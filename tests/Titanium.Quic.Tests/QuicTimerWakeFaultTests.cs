@@ -35,8 +35,8 @@ public sealed class QuicTimerWakeFaultTests
         Task<int> parked = inboundA.ReadAsync(parkedBuffer, cancel.Token).AsTask();
         await WaitUntilParkedRead(inboundA, cancel.Token);
 
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverA.SessionForTest, listener, "serverA", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
+        await WaitUntilQuiet(serverB.SessionForTest, listener, "serverB", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
         await WaitUntilParked(listener, serverA.SessionForTest, serverB.SessionForTest, cancel.Token);
 
         var holdA = new SemaphoreSlim(0, 1);
@@ -97,10 +97,10 @@ public sealed class QuicTimerWakeFaultTests
         await using ManagedQuicConnection serverB = await listener.AcceptConnectionAsync(cancel.Token);
         ManagedQuicStream inboundA = await Handshake(clientA, serverA, cancel.Token);
         ManagedQuicStream inboundB = await Handshake(clientB, serverB, cancel.Token);
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
-        await WaitUntilQuiet(clientA.SessionForTest, cancel.Token, listener, "clientA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
-        await WaitUntilQuiet(clientB.SessionForTest, cancel.Token, listener, "clientB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverA.SessionForTest, listener, "serverA", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
+        await WaitUntilQuiet(serverB.SessionForTest, listener, "serverB", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
+        await WaitUntilQuiet(clientA.SessionForTest, listener, "clientA", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
+        await WaitUntilQuiet(clientB.SessionForTest, listener, "clientB", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
         DateTimeOffset parkLimit = DateTimeOffset.UtcNow.AddSeconds(3);
         while ((listener.ReceiveWaitForTest is not (1 or 2)
                 || serverA.SessionForTest.NextTimeoutTicksFast() != 0
@@ -311,8 +311,8 @@ public sealed class QuicTimerWakeFaultTests
         byte[] parkedBuffer = new byte[1];
         Task<int> parked = inboundA.ReadAsync(parkedBuffer, cancel.Token).AsTask();
         await WaitUntilParkedRead(inboundA, cancel.Token);
-        await WaitUntilQuiet(serverA.SessionForTest, cancel.Token, listener, "serverA", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
-        await WaitUntilQuiet(serverB.SessionForTest, cancel.Token, listener, "serverB", clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest);
+        await WaitUntilQuiet(serverA.SessionForTest, listener, "serverA", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
+        await WaitUntilQuiet(serverB.SessionForTest, listener, "serverB", [clientA.SessionForTest, clientB.SessionForTest, serverA.SessionForTest, serverB.SessionForTest], cancel.Token);
         await WaitUntilParked(listener, serverA.SessionForTest, serverB.SessionForTest, cancel.Token);
 
         var holdA = new SemaphoreSlim(0, 1);
@@ -830,22 +830,22 @@ public sealed class QuicTimerWakeFaultTests
     }
 
     private static Task WaitUntilQuiet(QuicConnectionSession session, CancellationToken cancellationToken) =>
-        WaitUntilQuiet(session, cancellationToken, null, "?");
+        WaitUntilQuiet(session, null, "?", [], cancellationToken);
 
     private static Task WaitUntilQuiet(
         QuicConnectionSession session,
-        CancellationToken cancellationToken,
         ManagedQuicListener? listener,
         string name,
-        params QuicConnectionSession[] peers) =>
-        WaitUntilQuietCore(session, cancellationToken, listener, name, peers);
+        QuicConnectionSession[] peers,
+        CancellationToken cancellationToken) =>
+        WaitUntilQuietCore(session, listener, name, peers, cancellationToken);
 
     private static async Task WaitUntilQuietCore(
         QuicConnectionSession session,
-        CancellationToken cancellationToken,
         ManagedQuicListener? listener,
         string name,
-        QuicConnectionSession[] peers)
+        QuicConnectionSession[] peers,
+        CancellationToken cancellationToken)
     {
         DateTimeOffset limit = DateTimeOffset.UtcNow.AddSeconds(5);
         while (DateTimeOffset.UtcNow < limit)

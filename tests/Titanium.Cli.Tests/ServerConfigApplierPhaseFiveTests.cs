@@ -20,6 +20,8 @@ namespace Titanium.Cli.Tests;
 [TestClass]
 public class ServerConfigApplierPhaseFiveTests
 {
+    private static readonly string[] ExpectedBypassHosts = ["*.corp", "10.0.0.0/8"];
+
     private static ProxyServer NewProxy() => new(false, false, false);
 
     [TestMethod]
@@ -132,7 +134,7 @@ public class ServerConfigApplierPhaseFiveTests
         Assert.AreEqual(8118, options.Port);
         Assert.AreEqual("10.0.0.5", options.AdvertisingHost);
         Assert.AreEqual(8080, options.AdvertisingPort);
-        CollectionAssert.AreEqual(new[] { "*.corp", "10.0.0.0/8" }, options.BypassHosts.ToArray(),
+        CollectionAssert.AreEqual(ExpectedBypassHosts, options.BypassHosts.ToArray(),
             "Blank entries are dropped.");
         Assert.IsTrue(options.ServePacPath);
         Assert.IsFalse(options.ServeWpadPath);

@@ -128,6 +128,7 @@ public sealed unsafe class OpenSslAesGcmTests
     public void KeyUpdateSealsUnderTheNewKeyAndTheOldProtectorIsGone()
     {
         SkipUnlessOpenSsl();
+        int baseline = OpenSslAesGcm.LiveContexts;
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
@@ -137,13 +138,13 @@ public sealed unsafe class OpenSslAesGcmTests
         Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
         Assert.IsTrue(server.HandshakeComplete, "server handshake close {0}", server.CloseError);
         int liveAtStart = OpenSslAesGcm.LiveContexts;
-        Assert.IsTrue(liveAtStart >= 2, "client and server send keys each hold an EVP context");
+        Assert.IsTrue(liveAtStart >= baseline + 2, "client and server send keys each hold an EVP context");
         client.SendStreamByte(0x01);
         client.SendStreamByte(0x02);
         Pump(client, server);
         PumpAt(client, server, Now.AddMilliseconds(50));
         Assert.IsTrue(client.TryInitiateKeyUpdate());
-        Assert.IsTrue(OpenSslAesGcm.LiveContexts >= 2, "the new send keys still hold EVP contexts");
+        Assert.AreEqual(liveAtStart + 1, OpenSslAesGcm.LiveContexts, "the old send protector is disposed and only the next receive protector is new");
         client.SendStreamByte(0x11);
         Pump(client, server);
         Assert.IsFalse(server.IsClosed, "server close {0}", server.CloseError);
@@ -151,7 +152,7 @@ public sealed unsafe class OpenSslAesGcmTests
         Assert.AreEqual(0x11, server.ReceivedStream[2]);
         client.Dispose();
         server.Dispose();
-        Assert.AreEqual(0, OpenSslAesGcm.LiveContexts);
+        Assert.AreEqual(baseline, OpenSslAesGcm.LiveContexts);
     }
 
     [TestMethod]

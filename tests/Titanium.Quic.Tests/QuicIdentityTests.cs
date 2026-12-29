@@ -133,7 +133,7 @@ public sealed class QuicIdentityTests
         byte[] serverEncoded = new byte[256];
         int serverWritten = QuicTransportParametersCodec.Write(serverParameters, serverEncoded);
         client.StartClient(Path, ClientId, ServerId, Parameters(client: true, reset: false));
-        server.StartServer(ServerId, certificate, serverEncoded[..serverWritten]);
+        server.StartServer(ServerId, certificate, serverEncoded.AsSpan(0, serverWritten));
 
         // The simulator uses one ID for the server's source and the original destination.
         // Separate them here and mark the original destination as used, as a real Initial packet does.

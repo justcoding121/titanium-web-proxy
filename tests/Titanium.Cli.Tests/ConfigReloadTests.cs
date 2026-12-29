@@ -492,27 +492,43 @@ public partial class ConfigReloadTests
         internal static readonly IntPtr SigIgn = new(1);
         internal static readonly IntPtr SigDfl = IntPtr.Zero;
 
-        [DllImport("libc", EntryPoint = "signal", SetLastError = true)]
-        internal static extern IntPtr Signal(int signum, IntPtr handler);
+        [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
+        internal static partial IntPtr Signal(int signum, IntPtr handler);
 
-        [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
-        internal static extern int Sigaction(int signum, [In, Out] byte[]? act, [In, Out] byte[]? oldact);
+        [LibraryImport("libc", EntryPoint = "sigaction", SetLastError = true)]
+        internal static partial int Sigaction(int signum, IntPtr act, IntPtr oldact);
 
-        [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
-        internal static extern int Kill(int pid, int sig);
+        [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
+        internal static partial int Kill(int pid, int sig);
 
         internal static byte[] Capture()
         {
             var buffer = new byte[256];
-            if (Sigaction(1, null, buffer) != 0)
-                throw new InvalidOperationException("sigaction query failed.");
+            GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+            try
+            {
+                if (Sigaction(1, IntPtr.Zero, pin.AddrOfPinnedObject()) != 0)
+                    throw new InvalidOperationException("sigaction query failed.");
+            }
+            finally
+            {
+                pin.Free();
+            }
             return buffer;
         }
 
         internal static void Restore(byte[] state)
         {
-            if (Sigaction(1, state, null) != 0)
-                throw new InvalidOperationException("sigaction restore failed.");
+            GCHandle pin = GCHandle.Alloc(state, GCHandleType.Pinned);
+            try
+            {
+                if (Sigaction(1, pin.AddrOfPinnedObject(), IntPtr.Zero) != 0)
+                    throw new InvalidOperationException("sigaction restore failed.");
+            }
+            finally
+            {
+                pin.Free();
+            }
         }
 
         internal static IntPtr Handler(byte[] state) => MemoryMarshal.Read<IntPtr>(state);

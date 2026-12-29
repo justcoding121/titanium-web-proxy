@@ -199,7 +199,7 @@ public sealed class H3Commit9FTests
                 respond, (_, _) => created = true);
             await Task.Delay(50);
             caller.Cancel();
-            await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await forward);
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await forward);
             Assert.IsTrue(created);
         }
         finally
@@ -276,7 +276,7 @@ public sealed class H3Commit9FTests
         ManagedQuicStream queued = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await queued.WriteAsync("q"u8.ToArray(), cancel.Token);
         await Task.Delay(200, cancel.Token);
-        ValueTask<Http3QuicStream> immediate = http.AcceptInboundStreamAsync(CancellationToken.None);
+        var immediate = http.AcceptInboundStreamAsync(CancellationToken.None).AsTask();
         Assert.IsTrue(immediate.IsCompletedSuccessfully);
         Http3QuicStream first = immediate.Result;
         Assert.AreEqual(QuicStreamType.Bidirectional, first.Type);

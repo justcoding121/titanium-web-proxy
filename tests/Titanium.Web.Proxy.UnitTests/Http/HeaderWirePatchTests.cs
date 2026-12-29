@@ -22,6 +22,7 @@ namespace Titanium.Web.Proxy.UnitTests
     [TestClass]
     public class HeaderWirePatchTests
     {
+    private static readonly string[] SingleHealthyDestination = new[] { "b" };
         [TestMethod]
         public void Remove_FirstLastAndOnly_DropsThoseLinesAndKeepsTheRestByteForByte()
         {
@@ -356,7 +357,7 @@ namespace Titanium.Web.Proxy.UnitTests
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < 6; i++)
                 seen.Add(ReverseProxyFastPath.SelectFlatDestination(cluster, sick, null, ref counter)!.Id);
-            CollectionAssert.AreEqual(new[] { "b" }, seen.ToArray());
+            CollectionAssert.AreEqual(SingleHealthyDestination, seen.ToArray());
 
             var random = new ClusterConfig
             {

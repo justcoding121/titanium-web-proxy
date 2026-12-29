@@ -72,7 +72,7 @@ public sealed class QuicTimeoutWorkTests
         var transport = new CountingTransport();
         using var session = new QuicConnectionSession(core, transport, new IPEndPoint(IPAddress.Loopback, 9), new IPEndPoint(IPAddress.Loopback, 10), ownsTransport: false);
         await session.FlushAsync();
-        ValueTask<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None);
+        Task<ulong> wait = session.WaitPeerStreamAsync(CancellationToken.None).AsTask();
         Assert.IsFalse(wait.IsCompleted);
 
         int resumeThread = 0;
@@ -483,7 +483,7 @@ public sealed class QuicTimeoutWorkTests
             await Task.Delay(10);
         }
 
-        Assert.IsTrue(listener.ReceiveWaitForTest != 0, "the receive loop must be waiting");
+        Assert.AreNotEqual(0, listener.ReceiveWaitForTest, "the receive loop must be waiting");
 
         sessionB.SetNextTimeoutTicksForTest(earlier);
         listener.NoteNextTimeoutForTest(trackedB, earlier);

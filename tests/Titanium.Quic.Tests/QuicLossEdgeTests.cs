@@ -207,7 +207,8 @@ public sealed class QuicLossEdgeTests
         }
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
+        int flightCap = QuicFlow.ApplicationFlightCap;
+        Assert.AreEqual(256 * 1024, flightCap);
         long governed = Math.Min(wideWindow.CongestionWindow, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(capped.Allows(governed), "bytes in flight stay inside the smaller of the window and the flight cap");
         Assert.IsFalse(capped.Allows(governed + 1));

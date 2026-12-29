@@ -1842,6 +1842,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
             if (Interlocked.CompareExchange(ref _fastNextBidi, next + 1, next) == next)
             {
+                _core.CatchUpLocalBidirectional((ulong)(next + 1));
                 id = next << 2;
                 return true;
             }
@@ -1909,6 +1910,8 @@ internal sealed class QuicConnectionSession : IDisposable
             }
         }
         while (Interlocked.CompareExchange(ref _fastBidiLimit, limit, seen) != seen);
+
+        ReleaseStreamCreditWaiters();
     }
 
     /// <summary>
@@ -2555,6 +2558,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            CatchUpCoreBidi();
             NoteLoopStagingHold();
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
@@ -2620,6 +2624,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     throw ConnectionClosedException();
                 }
 
+                CatchUpCoreBidi();
                 NoteLoopStagingHold();
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
                 int queued;
@@ -2676,6 +2681,7 @@ internal sealed class QuicConnectionSession : IDisposable
                     throw ConnectionClosedException();
                 }
 
+                CatchUpCoreBidi();
                 NoteLoopStagingHold();
                 _core.ObserveTime(TimeProvider.System.GetUtcNow());
                 int queued;
@@ -2874,6 +2880,7 @@ internal sealed class QuicConnectionSession : IDisposable
             return false;
         }
 
+        CatchUpCoreBidi();
         NoteLoopStagingHold();
         _core.ObserveTime(WorkNow());
         int queued = QueueStreamLocked(ref job, data);
@@ -3725,6 +3732,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     internal void QueueOutgoingHeld(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites)
     {
+        CatchUpCoreBidi();
         NoteLoopStagingHold();
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         int queued = _core.QueueOutgoing(streamId, data, completeWrites);
@@ -3739,6 +3747,7 @@ internal sealed class QuicConnectionSession : IDisposable
     // The caller holds _gate.
     internal void FinishHeld(ulong streamId)
     {
+        CatchUpCoreBidi();
         NoteLoopStagingHold();
         _core.ObserveTime(TimeProvider.System.GetUtcNow());
         _core.FinishStream(streamId);
@@ -5277,7 +5286,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     // A Windows receive that is already queued is taken on this thread. After this many in a row the loop yields, so one busy
     // connection does not keep the thread from a loss timer, cancellation, or other work. MsQuic inlines a short run the same way.
-    private const int MaxInlineReceives = 16;
+    private const int MaxInlineReceives = 64;
 
     internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
 
@@ -5849,6 +5858,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            CatchUpCoreBidi();
             _core.ResetStream(streamId, errorCode, finalSize);
             PublishNextTimeoutLocked();
         }
@@ -5858,6 +5868,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            CatchUpCoreBidi();
             _core.StopSending(streamId, errorCode);
             PublishNextTimeoutLocked();
         }

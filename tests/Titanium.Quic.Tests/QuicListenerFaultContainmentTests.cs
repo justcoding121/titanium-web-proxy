@@ -710,7 +710,7 @@ public sealed class QuicListenerFaultContainmentTests
             transport.ArmException(int.MaxValue, fault);
             transport.ReleaseFaults();
             WakeReceive(listener.LocalEndPoint);
-            Thread.Sleep(50);
+            Task.Delay(50, CancellationToken.None).GetAwaiter().GetResult();
         });
 
         Task write = pendingWrite.AsTask();

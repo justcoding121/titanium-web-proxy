@@ -270,11 +270,11 @@ public class ExplicitHttp3SettingsTests
 
                 var window = new NetworkSettingsWindow(settings, "127.0.0.1", 8866, captureRunning: false);
                 window.Show();
-                Assert.IsTrue(window.ExplicitHttp3Check.IsChecked == true);
+                Assert.AreEqual(true, window.ExplicitHttp3Check.IsChecked);
                 Assert.AreEqual(InterceptionService.IsHttp3Supported, window.ExplicitHttp3Check.IsEnabled);
 
                 window.ResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert.IsFalse(window.ExplicitHttp3Check.IsChecked == true);
+                Assert.AreNotEqual(true, window.ExplicitHttp3Check.IsChecked);
                 window.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             }, CancellationToken.None);
 
@@ -284,7 +284,7 @@ public class ExplicitHttp3SettingsTests
             {
                 var window = new NetworkSettingsWindow(settings, "127.0.0.1", 8866, captureRunning: false);
                 window.Show();
-                Assert.IsFalse(window.ExplicitHttp3Check.IsChecked == true);
+                Assert.AreNotEqual(true, window.ExplicitHttp3Check.IsChecked);
                 window.ExplicitHttp3Check.IsChecked = true;
                 window.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             }, CancellationToken.None);
@@ -318,7 +318,7 @@ public class ExplicitHttp3SettingsTests
         {
             Assert.IsFalse(window.RestartCapture);
             Assert.IsTrue(window.ManagedStackRadio.IsEnabled, "Stack choice must be editable in this test.");
-            Assert.IsTrue(window.ManagedStackRadio.IsChecked == true);
+            Assert.AreEqual(true, window.ManagedStackRadio.IsChecked);
 
             window.PortBox.Text = "0";
             Assert.IsFalse(window.RestartCapture);
@@ -437,7 +437,7 @@ public class ExplicitHttp3SettingsTests
             Assert.IsFalse(window.RestartCapture);
 
             window.ResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.IsTrue(window.PlatformStackRadio.IsChecked == true);
+            Assert.AreEqual(true, window.PlatformStackRadio.IsChecked);
             Assert.IsTrue(window.RestartCapture);
         });
     }

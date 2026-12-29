@@ -87,7 +87,7 @@ public sealed class H3ZeroRentFramingTests
 
         // A type with no length is a framing error, not a zero-length frame.
         using var truncated = new MemoryStream([0x01]);
-        await Assert.ThrowsExceptionAsync<Http3ConnectionException>(
+        await Assert.ThrowsExactlyAsync<Http3ConnectionException>(
             async () => await Http3Frame.ReadFrameHeaderAsync(truncated, CancellationToken.None));
     }
 
@@ -95,7 +95,8 @@ public sealed class H3ZeroRentFramingTests
     public void AResponseBlockBufferStartsAtAFullResponseAndHoldsIt()
     {
         // 512 bytes is the status plus a typical header set, so the reused buffer is not grown twice on every response.
-        Assert.AreEqual(512, QpackEncoder.ResponseBlockInitialBytes);
+        var actual1 = QpackEncoder.ResponseBlockInitialBytes;
+        Assert.AreEqual(512, actual1);
 
         using QpackEncoder.ResponseBlockBuilder builder = QpackEncoder.RentResponseBlockBuilder(200, context: null);
         builder.AddHeader("content-type", "text/plain");
@@ -112,7 +113,8 @@ public sealed class H3ZeroRentFramingTests
     public void TheShardedPoolSplitsByThreadAndKeepsTheProcessCapacity()
     {
         var pool = new H3ShardedPool<object>(capacity: 32, static () => new object());
-        Assert.AreEqual(16, H3ShardedPool<object>.ShardCount);
+        var actual2 = H3ShardedPool<object>.ShardCount;
+        Assert.AreEqual(16, actual2);
         Assert.AreEqual(32, pool.Capacity);
 
         var items = new List<object>();
@@ -193,7 +195,8 @@ public sealed class H3ZeroRentFramingTests
     {
         // Both pools now hash by the managed thread id. Their capacity, and the counters the existing suites assert on, are
         // unchanged, so a pooled runner and a pooled stream wrapper are still bounded by 128 each.
-        Assert.AreEqual(128, H3FlatRequestRunner.PoolCapacity);
+        var actual3 = H3FlatRequestRunner.PoolCapacity;
+        Assert.AreEqual(128, actual3);
         Assert.IsTrue(H3FlatRequestRunner.Created >= 0);
         Assert.IsTrue(H3FlatRequestRunner.Pooled >= 0);
         Assert.IsTrue(Http3QuicStream.PooledForTest >= 0);
@@ -234,20 +237,24 @@ public sealed class H3ZeroRentFramingTests
     {
         // 64 KiB is the largest single SOH rent; the coalescing buffer and the inline chunk scratch
         // (header + payload + CRLF) must both stay at or below it so neither lands on the LOH.
-        Assert.AreEqual(64 * 1024, H3FlatRequestRunner.CoalescedResponseBytes);
-        Assert.IsTrue(H3FlatRequestRunner.CoalescedResponseBytes <= 65_536);
-        Assert.AreEqual(H3FlatRequestRunner.CoalescedResponseBytes - H3FlatRequestRunner.ChunkFramingOverhead,
-            H3FlatRequestRunner.MaxInlineChunkPayload);
-        Assert.IsTrue(H3FlatRequestRunner.ChunkFramingOverhead + H3FlatRequestRunner.MaxInlineChunkPayload <= 65_536,
+        var coalesced = H3FlatRequestRunner.CoalescedResponseBytes;
+        var chunkOverhead = H3FlatRequestRunner.ChunkFramingOverhead;
+        var maxInlineChunk = H3FlatRequestRunner.MaxInlineChunkPayload;
+        var chunkHeader = H3FlatRequestRunner.ChunkHeaderMax;
+        Assert.AreEqual(64 * 1024, coalesced);
+        Assert.IsTrue(coalesced <= 65_536);
+        Assert.AreEqual(coalesced - chunkOverhead, maxInlineChunk);
+        Assert.IsTrue(chunkOverhead + maxInlineChunk <= 65_536,
             "the inline chunk scratch must stay on the SOH");
-        Assert.IsTrue(H3FlatRequestRunner.ChunkHeaderMax >= 10, "8 hex digits plus CRLF");
+        Assert.IsTrue(chunkHeader >= 10, "8 hex digits plus CRLF");
 
         // The request-body coalescing buffer is smaller so each in-flight POST holds 16 KiB instead of 64 KiB.
-        Assert.AreEqual(16 * 1024, H3FlatRequestRunner.RequestCoalescedBytes);
-        Assert.AreEqual(H3FlatRequestRunner.RequestCoalescedBytes - H3FlatRequestRunner.ChunkFramingOverhead,
-            H3FlatRequestRunner.MaxRequestInlineChunkPayload);
-        Assert.IsTrue(H3FlatRequestRunner.ChunkHeaderMax + H3FlatRequestRunner.MaxRequestInlineChunkPayload
-            <= H3FlatRequestRunner.RequestCoalescedBytes, "the request coalescing buffer stays on the SOH");
+        var requestCoalesced = H3FlatRequestRunner.RequestCoalescedBytes;
+        var maxRequestInline = H3FlatRequestRunner.MaxRequestInlineChunkPayload;
+        Assert.AreEqual(16 * 1024, requestCoalesced);
+        Assert.AreEqual(requestCoalesced - chunkOverhead, maxRequestInline);
+        Assert.IsTrue(chunkHeader + maxRequestInline <= requestCoalesced,
+            "the request coalescing buffer stays on the SOH");
     }
 
     [TestMethod]
