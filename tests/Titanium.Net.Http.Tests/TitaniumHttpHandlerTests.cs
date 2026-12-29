@@ -15791,6 +15791,47 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2SucceedsWithFipsApprovedOnlyPolicy()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<SslApplicationProtocol> server = ServeOneHttp2StatusAsync(listener, certificate, Http2Status200AndBody, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.AlgorithmPolicy = TlsAlgorithmPolicy.FipsApprovedOnly;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, response.Version.Major);
+            release.TrySetResult();
+            Assert.AreEqual(SslApplicationProtocol.Http2, await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2PostReturnsABadRequestWithoutRetrying()
     {
         await AssertHttp2StatusIsReturned(HttpMethod.Post, HttpVersionPolicy.RequestVersionOrLower, Http2Status400, HttpStatusCode.BadRequest);
