@@ -53,12 +53,19 @@ internal sealed class QuicHeaderProtection : IDisposable
     private readonly byte[] _mask = new byte[16];
     private byte[]? _chachaKey;
     private bool _disposed;
+    private readonly bool _platformOnly;
 
-    internal QuicHeaderProtection(QuicHeaderCipher cipher, ReadOnlySpan<byte> headerProtectionKey)
+    internal QuicHeaderProtection(QuicHeaderCipher cipher, ReadOnlySpan<byte> headerProtectionKey, bool requireFips = false)
     {
         _cipher = cipher;
+        _platformOnly = requireFips || FipsEnvironment.IsEnabled();
         if (cipher == QuicHeaderCipher.ChaCha20)
         {
+            if (_platformOnly)
+            {
+                throw new NotSupportedException("ChaCha20 header protection is not allowed under FIPS policy.");
+            }
+
             if (headerProtectionKey.Length != 32)
             {
                 throw new ArgumentException("ChaCha20 header protection uses a 32-byte key.", nameof(headerProtectionKey));
@@ -74,15 +81,20 @@ internal sealed class QuicHeaderProtection : IDisposable
             throw new ArgumentException("The AES header-protection key length does not match the cipher.", nameof(headerProtectionKey));
         }
 
-        _block = QuicAesBlock.TryCreate(headerProtectionKey);
-        if (_block is not null)
+        if (!_platformOnly)
         {
-            return;
+            _block = QuicAesBlock.TryCreate(headerProtectionKey);
+            if (_block is not null)
+            {
+                return;
+            }
         }
 
-        _aes = Aes.Create();
+        _aes = Aes.Create() ?? throw new NotSupportedException("Platform AES is unavailable under FIPS policy.");
         _aes.Key = headerProtectionKey.ToArray();
     }
+
+    internal bool UsesPlatformHeaderProtection => _aes is not null;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)

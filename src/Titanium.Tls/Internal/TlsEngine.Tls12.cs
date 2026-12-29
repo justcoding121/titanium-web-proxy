@@ -1072,8 +1072,8 @@ internal sealed partial class TlsEngine
             }
 
             _tls12KeySchedule.ExpandKeyBlock(_serverRandom, clientRandom, clientKey[.._keyLength], serverKey[.._keyLength], clientIv[.._tls12IvLength], serverIv[.._tls12IvLength]);
-            TlsRecordProtector clientProtector = TlsRecordProtector.CreateTls12(_aead, clientKey[.._keyLength], clientIv[.._tls12IvLength]);
-            TlsRecordProtector serverProtector = TlsRecordProtector.CreateTls12(_aead, serverKey[.._keyLength], serverIv[.._tls12IvLength]);
+            TlsRecordProtector clientProtector = TlsRecordProtector.CreateTls12(_aead, clientKey[.._keyLength], clientIv[.._tls12IvLength], _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
+            TlsRecordProtector serverProtector = TlsRecordProtector.CreateTls12(_aead, serverKey[.._keyLength], serverIv[.._tls12IvLength], _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
             if (clientWriteInstalled)
             {
                 _pendingTls12Read?.Dispose();

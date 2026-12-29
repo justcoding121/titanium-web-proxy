@@ -31,4 +31,10 @@ public class TlsFingerprintProfile
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(destination);
     }
+
+    internal virtual TlsFingerprintFidelity EffectiveFidelity(TlsAlgorithmPolicy policy) =>
+        policy == TlsAlgorithmPolicy.FipsApprovedOnly ? TlsFingerprintFidelity.ReducedFipsPolicy : Fidelity;
+
+    internal virtual void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination, TlsAlgorithmPolicy policy) =>
+        BuildClientHello(context, destination);
 }

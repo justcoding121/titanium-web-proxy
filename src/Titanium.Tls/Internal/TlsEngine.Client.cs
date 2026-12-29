@@ -501,10 +501,10 @@ internal sealed partial class TlsEngine
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(_hash, _serverHandshakeSecret.Span, key[.._keyLength], iv);
         _read?.Dispose();
-        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret.Span, key[.._keyLength], iv);
         _write?.Dispose();
-        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         _alertsEncrypted = true;
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
@@ -1050,7 +1050,7 @@ internal sealed partial class TlsEngine
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret!.Span, key[.._keyLength], iv);
         _write?.Dispose();
-        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         output.AddBytes([20, 3, 3, 0, 1, 1]);
         if (!clientSettings.IsEmpty)
         {
@@ -1071,9 +1071,9 @@ internal sealed partial class TlsEngine
         _write.Dispose();
         _read?.Dispose();
         TlsKeySchedule.DeriveTrafficKeys(_hash, serverApp, key[.._keyLength], iv);
-        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         TlsKeySchedule.DeriveTrafficKeys(_hash, clientApp, key[.._keyLength], iv);
-        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -1128,7 +1128,7 @@ internal sealed partial class TlsEngine
             Span<byte> iv = stackalloc byte[12];
             TlsKeySchedule.DeriveTrafficKeys(_hash, secret[..hashLength], key[.._keyLength], iv);
             _earlyWrite?.Dispose();
-            _earlyWrite = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+            _earlyWrite = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
             CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(iv);
         }
@@ -1180,7 +1180,8 @@ internal sealed partial class TlsEngine
     {
         TlsFingerprintProfile profile = FingerprintProfile!;
         var shares = new Dictionary<ushort, byte[]>();
-        AddProfileShares(shares, profile.Fidelity);
+        TlsFingerprintFidelity fidelity = profile.EffectiveFidelity(_algorithmPolicy);
+        AddProfileShares(shares, fidelity);
         // A byte[] converts to a non-null ReadOnlyMemory<byte> even when it is null, so the null case is
         // written as an explicit nullable rather than an implicit conversion of a conditional.
         ReadOnlyMemory<byte>? transportParameters = DatagramTransport && LocalTransportParameters is { Length: > 0 } encoded
@@ -1199,7 +1200,7 @@ internal sealed partial class TlsEngine
         flight.Clear();
         try
         {
-            profile.BuildClientHello(context, flight);
+            profile.BuildClientHello(context, flight, _algorithmPolicy);
         }
         catch (InvalidOperationException)
         {

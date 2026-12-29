@@ -49,7 +49,7 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
                 return forced;
             }
 
-            if (FipsEnvironment.SystemIsEnabled())
+            if (FipsEnvironment.IsEnabled() || FipsEnvironment.SystemIsEnabled())
             {
                 return TlsFingerprintFidelity.ReducedFipsPolicy;
             }
@@ -62,6 +62,12 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
     public override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
     {
         ClientHelloBuilder.Write(context.QuicTransportParameters is not null ? CreateQuic(Fidelity) : Create(Fidelity), context, _entropy, destination);
+    }
+
+    internal override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination, TlsAlgorithmPolicy policy)
+    {
+        TlsFingerprintFidelity fidelity = EffectiveFidelity(policy);
+        ClientHelloBuilder.Write(context.QuicTransportParameters is not null ? CreateQuic(fidelity) : Create(fidelity), context, _entropy, destination);
     }
 
     /// <summary>
@@ -77,13 +83,9 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
         template.DatagramTransport = true;
         template.SessionIdLength = 0;
         template.ApplicationProtocols = ["h3"];
-        template.Ciphers =
-        [
-            new AdvertisedCode(0, grease: true),
-            new AdvertisedCode(0x1301, implemented: true),
-            new AdvertisedCode(0x1302, implemented: true),
-            new AdvertisedCode(0x1303, implemented: true),
-        ];
+        template.Ciphers = fidelity == TlsFingerprintFidelity.ReducedFipsPolicy
+            ? [new AdvertisedCode(0, grease: true), new AdvertisedCode(0x1301, implemented: true), new AdvertisedCode(0x1302, implemented: true)]
+            : [new AdvertisedCode(0, grease: true), new AdvertisedCode(0x1301, implemented: true), new AdvertisedCode(0x1302, implemented: true), new AdvertisedCode(0x1303, implemented: true)];
         template.Versions =
         [
             new AdvertisedCode(0, grease: true),
@@ -91,13 +93,9 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
         ];
         // A QUIC ClientHello answers a HelloRetryRequest for X25519 or P-256 only (RFC 9001 keeps the
         // handshake to one round trip), so P-384 is not advertised over this transport.
-        template.Groups =
-        [
-            new AdvertisedCode(0, grease: true),
-            new AdvertisedCode(0x11EC, implemented: true),
-            new AdvertisedCode(0x001D, implemented: true),
-            new AdvertisedCode(0x0017, implemented: true),
-        ];
+        template.Groups = fidelity == TlsFingerprintFidelity.ReducedFipsPolicy
+            ? [new AdvertisedCode(0, grease: true), new AdvertisedCode(0x0017, implemented: true), new AdvertisedCode(0x0018, implemented: true)]
+            : [new AdvertisedCode(0, grease: true), new AdvertisedCode(0x11EC, implemented: true), new AdvertisedCode(0x001D, implemented: true), new AdvertisedCode(0x0017, implemented: true)];
         template.Extensions = QuicExtensions(template.Extensions);
         return template;
     }
