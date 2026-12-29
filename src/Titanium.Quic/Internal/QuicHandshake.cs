@@ -1421,7 +1421,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             // Probe timeout is only consumed when previous keys are live or a phase change promotes the next keys.
             TimeSpan probeTimeout = _keys.PreviousReceiveKeysLive ? _loss.CurrentProbeTimeout() : default;
-            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, _now, probeTimeout, out QuicKeyUpdate.ReceiveOpen opened, _loss))
+            var context = new QuicKeyUpdate.ReceiveContext(packetNumberOffset, Largest(kind), _now, probeTimeout, _loss);
+            if (!_keys.TryReceive(packet, plaintext, in context, out QuicKeyUpdate.ReceiveOpen opened))
             {
                 _openError = opened.Error;
                 packetNumber = 0;
@@ -4640,7 +4641,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         packet = buffer.Packet!;
-        if (!TryStageCompactSealed(extras.Path ?? _path, packet, buffer.FlightAt, written, number, in record, extras.Pmtu, buffer.Shared, destinationId, keyPhase))
+        var info = new QuicConnectionCore.CompactSealedInfo(number, extras.Pmtu, buffer.Shared, destinationId, keyPhase);
+        if (!TryStageCompactSealed(extras.Path ?? _path, packet, buffer.FlightAt, written, in record, in info))
         {
             RewindShared(buffer);
             return 0;

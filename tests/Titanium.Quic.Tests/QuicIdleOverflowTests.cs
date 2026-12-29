@@ -117,8 +117,8 @@ public sealed class QuicIdleOverflowTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         client = new QuicConnectionCore();
         server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: clientIdleMs), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
-        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: serverIdleMs));
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: clientIdleMs)), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
+        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: serverIdleMs)));
         Pump(client, server);
         Assert.IsTrue(client.HandshakeComplete);
         Assert.IsTrue(server.HandshakeComplete);

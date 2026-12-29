@@ -43,6 +43,21 @@ internal sealed class QuicPacer
     // connection on the bucket instead of the window. The floor keeps the rate at least one datagram.
     private const double MinimumRateBytesPerSecond = QuicNewReno.MaxDatagramSize;
 
+    /// <summary>Congestion window, its minimum, and slow-start state that decide the pacing rate.</summary>
+    internal readonly struct Window
+    {
+        internal readonly long CongestionWindow;
+        internal readonly long MinimumWindow;
+        internal readonly bool SlowStart;
+
+        internal Window(long congestionWindow, long minimumWindow, bool slowStart)
+        {
+            CongestionWindow = congestionWindow;
+            MinimumWindow = minimumWindow;
+            SlowStart = slowStart;
+        }
+    }
+
     private double _tokens = CapacityBytes;
 
     private DateTimeOffset? _lastRefill;
@@ -84,21 +99,21 @@ internal sealed class QuicPacer
     /// The rate uses <paramref name="smoothedRoundTrip" />; <paramref name="minRoundTrip" /> decides whether the path is local.
     /// </summary>
     internal bool Allows(DateTimeOffset now, int bytes, TimeSpan smoothedRoundTrip, TimeSpan minRoundTrip,
-        bool haveSample, long congestionWindow, long minimumWindow, bool slowStart)
+        bool haveSample, in Window window)
     {
         if (bytes <= 0)
         {
             return true;
         }
 
-        if (!Required(smoothedRoundTrip, minRoundTrip, haveSample, congestionWindow, minimumWindow))
+        if (!Required(smoothedRoundTrip, minRoundTrip, haveSample, window.CongestionWindow, window.MinimumWindow))
         {
             Bypass(now);
             return true;
         }
 
-        var rate = Rate(smoothedRoundTrip, congestionWindow, slowStart);
-        Refill(now, rate, congestionWindow);
+        var rate = Rate(smoothedRoundTrip, window.CongestionWindow, window.SlowStart);
+        Refill(now, rate, window.CongestionWindow);
         if (_tokens >= bytes)
         {
             _nextSend = null;

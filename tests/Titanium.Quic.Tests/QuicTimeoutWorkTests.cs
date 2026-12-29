@@ -576,7 +576,7 @@ public sealed class QuicTimeoutWorkTests
             QuicConnectionSession.PathOf(local, remote),
             localId,
             QuicConnectionSession.NewConnectionId(),
-            QuicConnectionSession.Parameters(client: true, localId, idleTimeoutMs: idleTimeoutMs));
+            QuicConnectionSession.Parameters(client: true, localId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: idleTimeoutMs)));
         return session;
     }
 
@@ -685,8 +685,8 @@ public sealed class QuicTimeoutWorkTests
         var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
         DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
-        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: idleTimeoutMs));
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: idleTimeoutMs)), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
+        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: idleTimeoutMs)));
         byte[] buffer = new byte[16384];
         for (int i = 0; i < 80; i++)
         {

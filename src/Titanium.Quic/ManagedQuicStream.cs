@@ -1628,7 +1628,8 @@ public sealed class ManagedQuicStream : Stream
     {
         if (ownedBuffer is not null)
         {
-            return _session.SendAndScheduleFlushOwned(this, ownedBuffer, ownedOffset, buffer.Length, completeWrites, returner!, ref _writesCompleted, ref _written);
+            var owned = new QuicConnectionSession.OwnedWrite(ownedBuffer, ownedOffset, buffer.Length, returner!);
+            return _session.SendAndScheduleFlushOwned(this, in owned, completeWrites, ref _writesCompleted, ref _written);
         }
 
         return _session.SendAndScheduleFlush(this, buffer.Span, completeWrites, ref _writesCompleted, ref _written);

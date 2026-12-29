@@ -2064,14 +2064,13 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             _earlySession.Apply(core, default, fingerprintProfile: false);
         }
 
+        var parameters = new QuicConnectionSession.TransportParameterOptions(
+            maxStreamsBidi: AdvertisedBidirectionalStreams,
+            originalDestinationId: localId);
         core.StartServer(
             serverId,
             null,
-            QuicConnectionSession.Parameters(
-                client: false,
-                serverId,
-                maxStreamsBidi: AdvertisedBidirectionalStreams,
-                originalDestinationId: localId),
+            QuicConnectionSession.Parameters(client: false, serverId, in parameters),
             originalDestinationId: localId);
         if (stamped)
         {

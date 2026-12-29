@@ -254,8 +254,8 @@ public sealed class QuicConnectionCoreEdgeTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
-        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: idleTimeoutMs));
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: idleTimeoutMs)), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
+        server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: idleTimeoutMs)));
         byte[] buffer = new byte[16384];
         for (int i = 0; i < 80; i++)
         {

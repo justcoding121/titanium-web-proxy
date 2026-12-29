@@ -118,14 +118,13 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             byte[] remoteId = QuicConnectionSession.NewConnectionId();
             PathInfo path = QuicConnectionSession.PathOf(transport.LocalEndpoint, remote);
             PrepareClient(core, session, options);
-            core.StartClient(path, localId, remoteId, QuicConnectionSession.Parameters(
-                    client: true,
-                    localId,
-                    (ulong)options.MaxInboundBidirectionalStreams,
-                    (ulong)options.MaxInboundUnidirectionalStreams,
-                    idleMs,
-                    (ulong)options.MaxDatagramFrameSize,
-                    options.AckDelayExponentForTest), new QuicConnectionCore.ClientStartOptions
+            var parameters = new QuicConnectionSession.TransportParameterOptions(
+                maxStreamsBidi: (ulong)options.MaxInboundBidirectionalStreams,
+                maxStreamsUni: (ulong)options.MaxInboundUnidirectionalStreams,
+                idleTimeoutMs: idleMs,
+                maxDatagramFrameSize: (ulong)options.MaxDatagramFrameSize,
+                ackDelayExponent: options.AckDelayExponentForTest);
+            core.StartClient(path, localId, remoteId, QuicConnectionSession.Parameters(client: true, localId, in parameters), new QuicConnectionCore.ClientStartOptions
                 {
                     ServerName = serverName,
                     ApplicationProtocols = QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
