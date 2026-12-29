@@ -5303,13 +5303,12 @@ internal sealed class QuicConnectionSession : IDisposable
         _core.PrepareTransmit(now);
         int count = 0;
         int budgetUsed = 0;
-        int copyAt = 0;
         _core.BeginSendBatch();
         try
         {
             while (count < MaxPacketsPerDrain)
             {
-                DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
+                DrainStep step = AppendDrain(slices, ref count, ref budgetUsed, ref flightHeld);
                 if (step == DrainStep.More)
                 {
                     more = true;
@@ -5343,7 +5342,7 @@ internal sealed class QuicConnectionSession : IDisposable
         Stop,
     }
 
-    private DrainStep AppendDrain(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, ref int count, ref int budgetUsed, ref int copyAt, ref bool flightHeld)
+    private DrainStep AppendDrain(ReadOnlyMemory<byte>[] slices, ref int count, ref int budgetUsed, ref bool flightHeld)
     {
         int budget = DrainBufferBytes - budgetUsed;
         if (count == slices.Length || budget < DrainRoom)

@@ -1570,7 +1570,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             case QuicFrameKind.PathResponse:
                 return ApplyPathResponseFrame(in frame);
             case QuicFrameKind.Datagram:
-                return AcceptDatagram(in frame);
+                return AcceptFrameDatagram(in frame);
             case QuicFrameKind.Crypto:
                 return TakeCrypto(kind, frame.Offset, frame.Data);
             default:
@@ -1838,9 +1838,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
             payload = staged.Payload!.Spans;
         }
 
-        int written = staged.Kind == QuicPacketKind.OneRtt
-            ? QuicPackets.SealShort(buffer, destinationId, staged.Number, payload, protector, staged.KeyPhase)
-            : QuicPackets.SealLong(buffer, staged.Kind, new QuicPackets.LongHeaderIds(destinationId, _localId, staged.Kind == QuicPacketKind.Initial ? _initialToken : default), staged.Number, payload, protector, 0);
+        int written;
+        if (staged.Kind == QuicPacketKind.OneRtt)
+        {
+            written = QuicPackets.SealShort(buffer, destinationId, staged.Number, payload, protector, staged.KeyPhase);
+        }
+        else
+        {
+            ReadOnlySpan<byte> token = staged.Kind == QuicPacketKind.Initial ? _initialToken : default;
+            written = QuicPackets.SealLong(buffer, staged.Kind, new QuicPackets.LongHeaderIds(destinationId, _localId, token), staged.Number, payload, protector, 0);
+        }
         if (compactHeader is not null)
         {
             CryptographicOperations.ZeroMemory(compactHeader);
@@ -3606,7 +3613,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return DatagramSendStatus.Sent;
     }
 
-    private bool AcceptDatagram(in QuicFrame frame)
+    private bool AcceptFrameDatagram(in QuicFrame frame)
     {
         if (_localMaxDatagramFrameSize == 0)
         {

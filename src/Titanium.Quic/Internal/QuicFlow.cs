@@ -2531,7 +2531,15 @@ internal sealed class QuicSendBuffer
 
     internal int Ready => SaturateCount(_credited - _framed);
 
-    private static int SaturateCount(long value) => value > int.MaxValue ? int.MaxValue : value < 0 ? 0 : (int)value;
+    private static int SaturateCount(long value)
+    {
+        if (value > int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+
+        return value < 0 ? 0 : (int)value;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Write(ReadOnlySpan<byte> data)
@@ -2641,7 +2649,8 @@ internal sealed class QuicSendBuffer
 
         if (previousCapacity <= 0)
         {
-            int clamped = needed < SmallSlab ? SmallSlab : (needed > BlockSize ? BlockSize : needed);
+            int upper = needed > BlockSize ? BlockSize : needed;
+            int clamped = needed < SmallSlab ? SmallSlab : upper;
             return RoundUpPowerOfTwo(clamped);
         }
 

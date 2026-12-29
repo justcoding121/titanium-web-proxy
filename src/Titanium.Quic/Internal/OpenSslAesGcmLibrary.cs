@@ -40,29 +40,29 @@ internal static unsafe class OpenSslAesGcmLibrary
 
     private static nint _lib;
 
-    internal static delegate* unmanaged[Cdecl]<nint> CtxNew;
+    internal static delegate* unmanaged[Cdecl]<nint> CtxNew { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint, void> CtxFree;
+    internal static delegate* unmanaged[Cdecl]<nint, void> CtxFree { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint> Aes128Gcm;
+    internal static delegate* unmanaged[Cdecl]<nint> Aes128Gcm { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int> EncryptInit;
+    internal static delegate* unmanaged[Cdecl]<nint, nint, nint, byte*, byte*, int> EncryptInit { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint, byte*, int*, byte*, int, int> EncryptUpdate;
+    internal static delegate* unmanaged[Cdecl]<nint, byte*, int*, byte*, int, int> EncryptUpdate { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint, byte*, int*, int> EncryptFinal;
+    internal static delegate* unmanaged[Cdecl]<nint, byte*, int*, int> EncryptFinal { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<nint, int, int, byte*, int> Ctrl;
+    internal static delegate* unmanaged[Cdecl]<nint, int, int, byte*, int> Ctrl { get; set; }
 
-    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nint, byte*, byte*, int> EncryptInitNonce;
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nint, byte*, byte*, int> EncryptInitNonce { get; set; }
 
-    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, byte*, int, int> EncryptUpdateFast;
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, byte*, int, int> EncryptUpdateFast { get; set; }
 
-    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, int> EncryptFinalFast;
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, byte*, int*, int> EncryptFinalFast { get; set; }
 
-    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, int, byte*, int> CtrlFast;
+    internal static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, int, byte*, int> CtrlFast { get; set; }
 
-    internal static delegate* unmanaged[Cdecl]<void> ErrorClear;
+    internal static delegate* unmanaged[Cdecl]<void> ErrorClear { get; set; }
 
     private static bool _useNormalPointersForTest;
 

@@ -51,7 +51,7 @@ public sealed class QuicStreamDrainTests
 
             Assert.AreEqual(payload.Length, await read);
             CollectionAssert.AreEqual(payload, buffer[..payload.Length]);
-            Assert.AreEqual(1, used.ReaderInline, "the pre-pulled read completed on the delivering thread");
+            Assert.AreEqual(1, used.ReaderInlineCount, "the pre-pulled read completed on the delivering thread");
             Assert.AreEqual(0, used.ReaderResumes, "the pre-pulled read did not queue a pool wake");
         }
         finally

@@ -306,12 +306,18 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     ///     shard's next idle pass, which is what keeps this flag accurate without a <c>poll(2)</c> per receive. A socket with
     ///     no registration — a host that could not create a queue — keeps the <c>poll</c> it had.
     /// </summary>
-    private bool MacPending =>
-        !OperatingSystem.IsMacOS()
-            ? _socket.Available > 0
-            : _kqueue is not null
-                ? _kqueue.HasBuffered
-                : _socket.Poll(0, SelectMode.SelectRead);
+    private bool MacPending
+    {
+        get
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                return _socket.Available > 0;
+            }
+
+            return _kqueue is not null ? _kqueue.HasBuffered : _socket.Poll(0, SelectMode.SelectRead);
+        }
+    }
 
     /// <summary>True once a coalescing read is on for this transport.</summary>
     internal bool ReceiveOffloadActive => _gro;
