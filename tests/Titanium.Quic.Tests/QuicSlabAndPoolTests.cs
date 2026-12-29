@@ -63,7 +63,7 @@ public sealed class QuicSlabAndPoolTests
         Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong second));
         Assert.AreEqual(0, flow.PooledClientBidiShells);
         Assert.AreEqual(1, flow.Queue(second, [7], out _));
-        IReadOnlyList<Outgoing> ready = flow.TakeReady();
+        List<Outgoing> ready = flow.TakeReady();
         Assert.AreEqual(1, ready.Count);
         Assert.AreEqual(1, ready[0].Length);
 
@@ -145,7 +145,8 @@ public sealed class QuicSlabAndPoolTests
             slab.Return(buffers[i]);
         }
 
-        Assert.AreEqual(256, ShortHeaderDatagramSlab.MaxSmall);
+        int maxSmall = ShortHeaderDatagramSlab.MaxSmall;
+        Assert.AreEqual(256, maxSmall);
         Assert.AreEqual(
             ShortHeaderDatagramSlab.MaxSmall,
             slab.PooledCount,
@@ -257,11 +258,12 @@ public sealed class QuicSlabAndPoolTests
     [TestMethod]
     public void ShortHeaderQueueCapacityIsRaisedAndBounded()
     {
+        int capacity = ManagedQuicListener.ShortHeaderQueue.Capacity;
         Assert.IsTrue(
-            ManagedQuicListener.ShortHeaderQueue.Capacity >= 512,
+            capacity >= 512,
             "the per-connection queue must hold a sustained upload burst without dropping");
         Assert.IsTrue(
-            ManagedQuicListener.ShortHeaderQueue.Capacity <= 1024,
+            capacity <= 1024,
             "the per-connection queue must stay bounded");
     }
 

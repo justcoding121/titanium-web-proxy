@@ -10,11 +10,15 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
-        Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
-        Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt > QuicFlow.ReceiveWindowHalfBytes);
+        int flightCap = QuicFlow.ApplicationFlightCap;
+        ulong receiveWindow = QuicFlow.ReceiveWindowBytes;
+        ulong refreshAt = QuicFlow.ReceiveCreditRefreshAt;
+        ulong halfWindow = QuicFlow.ReceiveWindowHalfBytes;
+        Assert.AreEqual(256 * 1024, flightCap);
+        Assert.AreEqual(2UL << 20, receiveWindow);
+        Assert.IsTrue(flightCap < 4 * 1024 * 1024);
+        Assert.IsTrue(receiveWindow <= 4UL << 20);
+        Assert.IsTrue(refreshAt > halfWindow);
 
         byte[] encoded = QuicConnectionSession.Parameters(client: false, new byte[8]);
         Assert.IsTrue(QuicTransportParametersCodec.TryRead(encoded, fromServer: true, retryReceived: false, out QuicTransportParameters read, out _));
@@ -134,8 +138,10 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void EightConcurrent64KiBStreamsStayInsideTheSocketBuffer()
     {
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 4 * 1024 * 1024);
-        Assert.IsTrue((long)QuicFlow.ReceiveWindowBytes <= 4L * 1024 * 1024);
+        int flightCap = QuicFlow.ApplicationFlightCap;
+        ulong receiveWindow = QuicFlow.ReceiveWindowBytes;
+        Assert.IsTrue(flightCap <= 4 * 1024 * 1024);
+        Assert.IsTrue((long)receiveWindow <= 4L * 1024 * 1024);
         var flow = new QuicFlow();
         flow.SetLocal(Wide(), client: true);
         flow.SetPeer(Wide());

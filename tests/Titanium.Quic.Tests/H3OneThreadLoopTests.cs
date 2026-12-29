@@ -1701,7 +1701,7 @@ public sealed partial class H3OneThreadLoopTests
         Assert.AreEqual(0, session.StreamSendPending(4));
         Assert.AreEqual(0, session.StreamSendUnsent(4));
         Assert.IsFalse(session.PeerResetSeen(4));
-        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).AsTask().IsCompletedSuccessfully);
         session.NotifyStreamSendRoom();
         Assert.IsFalse(session.HasPendingTransmit, "an idle disconnected session has nothing staged");
         session.HidePendingTransmitForTest = true;
@@ -1713,7 +1713,7 @@ public sealed partial class H3OneThreadLoopTests
         Assert.AreEqual(0, session.StreamSendPending(4));
         Assert.AreEqual(0, session.StreamSendUnsent(4));
         Assert.IsFalse(session.PeerResetSeen(4));
-        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).AsTask().IsCompletedSuccessfully);
         session.NotifyStreamSendRoom();
     }
 
@@ -2217,6 +2217,7 @@ public sealed partial class H3OneThreadLoopTests
             var loop = new ManagedQuicListener.OneThreadLoop(owner, shard, 0);
             loop.Stop();
             loop.RouteDatagram(new byte[] { 0x40, 0 }, new IPEndPoint(IPAddress.Loopback, 9));
+            Assert.AreEqual(0, loop.OwnedCountForTest, "a datagram routed after the loop stopped must be dropped");
         }
         finally
         {
@@ -2579,10 +2580,10 @@ public sealed partial class H3OneThreadLoopTests
         {
             try
             {
-                serverA.WriteAsync(new byte[] { 0x0A, 0x0B }, completeWrites: false, cancel.Token).GetAwaiter().GetResult();
-                serverA.WriteAsync(new byte[] { 0x0C }, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
-                serverB.WriteAsync(new byte[] { 0x1A, 0x1B }, completeWrites: false, cancel.Token).GetAwaiter().GetResult();
-                serverB.WriteAsync(new byte[] { 0x1C }, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
+                serverA.WriteAsync(new byte[] { 0x0A, 0x0B }, completeWrites: false, cancel.Token).AsTask().GetAwaiter().GetResult();
+                serverA.WriteAsync(new byte[] { 0x0C }, completeWrites: true, cancel.Token).AsTask().GetAwaiter().GetResult();
+                serverB.WriteAsync(new byte[] { 0x1A, 0x1B }, completeWrites: false, cancel.Token).AsTask().GetAwaiter().GetResult();
+                serverB.WriteAsync(new byte[] { 0x1C }, completeWrites: true, cancel.Token).AsTask().GetAwaiter().GetResult();
                 done.TrySetResult(true);
             }
             catch (Exception error)
@@ -2643,9 +2644,9 @@ public sealed partial class H3OneThreadLoopTests
         {
             ulong open = CountOpenDescriptors();
             Assert.AreEqual(0, SetNoFile(new RLimit { Current = open, Maximum = original.Maximum }), "setrlimit for epoll");
-            Assert.ThrowsException<InvalidOperationException>(() => loop.Start());
+            Assert.ThrowsExactly<InvalidOperationException>(() => loop.Start());
             Assert.AreEqual(0, SetNoFile(new RLimit { Current = open + 1, Maximum = original.Maximum }), "setrlimit for eventfd");
-            Assert.ThrowsException<InvalidOperationException>(() => loop.Start());
+            Assert.ThrowsExactly<InvalidOperationException>(() => loop.Start());
             Assert.AreEqual(0, SetNoFile(original), "restore rlimit");
             Assert.AreEqual(open, CountOpenDescriptors(), "a failed descriptor start must not leak a descriptor");
         }
@@ -2657,13 +2658,13 @@ public sealed partial class H3OneThreadLoopTests
         using var fakeTransport = new IdleTestTransport();
         var fakeShard = new ManagedQuicListener.UdpShard(fakeTransport, ManagedQuicListener.ReceiveReactorPool.Shared);
         var fakeLoop = new ManagedQuicListener.OneThreadLoop(owner, fakeShard, 0);
-        Assert.ThrowsException<InvalidOperationException>(() => fakeLoop.Start());
+        Assert.ThrowsExactly<InvalidOperationException>(() => fakeLoop.Start());
 
         using var closedTransport = new UdpSocketTransport();
         closedTransport.Dispose();
         var closedShard = new ManagedQuicListener.UdpShard(closedTransport, ManagedQuicListener.ReceiveReactorPool.Shared);
         var closedLoop = new ManagedQuicListener.OneThreadLoop(owner, closedShard, 0);
-        Assert.ThrowsException<InvalidOperationException>(() => closedLoop.Start());
+        Assert.ThrowsExactly<InvalidOperationException>(() => closedLoop.Start());
     }
 
     [TestMethod]
@@ -2755,7 +2756,7 @@ public sealed partial class H3OneThreadLoopTests
                     ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(connection)!;
                     using var turn = new ManualResetEventSlim(false);
                     loop.Post(() => turn.Set());
-                    Assert.IsTrue(turn.Wait(TimeSpan.FromSeconds(5)), "the loop finished the turn that received the handshake");
+                    Assert.IsTrue(turn.Wait(TimeSpan.FromSeconds(5), CancellationToken.None), "the loop finished the turn that received the handshake");
                     failedSession.NextReleaseExceptionForTest = new InvalidOperationException("injected release fault");
                     entered.Set();
                 }

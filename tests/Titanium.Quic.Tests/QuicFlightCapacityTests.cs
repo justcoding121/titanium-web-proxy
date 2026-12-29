@@ -12,9 +12,10 @@ public sealed class QuicFlightCapacityTests
     [TestMethod]
     public void FlightBuffer_StaysOnTheSmallObjectHeap()
     {
-        Assert.AreEqual(64 * 1024, QuicConnectionCore.FlightCapacity);
-        Assert.IsTrue(QuicConnectionCore.FlightCapacity <= 65536);
-        Assert.IsTrue(QuicConnectionCore.FlightCapacity < 85000);
+        int flightCapacity = QuicConnectionCore.FlightCapacity;
+        Assert.AreEqual(64 * 1024, flightCapacity);
+        Assert.IsTrue(flightCapacity <= 65536);
+        Assert.IsTrue(flightCapacity < 85000);
         var rented = ArrayPool<byte>.Shared.Rent(QuicConnectionCore.FlightCapacity);
         try
         {
@@ -30,20 +31,24 @@ public sealed class QuicFlightCapacityTests
     [TestMethod]
     public void ReceiveSlots_StayAtOrBelowTheSmallObjectLimit()
     {
-        Assert.AreEqual(65536, LinuxUdp.ReceiveBatch.SliceBytes);
-        Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes < 85000);
+        int sliceBytes = LinuxUdp.ReceiveBatch.SliceBytes;
+        Assert.AreEqual(65536, sliceBytes);
+        Assert.IsTrue(sliceBytes < 85000);
         Assert.AreEqual(65527UL, new QuicTransportParameters().MaxUdpPayloadSize);
-        Assert.IsTrue(LinuxUdp.ReceiveBatch.SliceBytes >= 65527);
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 512 * 1024);
-        Assert.IsTrue(QuicConnectionCore.FlightCapacity < 85000);
+        Assert.IsTrue(sliceBytes >= 65527);
+        int flightCap = QuicFlow.ApplicationFlightCap;
+        Assert.AreEqual(256 * 1024, flightCap);
+        Assert.IsTrue(flightCap <= 512 * 1024);
+        int coreCapacity = QuicConnectionCore.FlightCapacity;
+        Assert.IsTrue(coreCapacity < 85000);
     }
 
     [TestMethod]
     public void OneRttFlightCap_IsTheApplicationCapOnEveryPlatform()
     {
-        Assert.AreEqual(256 * 1024, QuicFlow.ApplicationFlightCap);
-        Assert.AreEqual(QuicFlow.ApplicationFlightCap, QuicFlow.OneRttFlightCap);
+        int flightCap = QuicFlow.ApplicationFlightCap;
+        Assert.AreEqual(256 * 1024, flightCap);
+        Assert.AreEqual(flightCap, QuicFlow.OneRttFlightCap);
         Assert.IsTrue(QuicFlow.OneRttFlightCap > 16 * 1024);
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -226,7 +227,8 @@ public sealed class MacUdpTests
             Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out int sent, out bool wouldBlock));
             Assert.AreEqual(0, sent);
             Assert.IsTrue(wouldBlock, "ENOBUFS waits for room exactly as EAGAIN does");
-            Assert.AreEqual(MacUdpNative.NoBuffers, MacUdp.NoBuffers);
+            int noBuffers = MacUdp.NoBuffers;
+            Assert.AreEqual(MacUdpNative.NoBuffers, noBuffers);
         }
         finally
         {
@@ -391,7 +393,7 @@ public sealed class MacUdpTests
             };
             ValueTask<int> inline = sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
             Assert.IsTrue(inline.IsCompletedSuccessfully);
-            Assert.AreEqual(4, inline.Result);
+            Assert.AreEqual(4, await inline);
             QuicPathCounters.Snapshot delta = QuicPathCounters.Read().Since(before);
             Assert.IsTrue(delta.SendCalls >= 1);
             Assert.IsTrue(delta.SentDatagrams >= 1);
@@ -592,8 +594,8 @@ public sealed class MacUdpTests
         var payload = new byte[] { 1 };
         var address = new byte[MacUdp.AddressLengthV4];
         var buffer = new byte[8];
-        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Send(1, payload, address, MacUdp.MessageDontWait, out _));
-        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Receive(1, buffer, address, MacUdp.MessageDontWait, out _, out _));
+        Assert.ThrowsExactly<DllNotFoundException>(() => MacUdpNative.Send(1, payload, address, MacUdp.MessageDontWait, out _));
+        Assert.ThrowsExactly<DllNotFoundException>(() => MacUdpNative.Receive(1, buffer, address, MacUdp.MessageDontWait, out _, out _));
     }
 
     [TestMethod]
@@ -938,6 +940,66 @@ public sealed class MacUdpTests
         {
             MacUdp.SendProbe = null;
             QuicPathCounters.Enabled = counters;
+        }
+    }
+
+    [TestMethod]
+    public void AZeroCopyBatchRejectsMemoryThatCannotBePinnedAsAnArray()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        var owner = new OwnerMemoryManager(new byte[] { 1, 2, 3, 4 });
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            owner.Memory,
+            new byte[] { 5, 6, 7, 8 },
+        };
+        int calls = 0;
+        try
+        {
+            MacUdpNative.SendHook = (int _, MacUdpNative.MessageHeaderX[] _, int _, out int error) =>
+            {
+                calls++;
+                error = 0;
+                return 2;
+            };
+            bool sent = MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock);
+            if (!OperatingSystem.IsMacOS())
+            {
+                Assert.IsFalse(sent, "a non-array-backed batch takes the per-datagram fallback");
+                Assert.AreEqual(0, calls);
+                Assert.AreEqual(0, sentDatagrams);
+                Assert.AreEqual(0, sentBytes);
+                Assert.IsFalse(wouldBlock);
+            }
+            else
+            {
+                Assert.IsTrue(sent || wouldBlock);
+                Assert.IsTrue(sentDatagrams is >= 0 and <= 2);
+            }
+        }
+        finally
+        {
+            MacUdpNative.SendHook = null;
+        }
+    }
+
+    private sealed class OwnerMemoryManager : MemoryManager<byte>
+    {
+        private readonly byte[] _buffer;
+
+        internal OwnerMemoryManager(byte[] buffer) => _buffer = buffer;
+
+        public override Span<byte> GetSpan() => _buffer;
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
         }
     }
 

@@ -386,7 +386,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         {
             inner.Headers.Clear();
         }
-        if (Interlocked.Increment(ref _innerPoolCount) > 32)
+        if (Interlocked.Increment(ref _innerPoolCount) > 256)
         {
             Interlocked.Decrement(ref _innerPoolCount);
             inner.Dispose();
@@ -930,7 +930,9 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
             throw;
         }
 
-        NetworkStream network = new(socket, ownsSocket: true);
+        Stream network = OperatingSystem.IsWindows()
+            ? new WindowsSocketStream(socket)
+            : new NetworkStream(socket, ownsSocket: true);
         if (!useTls)
         {
             return network;

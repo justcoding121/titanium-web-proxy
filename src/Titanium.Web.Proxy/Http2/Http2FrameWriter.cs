@@ -151,6 +151,16 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             return;
         }
 
+        // A complete batch on an idle writer skips the channel and the drain thread: the caller writes it
+        // straight to the socket under socket ownership, preserving enqueue order against any later frame
+        // (the drain cannot write until ownership is released, and TryOwnSocket refuses while frames queue).
+        if (completeBatch && TryOwnSocket())
+        {
+            var item = new FrameItem(rented, offset, length, flushImmediately, completeBatch, completion);
+            _ = WriteInlineAsync(item);
+            return;
+        }
+
         var depth = Interlocked.Increment(ref pendingFrames);
         if (depth > MaxQueuedFrames)
         {
@@ -403,6 +413,38 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     }
 
     private void ReleaseSocket() => Volatile.Write(ref _socketOwner, 0);
+
+    /// <summary>
+    ///     Writes a complete batch straight to the socket on the caller thread while this writer holds socket
+    ///     ownership, then releases ownership before signalling the completion (so a resumed producer can
+    ///     enqueue again without re-entering the socket write).
+    /// </summary>
+    private async Task WriteInlineAsync(FrameItem item)
+    {
+        var cancellationToken = cts.Token;
+        try
+        {
+            try
+            {
+                await WriteLockedAsync(item.Segment.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (item.FlushImmediately || EndsMessage(item.Segment))
+                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                Fault(ex);
+            }
+        }
+        finally
+        {
+            ReleaseBatchBuffer(item);
+            ReleaseSocket();
+            item.Completion?.OnBatchWritten();
+        }
+    }
 
     private void ObserveWatermarkCrossing(int depth)
     {
