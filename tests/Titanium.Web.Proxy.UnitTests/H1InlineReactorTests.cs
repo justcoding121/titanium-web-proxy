@@ -1800,8 +1800,8 @@ public class H1InlineReactorTests
                 CollectionAssert.AreEqual(recorded, handoff.Ciphertext[^recorded.Length..],
                     "the drained read-ahead record must follow the ciphertext tail in the handoff");
                 handoff.DisposeKeys();
-        Assert.IsTrue(handoff.Keys.Read is null);
-        Assert.IsTrue(handoff.Keys.Write is null);
+                Assert.IsTrue(handoff.Keys.Read is null);
+                Assert.IsTrue(handoff.Keys.Write is null);
                 LinuxEpollNative.Close(GetClient(intake));
             }
             else
@@ -2138,8 +2138,6 @@ public class H1InlineReactorTests
             new TlsTrafficKeys(null!, null!, false, default),
             Array.Empty<byte>(), Array.Empty<byte>(), default, default);
         handoff.DisposeKeys();
-        Assert.IsTrue(handoff.Keys.Read is null);
-        Assert.IsTrue(handoff.Keys.Write is null);
         Assert.IsTrue(handoff.Keys.Read is null);
         Assert.IsTrue(handoff.Keys.Write is null);
         handoff.DisposeKeys();

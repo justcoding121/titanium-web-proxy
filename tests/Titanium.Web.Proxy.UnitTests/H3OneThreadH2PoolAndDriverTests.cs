@@ -629,7 +629,6 @@ public sealed class H3OneThreadH2PoolAndDriverTests
 
         internal void FlushWatched()
         {
-            _ = _handlers;
         }
     }
 

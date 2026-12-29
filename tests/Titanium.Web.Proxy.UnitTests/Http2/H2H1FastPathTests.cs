@@ -1051,7 +1051,7 @@ public class H2H1FastPathTests
         await harness.FlushFrames();
 
         var lengths = capture.Lengths.ToArray();
-        // The bulk pump hands the writer one TLS record group per slot â€” four aligned frames â€” so the body
+        // The bulk pump hands the writer one TLS record group per slot — four aligned frames — so the body
         // leaves in ~64 KiB writes, one TLS 1.3 transport write per slot. Every write is a whole slot or the tail.
         var slotWire = 4 * (9 + Http2Helper.TlsAlignedDataFrame(16384));
         var fullSlots = 0;

@@ -32,7 +32,7 @@ public class Http2FrameWriterWatermarkTests
         }
 
         Assert.IsTrue(writer.HighWaterMark >= 64,
-            $"expected high-water â‰¥ 64, got {writer.HighWaterMark}");
+            $"expected high-water ≥ 64, got {writer.HighWaterMark}");
         Assert.IsTrue(writer.HighWaterMark >= writer.PendingFrameCount);
 
         stall.Release();
