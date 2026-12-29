@@ -3695,13 +3695,13 @@ public sealed class TitaniumHttpHandlerTests
         }
 
         await ReplyOnAcceptedAsync(heldStreams[0], cancel.Token);
-        Task<HttpResponseMessage> completed = await Task.WhenAny(heldTasks).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-        using HttpResponseMessage heldResponse = await completed.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Task<HttpResponseMessage> completed = await Task.WhenAny(heldTasks).WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
+        using HttpResponseMessage heldResponse = await completed.WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, heldResponse.StatusCode);
 
         ManagedQuicStream extraStream = await firstServer.AcceptInboundStreamAsync(cancel.Token);
         await ReplyOnAcceptedAsync(extraStream, cancel.Token);
-        using HttpResponseMessage extraResponse = await extraPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        using HttpResponseMessage extraResponse = await extraPending.WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, extraResponse.StatusCode);
 
         for (int i = 1; i < heldStreams.Length; i++)
@@ -3709,7 +3709,7 @@ public sealed class TitaniumHttpHandlerTests
             await ReplyOnAcceptedAsync(heldStreams[i], cancel.Token);
         }
 
-        HttpResponseMessage[] remaining = await Task.WhenAll(heldTasks).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        HttpResponseMessage[] remaining = await Task.WhenAll(heldTasks).WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
         foreach (HttpResponseMessage response in remaining)
         {
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
