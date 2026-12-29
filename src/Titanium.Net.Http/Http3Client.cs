@@ -509,7 +509,7 @@ internal static class Http3Client
             ulong? length = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
             if (length is null)
             {
-                throw new HttpRequestException("The HTTP/3 frame ended early.");
+                throw new HttpRequestException(EarlyFrameEndMessage);
             }
 
             return new FrameHeader(type.Value, length.Value);
@@ -542,7 +542,7 @@ internal static class Http3Client
                 int count = await stream.ReadAsync(payload.AsMemory(read, length - read), cancellationToken).ConfigureAwait(false);
                 if (count == 0)
                 {
-                    throw new HttpRequestException("The HTTP/3 frame ended early.");
+                    throw new HttpRequestException(EarlyFrameEndMessage);
                 }
 
                 read += count;
@@ -574,7 +574,7 @@ internal static class Http3Client
                 int read = await stream.ReadAsync(scratch.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
                 if (read == 0)
                 {
-                    throw new HttpRequestException("The HTTP/3 frame ended early.");
+                    throw new HttpRequestException(EarlyFrameEndMessage);
                 }
 
                 remaining -= read;
@@ -720,7 +720,7 @@ internal static class Http3Client
     {
         if (length is null)
         {
-            throw new HttpRequestException("The HTTP/3 frame ended early.");
+            throw new HttpRequestException(EarlyFrameEndMessage);
         }
 
         if (length.Value > (ulong)Http3FrameCodec.DefaultMaxPayloadBytes)

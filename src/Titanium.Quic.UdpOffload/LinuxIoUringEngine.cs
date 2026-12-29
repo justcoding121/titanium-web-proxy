@@ -1933,12 +1933,9 @@ internal static class LinuxIoUringEngine
                     // FIN only. The descriptor stays open until the kernel drops the multishot recv.
                     shutdown.Shutdown(SocketShutdown.Send);
                 }
-                catch (SocketException)
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                 {
-                    // A reset peer still leaves the descriptor until the kernel drops the recv.
-                }
-                catch (ObjectDisposedException)
-                {
+                    // A reset peer or a closed descriptor still leaves the descriptor until the kernel drops the recv.
                 }
             }
 
@@ -2690,8 +2687,6 @@ internal static class LinuxIoUringEngine
 
         internal bool TrySucceed(int value) => Finish(value, null, allowInline: true);
 
-        internal bool TryFail(Exception error) => Finish(0, error, allowInline: true);
-
         /// <summary>
         ///     Completes the read, posting the consumer continuation unless <paramref name="allowInline" />
         ///     permits it to run here and the inline depth allows it. The reactor passes
@@ -2700,6 +2695,8 @@ internal static class LinuxIoUringEngine
         ///     wait, <c>Dispose</c>) would stall the shard and leave the cancelled socket inode open.
         /// </summary>
         internal bool TrySucceed(int value, bool allowInline) => Finish(value, null, allowInline);
+
+        internal bool TryFail(Exception error) => Finish(0, error, allowInline: true);
 
         internal bool TryFail(Exception error, bool allowInline) => Finish(0, error, allowInline);
 
@@ -2726,6 +2723,8 @@ internal static class LinuxIoUringEngine
         [ThreadStatic]
         private static int InlineDepth;
 
+        private static void SetInlineDepth(int value) => InlineDepth = value;
+
         private bool Finish(int value, Exception? error, bool allowInline)
         {
             if (Volatile.Read(ref _state) != 1 || Interlocked.Exchange(ref _gate, 1) != 0)
@@ -2738,7 +2737,7 @@ internal static class LinuxIoUringEngine
             int previous = InlineDepth;
             if (inline)
             {
-                InlineDepth = previous + 1;
+                SetInlineDepth(previous + 1);
             }
 
             try
@@ -2754,7 +2753,7 @@ internal static class LinuxIoUringEngine
             }
             finally
             {
-                InlineDepth = previous;
+                SetInlineDepth(previous);
             }
 
             return true;

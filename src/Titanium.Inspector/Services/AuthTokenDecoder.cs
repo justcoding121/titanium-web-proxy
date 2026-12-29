@@ -1026,13 +1026,13 @@ public static class AuthTokenDecoder
         lines.Add("Decrypted: yes (keytab)");
     }
 
-    private static IReadOnlyList<string> BuildSpnegoLines(
-        IReadOnlyList<string> mechTypes,
+    private static List<string> BuildSpnegoLines(
+        string[] mechTypes,
         string? negotiationState,
         KerberosTokenInfo info)
     {
         var lines = new List<string> { SchemeNegotiateLine };
-        lines.Add(MechanismsPrefix + (mechTypes.Count == 0 ? "(none listed)" : string.Join(", ", mechTypes)));
+        lines.Add(MechanismsPrefix + (mechTypes.Length == 0 ? "(none listed)" : string.Join(", ", mechTypes)));
         AddIfPresent(lines, NegotiationStateLabel, negotiationState);
         lines.Add("Message: SPNEGO negotiation without a Kerberos token in this header");
         if (info.MechTypes.Count > 0)
@@ -1067,7 +1067,7 @@ public static class AuthTokenDecoder
         _ => oid,
     };
 
-    private static IReadOnlyList<string> DecodeTicketFlags(ApOptions options)
+    private static List<string> DecodeTicketFlags(ApOptions options)
     {
         var names = new List<string>();
         if (options.HasFlag(ApOptions.ChannelBindingSupported))
@@ -1088,7 +1088,7 @@ public static class AuthTokenDecoder
         return names;
     }
 
-    private static IReadOnlyList<string> DecodeFlagNames(TicketFlags flags)
+    private static List<string> DecodeFlagNames(TicketFlags flags)
     {
         var names = new List<string>();
         foreach (var name in Enum.GetNames<TicketFlags>())
@@ -1535,15 +1535,25 @@ internal static class NtlmTokenParser
     {
         MsvAvChannelBindings => Convert.ToHexString(value).ToLowerInvariant(),
         MsvAvFlags => "0x" + BitConverter.ToUInt32(value.Length >= 4 ? value[..4] : [0, 0, 0, 0]).ToString("X8", CultureInfo.InvariantCulture),
-        MsvAvTimestamp => BitConverter.ToUInt64(value.Length >= 8 ? value[..8] : [0, 0, 0, 0, 0, 0, 0, 0]) is var fileTime && fileTime > 0
-            ? DateTimeOffset.FromFileTime((long)fileTime).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture)
-            : "(zero)",
+        MsvAvTimestamp => DescribeFileTime(value),
         MsvAvNbComputerName or MsvAvNbDomainName or MsvAvDnsComputerName or MsvAvDnsDomainName or MsvAvDnsTreeName or MsvAvTargetNameAlt =>
             Encoding.Unicode.GetString(value).TrimEnd('\0'),
         _ => Convert.ToHexString(value).ToLowerInvariant(),
     };
 
-    private static IReadOnlyList<string> DescribeFlags(uint flags)
+    private static string DescribeFileTime(ReadOnlySpan<byte> value)
+    {
+        ulong fileTime = BitConverter.ToUInt64(value.Length >= 8 ? value[..8] : [0, 0, 0, 0, 0, 0, 0, 0]);
+        if (fileTime == 0)
+        {
+            return "(zero)";
+        }
+
+        return DateTimeOffset.FromFileTime((long)fileTime).UtcDateTime
+            .ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+    }
+
+    private static List<string> DescribeFlags(uint flags)
     {
         var names = new List<string>();
         AddFlag(names, flags, 0x00000001, "NEGOTIATE_UNICODE");

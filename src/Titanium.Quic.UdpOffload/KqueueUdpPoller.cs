@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace Titanium.Quic.UdpOffload;
@@ -184,12 +185,9 @@ internal sealed class KqueueUdpRegistration : IDisposable
                 // A later reader unparked first. Rebuild without it, which is a handful of entries at most.
                 IKqueueWaiter[] held = [.. _waiters];
                 _waiters.Clear();
-                foreach (IKqueueWaiter candidate in held)
+                foreach (IKqueueWaiter candidate in held.Where(c => !ReferenceEquals(c, waiter)))
                 {
-                    if (!ReferenceEquals(candidate, waiter))
-                    {
-                        _waiters.Enqueue(candidate);
-                    }
+                    _waiters.Enqueue(candidate);
                 }
 
                 removed = true;
@@ -384,7 +382,7 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private readonly Thread _thread;
 
-    private int _queue = -1;
+    private int _queue;
 
     private int _parked;
 
