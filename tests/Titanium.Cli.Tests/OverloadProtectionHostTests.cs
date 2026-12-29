@@ -93,7 +93,7 @@ public class OverloadProtectionHostTests
     }
 
     [TestMethod]
-    public void Settings_RescalesMemoryThresholdsFromEffectiveLimits()
+    public void Settings_CarriesEffectiveHardwareLimits()
     {
         var limits = new EffectiveHardwareLimits(3, 512L * 1024 * 1024);
         var settings = OverloadProtectionHost.Settings.From(
@@ -106,19 +106,7 @@ public class OverloadProtectionHostTests
 
         Assert.AreEqual(limits, settings.Limits);
         Assert.AreEqual(3, settings.Limits.EffectiveCpuCount);
-        Assert.AreEqual(256.0 * 1024 * 1024, settings.HeapElevatedBytes, 0.001);
-        Assert.AreEqual(409.6 * 1024 * 1024, settings.HeapCriticalBytes, 0.001);
-    }
-
-    [TestMethod]
-    public void Settings_MemoryThresholdsAreZeroWhenLimitIsUnknown()
-    {
-        var settings = OverloadProtectionHost.Settings.From(
-            new OverloadConfig { Enabled = true },
-            new EffectiveHardwareLimits(1, 0));
-
-        Assert.AreEqual(0, settings.HeapElevatedBytes);
-        Assert.AreEqual(0, settings.HeapCriticalBytes);
+        Assert.AreEqual(512L * 1024 * 1024, settings.Limits.EffectiveMemoryBytes);
     }
 
     [TestMethod]

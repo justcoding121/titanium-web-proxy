@@ -25,7 +25,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
     private volatile Settings? _settings;
     private CancellationTokenSource? _cts;
     private Task? _loop;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public OverloadProtectionHost(
         ProxyServer proxy,
@@ -73,6 +73,27 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
     /// </summary>
     public void Apply(OverloadConfig? config)
     {
+        if (config is not { Enabled: true })
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                StopLocked();
+            }
+
+            return;
+        }
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        var settings = Settings.From(config, _probeHardwareLimits());
         lock (_gate)
         {
             if (_disposed)
@@ -80,13 +101,6 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
                 return;
             }
 
-            if (config is not { Enabled: true })
-            {
-                StopLocked();
-                return;
-            }
-
-            var settings = Settings.From(config, _probeHardwareLimits());
             _settings = settings;
             if (_loop is null)
             {
@@ -217,12 +231,6 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
         public required OverloadMonitorConfig Monitor { get; init; }
 
         public required EffectiveHardwareLimits Limits { get; init; }
-
-        public double HeapElevatedBytes =>
-            Limits.EffectiveMemoryBytes > 0 ? Limits.EffectiveMemoryBytes * Monitor.HeapPercent.ElevatedAt / 100.0 : 0;
-
-        public double HeapCriticalBytes =>
-            Limits.EffectiveMemoryBytes > 0 ? Limits.EffectiveMemoryBytes * Monitor.HeapPercent.CriticalAt / 100.0 : 0;
 
         public required TimeSpan Interval { get; init; }
 
