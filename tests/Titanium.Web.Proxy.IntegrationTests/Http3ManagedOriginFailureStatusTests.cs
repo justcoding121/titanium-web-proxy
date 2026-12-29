@@ -1025,7 +1025,7 @@ public partial class Http3ManagedOriginFailureStatusTests
             headers.Add(("content-length", contentLength.ToString(CultureInfo.InvariantCulture)));
             await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, QpackEncoder.Encode(headers), token);
 
-            _ = Task.Run(async () =>
+            var writerTask = Task.Run(async () =>
             {
                 var slice = new byte[16 * 1024];
                 try
@@ -1042,7 +1042,17 @@ public partial class Http3ManagedOriginFailureStatusTests
                 }
             }, token);
 
-            return await ReadResponseAsync(stream, token);
+            try
+            {
+                return await ReadResponseAsync(stream, token);
+            }
+            finally
+            {
+                // The writer must stop before the stream is disposed and its pooled shell can be
+                // reused by the next request on this connection.
+                await linked.CancelAsync();
+                await writerTask;
+            }
         }
 
         internal async Task<ManagedH3UploadResult> SendUnfinishedUploadAsync(
