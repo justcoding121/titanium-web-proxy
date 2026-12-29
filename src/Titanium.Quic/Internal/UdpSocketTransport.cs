@@ -1603,25 +1603,19 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         {
             if (_macWakeBatch is { } wake)
             {
+                // A held wake batch is cleared as soon as its index reaches Count, so it always has datagrams left.
                 int available = wake.Count - _macWakeIndex;
-                if (available > 0)
+                int take = Math.Min(limit, available);
+                _macQueuedBatch = wake;
+                _macQueuedBase = _macWakeIndex;
+                _macWakeIndex += take;
+                if (_macWakeIndex >= wake.Count)
                 {
-                    int take = Math.Min(limit, available);
-                    _macQueuedBatch = wake;
-                    _macQueuedBase = _macWakeIndex;
-                    _macWakeIndex += take;
-                    if (_macWakeIndex >= wake.Count)
-                    {
-                        _macWakeBatch = null;
-                        _macWakeIndex = 0;
-                    }
-
-                    return take;
+                    _macWakeBatch = null;
+                    _macWakeIndex = 0;
                 }
 
-                _macWakeBatch = null;
-                _macWakeIndex = 0;
-                PlainReceiveBatch.Return(wake);
+                return take;
             }
         }
 

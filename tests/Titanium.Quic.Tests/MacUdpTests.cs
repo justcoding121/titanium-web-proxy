@@ -560,6 +560,135 @@ public sealed class MacUdpTests
     }
 
     [TestMethod]
+    public void PartialDrainReleasesWithoutReturningTheWakeBatch()
+    {
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetworkV6);
+        byte[][] payloads = [[1, 2], [3, 4], [5, 6], [7, 8]];
+        var sources = new IPEndPoint[]
+        {
+            new(IPAddress.IPv6Loopback, 201),
+            new(IPAddress.IPv6Loopback, 202),
+            new(IPAddress.IPv6Loopback, 203),
+            new(IPAddress.IPv6Loopback, 204),
+        };
+        byte[] buffer = new byte[32];
+        try
+        {
+            InstallOrderedWakeHook(payloads, sources);
+            Assert.IsTrue(receiver.TryReceiveMacWakeForTest(buffer, out _));
+
+            Assert.AreEqual(1, receiver.ReceiveQueued(1));
+            CollectionAssert.AreEqual(payloads[1], receiver.QueuedDatagram(0).ToArray());
+            Assert.AreEqual(sources[1].Port, receiver.QueuedRemote(0).Port);
+            Assert.IsTrue(receiver.QueuedRemoteEquals(0, sources[1]));
+            Assert.IsFalse(receiver.QueuedRemoteEquals(0, sources[2]));
+            receiver.ReleaseQueued();
+
+            Assert.AreEqual(2, receiver.ReceiveQueued(2));
+            for (int i = 0; i < 2; i++)
+            {
+                CollectionAssert.AreEqual(payloads[i + 2], receiver.QueuedDatagram(i).ToArray(), "queued " + i);
+                Assert.AreEqual(sources[i + 2].Port, receiver.QueuedRemote(i).Port, "queued source " + i);
+                Assert.IsTrue(receiver.QueuedRemoteEquals(i, sources[i + 2]));
+            }
+
+            receiver.ReleaseQueued();
+        }
+        finally
+        {
+            MacUdpNative.ReceiveHook = null;
+            MacUdpNative.ResetBatchAvailability();
+        }
+    }
+
+    [TestMethod]
+    public void AZeroLimitQueuedReceiveLeavesTheWakeBatchIntact()
+    {
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetworkV6);
+        byte[][] payloads = [[1, 2], [3, 4], [5, 6], [7, 8]];
+        var sources = new IPEndPoint[]
+        {
+            new(IPAddress.IPv6Loopback, 301),
+            new(IPAddress.IPv6Loopback, 302),
+            new(IPAddress.IPv6Loopback, 303),
+            new(IPAddress.IPv6Loopback, 304),
+        };
+        byte[] buffer = new byte[32];
+        try
+        {
+            InstallOrderedWakeHook(payloads, sources);
+            Assert.IsTrue(receiver.TryReceiveMacWakeForTest(buffer, out _));
+
+            Assert.AreEqual(0, receiver.ReceiveQueued(0));
+            Assert.AreEqual(0, receiver.ReceiveQueued(-1));
+
+            Assert.AreEqual(3, receiver.ReceiveQueued(4));
+            for (int i = 0; i < 3; i++)
+            {
+                CollectionAssert.AreEqual(payloads[i + 1], receiver.QueuedDatagram(i).ToArray(), "queued " + i);
+                Assert.AreEqual(sources[i + 1].Port, receiver.QueuedRemote(i).Port, "queued source " + i);
+            }
+
+            receiver.ReleaseQueued();
+        }
+        finally
+        {
+            MacUdpNative.ReceiveHook = null;
+            MacUdpNative.ResetBatchAvailability();
+        }
+    }
+
+    [TestMethod]
+    public void DisposeReturnsTheQueuedWakeBatchWhileStillHeld()
+    {
+        UdpSocketTransport receiver = Open(AddressFamily.InterNetworkV6);
+        byte[][] payloads = [[1, 2], [3, 4], [5, 6], [7, 8]];
+        var sources = new IPEndPoint[]
+        {
+            new(IPAddress.IPv6Loopback, 401),
+            new(IPAddress.IPv6Loopback, 402),
+            new(IPAddress.IPv6Loopback, 403),
+            new(IPAddress.IPv6Loopback, 404),
+        };
+        byte[] buffer = new byte[32];
+        try
+        {
+            InstallOrderedWakeHook(payloads, sources);
+            Assert.IsTrue(receiver.TryReceiveMacWakeForTest(buffer, out _));
+            Assert.AreEqual(3, receiver.ReceiveQueued(4));
+            CollectionAssert.AreEqual(payloads[1], receiver.QueuedDatagram(0).ToArray());
+        }
+        finally
+        {
+            MacUdpNative.ReceiveHook = null;
+            MacUdpNative.ResetBatchAvailability();
+            receiver.Dispose();
+        }
+    }
+
+    private static void InstallOrderedWakeHook(byte[][] payloads, IPEndPoint[] sources)
+    {
+        MacUdpNative.ResetBatchAvailability();
+        MacUdpNative.ReceiveHook = (int _, MacUdpNative.MessageHeaderX[] headers, int count, out int error) =>
+        {
+            int available = Math.Min(payloads.Length, count);
+            var vectors = MacUdpNative.Vectors;
+            for (int i = 0; i < available; i++)
+            {
+                Marshal.Copy(payloads[i], 0, vectors[i].Base, payloads[i].Length);
+                var packed = new byte[MacUdp.AddressLengthV6];
+                Assert.IsTrue(MacUdp.TryPackAddress(sources[i], packed, out int packedLength));
+                Marshal.Copy(packed, 0, headers[i].Name, packedLength);
+                headers[i].NameLength = (uint)packedLength;
+                headers[i].DataLength = (nuint)payloads[i].Length;
+            }
+
+            error = 0;
+            return available;
+        };
+    }
+
+    [TestMethod]
     public void ReceiveQueuedPrefersTheMacProbeOverTheBatchRead()
     {
         using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
