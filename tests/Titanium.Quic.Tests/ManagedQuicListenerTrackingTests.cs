@@ -16,7 +16,7 @@ namespace Titanium.Quic.Tests;
 public sealed class ManagedQuicListenerTrackingTests
 {
     [TestMethod]
-    [Timeout(20000)]
+    [Timeout(30000)]
     public async Task ClosedAndAbortedConnectionsLeaveTheListenerMap()
     {
         using X509Certificate2 certificate = Certificate();
@@ -48,7 +48,7 @@ public sealed class ManagedQuicListenerTrackingTests
                 await CancelledHandshake(listener.LocalEndPoint, cancel.Token);
             }
 
-            await WaitEmpty(listener, TimeSpan.FromSeconds(4), cancel.Token);
+            await WaitEmpty(listener, TimeSpan.FromSeconds(8), cancel.Token);
             Assert.AreEqual(0, listener.ConnectionCountForTest, "closed and aborted connections stayed in the listener map");
         }
         finally

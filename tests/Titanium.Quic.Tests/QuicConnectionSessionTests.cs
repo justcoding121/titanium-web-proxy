@@ -88,6 +88,28 @@ public sealed class QuicConnectionSessionTests
     }
 
     [TestMethod]
+    public void ADisposedObserverThatThrowsDoesNotPreventDisposalAndRunsOnce()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        int calls = 0;
+        session.SetDisposedObserver(() =>
+        {
+            calls++;
+            throw new InvalidOperationException("observer failed");
+        });
+
+        session.Dispose();
+
+        Assert.AreEqual(1, calls, "the disposed observer runs once");
+        session.Dispose();
+        Assert.AreEqual(1, calls, "a second dispose does not rerun the cleared observer");
+    }
+
+    [TestMethod]
     public async Task RepeatedPeerAcceptsReuseOneCallerRegistrationAndCancellationStillFires()
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);
