@@ -8,9 +8,9 @@ using Titanium.Quic.UdpOffload;
 namespace Titanium.Quic.Tests;
 
 /// <summary>
-///     The Darwin read poller, driven through <see cref="KqueueHook" /> so the whole shard â€” registration, the
+///     The Darwin read poller, driven through <see cref="KqueueHook" /> so the whole shard — registration, the
 ///     level-triggered wait, the park and unpark of a reader, the masking of a socket nobody reads, the cancellation, and
-///     the shutdown path â€” runs and is asserted on this host as well as on macOS.
+///     the shutdown path — runs and is asserted on this host as well as on macOS.
 /// </summary>
 [TestClass]
 public sealed class KqueueUdpPollerTests
@@ -626,7 +626,7 @@ public sealed class KqueueUdpPollerTests
     public void TheFixedParkRaisesTheCountBeforeTheShardCanTakeTheWaiter()
     {
         // The invariant the fix guarantees: after TryPark returns true, the count is at least the number of queued readers,
-        // and the shard's dequeue can only bring it back to zero â€” never below.
+        // and the shard's dequeue can only bring it back to zero — never below.
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
         KqueueUdpRegistration registration = shard.Register(72)!;
@@ -659,7 +659,7 @@ public sealed class KqueueUdpPollerTests
     public void ASixSocketBatchServesEveryParkedReader()
     {
         // The shape a loaded proxy produces: six sockets on one shard, each with a reader that re-parks itself after every
-        // report, and a batch that reports three of them at once. Every parked reader must be served â€” no reader may be
+        // report, and a batch that reports three of them at once. Every parked reader must be served — no reader may be
         // starved because another one's callback ran first on this thread.
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
@@ -785,7 +785,7 @@ public sealed class KqueueUdpPollerTests
         // memory. Before the fix, retiring a faulted socket called the same path a close used: the waiter was told "closed"
         // (indistinguishable from the app disposing the socket), and the pending flag stayed set because nothing drains a
         // socket no shard watches any more. DatagramPending then answers true forever, and both connection loops gate their
-        // recovery timer on that answer â€” so the timer that would have noticed the dead reader never fires.
+        // recovery timer on that answer — so the timer that would have noticed the dead reader never fires.
         var hook = new FakeKqueueHook();
         using var shard = new KqueueUdpPoller(hook, 0);
 
