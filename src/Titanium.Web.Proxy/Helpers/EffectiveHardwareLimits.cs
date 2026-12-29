@@ -1,12 +1,15 @@
+using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 
-namespace Titanium.Cli.Config;
+namespace Titanium.Web.Proxy.Helpers;
 
 /// <summary>
 ///     Effective CPU and memory ceilings for the process: Linux cgroup v2 quota, cpuset and memory limits bounded
 ///     against <see cref="Environment.ProcessorCount" /> and the runtime's total available memory.
 /// </summary>
-internal readonly record struct EffectiveHardwareLimits(int EffectiveCpuCount, long EffectiveMemoryBytes)
+public readonly record struct EffectiveHardwareLimits(int EffectiveCpuCount, long EffectiveMemoryBytes)
 {
     internal const string CgroupRoot = "/sys/fs/cgroup";
     internal const string ProcSelfCgroupPath = "/proc/self/cgroup";
@@ -14,7 +17,11 @@ internal readonly record struct EffectiveHardwareLimits(int EffectiveCpuCount, l
     internal const string CpuSetPath = CgroupRoot + "/cpuset.cpus.effective";
     internal const string MemoryMaxPath = CgroupRoot + "/memory.max";
 
-    internal static EffectiveHardwareLimits Probe() =>
+    /// <summary>
+    ///     Probes the current effective hardware limits of this process: the tightest Linux cgroup v2 CPU
+    ///     (cpuset and quota) and memory ceiling bounded by the runtime's processor count and available memory.
+    /// </summary>
+    public static EffectiveHardwareLimits Probe() =>
         Probe(ReadCgroupFile, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
 
     internal static EffectiveHardwareLimits Probe(

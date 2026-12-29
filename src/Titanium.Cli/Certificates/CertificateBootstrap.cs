@@ -222,8 +222,8 @@ internal static class CertificateBootstrap
 
         SeedTokenFromEnvironment();
 
-        var directory = certificates.AcmeDirectory
-                        ?? Environment.GetEnvironmentVariable("TITANIUM_ACME_DIRECTORY");
+        var envDirectory = Environment.GetEnvironmentVariable("TITANIUM_ACME_DIRECTORY");
+        var directory = string.IsNullOrWhiteSpace(envDirectory) ? certificates.AcmeDirectory : envDirectory;
         if (string.IsNullOrWhiteSpace(directory))
         {
             AsyncConsole.WriteLine(

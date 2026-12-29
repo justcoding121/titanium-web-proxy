@@ -101,6 +101,7 @@ public partial class ProxyServer : IDisposable
 
         _stopAccepting = false;
         ProxyRunning = true;
+        StartHardwareLimitsWatcher();
 
         // Name only, per the plan's rollout section - never hosts, URLs or secrets.
         ProxyLog.EffectiveProfileAtStartup(logger, profile, policyModes);
@@ -505,6 +506,7 @@ public partial class ProxyServer : IDisposable
 
         // Prevent accept callbacks from scheduling another accept while listeners are stopping.
         ProxyRunning = false;
+        StopHardwareLimitsWatcher();
 
         if (cancelSessions) CancelActiveSessions();
 
@@ -572,6 +574,7 @@ public partial class ProxyServer : IDisposable
             // No finalizer: Stop()/certificate/buffer disposal must only run on the explicit
             // Dispose path. Callers that omit Dispose leave OS sockets to safe-handle cleanup.
             StopIfRunning();
+            StopHardwareLimitsWatcher();
 
             // An instance disposed without ever being started still owns nothing, but an instance whose
             // Start() failed mid-way may hold the PAC listener; releasing it unconditionally is safe.

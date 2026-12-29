@@ -1,7 +1,10 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
-using Titanium.Cli.Config;
+using Titanium.Web.Proxy.Helpers;
 
-namespace Titanium.Cli.Tests;
+namespace Titanium.Web.Proxy.UnitTests;
 
 [TestClass]
 public class EffectiveHardwareLimitsTests
