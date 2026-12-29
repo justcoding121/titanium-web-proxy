@@ -337,7 +337,7 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
     private byte[]? _readBuf;
     private byte[]? _pendingPlain;
     private int _pendingOffset;
-    private int _fd = -1;
+    private int _fd;
     private bool _writeArmed;
     private bool _closed;
     private bool _disposed;
@@ -395,72 +395,24 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
 
         try
         {
-            while (true)
+            while (HasPendingPlain())
             {
-                if (_pendingPlain == null || _pendingOffset >= _pendingPlain.Length)
+                if (!ProtectPending())
                 {
-                    _pendingPlain = null;
-                    _pendingOffset = 0;
-                    if (!Connection.HasOutput)
-                    {
-                        break;
-                    }
-
-                    var output = Connection.TakeOutput();
-                    if (output.Length == 0)
-                    {
-                        break;
-                    }
-
-                    _pendingPlain = output;
-                    _pendingOffset = 0;
+                    CloseCore(abortStreams: true);
+                    return false;
                 }
 
-                if (!_tls.HasPendingWrite)
+                int flushed = FlushTlsPending();
+                if (flushed > 0)
                 {
-                    var remaining = _pendingPlain.AsSpan(_pendingOffset);
-                    var consumed = _tls.ProtectAvailable(remaining);
-                    if (consumed < 0)
-                    {
-                        CloseCore(abortStreams: true);
-                        return false;
-                    }
-
-                    _pendingOffset += consumed;
-                    if (consumed == 0 && !_tls.HasPendingWrite)
-                    {
-                        CloseCore(abortStreams: true);
-                        return false;
-                    }
+                    return true;
                 }
 
-                while (_tls.HasPendingWrite)
+                if (flushed < 0)
                 {
-                    bool ready;
-                    int sent;
-                    try
-                    {
-                        ready = TrySend(_tcp.TcpSocket, _tls.PendingWrite, out sent);
-                    }
-                    catch (Exception)
-                    {
-                        CloseCore(abortStreams: true);
-                        return false;
-                    }
-
-                    if (!ready)
-                    {
-                        ArmWrite();
-                        return true;
-                    }
-
-                    if (sent <= 0)
-                    {
-                        CloseCore(abortStreams: true);
-                        return false;
-                    }
-
-                    _tls.AdvancePending(sent);
+                    CloseCore(abortStreams: true);
+                    return false;
                 }
             }
 
@@ -484,6 +436,81 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
             CloseCore(abortStreams: true);
             return false;
         }
+    }
+
+    private bool HasPendingPlain()
+    {
+        if (_pendingPlain != null && _pendingOffset < _pendingPlain.Length)
+        {
+            return true;
+        }
+
+        _pendingPlain = null;
+        _pendingOffset = 0;
+        if (!Connection.HasOutput)
+        {
+            return false;
+        }
+
+        var output = Connection.TakeOutput();
+        if (output.Length == 0)
+        {
+            return false;
+        }
+
+        _pendingPlain = output;
+        _pendingOffset = 0;
+        return true;
+    }
+
+    private bool ProtectPending()
+    {
+        if (_tls.HasPendingWrite)
+        {
+            return true;
+        }
+
+        var remaining = _pendingPlain.AsSpan(_pendingOffset);
+        var consumed = _tls.ProtectAvailable(remaining);
+        if (consumed < 0)
+        {
+            return false;
+        }
+
+        _pendingOffset += consumed;
+        return consumed > 0 || _tls.HasPendingWrite;
+    }
+
+    private int FlushTlsPending()
+    {
+        while (_tls.HasPendingWrite)
+        {
+            bool ready;
+            int sent;
+            try
+            {
+                ready = TrySend(_tcp.TcpSocket, _tls.PendingWrite, out sent);
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
+
+            if (!ready)
+            {
+                ArmWrite();
+                return 1;
+            }
+
+            if (sent <= 0)
+            {
+                return -1;
+            }
+
+            _tls.AdvancePending(sent);
+        }
+
+        return 0;
     }
 
     private void ArmWrite()
@@ -522,12 +549,9 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
             return;
         }
 
-        if (_writeArmed || _tls.HasPendingWrite || _pendingPlain != null)
+        if ((_writeArmed || _tls.HasPendingWrite || _pendingPlain != null) && !TryFlushOutput())
         {
-            if (!TryFlushOutput())
-            {
-                return;
-            }
+            return;
         }
 
         PumpRead();
@@ -572,25 +596,13 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
                     return;
                 }
 
-                var count = _tls.ReadPlaintext(_tcp.TcpSocket, buffer);
-                if (count == 0)
+                int step = ReadPlainStep(buffer);
+                if (step == 0)
                 {
                     break;
                 }
 
-                if (count < 0)
-                {
-                    CloseCore(abortStreams: true);
-                    return;
-                }
-
-                Connection.OnPlaintext(buffer.AsSpan(0, count));
-                if (!TryFlushOutput())
-                {
-                    return;
-                }
-
-                if (_closed || _disposed)
+                if (step < 0)
                 {
                     return;
                 }
@@ -605,6 +617,29 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
         {
             CloseCore(abortStreams: true);
         }
+    }
+
+    private int ReadPlainStep(byte[] buffer)
+    {
+        var count = _tls.ReadPlaintext(_tcp.TcpSocket, buffer);
+        if (count == 0)
+        {
+            return 0;
+        }
+
+        if (count < 0)
+        {
+            CloseCore(abortStreams: true);
+            return -1;
+        }
+
+        Connection.OnPlaintext(buffer.AsSpan(0, count));
+        if (!TryFlushOutput())
+        {
+            return -1;
+        }
+
+        return _closed || _disposed ? -1 : 1;
     }
 
     public void CancelStream(int streamId)
@@ -658,6 +693,7 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
                 }
                 catch (Exception)
                 {
+                    // Closing must still release the socket even when the connection abort fails.
                 }
             }
         }
@@ -876,7 +912,7 @@ internal sealed class H3OneThreadH2Request : IH3OneThreadH2StreamSink, IDisposab
             return;
         }
 
-        if (!_writePending && !_settled && !_disposed && _queue.Count == 0 && _ending)
+        if (!_settled && !_disposed && _queue.Count == 0 && _ending)
         {
             CompleteNow();
         }

@@ -43,7 +43,6 @@ internal sealed class H3OneThreadH2Connection : IDisposable
     private const long ErrorProtocol = 1;
     private const long ErrorFlowControl = 3;
     private const long ErrorFrameSize = 6;
-    private const long ErrorRefusedStream = 7;
     internal const long ErrorInternal = 2;
     internal const long ErrorCancel = 8;
 
@@ -757,6 +756,7 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             }
             catch (Exception)
             {
+                // A reset callback failure must not stop the connection from notifying the other streams.
             }
         }
     }
@@ -868,10 +868,8 @@ internal sealed class H3OneThreadH2Connection : IDisposable
 
     private void ThrowIfDisposed()
     {
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(H3OneThreadH2Connection));
-        }
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
     }
 
     public void Dispose()

@@ -2169,7 +2169,7 @@ internal sealed class H3FlatRequestRunner
             if (!skipForward)
             {
                 await Http3OriginBridge.ForwardOverHttp2FastAsync(
-                    fwd, server, _connection.LoggerForRunner, token, ColdOpenSessionFactory).ConfigureAwait(false);
+                    fwd, server, _connection.Logger, token, ColdOpenSessionFactory).ConfigureAwait(false);
             }
 
             AfterForwardForTest?.Invoke(fwd);
@@ -2347,8 +2347,8 @@ internal sealed class H3FlatRequestRunner
 
         ReleaseSimpleOrigin(forceClose: true);
         ReturnLists();
-        if (_connection.LoggerForRunner.IsEnabled(LogLevel.Debug) && ex is not IOException)
-            _connection.LoggerForRunner.LogDebug(ex, "HTTP/3 flat runner failed on stream {StreamId}", _stream.Id);
+        if (_connection.Logger.IsEnabled(LogLevel.Debug) && ex is not IOException)
+            _connection.Logger.LogDebug(ex, "HTTP/3 flat runner failed on stream {StreamId}", _stream.Id);
         if (Interlocked.Exchange(ref _clientSettled, 1) == 0)
         {
             var errorCode = ex is Http3StreamException streamError

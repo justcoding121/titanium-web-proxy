@@ -43,7 +43,7 @@ internal sealed class H3OneThreadHttpDriver
     internal static int FirstBodyWriteForTest;
     internal static readonly ConcurrentDictionary<string, long> HandoffReasons = new(StringComparer.Ordinal);
     internal static ManagedQuicListener.OneThreadLoop? LoopForTest;
-    private static Timer? _countTimer;
+    private static readonly Timer? CountTimer = CreateCountTimer();
 
     internal const int PoolCapacity = 128;
 
@@ -74,17 +74,24 @@ internal sealed class H3OneThreadHttpDriver
 
     internal static void ResetLoopSendCountForTest() => LinuxUdp.SendCount = 0;
 
-    static H3OneThreadHttpDriver()
+    private static Timer? CreateCountTimer()
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) => DumpHttpCounts();
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
         {
-            _countTimer = new Timer(_ => DumpHttpCounts(), null, 200, 200);
+            return null;
         }
+
+        return new Timer(_ => DumpHttpCounts(), null, 200, 200);
     }
 
     internal static void DumpHttpCounts()
     {
+        if (CountTimer is null)
+        {
+            return;
+        }
+
         string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
         if (string.IsNullOrEmpty(path))
         {
@@ -109,7 +116,7 @@ internal sealed class H3OneThreadHttpDriver
     private CancellationToken _token;
     private ManagedQuicListener.OneThreadLoop _loop = null!;
     private readonly Action _continue;
-    private byte[] _buf = [];
+    private byte[] _buf;
     private int _filled;
     private List<(string Name, string Value)>? _headers;
     private string? _decodedMethod;
@@ -133,7 +140,7 @@ internal sealed class H3OneThreadHttpDriver
     private int _bodySent;
     private bool _headersWritten;
     private bool _writePending;
-    private bool _pendingIsFlush;
+
     private ValueTask _pendingClientWrite;
     private bool _relayHandedOff;
     private byte[]? _relayBuf;
@@ -158,6 +165,7 @@ internal sealed class H3OneThreadHttpDriver
 
     // Unsent stream bytes. Reuse the 64 KiB relay buffer size already used on the flat path.
     private const int BodyHighWater = H3DataWire.BufferBytes;
+    private const string ClientResetMessage = "The client reset the stream.";
     private const int BodyLowWater = H3DataWire.BufferBytes / 2;
 
     // Two owned relay buffers may be in flight so the next 64 KiB can be written while the first waits for ACK.
@@ -256,7 +264,6 @@ internal sealed class H3OneThreadHttpDriver
         _bodySent = 0;
         _headersWritten = false;
         _writePending = false;
-        _pendingIsFlush = false;
         _pendingClientWrite = default;
         _relayHandedOff = false;
         _relayBuf = null;
@@ -562,7 +569,7 @@ internal sealed class H3OneThreadHttpDriver
         var authority = _decodedAuthority;
         var path = _decodedPath;
         var protocol = _decodedProtocol;
-        var hasBody = HasPositiveContentLength(_headers!) || HasTransferEncoding(_headers!);
+        var hasBody = HasPositiveContentLength(_headers) || HasTransferEncoding(_headers);
         if (headersFit
             && !_stream.IsAtReadEnd
             && method is "GET" or "HEAD"
@@ -1159,7 +1166,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1293,8 +1300,7 @@ internal sealed class H3OneThreadHttpDriver
         var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(status, _method, contentLength, chunked, close);
         if (status is >= 100 and < 200
             || chunked
-            || (mayHaveBody && contentLength < 0)
-            || close && mayHaveBody && contentLength < 0)
+            || (mayHaveBody && contentLength < 0))
         {
             HandoffAfterHead("chunked-or-unknown-length");
             return;
@@ -1352,7 +1358,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1367,12 +1373,10 @@ internal sealed class H3OneThreadHttpDriver
             Interlocked.Increment(ref OriginBodyReadsForTest);
             var before = _bodySent;
             var drained = false;
-            if (_headersWritten || _origin!.Stream.UnreadCount > 0 || FillForFirstBody())
+            if ((_headersWritten || _origin!.Stream.UnreadCount > 0 || FillForFirstBody())
+                && ((!_headersWritten && !WriteHeaders()) || !WriteAvailableBody(out drained)))
             {
-                if ((!_headersWritten && !WriteHeaders()) || !WriteAvailableBody(out drained))
-                {
-                    return;
-                }
+                return;
             }
 
             if (_bodySent > before && !drained)
@@ -1525,7 +1529,7 @@ internal sealed class H3OneThreadHttpDriver
             return true;
         }
 
-        PauseForWrite(write, flush: false);
+        PauseForWrite(write);
         return false;
     }
 
@@ -1594,7 +1598,7 @@ internal sealed class H3OneThreadHttpDriver
         {
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -1612,10 +1616,9 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
-    private void PauseForWrite(ValueTask write, bool flush)
+    private void PauseForWrite(ValueTask write)
     {
         _writePending = true;
-        _pendingIsFlush = flush;
         _pendingClientWrite = write;
         _writeEpoch = _epoch;
         if (write.IsCompleted)
@@ -1660,7 +1663,7 @@ internal sealed class H3OneThreadHttpDriver
             pending.GetAwaiter().GetResult();
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -1925,7 +1928,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        _connection.HandoffOriginRelay(_stream, origin, _method, _authority, _path, _isHttps, headers, _token);
+        _connection.HandoffOriginRelay(new Http3Connection.RelayHandoff(_stream, origin, _method, _authority, _path, _isHttps, headers, _token));
         ReturnToPool();
     }
 
@@ -1966,6 +1969,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
+            // The stream is already completing; a write completion error must not block cleanup.
         }
 
         _stream.Dispose();
@@ -2008,6 +2012,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
+            // Aborting a failing stream is best effort; cleanup must still run.
         }
 
         _stream.Dispose();
@@ -2356,7 +2361,7 @@ internal static class H3OneThreadOriginPool
             return false;
         }
 
-        return idle.TryRent(target, out connection, out tls);
+        return idle.TryRentIdle(target, out connection, out tls);
     }
 
     internal static void Return(
@@ -2383,7 +2388,7 @@ internal static class H3OneThreadOriginPool
 
         internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
 
-        internal bool TryRent(
+        internal bool TryRentIdle(
             Http3OriginBridge.FlatOriginTarget target,
             out TcpServerConnection? connection,
             out H3OneThreadOriginTls? tls)

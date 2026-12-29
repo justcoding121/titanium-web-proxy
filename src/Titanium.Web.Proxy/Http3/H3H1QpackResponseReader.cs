@@ -19,6 +19,7 @@ internal static class H3H1QpackResponseReader
     private const string KeepAliveHeaderName = "keep-alive";
     private const string ProxyConnectionHeaderName = "proxy-connection";
     private const string UpgradeHeaderName = "upgrade";
+    private const string ContentLengthHeaderName = "content-length";
 
     internal readonly struct Result
     {
@@ -182,7 +183,7 @@ internal static class H3H1QpackResponseReader
             return; // hop-by-hop — omit from QPACK
         }
 
-        if (lowerName == "content-length"
+        if (lowerName == ContentLengthHeaderName
             && Utf8Parser.TryParse(valueSpan, out long cl, out _) && cl >= 0)
             contentLength = cl;
 
@@ -230,7 +231,7 @@ internal static class H3H1QpackResponseReader
             return;
         }
 
-        if (lowerName == "content-length"
+        if (lowerName == ContentLengthHeaderName
             && long.TryParse(valueSpan, out var cl) && cl >= 0)
             contentLength = cl;
 
@@ -338,7 +339,7 @@ internal static class H3H1QpackResponseReader
 
     private static void NotePatchedLength(string name, string value, ref long contentLength)
     {
-        if (!string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(name, ContentLengthHeaderName, StringComparison.OrdinalIgnoreCase))
             return;
         if (long.TryParse(value, out var parsed) && parsed >= 0)
             contentLength = parsed;
@@ -378,7 +379,7 @@ internal static class H3H1QpackResponseReader
         // Title-Case KnownHeaders → lowercase QPACK (interned).
         if (ReferenceEquals(known, KnownHeaders.ContentLength)
             || ReferenceEquals(known, KnownHeaders.ContentLengthHttp2))
-            return "content-length";
+            return ContentLengthHeaderName;
         if (ReferenceEquals(known, KnownHeaders.ContentType))
             return "content-type";
         if (ReferenceEquals(known, KnownHeaders.Date))

@@ -99,7 +99,8 @@ internal static class H3SessionlessDispatch
             fwd.ActiveRequest = tracker.Health.TrackRequest(picked.Id);
 
         var https = endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
-        var port = picked.Port > 0 ? picked.Port : (https ? 443 : 80);
+        var defaultPort = https ? 443 : 80;
+        var port = picked.Port > 0 ? picked.Port : defaultPort;
         var singleMatch = cluster.Destinations.Count == 1
                           && ForwardMatches(endPoint, picked, port)
                           && route.Transforms is not { Count: > 0 }
@@ -110,7 +111,7 @@ internal static class H3SessionlessDispatch
 
         fwd.FlatConnectHost = picked.Address;
         fwd.FlatConnectPort = port;
-        var destHost = HttpHostHeader.Format(picked.Address, port, https ? 443 : 80);
+        var destHost = HttpHostHeader.Format(picked.Address, port, defaultPort);
         ApplyFlatPatches(request, route.Transforms, server.ForwardedHeaders, destHost, picked.UseDestinationHost, client, fwd);
         return true;
     }
@@ -165,22 +166,24 @@ internal static class H3SessionlessDispatch
     ///     shared read-only arrays: every consumer either writes them into a frame or hands them to a preencoded write, and
     ///     nothing mutates a QPACK block in place.
     /// </summary>
-    private static readonly byte[] StatusOkBlock = QpackEncoder.Encode([(":status", "200")]);
+    private const string StatusHeaderName = ":status";
 
-    private static readonly byte[] StatusUnavailableBlock = QpackEncoder.Encode([(":status", "503")]);
+    private static readonly byte[] StatusOkBlock = QpackEncoder.Encode([(StatusHeaderName, "200")]);
+
+    private static readonly byte[] StatusUnavailableBlock = QpackEncoder.Encode([(StatusHeaderName, "503")]);
 
     internal static byte[] StatusBlock(int status) => status switch
     {
         200 => StatusOkBlock,
         503 => StatusUnavailableBlock,
-        _ => QpackEncoder.Encode([(":status", status.ToString(System.Globalization.CultureInfo.InvariantCulture))]),
+        _ => QpackEncoder.Encode([(StatusHeaderName, status.ToString(System.Globalization.CultureInfo.InvariantCulture))]),
     };
 
     internal static int ReadStatus(ReadOnlySpan<byte> qpack)
     {
         foreach (var (name, value) in QpackDecoder.Decode(qpack))
         {
-            if (name == ":status" && int.TryParse(value, out var code))
+            if (name == StatusHeaderName && int.TryParse(value, out var code))
                 return code;
         }
 
@@ -195,6 +198,18 @@ internal static class H3SessionlessDispatch
         var used = patch.Count > 0 ? new bool[patch.Count] : null;
         var decoded = QpackDecoder.Decode(block.Span);
         var output = new List<(string Name, string Value)>(decoded.Count + patch.Count);
+        AppendDecoded(decoded, patch, used, output);
+        if (used != null)
+            AppendUnseenPatchOps(patch, used, output);
+        return QpackEncoder.Encode(output);
+    }
+
+    private static void AppendDecoded(
+        List<(string Name, string Value)> decoded,
+        HeaderWirePatch patch,
+        bool[]? used,
+        List<(string Name, string Value)> output)
+    {
         foreach (var (name, value) in decoded)
         {
             if (name.Length > 0 && name[0] != ':' && HasUpper(name))
@@ -205,22 +220,23 @@ internal static class H3SessionlessDispatch
                 continue;
             output.Add((name, value));
         }
+    }
 
-        if (used != null)
+    private static void AppendUnseenPatchOps(
+        HeaderWirePatch patch,
+        bool[] used,
+        List<(string Name, string Value)> output)
+    {
+        for (var i = 0; i < patch.Count && i < used.Length; i++)
         {
-            for (var i = 0; i < patch.Count && i < used.Length; i++)
-            {
-                if (used[i])
-                    continue;
-                var op = patch.OpAt(i);
-                if (op.Kind == HeaderWireOpKind.Remove || string.IsNullOrEmpty(op.Value))
-                    continue;
-                if (op.Kind is HeaderWireOpKind.Set or HeaderWireOpKind.Append)
-                    output.Add((Lower(op.Name), op.Value));
-            }
+            if (used[i])
+                continue;
+            var op = patch.OpAt(i);
+            if (op.Kind == HeaderWireOpKind.Remove || string.IsNullOrEmpty(op.Value))
+                continue;
+            if (op.Kind is HeaderWireOpKind.Set or HeaderWireOpKind.Append)
+                output.Add((Lower(op.Name), op.Value));
         }
-
-        return QpackEncoder.Encode(output);
     }
 
     internal static void NoteAccess(
@@ -274,31 +290,33 @@ internal static class H3SessionlessDispatch
             request.RequestUriString = patch.TargetOverride;
 
         for (var i = 0; i < patch.Count; i++)
+            ApplyRequestHeaderOp(request, patch.OpAt(i));
+    }
+
+    private static void ApplyRequestHeaderOp(Request request, in HeaderWireOp op)
+    {
+        if (op.Name.Equals("Host", StringComparison.OrdinalIgnoreCase))
         {
-            var op = patch.OpAt(i);
-            if (op.Name.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            if (op.Kind == HeaderWireOpKind.Set && op.Value != null)
             {
-                if (op.Kind == HeaderWireOpKind.Set && op.Value != null)
-                {
-                    request.Host = op.Value;
-                    request.Authority = op.Value.GetByteString();
-                }
-
-                continue;
+                request.Host = op.Value;
+                request.Authority = op.Value.GetByteString();
             }
 
-            if (op.Kind == HeaderWireOpKind.Remove)
-            {
-                request.Headers.RemoveHeader(op.Name);
-                continue;
-            }
-
-            if (op.Value == null)
-                continue;
-            if (op.Kind == HeaderWireOpKind.Set)
-                request.Headers.RemoveHeader(op.Name);
-            request.Headers.AddHeader(op.Name, op.Value);
+            return;
         }
+
+        if (op.Kind == HeaderWireOpKind.Remove)
+        {
+            request.Headers.RemoveHeader(op.Name);
+            return;
+        }
+
+        if (op.Value == null)
+            return;
+        if (op.Kind == HeaderWireOpKind.Set)
+            request.Headers.RemoveHeader(op.Name);
+        request.Headers.AddHeader(op.Name, op.Value);
     }
 
     private static bool TryPatchName(
