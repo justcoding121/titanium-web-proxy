@@ -853,8 +853,9 @@ public sealed partial class ManagedQuicListener
                 {
                     shutdown[i]();
                 }
-                catch (Exception)
+                catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
+                    _ = exception;
                 }
             }
 
@@ -1746,32 +1747,6 @@ public sealed partial class ManagedQuicListener
             tracked.Session.FlushPeerAccept();
         }
 
-        private void AcceptOne(ReadOnlySpan<byte> datagram, IPEndPoint remote)
-        {
-            Tracked? tracked;
-            try
-            {
-                ValueTask<Tracked?> pending = _owner.AcceptDatagramOnLoopAsync(_shard, datagram, remote);
-                tracked = pending.IsCompletedSuccessfully
-                    ? pending.Result
-                    : pending.AsTask().GetAwaiter().GetResult();
-            }
-            catch (Exception)
-            {
-                return;
-            }
-
-            if (tracked is null)
-            {
-                return;
-            }
-
-            if (!tracked.TurnNoted)
-            {
-                tracked.TurnNoted = true;
-                _turnTouched.Add(tracked);
-            }
-        }
 
         private void FinishOnLoop(Tracked tracked)
         {

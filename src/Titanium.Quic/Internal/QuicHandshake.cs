@@ -97,19 +97,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // While the owning one-thread loop is inside a turn, stream writes queue bytes and leave packing to the
     // end-of-turn flush. Staging after every write sealed one tiny packet per STREAM frame (HEADERS, then DATA)
     // before the rest of the turn's streams had queued anything.
-    private bool _holdStaging;
-
     /// <summary>True while writes queue stream bytes without sealing packets. The owning loop sets this for the turn.</summary>
-    internal bool HoldStaging
-    {
-        get => _holdStaging;
-        set => _holdStaging = value;
-    }
+    internal bool HoldStaging { get; set; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void StageReadyUnlessHeld()
     {
-        if (!_holdStaging)
+        if (!HoldStaging)
         {
             StageReady();
         }
