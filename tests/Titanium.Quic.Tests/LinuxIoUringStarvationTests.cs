@@ -209,7 +209,7 @@ public sealed class LinuxIoUringStarvationTests
         // The unbuffered tail stays with this connection while the shared ring keeps its buffers for peers.
         ValueTask<int> second = registration.ReadAsync(new byte[8], CancellationToken.None);
         Assert.IsTrue(second.IsCompletedSuccessfully);
-        Assert.AreEqual(2, second.Result);
+        Assert.AreEqual(2, await second);
     }
 
     [TestMethod]

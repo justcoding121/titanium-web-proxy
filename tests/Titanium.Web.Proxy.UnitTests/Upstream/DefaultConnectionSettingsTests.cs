@@ -188,9 +188,13 @@ public class DefaultConnectionSettingsTests
     [TestMethod]
     public void Constants_MatchTheDocumentedBitPositions()
     {
-        Assert.AreEqual(8, DefaultConnectionSettings.FlagsOffset);
-        Assert.AreEqual(0x01, DefaultConnectionSettings.ManualProxyFlag);
-        Assert.AreEqual(0x04, DefaultConnectionSettings.AutoConfigFlag);
-        Assert.AreEqual(0x08, DefaultConnectionSettings.AutoDetectFlag);
+        var flagsOffset = DefaultConnectionSettings.FlagsOffset;
+        var manualProxyFlag = DefaultConnectionSettings.ManualProxyFlag;
+        var autoConfigFlag = DefaultConnectionSettings.AutoConfigFlag;
+        var autoDetectFlag = DefaultConnectionSettings.AutoDetectFlag;
+        Assert.AreEqual(8, flagsOffset);
+        Assert.AreEqual(0x01, manualProxyFlag);
+        Assert.AreEqual(0x04, autoConfigFlag);
+        Assert.AreEqual(0x08, autoDetectFlag);
     }
 }

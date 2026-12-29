@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
@@ -360,12 +360,12 @@ public class MitmCompressedRelayHelperTests
     public void AddedHeaderBuffer_RejectsOverflowAndABadIndex()
     {
         var buffer = new MitmCompressedRelayHelper.AddedHeaderBuffer();
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => _ = buffer[0]);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = buffer[0]);
 
         for (var i = 0; i < MitmCompressedRelayHelper.DefaultMaxAppendHeaders; i++)
             buffer.Add("x-h" + i, "v");
 
-        Assert.ThrowsException<InvalidOperationException>(() => buffer.Add("x-overflow", "v"));
+        Assert.ThrowsExactly<InvalidOperationException>(() => buffer.Add("x-overflow", "v"));
     }
 
     [TestMethod]

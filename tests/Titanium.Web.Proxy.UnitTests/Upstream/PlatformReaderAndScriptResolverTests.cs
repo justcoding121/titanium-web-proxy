@@ -106,7 +106,7 @@ public class PlatformProxyConfigurationReaderTests
     [TestMethod]
     public void MacOsReader_WithNoRunner_DoesNotThrow()
     {
-        _ = MacOsProxyConfigurationReader.Read();
+        Assert.IsNotNull(MacOsProxyConfigurationReader.Read());
     }
 
     [TestMethod]
@@ -180,7 +180,7 @@ public class PlatformProxyConfigurationReaderTests
     [TestMethod]
     public void LinuxReader_WithNoRunner_DoesNotThrow()
     {
-        _ = LinuxProxyConfigurationReader.Read();
+        Assert.IsNotNull(LinuxProxyConfigurationReader.Read());
     }
 }
 
@@ -401,5 +401,9 @@ public class ScriptUpstreamProxyResolverTests
         var resolver = new ScriptUpstreamProxyResolver(Script, () => []);
         resolver.Dispose();
         resolver.Dispose();
+        var disposed = (bool)typeof(ScriptUpstreamProxyResolver)
+            .GetField("disposed", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(resolver)!;
+        Assert.IsTrue(disposed, "Dispose marks the resolver disposed");
     }
 }

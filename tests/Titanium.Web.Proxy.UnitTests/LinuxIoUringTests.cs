@@ -743,7 +743,7 @@ public sealed class LinuxIoUringTests
 
                 // Let WaitForFinalize enter its wait loop before the cancel completion retires the flight.
                 Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsDisposed, TimeSpan.FromSeconds(2)));
-                Thread.Sleep(120);
+                System.Threading.Tasks.Task.Delay(120).GetAwaiter().GetResult();
 
                 LinuxIoUringNative.Unpack(registration.ArmedRecvUserDataForTests, out _, out int generation, out int id);
                 ulong cancelUserData = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelRecv, generation, id);

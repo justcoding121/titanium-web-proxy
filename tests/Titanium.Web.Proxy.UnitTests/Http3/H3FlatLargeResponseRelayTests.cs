@@ -210,7 +210,7 @@ public sealed class H3FlatLargeResponseRelayTests
         Http3Connection connection, byte[] request, CancellationToken token)
     {
         var sink = new MemoryStream();
-        await sink.WriteAsync(request);
+        await sink.WriteAsync(request, token);
         sink.Position = 0;
         var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
         var completions = H3FlatRequestRunner.Completions;

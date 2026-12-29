@@ -789,6 +789,88 @@ public class H1InlineConnectionTlsTests
     ///     counter returns to zero for later tests. The pair is not closed here because <see cref="H1InlineConnection.Close" />
     ///     touches libc and these tests run on every host.
     /// </summary>
+    [TestMethod]
+    public void CleartextConnection_CloseIsIdempotentAndReleasesBuffersOnce()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                handoff: null);
+
+            connection.Close();
+            connection.Close();
+
+            Assert.AreEqual(1, kernel.CloseCount, "a repeated Close must not close the descriptor twice");
+            Assert.AreEqual(-1, connection.Client);
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_ArmsLingerAndDrainsUnreadClientBytesBeforeDrop()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                handoff: null);
+            Assert.IsTrue(connection.Register());
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(1, kernel.SentToOrigin.Count, "the request must be relayed to the origin");
+            Assert.AreEqual(OriginDescriptor, connection.Origin);
+
+            for (int i = 0; i < 10; i++)
+            {
+                kernel.EnqueueRecv(ClientDescriptor, [1, 2, 3, 4]);
+            }
+
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            CollectionAssert.Contains(kernel.Lingered, ClientDescriptor,
+                "the graceful close must arm the one-second linger before the write shutdown");
+            CollectionAssert.Contains(kernel.ShutdownWrites, ClientDescriptor,
+                "the graceful close must shut the write side down after arming the linger");
+            int drained = kernel.ClientRecvCounts.FindAll(count => count == 4).Count;
+            Assert.AreEqual(8, drained,
+                "the drain loop consumes at most eight unread client chunks before dropping");
+            Assert.IsTrue(kernel.CloseCount >= 1);
+            Assert.AreEqual(-1, connection.Client);
+        }
+    }
+
+    [TestMethod]
+    public void HandedOffTlsConnection_CloseAfterHandoffReleasesBuffersOnceAndSkipsDescriptorClose()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                byte[] ciphertext = ProtectRecords(sender, 22, "handshake"u8.ToArray());
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(1, kernel.DetachCount);
+                Assert.AreEqual(-1, connection.Client, "the handoff clears the client descriptor");
+
+                connection.Close();
+                Assert.AreEqual(0, kernel.CloseCount,
+                    "a connection already handed off must not close the released descriptor");
+            }
+        }
+    }
+
     private static void CompletePipelinedExchanges(H1InlineConnection connection, ScriptedInlineKernel kernel)
     {
         for (int i = 0; i < 2; i++)
@@ -806,6 +888,9 @@ public class H1InlineConnectionTlsTests
 
         internal readonly List<byte[]> SentToOrigin = new();
         internal readonly List<byte[]> SentToClient = new();
+        internal readonly List<int> ShutdownWrites = new();
+        internal readonly List<int> Lingered = new();
+        internal readonly List<int> ClientRecvCounts = new();
         internal int DetachCount;
         internal int ReleaseCount;
         internal int CloseCount;
@@ -861,11 +946,13 @@ public class H1InlineConnectionTlsTests
 
         public void Release(int descriptor) => ReleaseCount++;
 
-        public void ShutdownWrite(int descriptor)
-        {
-        }
+        public void ShutdownWrite(int descriptor) => ShutdownWrites.Add(descriptor);
 
-        public bool SetLinger(int descriptor, int seconds) => true;
+        public bool SetLinger(int descriptor, int seconds)
+        {
+            Lingered.Add(descriptor);
+            return true;
+        }
 
         public void Attach(H1InlineConnection connection, int client, int origin)
         {
@@ -875,6 +962,17 @@ public class H1InlineConnectionTlsTests
             true;
 
         public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            H1InlineIoResult result = RecvCore(descriptor, buffer, flags);
+            if (descriptor == ClientDescriptor)
+            {
+                ClientRecvCounts.Add((int)result.Count);
+            }
+
+            return result;
+        }
+
+        private H1InlineIoResult RecvCore(int descriptor, Span<byte> buffer, int flags)
         {
             if (_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue) && queue.Count > 0)
             {
@@ -906,7 +1004,6 @@ public class H1InlineConnectionTlsTests
 
             return new H1InlineIoResult(0, 0);
         }
-
         public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
         {
             if (_send.TryGetValue(descriptor, out Queue<SendStep>? queue) && queue.Count > 0)

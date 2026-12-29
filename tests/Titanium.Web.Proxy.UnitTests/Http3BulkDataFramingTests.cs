@@ -26,9 +26,11 @@ public sealed class Http3BulkDataFramingTests
     [TestMethod]
     public void SixtyFourKibibytes_AndLarger_StreamInSohChunks()
     {
-        Assert.AreEqual(65536, H3DataWire.BufferBytes);
-        Assert.AreEqual(65526, H3DataWire.MaxPayload);
-        Assert.IsTrue(H3DataWire.BufferBytes < 85000);
+        var actual1 = H3DataWire.BufferBytes;
+        Assert.AreEqual(65536, actual1);
+        var actual2 = H3DataWire.MaxPayload;
+        Assert.AreEqual(65526, actual2);
+        Assert.IsTrue(actual1 < 85000);
         var rented = ArrayPool<byte>.Shared.Rent(H3DataWire.BufferBytes);
         try
         {

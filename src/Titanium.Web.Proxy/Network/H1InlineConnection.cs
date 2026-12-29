@@ -106,21 +106,23 @@ internal sealed class H1InlineConnection
     private readonly ProxyServer _server;
     private readonly H1InlineRelayTarget _target;
 
-    private readonly byte[] _clientRead = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
-    private readonly byte[] _originRead = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
+    private readonly byte[] _clientRead;
+    private readonly byte[] _originRead;
 
     /// <summary>
     ///     Staging for a request whose Host value has to be replaced. Only used when the listener carries a Host
     ///     override and the request's Host differs from it; the steady-state path sends straight from
     ///     <see cref="_clientRead" />.
     /// </summary>
-    private readonly byte[] _originWrite = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
+    private readonly byte[] _originWrite;
 
     /// <summary>
     ///     Staging buffer for bytes queued to the client. Separate from <see cref="_originRead" /> because the
     ///     response bytes are read *from* that buffer; staging into it would overlap the very range being copied.
     /// </summary>
-    private readonly byte[] _clientWrite = GC.AllocateUninitializedArray<byte>(ReadBufferBytes);
+    private readonly byte[] _clientWrite;
+
+    private int _buffersReleased;
 
     // TLS mode: the detached traffic protectors and the ciphertext buffers. Null on the cleartext path.
     private readonly TlsRecordProtector? _tlsRead;
@@ -172,6 +174,8 @@ internal sealed class H1InlineConnection
     private int _toClientLength;
     private int _toClientOffset;
     private bool _clientCloseAfter;
+
+    private bool _lingerArmed;
     private bool _requestPending;
 
     /// <summary>
@@ -331,6 +335,10 @@ internal sealed class H1InlineConnection
     internal H1InlineConnection(IH1InlineKernel kernel, ProxyServer server, H1InlineRelayTarget target, int client,
         H1InlineTlsHandoff? handoff)
     {
+        _clientRead = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        _originRead = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        _originWrite = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        _clientWrite = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
         _kernel = kernel;
         _server = server;
         _target = target;
@@ -422,10 +430,11 @@ internal sealed class H1InlineConnection
 
         if (_client >= 0)
         {
-            if (_tlsRead is not null)
+            if (_tlsRead is not null && !_lingerArmed)
             {
                 // The session path's TcpClientConnection.Dispose sets SO_LINGER(0) on the shared socket; clear it
-                // before the last descriptor closes so the peer reads a FIN rather than a reset.
+                // before the last descriptor closes so the peer reads a FIN rather than a reset. A graceful close
+                // that already armed the one-second linger deliberately keeps it for the final flush.
                 ClearLinger(_client);
             }
 
@@ -454,16 +463,9 @@ internal sealed class H1InlineConnection
                 _tlsWrite?.Dispose();
             }
 
-            if (_clientCipher is not null && _clientCipherPooled)
-            {
-                ArrayPool<byte>.Shared.Return(_clientCipher);
-            }
-
-            if (_tlsCipherOut is not null)
-            {
-                ArrayPool<byte>.Shared.Return(_tlsCipherOut);
-            }
         }
+
+        ReleaseBuffers();
 
         // Admission is released exactly once: a connection can be closed by its own path and again by the shard's
         // shutdown sweep, and a second release would decrement the server counters twice.
@@ -473,6 +475,27 @@ internal sealed class H1InlineConnection
         }
     }
 
+    private void ReleaseBuffers()
+    {
+        if (Interlocked.Exchange(ref _buffersReleased, 1) != 0)
+        {
+            return;
+        }
+
+        ArrayPool<byte>.Shared.Return(_clientRead);
+        ArrayPool<byte>.Shared.Return(_originRead);
+        ArrayPool<byte>.Shared.Return(_originWrite);
+        ArrayPool<byte>.Shared.Return(_clientWrite);
+        if (_clientCipher is not null && _clientCipherPooled)
+        {
+            ArrayPool<byte>.Shared.Return(_clientCipher);
+        }
+
+        if (_tlsCipherOut is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_tlsCipherOut);
+        }
+    }
     private static void ClearLinger(int descriptor)
     {
         Span<int> option = stackalloc int[2];
@@ -1674,8 +1697,18 @@ internal sealed class H1InlineConnection
             // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
             // enough that a peer which stopped reading cannot hold this shard's thread. Both calls report a failure
             // through their return value rather than by throwing, so a peer that already went away needs no guard here.
+            _lingerArmed = true;
             _kernel.SetLinger(_client, 1);
             _kernel.ShutdownWrite(_client);
+            // Drain any unread client bytes (a TLS close_notify or buffered request tail) so the final close
+            // cannot turn the pending receive queue into a reset.
+            for (int i = 0; i < 8 && _client >= 0; i++)
+            {
+                if (_kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags).Count <= 0)
+                {
+                    break;
+                }
+            }
         }
 
         Drop();
@@ -4254,6 +4287,7 @@ internal sealed class H1InlineConnection
         var handoff = new H1InlineTlsHandoff(
             new TlsTrafficKeys(_tlsRead!, _tlsWrite!, _tlsRead!.IsTls12, _tlsRead.Suite),
             cipher, plain, _tlsProtocol, _tlsCipherSuite);
+        ReleaseBuffers();
         _server.QueueInlineTlsHandOff(_target.EndPoint, client, handoff, reason);
     }
 
@@ -4297,6 +4331,7 @@ internal sealed class H1InlineConnection
             ProxyServer.TransferInlineAdmissionToSessionPath(_server);
         }
 
+        ReleaseBuffers();
         _server.QueueInlineHandOff(_target.EndPoint, client, reason);
     }
 }

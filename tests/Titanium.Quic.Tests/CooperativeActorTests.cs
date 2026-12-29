@@ -58,7 +58,7 @@ public sealed class CooperativeActorTests
         {
             for (int i = 0; i < streams; i++)
             {
-                outbound[i].WriteAsync(payload, completeWrites: true, cancel.Token).GetAwaiter().GetResult();
+                outbound[i].WriteAsync(payload, completeWrites: true, cancel.Token).AsTask().GetAwaiter().GetResult();
             }
         });
 

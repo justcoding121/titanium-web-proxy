@@ -38,6 +38,7 @@ public sealed class Http3ClosedConnectionIoTests
 
         connection.DispatchForTest(stream, cts.Token);
         await connection.DrainBackgroundForTest().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         client.Dispose();
     }
 
@@ -51,6 +52,7 @@ public sealed class Http3ClosedConnectionIoTests
         var stream = new Http3QuicStream(new ThrowOnReadStream(), requiresExplicitFlush: false, atReadEnd: false);
 
         await InvokeUnidirectionalAsync(connection, stream, cts.Token);
+        Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         client.Dispose();
     }
 
@@ -84,11 +86,13 @@ public sealed class Http3ClosedConnectionIoTests
         await using var session = new Http3OriginClientSession(fake, proxy);
         await session.StartAsync(CancellationToken.None);
         await fake.Accepted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(fake.Accepted.Task.IsCompletedSuccessfully);
 
         var other = new OriginConnection { AcceptError = new InvalidOperationException("accept failed") };
         await using var failed = new Http3OriginClientSession(other, proxy);
         await failed.StartAsync(CancellationToken.None);
         await other.Accepted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(other.Accepted.Task.IsCompletedSuccessfully);
     }
 
     [TestMethod]
@@ -106,6 +110,7 @@ public sealed class Http3ClosedConnectionIoTests
         await using var session = new Http3OriginClientSession(fake, proxy);
         await session.StartAsync(CancellationToken.None);
         await fake.Accepted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(fake.Accepted.Task.IsCompletedSuccessfully);
         await Task.Delay(50);
     }
 
@@ -118,16 +123,22 @@ public sealed class Http3ClosedConnectionIoTests
         proxy.ApplyLoggingConfiguration();
         await using var session = new Http3OriginClientSession(new OriginConnection(), proxy);
 
-        var io = new Http3QuicStream(new ThrowOnReadStream(), requiresExplicitFlush: false, atReadEnd: false);
+        var ioStream = new ThrowOnReadStream();
+        var io = new Http3QuicStream(ioStream, requiresExplicitFlush: false, atReadEnd: false);
         await InvokeDrainAsync(session, io, CancellationToken.None);
 
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
-        var blocked = new Http3QuicStream(new BlockUntilCancelStream(), requiresExplicitFlush: false, atReadEnd: false);
+        var blockedStream = new BlockUntilCancelStream();
+        var blocked = new Http3QuicStream(blockedStream, requiresExplicitFlush: false, atReadEnd: false);
         await InvokeDrainAsync(session, blocked, canceled.Token);
 
-        var other = new Http3QuicStream(new ThrowInvalidOnReadStream(), requiresExplicitFlush: false, atReadEnd: false);
+        var otherStream = new ThrowInvalidOnReadStream();
+        var other = new Http3QuicStream(otherStream, requiresExplicitFlush: false, atReadEnd: false);
         await InvokeDrainAsync(session, other, CancellationToken.None);
+        Assert.IsTrue(ioStream.ReadAttempts >= 1, "the drain attempted the I/O-fault stream");
+        Assert.IsTrue(blockedStream.ReadAttempts >= 1, "the cancelled drain attempted the blocked stream");
+        Assert.IsTrue(otherStream.ReadAttempts >= 1, "the drain attempted the invalid-operation stream");
     }
 
     [TestMethod]
@@ -168,6 +179,7 @@ public sealed class Http3ClosedConnectionIoTests
             connection.DispatchForTest(
                 new Http3QuicStream(abort, requiresExplicitFlush: false, atReadEnd: true), cts.Token);
             await connection.DrainBackgroundForTest().WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
             await origin.WaitAsync(TimeSpan.FromSeconds(5));
             client.Dispose();
         }
@@ -401,14 +413,24 @@ public sealed class Http3ClosedConnectionIoTests
 
     private sealed class ThrowOnReadStream : TestStream
     {
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        public int ReadAttempts { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadAttempts++;
             throw new IOException("connection closed");
+        }
     }
 
     private sealed class ThrowInvalidOnReadStream : TestStream
     {
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        public int ReadAttempts { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadAttempts++;
             throw new InvalidOperationException("drain failed");
+        }
     }
 
     private sealed class ThrowOnReadAndDisposeStream : TestStream
@@ -473,8 +495,11 @@ public sealed class Http3ClosedConnectionIoTests
 
     private sealed class BlockUntilCancelStream : TestStream
     {
+        public int ReadAttempts { get; private set; }
+
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            ReadAttempts++;
             await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
             return 0;
         }

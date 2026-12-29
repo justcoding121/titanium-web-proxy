@@ -963,7 +963,7 @@ public class H3FastPathCommit6Tests
                     Algorithm = LoadBalanceAlgorithm.RoundRobin,
                     Destinations = [new DestinationConfig { Id = "a", Address = "localhost", Port = originPort }],
                 },
-            ]).GetAwaiter().GetResult();
+            ]).AsTask().GetAwaiter().GetResult();
             proxy.ReverseProxy = new ReverseProxyOptions
             {
                 Routes =
