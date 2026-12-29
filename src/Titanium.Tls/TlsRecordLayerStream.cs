@@ -33,6 +33,7 @@ internal sealed class TlsRecordLayerStream : Stream
     private int _plaintextOffset;
     private int _plaintextLength;
     private bool _disposed;
+    private bool _closeNotifySent;
 
     internal TlsRecordLayerStream(TlsStreamDetach detach)
     {
@@ -72,6 +73,30 @@ internal sealed class TlsRecordLayerStream : Stream
     private byte[] Ciphertext => _ciphertext ??= InboundBufferPool.Rent();
 
     private byte[] Encrypt => _encrypt ??= InboundBufferPool.Rent();
+
+    /// <summary>The raw transport underneath the record layer, for the caller that half-closes it.</summary>
+    internal Stream Transport => _transport;
+
+    /// <summary>
+    ///     Sends this side's TLS <c>close_notify</c> alert exactly once. The caller drives the
+    ///     transport half-close (FIN) afterwards so a peer waiting for an orderly TLS end sees the
+    ///     alert followed by EOF instead of a bare TCP FIN.
+    /// </summary>
+    internal async ValueTask ShutdownAsync()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_closeNotifySent)
+        {
+            return;
+        }
+
+        _closeNotifySent = true;
+        Span<byte> alert = stackalloc byte[2];
+        alert[0] = 1;
+        alert[1] = 0;
+        int written = _write.Protect(21, alert, Encrypt);
+        await _transport.WriteAsync(Encrypt.AsMemory(0, written)).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public override bool CanRead => !_disposed && _transport.CanRead;

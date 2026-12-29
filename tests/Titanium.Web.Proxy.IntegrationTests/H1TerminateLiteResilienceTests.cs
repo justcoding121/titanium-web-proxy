@@ -3,11 +3,13 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
 
@@ -331,6 +333,144 @@ public class H1TerminateLiteResilienceTests
             proxy.Stop();
             proxy.Dispose();
         }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ClientConnectionClose_OverTls_ClosesWithCloseNotifyAndKeepsOriginPooled()
+    {
+        // Bug class: a client Connection: close over TLS left the server waiting on async teardown
+        // without a TLS close_notify, so the client actively closed first and exhausted its
+        // ephemeral port range in TIME_WAIT. The origin leg must also stay pooled across these
+        // client connections (hop-by-hop Connection: close is stripped before forwarding).
+        var heads = new ConcurrentQueue<string>();
+        var requests = 0;
+        await using var origin = RawOrigin.Start(async (s, _) =>
+        {
+            while (await ReadRequestHeadAsync(s) is { } head)
+            {
+                heads.Enqueue(head);
+                Interlocked.Increment(ref requests);
+                await s.WriteAsync(Ascii(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"));
+            }
+        });
+
+        var (proxy, ep) = StartProxy(origin.Port);
+        try
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, ep.Port);
+                await using var tls = new TlsStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                    new TlsStreamOptions { StrictCloseNotify = true });
+                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                });
+
+                await tls.WriteAsync(Ascii(
+                    $"GET /nc-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+                var (head, body) = await ReadHttpResponseAsync(tls);
+                Assert.AreEqual("ok", Encoding.ASCII.GetString(body));
+                StringAssert.Contains(head, "Connection: close");
+
+                // The client has not closed its write side yet: reading EOF here proves the proxy
+                // sent close_notify and FIN first, promptly after flushing the response.
+                var eof = new byte[1];
+                var read = await tls.ReadAsync(eof.AsMemory()).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.AreEqual(0, read, "server must close the TLS connection after the response");
+            }
+
+            Assert.AreEqual(1, origin.Connections,
+                "the origin keep-alive socket must be pooled across client Connection: close requests");
+            Assert.AreEqual(3, Volatile.Read(ref requests));
+            Assert.IsFalse(heads.IsEmpty);
+            while (heads.TryDequeue(out var seen))
+            {
+                Assert.IsFalse(seen.Contains("Connection: close", StringComparison.OrdinalIgnoreCase),
+                    "client hop-by-hop Connection: close must not reach the origin: " + seen);
+            }
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    private static async Task<(string Head, byte[] Body)> ReadHttpResponseAsync(Stream stream)
+    {
+        using var accumulated = new MemoryStream();
+        var buffer = new byte[4096];
+        while (true)
+        {
+            var bytes = accumulated.ToArray();
+            var sep = IndexOfHeaderSeparator(bytes);
+            if (sep >= 0)
+            {
+                var head = Encoding.ASCII.GetString(bytes, 0, sep);
+                var contentLength = ParseContentLength(head);
+                var have = bytes.Length - (sep + 4);
+                while (have < contentLength)
+                {
+                    var read = await stream.ReadAsync(buffer);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    accumulated.Write(buffer, 0, read);
+                    have += read;
+                }
+
+                bytes = accumulated.ToArray();
+                var bodyLength = Math.Min(contentLength, Math.Max(0, bytes.Length - (sep + 4)));
+                var body = new byte[bodyLength];
+                Buffer.BlockCopy(bytes, sep + 4, body, 0, bodyLength);
+                return (head, body);
+            }
+
+            var n = await stream.ReadAsync(buffer);
+            if (n == 0)
+            {
+                throw new EndOfStreamException("connection closed before the response head completed");
+            }
+
+            accumulated.Write(buffer, 0, n);
+        }
+    }
+
+    private static int IndexOfHeaderSeparator(byte[] bytes)
+    {
+        for (var i = 0; i + 3 < bytes.Length; i++)
+        {
+            if (bytes[i] == (byte)'\r' && bytes[i + 1] == (byte)'\n'
+                && bytes[i + 2] == (byte)'\r' && bytes[i + 3] == (byte)'\n')
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int ParseContentLength(string head)
+    {
+        foreach (var line in head.Split("\r\n"))
+        {
+            const string prefix = "Content-Length:";
+            if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(line[prefix.Length..].Trim(), out var length))
+            {
+                return length;
+            }
+        }
+
+        return 0;
     }
 
     [TestMethod]

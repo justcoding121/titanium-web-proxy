@@ -221,6 +221,55 @@ public sealed class TlsDetachTests
     }
 
     [TestMethod]
+    public async Task TlsRecordLayerStreamShutdownSendsCloseNotifyOnce()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 21;
+        iv[0] = 22;
+        using var clientWrite = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var clientRead = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var serverWrite = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var serverRead = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var wire = new MemoryStream();
+        var clientDetach = new TlsStreamDetach(
+            new TlsTrafficKeys(clientRead, clientWrite, false, TlsAeadSuite.Aes128Gcm),
+            wire,
+            leaveTransportOpen: true,
+            null,
+            0,
+            0,
+            null,
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        using var client = new TlsRecordLayerStream(clientDetach);
+        var serverDetach = new TlsStreamDetach(
+            new TlsTrafficKeys(serverRead, serverWrite, false, TlsAeadSuite.Aes128Gcm),
+            wire,
+            leaveTransportOpen: true,
+            null,
+            0,
+            0,
+            null,
+            0,
+            0,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+        using var server = new TlsRecordLayerStream(serverDetach);
+
+        await client.ShutdownAsync();
+        Assert.AreSame(wire, client.Transport);
+        wire.Position = 0;
+        Assert.AreEqual(0, await server.ReadAsync(new byte[1]));
+
+        long afterFirst = wire.Length;
+        await client.ShutdownAsync();
+        Assert.AreEqual(afterFirst, wire.Length, "a second shutdown must not emit another close_notify");
+    }
+
+    [TestMethod]
     public void TlsRecordLayerStreamDrainsTailsAndSkipsControlRecords()
     {
         byte[] key = new byte[16];

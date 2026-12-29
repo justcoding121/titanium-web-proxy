@@ -673,9 +673,17 @@ public partial class ProxyServer
                 return;
             }
 
+            if (sink is TlsRecordLayerStream record)
+            {
+                await record.ShutdownAsync().ConfigureAwait(false);
+                await TryHalfCloseWriteAsync(record.Transport).ConfigureAwait(false);
+                return;
+            }
+
             if (sink is TlsStream managed)
             {
                 await managed.ShutdownAsync().ConfigureAwait(false);
+                await TryHalfCloseWriteAsync(managed.Inner).ConfigureAwait(false);
                 return;
             }
 

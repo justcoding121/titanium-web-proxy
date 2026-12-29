@@ -202,6 +202,7 @@ internal sealed class H1InlineConnection
     private bool _tunnelOriginWriteClosed;
     private bool _tunnelOriginShutdownPending;
     private bool _originCloseNotifySent;
+    private bool _clientCloseNotifySent;
     private long _tunnelDrainDeadline;
     private int _tunnelDrainCounted;
 
@@ -1655,6 +1656,21 @@ internal sealed class H1InlineConnection
     {
         if (_client >= 0)
         {
+            if (_tlsWrite is not null && !_clientCloseNotifySent)
+            {
+                SendClientCloseNotify();
+                if (_client < 0)
+                {
+                    return;
+                }
+
+                if (HasPendingClientWrite)
+                {
+                    UpdateInterest();
+                    return;
+                }
+            }
+
             // The same one-second linger the drain's refusal uses: long enough for the last write to leave, short
             // enough that a peer which stopped reading cannot hold this shard's thread. Both calls report a failure
             // through their return value rather than by throwing, so a peer that already went away needs no guard here.
@@ -1663,6 +1679,27 @@ internal sealed class H1InlineConnection
         }
 
         Drop();
+    }
+
+    /// <summary>
+    ///     Seals this side's TLS <c>close_notify</c> and queues it on the client leg before the
+    ///     write-side shutdown, so an orderly TLS end precedes the TCP FIN.
+    /// </summary>
+    private void SendClientCloseNotify()
+    {
+        if (_tlsWrite is null || _clientCloseNotifySent)
+        {
+            return;
+        }
+
+        _clientCloseNotifySent = true;
+        Span<byte> alert = stackalloc byte[2];
+        alert[0] = 1;
+        alert[1] = 0;
+        var written = _tlsWrite.Protect(21, alert, _tlsCipherOut);
+        _tlsPendingCipherLength = written;
+        _tlsPendingCipherOffset = 0;
+        FlushToClientTls();
     }
 
     // ---- client -> origin -------------------------------------------------
@@ -2324,6 +2361,7 @@ internal sealed class H1InlineConnection
         _tunnelOriginWriteClosed = false;
         _tunnelOriginShutdownPending = false;
         _originCloseNotifySent = false;
+        _clientCloseNotifySent = false;
         _tunnelDrainDeadline = 0;
         _requestHeadSent = false;
 

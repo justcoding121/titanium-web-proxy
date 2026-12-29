@@ -882,6 +882,11 @@ internal static partial class H1FlatWireRelay
                         return H1FlatLoopResult.Closed;
                     }
 
+                    if (head.CloseAfter)
+                    {
+                        responsePatch.TrySet("Connection", "close");
+                    }
+
                     if (origin != null && !StickyReusable(origin, idleTimeout))
                     {
                         _ = server.TcpConnectionFactory.Release(origin, true);
@@ -970,7 +975,11 @@ internal static partial class H1FlatWireRelay
                         if (client.UnreadCount > 0)
                             client.ShiftUnreadToStart();
                         if (streamed.CloseClient || head.CloseAfter || client.IsWriteClosed)
+                        {
+                            await ShutdownClientWriteAsync(client).ConfigureAwait(false);
                             return H1FlatLoopResult.Closed;
+                        }
+
                         continue;
                     }
 
@@ -1079,7 +1088,10 @@ internal static partial class H1FlatWireRelay
                         NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
                             accessStarted, prefix + tailLength, responseLength, client, head, hop, clientCache.ClientIp);
                         if (response.CloseAfter)
+                        {
+                            await ShutdownClientWriteAsync(client).ConfigureAwait(false);
                             return H1FlatLoopResult.Closed;
+                        }
                     }
                     else
                     {
@@ -1090,14 +1102,24 @@ internal static partial class H1FlatWireRelay
                         poolCache.Remember(handed);
                         origin = null;
                         if (stop != null)
+                        {
+                            if (head.CloseAfter || client.IsWriteClosed)
+                            {
+                                await ShutdownClientWriteAsync(client).ConfigureAwait(false);
+                            }
+
                             return stop.Value;
+                        }
                     }
 
                     client.ConsumeUnread(prefix);
                     if (client.UnreadCount > 0)
                         client.ShiftUnreadToStart();
                     if (head.CloseAfter || client.IsWriteClosed)
+                    {
+                        await ShutdownClientWriteAsync(client).ConfigureAwait(false);
                         return H1FlatLoopResult.Closed;
+                    }
                 }
                 finally
                 {
@@ -1464,8 +1486,16 @@ internal static partial class H1FlatWireRelay
 
         NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None),
             accessStarted, bytesIn, 0, client, request, hop, clientIp);
-        return closeClient ? H1FlatLoopResult.Closed : null;
+        if (closeClient)
+        {
+            await ShutdownClientWriteAsync(client).ConfigureAwait(false);
+            return H1FlatLoopResult.Closed;
+        }
+
+        return null;
     }
+
+    private static Task ShutdownClientWriteAsync(HttpClientStream client) => client.ShutdownWriteAsync();
 
     private static async Task FailOriginAsync(ProxyServer server, HttpClientStream client, CancellationToken cancellationToken)
     {
@@ -1548,6 +1578,11 @@ internal static partial class H1FlatWireRelay
                     : request.Tail.AsMemory(0, request.TailLength);
                 var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
                 var (requestPatch, responsePatch) = BuildDestinationPatches(server, client, request.Head, destination, clientCache);
+                if (request.Head.CloseAfter)
+                {
+                    responsePatch.TrySet("Connection", "close");
+                }
+
                 await WriteWireRequestAsync(
                     origin.Stream.Transport,
                     client.UnreadMemory.Slice(0, request.PrefixLength),
@@ -1615,10 +1650,16 @@ internal static partial class H1FlatWireRelay
 
                 NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
                     accessStarted, request.PrefixLength + request.TailLength, 0, client, request.Head, destination, clientCache.ClientIp);
+                var closeClient = outcome.CloseClient || request.Head.CloseAfter || client.IsWriteClosed;
+                if (closeClient)
+                {
+                    await ShutdownClientWriteAsync(client).ConfigureAwait(false);
+                }
+
                 return new ExchangeStep
                 {
                     PoolKey = cacheKey,
-                    Result = outcome.CloseClient ? H1FlatLoopResult.Closed : null,
+                    Result = closeClient ? H1FlatLoopResult.Closed : null,
                 };
             }
             catch (Exception ex) when (ex is IOException or SocketException)
