@@ -698,10 +698,10 @@ internal sealed partial class TlsEngine
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(hash, _clientHandshakeSecret.Span, key[..keyLength], iv);
         _read?.Dispose();
-        _read = new TlsRecordProtector(aead, key[..keyLength], iv);
+        _read = new TlsRecordProtector(aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         TlsKeySchedule.DeriveTrafficKeys(hash, _serverHandshakeSecret.Span, key[..keyLength], iv);
         _write?.Dispose();
-        _write = new TlsRecordProtector(aead, key[..keyLength], iv);
+        _write = new TlsRecordProtector(aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -720,9 +720,9 @@ internal sealed partial class TlsEngine
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(hash, _clientApplication!.Span, key[..keyLength], iv);
-        _read = InstallDirection(_read, aead, key[..keyLength], iv);
+        _read = InstallDirection(_read, aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         TlsKeySchedule.DeriveTrafficKeys(hash, _serverApplication!.Span, key[..keyLength], iv);
-        _write = InstallDirection(_write, aead, key[..keyLength], iv);
+        _write = InstallDirection(_write, aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -738,13 +738,14 @@ internal sealed partial class TlsEngine
     /// <param name="aead">The suite the application keys were derived for.</param>
     /// <param name="key">The application traffic key.</param>
     /// <param name="iv">The application traffic IV.</param>
+    /// <param name="requireFips">True when the effective policy requires FIPS-approved platform crypto only.</param>
     /// <returns>The protector to use for the direction from now on.</returns>
-    internal static TlsRecordProtector InstallDirection(TlsRecordProtector? protector, TlsAeadSuite aead, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
+    internal static TlsRecordProtector InstallDirection(TlsRecordProtector? protector, TlsAeadSuite aead, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool requireFips = false)
     {
         if (protector is null || protector.Suite != aead)
         {
             protector?.Dispose();
-            return new TlsRecordProtector(aead, key, iv);
+            return new TlsRecordProtector(aead, key, iv, requireFips);
         }
 
         protector.Rekey(key, iv);
@@ -1827,7 +1828,7 @@ internal sealed partial class TlsEngine
             Span<byte> iv = stackalloc byte[12];
             TlsKeySchedule.DeriveTrafficKeys(hash, secret[..hashLength], key[..keyLength], iv);
             _earlyRead?.Dispose();
-            _earlyRead = new TlsRecordProtector(aead, key[..keyLength], iv);
+            _earlyRead = new TlsRecordProtector(aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
             CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(iv);
         }

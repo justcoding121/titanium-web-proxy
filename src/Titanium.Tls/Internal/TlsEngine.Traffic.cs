@@ -451,12 +451,12 @@ internal sealed partial class TlsEngine
         if (read)
         {
             _read?.Dispose();
-            _read = new TlsRecordProtector(aead, key[..keyLength], iv);
+            _read = new TlsRecordProtector(aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         }
         else
         {
             _write?.Dispose();
-            _write = new TlsRecordProtector(aead, key[..keyLength], iv);
+            _write = new TlsRecordProtector(aead, key[..keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         }
 
         // Stryker disable once statement: the temporary is not read after the bytes are copied

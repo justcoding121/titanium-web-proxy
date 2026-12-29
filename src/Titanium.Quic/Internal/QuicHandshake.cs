@@ -380,6 +380,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             EarlyDataReplay = offerEarly ? _earlyReplay : null,
             EarlyApplicationData = offerEarly ? _earlyPayload : null,
             RevocationMode = _revocationMode,
+            AlgorithmPolicy = FipsEnvironment.IsEnabled() ? TlsAlgorithmPolicy.FipsApprovedOnly : TlsAlgorithmPolicy.Default,
         };
         var output = new TlsOutput();
         _engine.AdvanceDatagram([], output);
@@ -412,6 +413,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             EnableEarlyData = _zeroRtt,
             EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
             RevocationMode = _revocationMode,
+            AlgorithmPolicy = FipsEnvironment.IsEnabled() ? TlsAlgorithmPolicy.FipsApprovedOnly : TlsAlgorithmPolicy.Default,
         };
     }
 
@@ -2978,7 +2980,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             if (_handshakeSend is null && Copy(application: false, client: _client, secret))
             {
-                _handshakeSend = QuicPacketProtector.FromSecret(exact, protection);
+                _handshakeSend = QuicPacketProtector.FromSecret(exact, protection, _engine?.AlgorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
             }
 
             return;
@@ -2986,7 +2988,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (_handshakeRecv is null && Copy(application: false, client: !_client, secret))
         {
-            _handshakeRecv = QuicPacketProtector.FromSecret(exact, protection);
+            _handshakeRecv = QuicPacketProtector.FromSecret(exact, protection, _engine?.AlgorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
         }
     }
 
@@ -3029,12 +3031,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (_client && _zeroSend is null)
         {
-            _zeroSend = QuicPacketProtector.FromSecret(exact, early);
+            _zeroSend = QuicPacketProtector.FromSecret(exact, early, FipsEnvironment.IsEnabled());
         }
 
         if (!_client && _zeroRecv is null && _engine.EarlyDataAccepted)
         {
-            _zeroRecv = QuicPacketProtector.FromSecret(exact, early);
+            _zeroRecv = QuicPacketProtector.FromSecret(exact, early, FipsEnvironment.IsEnabled());
         }
     }
 
@@ -5222,8 +5224,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         _initialSend?.Dispose();
         _initialRecv?.Dispose();
-        _initialSend = QuicPacketProtector.FromInitial(destinationId, clientSend);
-        _initialRecv = QuicPacketProtector.FromInitial(destinationId, !clientSend);
+        _initialSend = QuicPacketProtector.FromInitial(destinationId, clientSend, FipsEnvironment.IsEnabled());
+        _initialRecv = QuicPacketProtector.FromInitial(destinationId, !clientSend, FipsEnvironment.IsEnabled());
     }
 
     private void AcceptRetry(ReadOnlySpan<byte> datagram)

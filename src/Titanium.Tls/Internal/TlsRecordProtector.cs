@@ -60,6 +60,7 @@ internal sealed class TlsRecordProtector : IDisposable
     private readonly ulong _keyUpdateAfter;
     private ulong _sequence;
     private readonly bool _isTls12;
+    private readonly bool _requireFips;
     private bool _disposed;
 
     // TLS 1.3 traffic secret retained only when the protector is detached from its engine, so a post-handshake
@@ -76,8 +77,9 @@ internal sealed class TlsRecordProtector : IDisposable
     // never builds it, so it pays neither the instance nor the key schedule behind it; a bulk connection pays both once.
     private AesGcm? _bulk;
 
-    internal TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ulong keyUpdateAfter = 1UL << 23)
+    internal TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool requireFips = false, ulong keyUpdateAfter = 1UL << 23)
     {
+        _requireFips = requireFips;
         if (iv.Length != 12)
         {
             throw new ArgumentException("TLS 1.3 nonces start from a 12-byte IV.", nameof(iv));
@@ -96,8 +98,9 @@ internal sealed class TlsRecordProtector : IDisposable
         Open(key, withTrailer: true);
     }
 
-    private TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool tls12)
+    private TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool tls12, bool requireFips = false)
     {
+        _requireFips = requireFips;
         _suite = suite;
         _isTls12 = tls12;
         _keyUpdateAfter = ulong.MaxValue;
@@ -140,12 +143,17 @@ internal sealed class TlsRecordProtector : IDisposable
         bool bulkEligible = false;
         if (_suite == TlsAeadSuite.ChaCha20Poly1305)
         {
+            if (_requireFips)
+            {
+                throw new NotSupportedException("ChaCha20-Poly1305 is not allowed under FIPS policy.");
+            }
+
             chacha = new ChaCha20Poly1305(key);
         }
         else
         {
             (managed, platform) = OpenAes(key);
-            if (managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+            if (managed is null && ManagedAesGcm.IsSupported && !_requireFips && !FipsEnvironment.IsEnabled())
             {
                 trailer = ManagedAesGcm.Create(key);
             }
@@ -210,12 +218,17 @@ internal sealed class TlsRecordProtector : IDisposable
     {
         if (_suite == TlsAeadSuite.ChaCha20Poly1305)
         {
+            if (_requireFips)
+            {
+                throw new NotSupportedException("ChaCha20-Poly1305 is not allowed under FIPS policy.");
+            }
+
             _chacha = new ChaCha20Poly1305(key);
             return;
         }
 
         (_managed, _aes) = OpenAes(key);
-        if (withTrailer && _managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+        if (withTrailer && _managed is null && ManagedAesGcm.IsSupported && !_requireFips && !FipsEnvironment.IsEnabled())
         {
             _trailer = ManagedAesGcm.Create(key);
         }
@@ -238,7 +251,7 @@ internal sealed class TlsRecordProtector : IDisposable
         _bulkEligible = false;
     }
 
-    internal static TlsRecordProtector CreateTls12(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
+    internal static TlsRecordProtector CreateTls12(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool requireFips = false)
     {
         int expectedKey = suite == TlsAeadSuite.Aes128Gcm ? 16 : 32;
         if (key.Length != expectedKey)
@@ -252,12 +265,14 @@ internal sealed class TlsRecordProtector : IDisposable
             throw new ArgumentException("TLS 1.2 fixed IV length does not match the suite.", nameof(iv));
         }
 
-        return new TlsRecordProtector(suite, key, iv, tls12: true);
+        return new TlsRecordProtector(suite, key, iv, tls12: true, requireFips);
     }
 
     internal ulong Sequence => _sequence;
 
     internal bool IsTls12 => _isTls12;
+
+    internal bool UsesManagedAead => _managed is not null || _trailer is not null;
 
     /// <summary>The AEAD suite this protector was built for.</summary>
     internal TlsAeadSuite Suite => _suite;
@@ -729,9 +744,9 @@ internal sealed class TlsRecordProtector : IDisposable
     /// </summary>
     internal AesGcm? BulkCipher => Volatile.Read(ref _bulk);
 
-    private static (ManagedAesGcm? Managed, AesGcm? Platform) OpenAes(ReadOnlySpan<byte> key)
+    private (ManagedAesGcm? Managed, AesGcm? Platform) OpenAes(ReadOnlySpan<byte> key)
     {
-        ManagedAesGcm? managed = ManagedAesGcm.TryCreate(key);
+        ManagedAesGcm? managed = _requireFips || FipsEnvironment.IsEnabled() ? null : ManagedAesGcm.TryCreate(key);
         return managed is not null ? (managed, null) : (null, new AesGcm(key, TagLength));
     }
 

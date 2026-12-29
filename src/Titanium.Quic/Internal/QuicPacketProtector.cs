@@ -25,40 +25,50 @@ internal sealed class QuicPacketProtector : IDisposable
     private readonly byte[] _nonceScratch = new byte[12];
     private bool _disposed;
 
-    private QuicPacketProtector(QuicProtection protection, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
+    private QuicPacketProtector(QuicProtection protection, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection, bool requireFips = false)
     {
+        bool fips = requireFips || FipsEnvironment.IsEnabled();
         if (protection.Cipher == QuicPacketCipher.ChaCha20Poly1305)
         {
+            if (fips)
+            {
+                throw new NotSupportedException("ChaCha20-Poly1305 is not allowed under FIPS policy.");
+            }
+
             _chacha = new ChaCha20Poly1305(key);
         }
         else
         {
-            // The managed AES-GCM is a 16-byte-key implementation, so AES-256-GCM uses the platform cipher.
-            _managed = protection.Cipher == QuicPacketCipher.Aes128Gcm ? ManagedAesGcm.TryCreate(key) : null;
-            if (_managed is not null)
+            if (!fips)
             {
-                // EVP sealing sits in front of the managed cipher. Opening stays managed. AES-256-GCM, ChaCha20
-                // and header protection are unchanged. A missing or unusable libcrypto leaves _openssl null.
-                _openssl = OpenSslAesGcm.TryCreate(key);
+                // The managed AES-GCM is a 16-byte-key implementation, so AES-256-GCM uses the platform cipher.
+                _managed = protection.Cipher == QuicPacketCipher.Aes128Gcm ? ManagedAesGcm.TryCreate(key) : null;
+                if (_managed is not null)
+                {
+                    // EVP sealing sits in front of the managed cipher. Opening stays managed. AES-256-GCM, ChaCha20
+                    // and header protection are unchanged. A missing or unusable libcrypto leaves _openssl null.
+                    _openssl = OpenSslAesGcm.TryCreate(key);
+                }
             }
-            else
+
+            if (_managed is null)
             {
                 _aead = new AesGcm(key, 16);
             }
         }
 
         iv.CopyTo(_iv);
-        _header = new QuicHeaderProtection(protection.HeaderCipher, headerProtection);
+        _header = new QuicHeaderProtection(protection.HeaderCipher, headerProtection, fips);
     }
 
-    internal static QuicPacketProtector FromInitial(ReadOnlySpan<byte> destinationConnectionId, bool client)
+    internal static QuicPacketProtector FromInitial(ReadOnlySpan<byte> destinationConnectionId, bool client, bool requireFips = false)
     {
         Span<byte> secret = stackalloc byte[32];
         Span<byte> key = stackalloc byte[16];
         Span<byte> iv = stackalloc byte[12];
         Span<byte> header = stackalloc byte[16];
         QuicInitial.Derive(destinationConnectionId, client, secret, key, iv, header);
-        var protector = new QuicPacketProtector(QuicProtection.Initial, key, iv, header);
+        var protector = new QuicPacketProtector(QuicProtection.Initial, key, iv, header, requireFips);
         CryptographicOperations.ZeroMemory(secret);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(header);
@@ -72,14 +82,15 @@ internal sealed class QuicPacketProtector : IDisposable
     /// </summary>
     /// <param name="trafficSecret">The traffic secret of the negotiated suite.</param>
     /// <param name="protection">The negotiated suite.</param>
-    internal static QuicPacketProtector FromSecret(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection)
+    /// <param name="requireFips">True when the effective policy requires FIPS-approved platform crypto only.</param>
+    internal static QuicPacketProtector FromSecret(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection, bool requireFips = false)
     {
         ReadOnlySpan<byte> secret = trafficSecret.Length > protection.HashLength ? trafficSecret[..protection.HashLength] : trafficSecret;
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
         Span<byte> header = stackalloc byte[32];
         QuicInitial.DeriveTraffic(protection.Hash, secret, key[..protection.KeyLength], iv, header[..protection.KeyLength]);
-        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, header[..protection.KeyLength]);
+        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, header[..protection.KeyLength], requireFips);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(header);
         return protector;
@@ -89,14 +100,15 @@ internal sealed class QuicPacketProtector : IDisposable
     /// <param name="trafficSecret">The updated traffic secret.</param>
     /// <param name="protection">The negotiated suite.</param>
     /// <param name="headerProtection">The header protection key installed with the first protector of this level.</param>
-    internal static QuicPacketProtector FromTraffic(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection, ReadOnlySpan<byte> headerProtection)
+    /// <param name="requireFips">True when the effective policy requires FIPS-approved platform crypto only.</param>
+    internal static QuicPacketProtector FromTraffic(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection, ReadOnlySpan<byte> headerProtection, bool requireFips = false)
     {
         ReadOnlySpan<byte> secret = trafficSecret.Length > protection.HashLength ? trafficSecret[..protection.HashLength] : trafficSecret;
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
         TlsHkdf.ExpandLabel(protection.Hash, secret, "quic key"u8, ReadOnlySpan<byte>.Empty, key[..protection.KeyLength]);
         TlsHkdf.ExpandLabel(protection.Hash, secret, "quic iv"u8, ReadOnlySpan<byte>.Empty, iv);
-        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, headerProtection);
+        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, headerProtection, requireFips);
         CryptographicOperations.ZeroMemory(key);
         return protector;
     }
@@ -438,6 +450,9 @@ internal sealed class QuicPacketProtector : IDisposable
 
     /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>
     internal bool UsesManagedAead => _managed is not null;
+
+    /// <summary>True when this protector uses the platform AES header protection rather than the managed block.</summary>
+    internal bool UsesPlatformHeaderProtection => _header.UsesPlatformHeaderProtection;
 
     /// <summary>True when this protector seals AES-128-GCM through the system libcrypto EVP path.</summary>
     internal bool UsesOpenSslAead => _openssl is not null;
