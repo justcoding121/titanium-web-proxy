@@ -127,10 +127,18 @@ public sealed class ManagedQuicStreamPoolRebindTests
         await using Pair pair = await Pair.OpenAsync(cancel.Token);
         QuicConnectionSession session = pair.Client.SessionForTest;
         FieldInfo fastLimit = typeof(QuicConnectionSession).GetField("_fastBidiLimit", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        fastLimit.SetValue(session, 0L);
+        Task<ManagedQuicStream>? parked = null;
 
-        Task<ManagedQuicStream> waiter = pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token).AsTask();
-        Assert.IsFalse(waiter.IsCompleted, "the open parked because the published fast limit was zero");
+        // Clear the published limit and start the open while holding the connection gate. A post-handshake datagram cannot
+        // republish the limit or release the waiter until the gate drops, so the open deterministically parks on the stale
+        // zero limit instead of racing the receive loop.
+        session.RunWithGate(() =>
+        {
+            fastLimit.SetValue(session, 0L);
+            parked = pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token).AsTask();
+            Assert.IsFalse(parked.IsCompleted, "the open parked because the published fast limit was zero");
+        });
+        Task<ManagedQuicStream> waiter = parked!;
 
         ManagedQuicStream serverStream = await pair.Server.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await serverStream.WriteAsync(new byte[] { 7 }, cancel.Token);

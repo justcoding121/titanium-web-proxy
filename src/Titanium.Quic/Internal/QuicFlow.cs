@@ -508,9 +508,26 @@ internal sealed class QuicFlow
 
         if (streamId is ulong id && maxStreamData is ulong streamLimit)
         {
-            if (ReceiveOnly(id) || (LocallyInitiated(id) && !_streams.ContainsKey(id)))
+            if (ReceiveOnly(id))
             {
                 return false;
+            }
+
+            if (LocallyInitiated(id) && !_streams.ContainsKey(id))
+            {
+                // A MAX_STREAM_DATA for a locally initiated stream this endpoint already retired has nothing left to
+                // send, so the credit is dropped rather than reopening the stream (RFC 9000 section 19.10). A local id
+                // this endpoint never allocated is a peer error, and one the fast open path claimed but has not ingested
+                // yet falls through and is opened below.
+                if (IsRetired(id))
+                {
+                    return true;
+                }
+
+                if (!AllocatedLocally(id))
+                {
+                    return false;
+                }
             }
 
             // The peer's stream may have retired on this side: the FIN went out and the peer's FIN was read. There is nothing

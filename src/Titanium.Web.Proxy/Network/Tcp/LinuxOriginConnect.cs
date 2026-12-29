@@ -13,7 +13,7 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// </summary>
 internal static class LinuxOriginConnect
 {
-    /// <summary>Test seam that runs after the connect poll and before the epoll wait, with the pre-poll write epoch.</summary>
+    /// <summary>Test seam that runs after the connect poll and before the epoll wait, with the pre-registration write epoch.</summary>
     internal static Action<LinuxEpollEngine.Registration, int>? AfterPollBeforeWaitForTest;
 
     /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
@@ -51,20 +51,14 @@ internal static class LinuxOriginConnect
                 // Non-blocking in-progress: fall through to the poll loop below.
             }
 
-            if (FailRegisterForTest
-                || !LinuxEpollEngine.TryRegister(socket, out LinuxEpollEngine.Registration? registration)
-                || registration == null)
-            {
-                // The connect is already in progress. A second ConnectAsync on this socket is not valid.
-                await WaitWithoutEngineAsync(socket, cancellationToken).ConfigureAwait(false);
-            }
-            else
+            if (!FailRegisterForTest
+                && LinuxEpollEngine.TryRegister(socket, out LinuxEpollEngine.Registration? registration, out int epoch)
+                && registration != null)
             {
                 try
                 {
-                    // Capture the epoch before the poll. An edge that arrives after the poll then
-                    // advances this value, and the wait parks on the captured epoch rather than the new one.
-                    int epoch = registration.WriteEpoch;
+                    // The epoch was captured before the fd was watched. Any edge handled since
+                    // registration advances it, and the wait parks on the captured epoch rather than the new one.
                     bool ready = socket.Poll(0, SelectMode.SelectWrite) || socket.Poll(0, SelectMode.SelectError);
                     AfterPollBeforeWaitForTest?.Invoke(registration, epoch);
                     if (!ready || AfterPollBeforeWaitForTest != null)
@@ -76,6 +70,11 @@ internal static class LinuxOriginConnect
                 {
                     registration.Dispose();
                 }
+            }
+            else
+            {
+                // The connect is already in progress. A second ConnectAsync on this socket is not valid.
+                await WaitWithoutEngineAsync(socket, cancellationToken).ConfigureAwait(false);
             }
 
             int error = (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
