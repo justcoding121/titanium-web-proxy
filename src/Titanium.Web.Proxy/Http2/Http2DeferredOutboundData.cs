@@ -26,19 +26,34 @@ internal sealed class Http2DeferredOutboundData
     /// </summary>
     internal const int HardMaxDeferredBytesPerStream = (4 * 1024 * 1024) + (16 * 1024);
 
+    /// <summary>
+    ///     Connection-wide parked DATA budget shared by every stream in this direction. Bounds aggregate
+    ///     deferred memory when many streams park at once; excess triggers <c>RST_STREAM(ENHANCE_YOUR_CALM)</c>
+    ///     and all rented buffers are returned by the caller / <see cref="CancelStream" />.
+    /// </summary>
+    internal const int HardMaxDeferredBytesPerConnection = 4 * 1024 * 1024;
+
     private const int CoalesceTarget = 16 * 1024;
 
     private readonly int maxDeferredBytes;
+    private readonly int maxDeferredBytesPerConnection;
     private readonly System.Threading.Lock gate = new();
 
-    internal Http2DeferredOutboundData(int maxDeferredBytesPerStream = HardMaxDeferredBytesPerStream)
+    internal Http2DeferredOutboundData(int maxDeferredBytesPerStream = HardMaxDeferredBytesPerStream,
+        int maxDeferredBytesPerConnection = HardMaxDeferredBytesPerConnection)
     {
         maxDeferredBytes = maxDeferredBytesPerStream > 0
             ? maxDeferredBytesPerStream
             : HardMaxDeferredBytesPerStream;
+        this.maxDeferredBytesPerConnection = maxDeferredBytesPerConnection > 0
+            ? maxDeferredBytesPerConnection
+            : HardMaxDeferredBytesPerConnection;
     }
     // LinkedList so a partial drain can AddFirst the remainder without reordering later frames.
     private readonly Dictionary<int, LinkedList<PendingFrame>> byStream = new();
+    // O(1) per-stream parked payload bytes and their connection-wide sum, updated under gate.
+    private readonly Dictionary<int, int> queuedBytesByStream = new();
+    private int totalQueuedBytes;
     private readonly List<int> roundRobinOrder = new();
     // Stream ids whose END_STREAM frame is already on the writer, including after the queue
     // hits zero. Cleared by CancelStream. Lets a concurrent RST observe "response still in flight"
@@ -87,6 +102,25 @@ internal sealed class Http2DeferredOutboundData
         lock (gate)
         {
             return byStream.TryGetValue(streamId, out var q) ? q.Count : 0;
+        }
+    }
+
+    /// <summary>Parked payload bytes currently waiting for stream <paramref name="streamId" />.</summary>
+    public int QueuedBytes(int streamId)
+    {
+        lock (gate)
+        {
+            return queuedBytesByStream.TryGetValue(streamId, out var bytes) ? bytes : 0;
+        }
+    }
+
+    /// <summary>Parked payload bytes currently waiting across every stream on this direction.</summary>
+    public int TotalQueuedBytes
+    {
+        get
+        {
+            lock (gate)
+                return totalQueuedBytes;
         }
     }
 
@@ -226,6 +260,11 @@ internal sealed class Http2DeferredOutboundData
     {
         lock (gate)
         {
+            queuedBytesByStream.TryGetValue(streamId, out var streamQueuedBytes);
+            if (streamQueuedBytes + payloadLength > maxDeferredBytes
+                || totalQueuedBytes + payloadLength > maxDeferredBytesPerConnection)
+                return false;
+
             if (!byStream.TryGetValue(streamId, out var q))
             {
                 q = new LinkedList<PendingFrame>();
@@ -250,18 +289,44 @@ internal sealed class Http2DeferredOutboundData
                     ArrayPool<byte>.Shared.Return(last.Rented);
                     ArrayPool<byte>.Shared.Return(rented);
                     lastNode.Value = new PendingFrame(merged, 0, combined, endStream: false);
+                    NoteQueuedBytes(streamId, payloadLength, streamQueuedBytes);
                     return true;
                 }
             }
 
-            var queuedBytes = 0;
-            foreach (var pending in q)
-                queuedBytes += pending.PayloadLength;
-            if (queuedBytes + payloadLength > maxDeferredBytes || q.Count >= HardMaxFramesPerStream)
+            if (q.Count >= HardMaxFramesPerStream)
                 return false;
 
             q.AddLast(new PendingFrame(rented, offset, payloadLength, endStream));
+            NoteQueuedBytes(streamId, payloadLength, streamQueuedBytes);
             return true;
+        }
+    }
+
+    /// <summary>Updates O(1) per-stream and connection parked byte totals. Caller holds <see cref="gate"/>.</summary>
+    private void NoteQueuedBytes(int streamId, int delta, int currentStreamBytes)
+    {
+        if (delta <= 0)
+            return;
+
+        queuedBytesByStream[streamId] = currentStreamBytes + delta;
+        totalQueuedBytes += delta;
+    }
+
+    /// <summary>Subtracts bytes that left the queue. Caller holds <see cref="gate"/>.</summary>
+    private void NoteDequeuedBytes(int streamId, int delta)
+    {
+        if (delta <= 0)
+            return;
+
+        totalQueuedBytes -= delta;
+        if (queuedBytesByStream.TryGetValue(streamId, out var current))
+        {
+            var remaining = current - delta;
+            if (remaining > 0)
+                queuedBytesByStream[streamId] = remaining;
+            else
+                queuedBytesByStream.Remove(streamId);
         }
     }
 
@@ -276,6 +341,8 @@ internal sealed class Http2DeferredOutboundData
             creditRoutes.Remove(streamId);
             if (!byStream.Remove(streamId, out q))
                 return;
+            if (queuedBytesByStream.Remove(streamId, out var queuedForStream))
+                totalQueuedBytes -= queuedForStream;
             roundRobinOrder.Remove(streamId);
             if (roundRobinIndex >= roundRobinOrder.Count)
                 roundRobinIndex = 0;
@@ -384,6 +451,7 @@ internal sealed class Http2DeferredOutboundData
 
                 idlePasses = 0;
                 q.RemoveFirst();
+                NoteDequeuedBytes(streamId, reserved);
 
                 var remaining = pending.PayloadLength - reserved;
                 var endStreamNow = pending.EndStream && remaining == 0;

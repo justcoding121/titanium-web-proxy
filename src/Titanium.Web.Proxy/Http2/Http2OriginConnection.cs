@@ -878,7 +878,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     /// <summary>
     ///     Re-grants flow-control credit for DATA frame on-wire payload (RFC 9113 §6.9). Batched at
-    ///     <see cref="Http2Helper.ReceiveCreditBatchThreshold" /> (half of the 2 MiB stream window),
+    ///     <see cref="Http2Helper.OriginResponseReceiveCreditBatchThreshold" /> (half of the 256 KiB origin-response stream window),
     ///     matching <see cref="Http2Helper" /> so credit is not drip-fed under the write lock per frame.
     /// </summary>
     private Task GrantReceiveCreditAsync(int streamId, int bytes, bool forceFlush, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
@@ -897,10 +897,10 @@ internal sealed partial class Http2OriginConnection : IDisposable
         }
 
         var flushConnection = forceFlush
-                              || pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold;
+                              || pendingConnectionReceiveCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold;
         var flushStream = forceFlush
                           || (pendingStreamReceiveCredit.TryGetValue(streamId, out var streamCredit)
-                              && streamCredit >= Http2Helper.ReceiveCreditBatchThreshold);
+                              && streamCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold);
 
         if (!flushConnection && !flushStream)
             return Task.CompletedTask;
@@ -940,9 +940,9 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     /// <summary>
     ///     Returns stream-window credit for body bytes the consumer has copied out. Single consumer per
-    ///     stream; the batch threshold matches <see cref="Http2Helper.ReceiveCreditBatchThreshold"/>.
+    ///     stream; the batch threshold matches <see cref="Http2Helper.OriginResponseReceiveCreditBatchThreshold"/>.
     ///     Worst-case buffered bytes are <c>MaxConcurrentStreamsPerConnection</c> (default 1000) times the
-    ///     2 MiB stream window.
+    ///     256 KiB origin-response stream window.
     /// </summary>
     private void OnOriginBodyConsumed(int streamId, PendingStream pending, int bytes)
     {
@@ -958,14 +958,14 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
         if (grant <= 0) return;
         var pendingCredit = Interlocked.Add(ref pending.UnflushedStreamCredit, grant);
-        if (pendingCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+        if (pendingCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold)
             FlushOriginStreamCredit(streamId, pending, force: false);
     }
 
     private void ReturnOriginStreamCredit(int streamId, PendingStream pending, int bytes)
     {
         var pendingCredit = Interlocked.Add(ref pending.UnflushedStreamCredit, bytes);
-        if (pendingCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+        if (pendingCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold)
             FlushOriginStreamCredit(streamId, pending, force: false);
     }
 
@@ -983,7 +983,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
         {
             var amount = Volatile.Read(ref pending.UnflushedStreamCredit);
             if (amount <= 0) return;
-            if (!force && amount < Http2Helper.ReceiveCreditBatchThreshold) return;
+            if (!force && amount < Http2Helper.OriginResponseReceiveCreditBatchThreshold) return;
             if (Interlocked.CompareExchange(ref pending.UnflushedStreamCredit, 0, amount) != amount)
                 continue;
             if (StreamTableContains(streamId))
@@ -1221,7 +1221,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                                     if (length > 0)
                                         pendingConnectionReceiveCredit += length;
                                     pendingStreamReceiveCredit.Remove(streamId);
-                                    if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+                                    if (pendingConnectionReceiveCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold)
                                     {
                                         await GrantReceiveCreditAsync(0, 0, forceFlush: true, cancellationToken)
                                             .ConfigureAwait(false);
@@ -1353,7 +1353,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                             {
                                 if (length > 0)
                                     pendingConnectionReceiveCredit += length;
-                                if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+                                if (pendingConnectionReceiveCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold)
                                     await FlushConnectionReceiveCreditAsync().ConfigureAwait(false);
                                 if ((flags & Http2FrameFlag.EndStream) != 0)
                                 {
@@ -1370,7 +1370,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                                 if (length > 0)
                                     pendingConnectionReceiveCredit += length;
                                 pendingStreamReceiveCredit.Remove(streamId);
-                                if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+                                if (pendingConnectionReceiveCredit >= Http2Helper.OriginResponseReceiveCreditBatchThreshold)
                                 {
                                     await GrantReceiveCreditAsync(0, 0, forceFlush: true, cancellationToken)
                                         .ConfigureAwait(false);

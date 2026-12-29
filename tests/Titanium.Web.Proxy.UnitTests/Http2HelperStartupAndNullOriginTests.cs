@@ -33,7 +33,7 @@ public class Http2HelperStartupAndNullOriginTests
 
         var initialWindowId = (wire[21] << 8) | wire[22];
         Assert.AreEqual((int)Http2SettingsId.InitialWindowSize, initialWindowId);
-        Assert.AreEqual(Http2Helper.ClientInitialStreamWindowSize,
+        Assert.AreEqual(Http2Helper.OriginResponseStreamWindowSize,
             (wire[23] << 24) | (wire[24] << 16) | (wire[25] << 8) | wire[26]);
 
         var maxHeaderListId = (wire[27] << 8) | wire[28];
@@ -42,7 +42,7 @@ public class Http2HelperStartupAndNullOriginTests
 
         Assert.AreEqual((byte)Http2FrameType.WindowUpdate, wire[36]);
         var increment = (wire[42] << 24) | (wire[43] << 16) | (wire[44] << 8) | wire[45];
-        Assert.AreEqual(Http2Helper.InitialConnectionWindowIncrement, increment);
+        Assert.AreEqual(Http2Helper.OriginResponseConnectionWindowIncrement, increment);
     }
 
     [TestMethod]
