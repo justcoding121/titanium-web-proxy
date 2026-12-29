@@ -781,6 +781,7 @@ public sealed class ManagedQuicStream : Stream
         lock (_readGate)
         {
             _generation++;
+            _drainedGeneration = -1;
             first = _parked;
             more = _parkedMore;
             _parked = null;

@@ -65,6 +65,109 @@ public sealed class ManagedQuicStreamPoolRebindTests
     }
 
     [TestMethod]
+    [Timeout(20000)]
+    public async Task FastClaimKeepsCoreLocalBidiAllocatedWithoutACatchUp()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Pair pair = await Pair.OpenAsync(cancel.Token);
+        QuicConnectionSession session = pair.Client.SessionForTest;
+
+        Assert.IsTrue(session.TryClaimClientBidirectional(out long first));
+        Assert.IsTrue(session.TryClaimClientBidirectional(out long second));
+        Assert.AreEqual(0L, first);
+        Assert.AreEqual(4L, second);
+        Assert.AreEqual(2UL, session.CoreForTest.LocalBidirectionalAllocated,
+            "the lock-free claim published the local bidirectional count to the core");
+
+        session.RunWithGate(() =>
+        {
+            InjectStream(session.CoreForTest, 0, [7, 8], fin: true);
+            InjectStopSending(session.CoreForTest, 4);
+        });
+        Assert.IsFalse(session.CoreForTest.IsClosed,
+            "inbound frames for claimed local streams are accepted without an explicit catch-up");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task FinishOnlyFastClaimedStreamAcceptsThePeerReply()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Pair pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream clientStream = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        Assert.AreEqual(0L, clientStream.Id);
+        await clientStream.CompleteWritesAsync(cancel.Token);
+
+        ManagedQuicStream serverStream = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+        Assert.AreEqual(0L, serverStream.Id);
+        Assert.AreEqual(0, await serverStream.ReadAsync(new byte[1], cancel.Token), "the FIN-only stream ends at the peer");
+
+        byte[] reply = [9, 8, 7];
+        await serverStream.WriteAsync(reply, cancel.Token);
+        await serverStream.CompleteWritesAsync(cancel.Token);
+        byte[] received = new byte[reply.Length];
+        int read = 0;
+        while (read < received.Length)
+        {
+            int count = await clientStream.ReadAsync(received.AsMemory(read), cancel.Token);
+            Assert.IsTrue(count > 0, "the peer reply arrived");
+            read += count;
+        }
+
+        CollectionAssert.AreEqual(reply, received);
+        Assert.AreEqual(0, await clientStream.ReadAsync(new byte[1], cancel.Token));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task StaleFastBidiLimitIsRepublishedAndWakesACreditWaiter()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Pair pair = await Pair.OpenAsync(cancel.Token);
+        QuicConnectionSession session = pair.Client.SessionForTest;
+        FieldInfo fastLimit = typeof(QuicConnectionSession).GetField("_fastBidiLimit", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        fastLimit.SetValue(session, 0L);
+
+        Task<ManagedQuicStream> waiter = pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token).AsTask();
+        Assert.IsFalse(waiter.IsCompleted, "the open parked because the published fast limit was zero");
+
+        ManagedQuicStream serverStream = await pair.Server.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await serverStream.WriteAsync(new byte[] { 7 }, cancel.Token);
+        await serverStream.CompleteWritesAsync(cancel.Token);
+
+        ManagedQuicStream opened = await waiter.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(0L, opened.Id);
+        Assert.IsTrue(pair.Client.ClientBidirectionalCreditRemaining() > 0, "the peer's credit is published again");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task NotifyAfterADrainedReadPullsNewBytesAndTheFin()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Pair pair = await Pair.OpenAsync(cancel.Token);
+        ManagedQuicStream clientStream = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        ManagedQuicStream serverStream = await pair.Server.AcceptInboundStreamAsync(cancel.Token);
+
+        await serverStream.WriteAsync(new byte[] { 0x61 }, cancel.Token);
+        byte[] first = new byte[1];
+        Assert.AreEqual(1, await clientStream.ReadAsync(first, cancel.Token));
+        Assert.AreEqual((byte)0x61, first[0]);
+
+        byte[] second = new byte[1];
+        Task<int> parked = clientStream.ReadAsync(second, cancel.Token).AsTask();
+        await Task.Delay(30, cancel.Token);
+        Assert.IsFalse(parked.IsCompleted, "the read parked at the drained generation");
+
+        await serverStream.WriteAsync(new byte[] { 0x62 }, cancel.Token);
+        await serverStream.CompleteWritesAsync(cancel.Token);
+        Assert.AreEqual(1, await parked.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        Assert.AreEqual((byte)0x62, second[0]);
+        Assert.AreEqual(0, await clientStream.ReadAsync(new byte[1], cancel.Token), "the FIN ends the stream");
+    }
+
+    [TestMethod]
     public void TryScrubForPoolRejectsAnEmptyParkedMoreListSoTheShellIsNotRecycled()
     {
         using var core = new QuicConnectionCore();
@@ -117,6 +220,19 @@ public sealed class ManagedQuicStreamPoolRebindTests
             Data = data,
         };
         int written = QuicFrameWriter.Write(in stream, default, frame);
+        core.InjectApplicationPayload(frame[..written]);
+    }
+
+    private static void InjectStopSending(QuicConnectionCore core, ulong streamId)
+    {
+        Span<byte> frame = stackalloc byte[64];
+        var stop = new QuicFrame
+        {
+            Kind = QuicFrameKind.StopSending,
+            StreamId = streamId,
+            ErrorCode = 0,
+        };
+        int written = QuicFrameWriter.Write(in stop, default, frame);
         core.InjectApplicationPayload(frame[..written]);
     }
 
