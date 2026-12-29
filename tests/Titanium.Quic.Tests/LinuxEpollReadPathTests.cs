@@ -197,7 +197,7 @@ public sealed class LinuxEpollReadPathTests
         ValueTask<int> parked = registration.ReadAsync(buffer, cts.Token);
         Assert.IsFalse(parked.IsCompleted, "a short read with the peer still open must park");
         cts.Cancel();
-        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await parked);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await parked);
     }
 
     [TestMethod]
@@ -284,7 +284,7 @@ public sealed class LinuxEpollReadPathTests
         Assert.IsTrue(slot.Epoch > epoch);
         slot.Next = LinuxEpollEngine.IoStep.Park;
         slot.Readable = false;
-        _ = slot.Park(new byte[4], CancellationToken.None);
+        _ = slot.Park(new byte[4], CancellationToken.None).AsTask();
         Assert.IsTrue(slot.Reads.IsDirect);
         Assert.IsTrue(slot.Reads.Note(ref slot.Epoch, ref slot.Readable));
         Assert.IsFalse(slot.Reads.IsDirect);
@@ -396,7 +396,7 @@ public sealed class LinuxEpollReadPathTests
         slot.Waiter = LinuxEpollEngine.WaitOp.Rent();
         try
         {
-            Assert.ThrowsExactly<InvalidOperationException>(() => slot.Park(new byte[4], CancellationToken.None));
+            Assert.ThrowsExactly<InvalidOperationException>(() => slot.Park(new byte[4], CancellationToken.None).AsTask());
         }
         finally
         {

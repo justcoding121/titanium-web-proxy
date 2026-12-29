@@ -21,6 +21,7 @@ namespace Titanium.Cli.Tests;
 public class ProxyAuthConfigApplierTests
 {
     private const string Realm = "TitaniumProxy";
+    private static readonly string[] MissingFiles = ["missing-users.txt", "missing-tokens.txt", "missing-ha1.txt"];
 
     [TestMethod]
     public void Apply_NullSection_LeavesCallbacksUnset()
@@ -485,7 +486,6 @@ public class ProxyAuthConfigApplierTests
         });
 
         Assert.AreEqual(3, errors.Count, string.Join(" | ", errors));
-        CollectionAssert.AreEquivalent(
-            new[] { "missing-users.txt", "missing-tokens.txt", "missing-ha1.txt" }, visited);
+        CollectionAssert.AreEquivalent(MissingFiles, visited);
     }
 }

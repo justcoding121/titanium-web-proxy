@@ -1,3 +1,4 @@
+using System;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 
@@ -82,6 +83,12 @@ public class SystemProxyPacHelperTests
     [TestMethod]
     public void HasActivePacScript_DoesNotThrowOnAnyHost()
     {
-        _ = SystemProxyPacHelper.HasActivePacScript();
+        bool result = SystemProxyPacHelper.HasActivePacScript();
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS())
+        {
+            Assert.IsFalse(result, "Only Windows and macOS carry PAC settings.");
+        }
+
+        Assert.AreEqual(result, SystemProxyPacHelper.HasActivePacScript(), "Repeated probes must agree.");
     }
 }
