@@ -196,47 +196,65 @@ internal sealed class QuicCompactSentRing
 
         if (_ascending)
         {
-            ulong smallest = 0;
-            for (int i = 0; i < rangeCount; i++)
-            {
-                ulong rangeStart;
-                ulong rangeEnd;
-                if (i == 0)
-                {
-                    rangeEnd = largest;
-                    rangeStart = largest - ranges[0].Length;
-                }
-                else
-                {
-                    if (ranges[i].Gap + 2 > smallest)
-                    {
-                        break;
-                    }
-
-                    rangeEnd = smallest - ranges[i].Gap - 2;
-                    if (ranges[i].Length > rangeEnd)
-                    {
-                        break;
-                    }
-
-                    rangeStart = rangeEnd - ranges[i].Length;
-                }
-
-                if (rangeStart <= rangeEnd)
-                {
-                    AcknowledgeRange(rangeStart, rangeEnd);
-                    if (_count == 0)
-                    {
-                        return;
-                    }
-                }
-
-                smallest = rangeStart;
-            }
-
+            AcknowledgeAscending(largest, ranges, rangeCount);
             return;
         }
 
+        AcknowledgeUnordered(largest, ranges, rangeCount);
+    }
+
+    private void AcknowledgeAscending(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount)
+    {
+        ulong smallest = 0;
+        for (int i = 0; i < rangeCount; i++)
+        {
+            if (!TryNextAckRange(largest, ranges, i, smallest, out ulong rangeStart, out ulong rangeEnd))
+            {
+                break;
+            }
+
+            if (rangeStart <= rangeEnd)
+            {
+                AcknowledgeRange(rangeStart, rangeEnd);
+                if (_count == 0)
+                {
+                    return;
+                }
+            }
+
+            smallest = rangeStart;
+        }
+    }
+
+    private static bool TryNextAckRange(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int index, ulong smallest, out ulong rangeStart, out ulong rangeEnd)
+    {
+        if (index == 0)
+        {
+            rangeEnd = largest;
+            rangeStart = largest - ranges[0].Length;
+            return true;
+        }
+
+        if (ranges[index].Gap + 2 > smallest)
+        {
+            rangeStart = 0;
+            rangeEnd = 0;
+            return false;
+        }
+
+        rangeEnd = smallest - ranges[index].Gap - 2;
+        if (ranges[index].Length > rangeEnd)
+        {
+            rangeStart = 0;
+            return false;
+        }
+
+        rangeStart = rangeEnd - ranges[index].Length;
+        return true;
+    }
+
+    private void AcknowledgeUnordered(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount)
+    {
         long limit = _end;
         for (long pos = _start; pos < limit; pos++)
         {
@@ -246,13 +264,15 @@ internal sealed class QuicCompactSentRing
                 continue;
             }
 
-            if (AckContains(slot.Number, largest, ranges, rangeCount))
+            if (!AckContains(slot.Number, largest, ranges, rangeCount))
             {
-                RemoveAt(pos);
-                if (_count == 0)
-                {
-                    return;
-                }
+                continue;
+            }
+
+            RemoveAt(pos);
+            if (_count == 0)
+            {
+                return;
             }
         }
     }

@@ -179,7 +179,7 @@ public sealed class QuicCompactSealFastPathTests
         try
         {
             Assert.IsTrue(batch.IsActive);
-            Assert.IsFalse(batch.TryEncryptCompact(new byte[11], headers, headerBytes, 0, send, 0, payload.Length, ciphertext, tag, header));
+            Assert.IsFalse(batch.TryEncryptCompact(new OpenSslAesGcm.CompactEncryptInput { Nonce = new byte[11], HeaderBuffer = headers, HeaderLength = headerBytes, StreamId = 0, Send = send, Offset = 0, PayloadLength = payload.Length, Ciphertext = ciphertext, Tag = tag, Header = header }));
             Assert.IsTrue(gcm.Failed);
         }
         finally
@@ -191,7 +191,7 @@ public sealed class QuicCompactSealFastPathTests
         OpenSslAesGcm.EncryptBatch secondBatch = second.BeginEncryptBatch();
         try
         {
-            Assert.IsFalse(secondBatch.TryEncryptCompact(nonce, headers, headerBytes, 0, send, 0, payload.Length, new byte[2], tag, header));
+            Assert.IsFalse(secondBatch.TryEncryptCompact(new OpenSslAesGcm.CompactEncryptInput { Nonce = nonce, HeaderBuffer = headers, HeaderLength = headerBytes, StreamId = 0, Send = send, Offset = 0, PayloadLength = payload.Length, Ciphertext = new byte[2], Tag = tag, Header = header }));
             Assert.IsTrue(second.Failed);
         }
         finally
@@ -203,7 +203,7 @@ public sealed class QuicCompactSealFastPathTests
         OpenSslAesGcm.EncryptBatch thirdBatch = third.BeginEncryptBatch();
         try
         {
-            Assert.IsTrue(thirdBatch.TryEncryptCompact(nonce, headers, headerBytes, 0, send, 0, payload.Length, ciphertext, tag, header));
+            Assert.IsTrue(thirdBatch.TryEncryptCompact(new OpenSslAesGcm.CompactEncryptInput { Nonce = nonce, HeaderBuffer = headers, HeaderLength = headerBytes, StreamId = 0, Send = send, Offset = 0, PayloadLength = payload.Length, Ciphertext = ciphertext, Tag = tag, Header = header }));
             Assert.AreEqual(1, third.Seals);
         }
         finally

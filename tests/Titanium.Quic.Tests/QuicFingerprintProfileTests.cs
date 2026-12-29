@@ -48,7 +48,7 @@ public sealed class QuicFingerprintProfileTests
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = TlsFingerprintProfiles.Chrome });
         server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
 
         var sizes = new List<int>();
@@ -86,7 +86,7 @@ public sealed class QuicFingerprintProfileTests
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
         byte[] oversized = Parameters(client: true, match: true, extraParameterBytes: 2400);
-        client.StartClient(Path, ClientId, ServerId, oversized, serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+        client.StartClient(Path, ClientId, ServerId, oversized, new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = TlsFingerprintProfiles.Chrome });
         server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
 
         var sizes = new List<int>();
@@ -122,7 +122,7 @@ public sealed class QuicFingerprintProfileTests
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = TlsFingerprintProfiles.Chrome });
         server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
         Pump(client, server);
 
@@ -219,7 +219,7 @@ public sealed class QuicFingerprintProfileTests
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = TlsFingerprintProfiles.Chrome });
         server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
         byte[] token = [0x71, 0x72, 0x73, 0x74, 0x75];
         server.ArmRetry(token);

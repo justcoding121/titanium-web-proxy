@@ -151,7 +151,7 @@ public sealed class QuicIdleOverflowLiveTests
         byte[] clientId = QuicConnectionSession.NewConnectionId();
         byte[] remoteId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
-        client.StartClient(path, clientId, remoteId, Parameters(clientId, splitHello, idleMs), serverName: "localhost");
+        client.StartClient(path, clientId, remoteId, Parameters(clientId, splitHello, idleMs), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         // The ClientHello already carries the peer value. Drop local enforcement so a missing clamp faults the
         // listener rather than this sender.
         client.SetLocalIdleTimeout(0);

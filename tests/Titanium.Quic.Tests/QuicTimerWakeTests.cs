@@ -254,14 +254,7 @@ public sealed class QuicTimerWakeTests
             core.UseRevocationMode(X509RevocationMode.NoCheck);
             ulong idleMs = idle <= TimeSpan.Zero ? 0UL : (ulong)idle.TotalMilliseconds;
             byte[] localId = QuicConnectionSession.NewConnectionId();
-            core.StartClient(
-                QuicConnectionSession.PathOf(transport.LocalEndpoint, remote),
-                localId,
-                QuicConnectionSession.NewConnectionId(),
-                QuicConnectionSession.Parameters(client: true, localId, 16, 16, idleMs, 0),
-                default,
-                "localhost",
-                QuicConnectionSession.ProtocolNames(null));
+            core.StartClient(QuicConnectionSession.PathOf(transport.LocalEndpoint, remote), localId, QuicConnectionSession.NewConnectionId(), QuicConnectionSession.Parameters(client: true, localId, 16, 16, idleMs, 0), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = QuicConnectionSession.ProtocolNames(null) });
             session.StartClientLoop();
             var connection = new ManagedQuicConnection(session);
             await session.Handshake.WaitAsync(cancellationToken).ConfigureAwait(false);

@@ -1096,23 +1096,9 @@ internal sealed class QuicFlow
     internal bool NoteReset(ulong streamId, ulong finalSize, ulong applicationError, out ulong error)
     {
         error = 0;
-        if (SendOnly(streamId))
+        if (!CheckResetPreconditions(streamId, finalSize, ref error))
         {
-            error = StreamStateError;
-            return false;
-        }
-
-        // A reset that arrives after the stream retired is checked against the recorded final size and then dropped, which is
-        // how RFC 9000 section 4.5 keeps a final size from moving. Reopening the stream would also take a stream slot again.
-        if (!_streams.ContainsKey(streamId) && IsRetired(streamId))
-        {
-            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Size != finalSize)
-            {
-                error = FinalSizeError;
-                return false;
-            }
-
-            return true;
+            return error == 0;
         }
 
         if (!PeerStreamAllowed(streamId, out error))
@@ -1165,6 +1151,29 @@ internal sealed class QuicFlow
         MarkWake(streamId);
         ConsiderRetirement(streamId, stream);
         return true;
+    }
+
+    private bool CheckResetPreconditions(ulong streamId, ulong finalSize, ref ulong error)
+    {
+        if (SendOnly(streamId))
+        {
+            error = StreamStateError;
+            return false;
+        }
+
+        // A reset that arrives after the stream retired is checked against the recorded final size and then dropped, which is
+        // how RFC 9000 section 4.5 keeps a final size from moving. Reopening the stream would also take a stream slot again.
+        if (_streams.ContainsKey(streamId) || !IsRetired(streamId))
+        {
+            return true;
+        }
+
+        if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Size != finalSize)
+        {
+            error = FinalSizeError;
+        }
+
+        return false;
     }
 
     internal bool NoteStopSending(ulong streamId, out ulong error) => NoteStopSending(streamId, 0, out error);
@@ -2551,23 +2560,10 @@ internal sealed class QuicSendBuffer
         long at = _end;
         while (!data.IsEmpty)
         {
-            int index = -1;
-            if (_blocks.Count > 0)
-            {
-                Block tail = _blocks[^1];
-                if (at < tail.Start + tail.Capacity)
-                {
-                    index = _blocks.Count - 1;
-                }
-            }
-
+            int index = FindTailBlock(at);
             if (index < 0)
             {
-                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
-                long buffered = _blocks.Count == 0 ? 0 : at - _blocks[0].Start;
-                int slab = SlabSize(data.Length, previous, buffered);
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), at, slab));
-                index = _blocks.Count - 1;
+                index = AppendBlock(at, data.Length);
             }
 
             Block block = _blocks[index];
@@ -2585,6 +2581,26 @@ internal sealed class QuicSendBuffer
         }
 
         _end = at;
+    }
+
+    private int FindTailBlock(long at)
+    {
+        if (_blocks.Count == 0)
+        {
+            return -1;
+        }
+
+        Block tail = _blocks[^1];
+        return at < tail.Start + tail.Capacity ? _blocks.Count - 1 : -1;
+    }
+
+    private int AppendBlock(long at, int needed)
+    {
+        int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+        long buffered = _blocks.Count == 0 ? 0 : at - _blocks[0].Start;
+        int slab = SlabSize(needed, previous, buffered);
+        _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), at, slab));
+        return _blocks.Count - 1;
     }
 
     /// <summary>
@@ -3084,6 +3100,37 @@ internal sealed class QuicSendBuffer
         }
     }
 
+    private bool TryResolveHint(long at, int hint, int count, out int resolved)
+    {
+        resolved = 0;
+        if (_active is null || (uint)hint >= (uint)count)
+        {
+            return false;
+        }
+
+        if (at >= _activeStart && at < _activeLimit)
+        {
+            resolved = hint;
+            return true;
+        }
+
+        int candidate = at >= _activeLimit ? hint + 1 : hint - 1;
+        if ((uint)candidate >= (uint)count)
+        {
+            return false;
+        }
+
+        Block block = _blocks[candidate];
+        if (at < block.Start || at >= block.Start + block.Capacity)
+        {
+            return false;
+        }
+
+        Remember(candidate, block);
+        resolved = candidate;
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int BlockOf(long at)
     {
@@ -3094,39 +3141,9 @@ internal sealed class QuicSendBuffer
         }
 
         int hint = _activeIndex;
-        if (_active is not null && (uint)hint < (uint)count)
+        if (TryResolveHint(at, hint, count, out int resolved))
         {
-            if (at >= _activeStart && at < _activeLimit)
-            {
-                return hint;
-            }
-
-            if (at >= _activeLimit)
-            {
-                int next = hint + 1;
-                if ((uint)next < (uint)count)
-                {
-                    Block n = _blocks[next];
-                    if (at >= n.Start && at < n.Start + n.Capacity)
-                    {
-                        Remember(next, n);
-                        return next;
-                    }
-                }
-            }
-            else
-            {
-                int prev = hint - 1;
-                if (prev >= 0)
-                {
-                    Block p = _blocks[prev];
-                    if (at >= p.Start && at < p.Start + p.Capacity)
-                    {
-                        Remember(prev, p);
-                        return prev;
-                    }
-                }
-            }
+            return resolved;
         }
 
         int lo = 0;
@@ -3217,25 +3234,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
         while (!data.IsEmpty)
         {
-            int index = -1;
-            if (_blockCount > 0)
-            {
-                Block tail = _blocks[_blockCount - 1];
-                if (offset < tail.Start + tail.Capacity)
-                {
-                    index = _blockCount - 1;
-                }
-            }
-
-            if (index < 0)
-            {
-                int previous = _blockCount == 0 ? 0 : _blocks[_blockCount - 1].Capacity;
-                long buffered = _blockCount == 0 ? 0 : offset - _blocks[0].Start;
-                int slab = QuicSendBuffer.SlabSize(data.Length, previous, buffered);
-                AddBlock(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
-                index = _blockCount - 1;
-            }
-
+            int index = ResolveReceiveBlock(offset, data.Length);
             Block block = _blocks[index];
             int used = (int)(offset - block.Start);
             int take = Math.Min(block.Capacity - used, data.Length);
@@ -3247,6 +3246,24 @@ internal sealed class QuicReceiveRing : IReceiveSink
         }
 
         _end = offset;
+    }
+
+    private int ResolveReceiveBlock(long offset, int needed)
+    {
+        if (_blockCount > 0)
+        {
+            Block tail = _blocks[_blockCount - 1];
+            if (offset < tail.Start + tail.Capacity)
+            {
+                return _blockCount - 1;
+            }
+        }
+
+        int previous = _blockCount == 0 ? 0 : _blocks[_blockCount - 1].Capacity;
+        long buffered = _blockCount == 0 ? 0 : offset - _blocks[0].Start;
+        int slab = QuicSendBuffer.SlabSize(needed, previous, buffered);
+        AddBlock(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
+        return _blockCount - 1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

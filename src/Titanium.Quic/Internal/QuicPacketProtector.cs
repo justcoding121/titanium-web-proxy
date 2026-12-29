@@ -136,14 +136,6 @@ internal sealed class QuicPacketProtector : IDisposable
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<QuicPlaintextSpan> plaintext, int plaintextLength)
         => Seal(destination, headerLength, packetNumber, plaintext, plaintextLength, default);
 
-    /// <summary>Acquires one context lease for a batch of seals; a managed protector returns an inactive lease.</summary>
-    internal OpenSslAesGcm.EncryptBatch BeginEncryptBatch()
-        => _openssl is not null ? _openssl.BeginEncryptBatch() : default;
-
-    /// <summary>True when a leased OpenSSL batch can seal a compact STREAM packet without a span list.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool CanSealCompact(in OpenSslAesGcm.EncryptBatch batch) => _openssl is not null && batch.IsActive;
-
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     internal int Seal(
@@ -171,7 +163,7 @@ internal sealed class QuicPacketProtector : IDisposable
         Nonce(packetNumber, nonce);
         if (!QuicPathCounters.Enabled)
         {
-            return SealFast(destination, headerLength, packetNumberOffset, packetNumber, nonce, plaintext, plaintextLength, batch);
+            return SealFast(destination, headerLength, packetNumberOffset, nonce, plaintext, plaintextLength, batch);
         }
 
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
@@ -194,19 +186,25 @@ internal sealed class QuicPacketProtector : IDisposable
         return total;
     }
 
+    /// <summary>Acquires one context lease for a batch of seals; a managed protector returns an inactive lease.</summary>
+    internal OpenSslAesGcm.EncryptBatch BeginEncryptBatch()
+        => _openssl is not null ? _openssl.BeginEncryptBatch() : default;
+
+    /// <summary>True when a leased OpenSSL batch can seal a compact STREAM packet without a span list.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool CanSealCompact(in OpenSslAesGcm.EncryptBatch batch) => _openssl is not null && batch.IsActive;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     private int SealFast(
         Span<byte> destination,
         int headerLength,
         int packetNumberOffset,
-        ulong packetNumber,
         ReadOnlySpan<byte> nonce,
         ReadOnlySpan<QuicPlaintextSpan> plaintext,
         int plaintextLength,
         in OpenSslAesGcm.EncryptBatch batch)
     {
-        _ = packetNumber;
         Span<byte> tag = destination.Slice(headerLength + plaintextLength, 16);
         if (!EncryptSpans(nonce, plaintext, plaintextLength, destination.Slice(headerLength, plaintextLength), tag, destination[..headerLength], batch))
         {
@@ -262,7 +260,19 @@ internal sealed class QuicPacketProtector : IDisposable
         bool sealedOk;
         if (_openssl is not null && batch.IsActive)
         {
-            sealedOk = batch.TryEncryptCompact(nonce, streamHeaders, streamHeaderLength, streamId, send, offset, payloadLength, ciphertext, tag, aad);
+            sealedOk = batch.TryEncryptCompact(new OpenSslAesGcm.CompactEncryptInput
+            {
+                Nonce = nonce,
+                HeaderBuffer = streamHeaders,
+                HeaderLength = streamHeaderLength,
+                StreamId = streamId,
+                Send = send,
+                Offset = offset,
+                PayloadLength = payloadLength,
+                Ciphertext = ciphertext,
+                Tag = tag,
+                Header = aad,
+            });
         }
         else
         {
@@ -477,31 +487,57 @@ internal sealed class QuicPacketProtector : IDisposable
             return false;
         }
 
+        OpenResult opened;
         int copyLength = packetNumberOffset + 4;
         if (copyLength <= 128)
         {
             Span<byte> header = stackalloc byte[128];
-            return OpenFromHeader(packet, packetNumberOffset, largest, header[..copyLength], plaintext, out packetNumber, out plaintextLength, out firstByte);
+            if (!OpenFromHeader(packet, packetNumberOffset, largest, header[..copyLength], plaintext, out opened))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            byte[] rented = ArrayPool<byte>.Shared.Rent(copyLength);
+            try
+            {
+                if (!OpenFromHeader(packet, packetNumberOffset, largest, rented.AsSpan(0, copyLength), plaintext, out opened))
+                {
+                    return false;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
-        byte[] rented = ArrayPool<byte>.Shared.Rent(copyLength);
-        try
+        packetNumber = opened.PacketNumber;
+        plaintextLength = opened.PlaintextLength;
+        firstByte = opened.FirstByte;
+        return true;
+    }
+
+    private readonly struct OpenResult
+    {
+        internal readonly ulong PacketNumber;
+        internal readonly int PlaintextLength;
+        internal readonly byte FirstByte;
+
+        internal OpenResult(ulong packetNumber, int plaintextLength, byte firstByte)
         {
-            return OpenFromHeader(packet, packetNumberOffset, largest, rented.AsSpan(0, copyLength), plaintext, out packetNumber, out plaintextLength, out firstByte);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
+            PacketNumber = packetNumber;
+            PlaintextLength = plaintextLength;
+            FirstByte = firstByte;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
-    private bool OpenFromHeader(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, Span<byte> header, Span<byte> plaintext, out ulong packetNumber, out int plaintextLength, out byte firstByte)
+    private bool OpenFromHeader(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, Span<byte> header, Span<byte> plaintext, out OpenResult result)
     {
-        packetNumber = 0;
-        plaintextLength = 0;
-        firstByte = 0;
+        result = default;
         packet[..header.Length].CopyTo(header);
         if (!_header.Remove(header, packetNumberOffset, packet.Slice(header.Length, 16)))
         {
@@ -514,7 +550,7 @@ internal sealed class QuicPacketProtector : IDisposable
             return false;
         }
 
-        if (!QuicPacketNumber.TryDecode(largest, header.Slice(packetNumberOffset, packetNumberLength), out packetNumber))
+        if (!QuicPacketNumber.TryDecode(largest, header.Slice(packetNumberOffset, packetNumberLength), out ulong packetNumber))
         {
             return false;
         }
@@ -533,8 +569,7 @@ internal sealed class QuicPacketProtector : IDisposable
             return false;
         }
 
-        firstByte = header[0];
-        plaintextLength = cipherLength;
+        result = new OpenResult(packetNumber, cipherLength, header[0]);
         return true;
     }
 

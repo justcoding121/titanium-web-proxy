@@ -77,7 +77,7 @@ public sealed class QuicTimerAdvanceTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), serverName: "localhost");
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: idleTimeoutMs), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId, idleTimeoutMs: idleTimeoutMs));
         byte[] buffer = new byte[16384];
         for (int i = 0; i < 80; i++)
