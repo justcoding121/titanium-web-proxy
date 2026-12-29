@@ -283,19 +283,19 @@ public class SonarNewCodeCoverageTests
     }
 
     [TestMethod]
-    public void ApplyCleartextOriginScheme_FlipsHttpsFromOriginAndCleartextClient()
+    public void ApplyOriginTransportScheme_DerivesSchemeFromBoundOrigin()
     {
         using var proxy = new ProxyServer(false, false, false);
-        var apply = typeof(Http2Helper).GetMethod("ApplyCleartextOriginScheme", PrivateStatic)!;
+        var apply = typeof(Http2Helper).GetMethod("ApplyOriginTransportScheme", PrivateStatic)!;
         var request = new Request { IsHttps = true };
-        apply.Invoke(null, [request, null, null]);
+        apply.Invoke(null, [request, null]);
         Assert.IsTrue(request.IsHttps);
 
         var originSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         var originStream = new HttpServerStream(proxy, Stream.Null, new DefaultBufferPool(), CancellationToken.None);
         using var clearOrigin = new TcpServerConnection(proxy, originSocket, originStream, "origin.test", 80, false,
             default, HttpHeader.Version20, null, null, "h2c");
-        apply.Invoke(null, [request, clearOrigin, null]);
+        apply.Invoke(null, [request, clearOrigin]);
         Assert.IsFalse(request.IsHttps);
 
         request.IsHttps = false;
@@ -303,10 +303,7 @@ public class SonarNewCodeCoverageTests
         var httpsStream = new HttpServerStream(proxy, Stream.Null, new DefaultBufferPool(), CancellationToken.None);
         using var httpsOrigin = new TcpServerConnection(proxy, httpsSocket, httpsStream, "origin.test", 443, true,
             default, HttpHeader.Version20, null, null, "h2");
-        using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        using var client = new TcpClientConnection(proxy, clientSocket);
-        client.Http2CleartextClient = true;
-        apply.Invoke(null, [request, httpsOrigin, client]);
+        apply.Invoke(null, [request, httpsOrigin]);
         Assert.IsTrue(request.IsHttps);
     }
 
