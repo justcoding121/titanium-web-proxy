@@ -343,25 +343,9 @@ internal static class H3SessionlessDispatch
         || name.Equals("upgrade", StringComparison.OrdinalIgnoreCase)
         || name.Equals("host", StringComparison.OrdinalIgnoreCase);
 
-    private static bool HasUpper(string name)
-    {
-        foreach (var c in name)
-        {
-            if (c is >= 'A' and <= 'Z')
-                return true;
-        }
+    private static bool HasUpper(string name) =>
+        name.AsSpan().ContainsAnyInRange('A', 'Z');
 
-        return false;
-    }
-
-    private static string Lower(string name)
-    {
-        foreach (var c in name)
-        {
-            if (c is >= 'A' and <= 'Z')
-                return name.ToLowerInvariant();
-        }
-
-        return name;
-    }
+    private static string Lower(string name) =>
+        HasUpper(name) ? name.ToLowerInvariant() : name;
 }

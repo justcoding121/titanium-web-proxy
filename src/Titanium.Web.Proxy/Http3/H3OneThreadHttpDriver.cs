@@ -33,6 +33,9 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class H3OneThreadHttpDriver
 {
+    private const string ClientResetMessage = "The client reset the stream.";
+    private const string UrlRoot = "/";
+
     internal static long LoopCompletions;
     internal static long HandoffsBeforeWrite;
     internal static long HandoffsAfterHead;
@@ -587,7 +590,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _method = method;
-        _path = path.StartsWith('/') ? path : "/" + path;
+        _path = path.StartsWith(UrlRoot, StringComparison.Ordinal) ? path : UrlRoot + path;
         _authority = authority;
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
@@ -1152,7 +1155,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1344,7 +1347,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1584,7 +1587,7 @@ internal sealed class H3OneThreadHttpDriver
         {
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -1649,7 +1652,7 @@ internal sealed class H3OneThreadHttpDriver
             pending.GetAwaiter().GetResult();
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -2346,7 +2349,7 @@ internal static class H3OneThreadOriginPool
             return false;
         }
 
-        return idle.TryRent(target, out connection, out tls);
+        return idle.TryTakeIdle(target, out connection, out tls);
     }
 
     internal static void Return(
@@ -2373,7 +2376,7 @@ internal static class H3OneThreadOriginPool
 
         internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
 
-        internal bool TryRent(
+        internal bool TryTakeIdle(
             Http3OriginBridge.FlatOriginTarget target,
             out TcpServerConnection? connection,
             out H3OneThreadOriginTls? tls)

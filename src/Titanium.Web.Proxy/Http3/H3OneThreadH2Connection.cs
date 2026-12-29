@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3.Qpack;
@@ -490,16 +491,11 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             GoAwayLastStreamId = 0;
         }
 
-        List<int>? aborted = null;
-        foreach (var id in _streams.Keys)
-        {
-            if (errorCode != ErrorNoError || id > GoAwayLastStreamId)
-            {
-                (aborted ??= new List<int>()).Add(id);
-            }
-        }
+        var aborted = errorCode != ErrorNoError
+            ? _streams.Keys.ToList()
+            : _streams.Keys.Where(id => id > GoAwayLastStreamId).ToList();
 
-        if (aborted != null)
+        if (aborted.Count != 0)
         {
             foreach (var id in aborted)
             {

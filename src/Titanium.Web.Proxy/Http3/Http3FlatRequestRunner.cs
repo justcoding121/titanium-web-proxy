@@ -98,6 +98,8 @@ internal sealed class H3FlatRequestRunner
     private Request? _h2Request;
     private H3H2FastForward? _h2Fwd;
     private Http3StreamState? _h2State;
+    private const string UrlRoot = "/";
+
     private CancellationTokenSource? _h2Cts;
     private CancellationTokenSource? _h2LinkedCts;
 
@@ -444,7 +446,7 @@ internal sealed class H3FlatRequestRunner
             ? requestContentLength
             : -1;
         _method = method;
-        _path = path.StartsWith('/') ? path : "/" + path;
+        _path = path.StartsWith(UrlRoot, StringComparison.Ordinal) ? path : UrlRoot + path;
         _authority = authority;
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         if (isH2)
@@ -1652,7 +1654,7 @@ internal sealed class H3FlatRequestRunner
         Volatile.Write(ref _responseReady, 1);
     }
 
-    private async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
+    private static async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
     {
         var got = 0;
         while (got < dest.Length)
