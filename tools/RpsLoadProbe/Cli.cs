@@ -53,6 +53,14 @@ internal static class Cli
         var stopOnSloFail = true;
         bool? managedStack = null;
         var tls12 = string.Equals(Environment.GetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
+        var fipsMode = FipsMode.Off;
+        var fipsModeEnv = Environment.GetEnvironmentVariable(FipsModeOption.EnvironmentVariable);
+        if (!string.IsNullOrWhiteSpace(fipsModeEnv)
+            && !FipsModeOption.TryParse(fipsModeEnv, out fipsMode))
+        {
+            return Fail($"TWP_RPS_FIPS_MODE must be off, fips or strict-fips (got '{fipsModeEnv}')");
+        }
+
         int? armTimeoutMin = null;
         (int Index, int Count)? armShard = null;
         string? armNameContains = null;
@@ -253,6 +261,13 @@ internal static class Cli
                 case "--platform-stack":
                     managedStack = false;
                     break;
+                case "--fips-mode":
+                {
+                    var value = RequireValue(args, ref i, "--fips-mode");
+                    if (!FipsModeOption.TryParse(value, out fipsMode))
+                        return Fail($"--fips-mode must be off, fips or strict-fips (got '{value}')");
+                    break;
+                }
                 case "--linux-transport":
                     linuxTransport = RequireValue(args, ref i, "--linux-transport");
                     break;
@@ -318,6 +333,14 @@ internal static class Cli
                         break;
                     }
 
+                    if (args[i].StartsWith("--fips-mode=", StringComparison.Ordinal))
+                    {
+                        var value = args[i]["--fips-mode=".Length..];
+                        if (!FipsModeOption.TryParse(value, out fipsMode))
+                            return Fail($"--fips-mode must be off, fips or strict-fips (got '{value}')");
+                        break;
+                    }
+
                     if (args[i].StartsWith("--tier=", StringComparison.Ordinal))
                     {
                         tier = args[i]["--tier=".Length..].Trim();
@@ -356,6 +379,10 @@ internal static class Cli
         {
             Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, "1");
         }
+
+        // Off clears any inherited value so the default run keeps the shipping stacks and algorithms.
+        Environment.SetEnvironmentVariable(FipsModeOption.EnvironmentVariable,
+            fipsMode == FipsMode.Off ? null : FipsModeOption.ToArgument(fipsMode));
 
         LinuxTransportMode? linuxTransportMode = null;
         if (!string.IsNullOrWhiteSpace(linuxTransport))
@@ -1306,6 +1333,12 @@ internal static class Cli
                                       caps. Library arms set both flags false before Start; CLI arms pass
                                       --managed-stack=false. Charts stay on the managed default; publish this
                                       arm as a Platform/Managed ratio.
+              --fips-mode off|fips|strict-fips
+                                      FIPS sanity mode (default off leaves everything unchanged). fips keeps the
+                                      managed TLS/QUIC stacks, sets the managed client to
+                                      TlsAlgorithmPolicy.FipsApprovedOnly, and allows the managed stack under OS
+                                      FIPS via the shipping override. strict-fips selects the platform stacks
+                                      (SslStream/MsQuic) and applies the same approved policy to a managed client.
               --client-tls managed|dotnet
                                       Load-generator TLS. managed uses TitaniumHttpHandler and labels
                                       the CSV titanium-httpclient, so a macOS peer run can skip the

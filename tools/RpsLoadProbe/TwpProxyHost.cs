@@ -970,6 +970,22 @@ internal sealed class TwpProxyHost : IDisposable
                 " (product default)");
         }
 
+        // FIPS sanity mode. Off leaves the stack choice and policies untouched (shipping default).
+        var fipsMode = FipsModeOption.FromEnvironment();
+        if (FipsModeOption.ForcesManagedStack(fipsMode))
+        {
+            proxy.UseManagedTlsStack = true;
+            proxy.UseManagedQuicStack = true;
+            proxy.AllowManagedStackUnderFips = true;
+            Console.Error.WriteLine("rps: FipsMode=fips (managed stacks, AllowManagedStackUnderFips=1)");
+        }
+        else if (FipsModeOption.ForcesPlatformStack(fipsMode))
+        {
+            proxy.UseManagedTlsStack = false;
+            proxy.UseManagedQuicStack = false;
+            Console.Error.WriteLine("rps: FipsMode=strict-fips (platform stacks, SslStream/MsQuic)");
+        }
+
         ApplyLinuxTransport(proxy);
 
         return proxy;
