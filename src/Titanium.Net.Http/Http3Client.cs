@@ -572,10 +572,10 @@ internal static class Http3Client
             {
                 int count = (int)Math.Min(remaining, scratch.Length);
                 int read = await stream.ReadAsync(scratch.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    throw new HttpRequestException(EarlyFrameEndMessage);
-                }
+                        if (read == 0)
+                        {
+                            throw new HttpRequestException(EarlyFrameEndMessage);
+                        }
 
                 remaining -= read;
             }
