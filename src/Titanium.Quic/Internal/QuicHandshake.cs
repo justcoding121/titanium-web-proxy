@@ -355,7 +355,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
 
-    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null, IEntropySource? entropy = null)
+    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null, IEntropySource? entropy = null, TlsAlgorithmPolicy algorithmPolicy = TlsAlgorithmPolicy.Default)
     {
         _client = true;
         _limitAmplification = false;
@@ -380,7 +380,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             EarlyDataReplay = offerEarly ? _earlyReplay : null,
             EarlyApplicationData = offerEarly ? _earlyPayload : null,
             RevocationMode = _revocationMode,
-            AlgorithmPolicy = FipsEnvironment.IsEnabled() ? TlsAlgorithmPolicy.FipsApprovedOnly : TlsAlgorithmPolicy.Default,
+            AlgorithmPolicy = algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly || FipsEnvironment.IsEnabled() ? TlsAlgorithmPolicy.FipsApprovedOnly : TlsAlgorithmPolicy.Default,
         };
         var output = new TlsOutput();
         _engine.AdvanceDatagram([], output);

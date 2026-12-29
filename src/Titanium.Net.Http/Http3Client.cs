@@ -16,6 +16,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Http3;
 using Titanium.Quic;
+using Titanium.Tls;
 
 namespace Titanium.Net.Http;
 
@@ -148,6 +149,9 @@ internal static class Http3Client
             MaxInboundUnidirectionalStreams = source.MaxInboundUnidirectionalStreams,
             DefaultStreamErrorCode = source.DefaultStreamErrorCode,
             AllowManagedStackUnderFips = handler.AllowManagedStackUnderFips || source.AllowManagedStackUnderFips,
+            AlgorithmPolicy = handler.AlgorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly || source.AlgorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly
+                ? TlsAlgorithmPolicy.FipsApprovedOnly
+                : TlsAlgorithmPolicy.Default,
             FingerprintProfile = handler.FingerprintProfile ?? source.FingerprintProfile,
             ClientAuthenticationOptions = CopySsl(handler.SslOptions, uri.IdnHost),
         };
