@@ -522,8 +522,8 @@ public sealed class LinuxOriginConnectTests
     private static void WaitUntilConnectEdge(LinuxEpollEngine.Registration registration, int pollEpoch)
     {
         // Let the edge-triggered write or error event run after Poll and before the wait parks.
-        // That is the window that used to lose the wakeup. Use the epoch captured before the poll
-        // so an edge already handled before Poll ends the wait instead of hanging for a new one.
+        // That is the window that used to lose the wakeup. Use the epoch captured before epoll
+        // registration so an edge already handled before Poll ends the wait instead of hanging for a new one.
         long until = Environment.TickCount64 + 1000;
         while (registration.WriteEpoch == pollEpoch && Environment.TickCount64 < until)
         {
