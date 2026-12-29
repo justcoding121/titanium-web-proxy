@@ -36,8 +36,10 @@ internal enum H1H2FastResult : byte
 /// </summary>
 internal static class H1H2SessionlessFastPath
 {
-    internal static long Exchanges;
-    internal static long Fallbacks;
+    private static long exchanges;
+    internal static long Exchanges => Volatile.Read(ref exchanges);
+    private static long fallbacks;
+    internal static long Fallbacks => Volatile.Read(ref fallbacks);
 
     internal sealed class RelayState
     {
@@ -193,9 +195,9 @@ internal static class H1H2SessionlessFastPath
     private static bool CanUseDirectWire(Target target, int bodyLength) =>
         bodyLength <= DirectH1PendingStream.InlineCap && (target.Transforms == null || target.Transforms.Count == 0);
 
-    private static void NoteExchange() => Interlocked.Increment(ref Exchanges);
+    private static void NoteExchange() => Interlocked.Increment(ref exchanges);
 
-    private static void NoteFallback() => Interlocked.Increment(ref Fallbacks);
+    private static void NoteFallback() => Interlocked.Increment(ref fallbacks);
 
     private static int BodyLength(in H1FlatRequestHead head)
     {
@@ -340,6 +342,8 @@ internal static class H1H2SessionlessFastPath
     }
 
     /// <summary>True when the HTTP/1.1-to-HTTP/2 bridge should open a TLS origin.</summary>
+    private static int DefaultPort(Target target) => target.Https ? 443 : 80;
+
     internal static bool ListenerOriginHttps(ProxyEndPoint endPoint) =>
         endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
 
@@ -377,7 +381,7 @@ internal static class H1H2SessionlessFastPath
             ApplyRequestPatch(request, requestPatch, ref host);
         }
 
-        var authority = host is { Length: > 0 } ? host : HttpHostHeader.Format(target.Host, target.Port, target.Https ? 443 : 80);
+        var authority = host is { Length: > 0 } ? host : HttpHostHeader.Format(target.Host, target.Port, DefaultPort(target));
         request.Host = authority;
         request.Authority = authority.GetByteString();
 

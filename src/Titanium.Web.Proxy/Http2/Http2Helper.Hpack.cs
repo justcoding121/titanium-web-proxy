@@ -121,7 +121,8 @@ namespace Titanium.Web.Proxy.Http2
         private static readonly ByteString MethodPut = "PUT".GetByteString();
         private static readonly ByteString MethodDelete = "DELETE".GetByteString();
         private static readonly ByteString MethodOptions = "OPTIONS".GetByteString();
-        private static readonly ByteString MethodConnect = "CONNECT".GetByteString();
+        private const string ConnectMethod = "CONNECT";
+        private static readonly ByteString MethodConnect = ConnectMethod.GetByteString();
         private static readonly ByteString SchemeHttps = "https".GetByteString();
         private static readonly ByteString SchemeHttp = "http".GetByteString();
 
@@ -133,7 +134,7 @@ namespace Titanium.Web.Proxy.Http2
             "PUT" => MethodPut,
             "DELETE" => MethodDelete,
             "OPTIONS" => MethodOptions,
-            "CONNECT" => MethodConnect,
+            ConnectMethod => MethodConnect,
             _ => method.GetByteString()
         };
 
@@ -214,7 +215,7 @@ namespace Titanium.Web.Proxy.Http2
                 if (authorityValue.Length > 0)
                     encoder.EncodeHeader(writer, StaticTable.KnownHeaderAuhtority, authorityValue);
 
-                var isPlainConnect = request.Method == "CONNECT"
+                var isPlainConnect = request.Method == ConnectMethod
                                      && request.ExtendedConnectProtocol == null;
                 if (!isPlainConnect)
                 {
@@ -724,7 +725,7 @@ namespace Titanium.Web.Proxy.Http2
                     : (request.Host ?? string.Empty).GetByteString();
                 if (authority.Length > 0)
                     encoder.EncodeHeader(writer, StaticTable.KnownHeaderAuhtority, authority);
-                var isPlainConnect = request.Method == "CONNECT"
+                var isPlainConnect = request.Method == ConnectMethod
                                      && request.ExtendedConnectProtocol == null;
                 if (!isPlainConnect)
                 {
@@ -735,24 +736,29 @@ namespace Titanium.Web.Proxy.Http2
                     encoder.EncodeHeader(writer, StaticTable.KnownHeaderProtocol,
                         request.ExtendedConnectProtocol.GetByteString());
 
-                foreach (var header in request.Headers)
-                {
-                    var nameData = header.NameData;
-                    if (HasUpperCaseAscii(nameData))
-                        nameData = AsciiToLowerByteString(nameData);
-
-                    if (ShouldOmitHttp2Header(nameData, header.ValueData))
-                        continue;
-
-                    if (nameData.Equals(ViaHeaderLower) || nameData.EqualsIgnoreCaseAscii(ViaHeaderLower))
-                        encoder.EncodeHeader(writer, nameData, header.ValueData, false,
-                            HpackUtil.IndexType.None);
-                    else
-                        encoder.EncodeHeader(writer, nameData, header.ValueData);
-                }
+                EncodeDecodedRequestHeaders(encoder, writer, request.Headers);
 
                 writer.Flush();
                 return GetMemoryStreamMemory(ms).ToArray();
+            }
+        }
+
+        private static void EncodeDecodedRequestHeaders(Encoder encoder, System.IO.BinaryWriter writer, HeaderCollection headers)
+        {
+            foreach (var header in headers)
+            {
+                var nameData = header.NameData;
+                if (HasUpperCaseAscii(nameData))
+                    nameData = AsciiToLowerByteString(nameData);
+
+                if (ShouldOmitHttp2Header(nameData, header.ValueData))
+                    continue;
+
+                if (nameData.Equals(ViaHeaderLower) || nameData.EqualsIgnoreCaseAscii(ViaHeaderLower))
+                    encoder.EncodeHeader(writer, nameData, header.ValueData, false,
+                        HpackUtil.IndexType.None);
+                else
+                    encoder.EncodeHeader(writer, nameData, header.ValueData);
             }
         }
 

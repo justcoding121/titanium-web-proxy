@@ -27,7 +27,8 @@ internal readonly struct DirectH1Send
 internal sealed partial class Http2OriginConnection
 {
     /// <summary>Warm H1 wire exchanges that skipped <see cref="Request"/> and <see cref="PendingStream"/>.</summary>
-    internal static long DirectH1Sends;
+    private static long directH1Sends;
+    internal static long DirectH1Sends => Volatile.Read(ref directH1Sends);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<DirectH1Send> SendDirectH1Async(
@@ -39,7 +40,7 @@ internal sealed partial class Http2OriginConnection
         CancellationToken cancellationToken)
     {
         if (!IsUsable)
-            throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+            throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
 
         Touch();
         AcquireLease();
@@ -74,7 +75,7 @@ internal sealed partial class Http2OriginConnection
                 sendFlow.RegisterStream(streamId);
                 opened = true;
                 if (faulted)
-                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+                    throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
                 frameHeader.StreamId = streamId;
                 Http2Helper.EnqueueDirectRequest(originSettings, frameHeader, frameHeaderBuffer, streamId, headersEnd,
                     Writer, message, head, https, authorityFallback);
@@ -82,8 +83,7 @@ internal sealed partial class Http2OriginConnection
                 {
                     Http2Helper.EnqueueDataFrames(Writer, streamId, message.Slice(head.HeadLength, bodyLength),
                         endStream: true, SafeMaxFrameSize);
-                    headersEnd = true;
-                    Interlocked.Increment(ref CoalescedBodySends);
+                    Interlocked.Increment(ref coalescedBodySends);
                 }
                 else if (bodyLength > 0)
                 {
@@ -103,7 +103,7 @@ internal sealed partial class Http2OriginConnection
             }
 
             await pending.WaitAsync().ConfigureAwait(false);
-            Interlocked.Increment(ref DirectH1Sends);
+            Interlocked.Increment(ref directH1Sends);
             var interims = pending.CopyInterims();
             if (pending.UseWire)
             {

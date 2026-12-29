@@ -49,7 +49,7 @@ internal sealed class StreamSlotTable<T> where T : class
 
     private readonly Entry?[] slots = new Entry?[RingSize];
     private readonly Dictionary<int, T> overflow = new();
-    private readonly object overflowGate = new();
+    private readonly Lock overflowGate = new();
     private int overflowCount;
     private int count;
 
@@ -69,14 +69,8 @@ internal sealed class StreamSlotTable<T> where T : class
                 // If the overflow table is non-empty, make sure this id is not already parked
                 // there (e.g. it was added while the ring slot was occupied, then the ring slot
                 // freed). The common path (overflowCount == 0) stays lock-free.
-                if (Volatile.Read(ref overflowCount) > 0)
-                {
-                    lock (overflowGate)
-                    {
-                        if (overflow.ContainsKey(streamId))
-                            return false;
-                    }
-                }
+                if (ExistsInOverflow(streamId))
+                    return false;
 
                 if (Interlocked.CompareExchange(ref slots[idx], entry, null) is null)
                 {
@@ -105,6 +99,16 @@ internal sealed class StreamSlotTable<T> where T : class
             overflow[streamId] = value;
             Interlocked.Increment(ref count);
             return true;
+        }
+    }
+
+    private bool ExistsInOverflow(int streamId)
+    {
+        if (Volatile.Read(ref overflowCount) <= 0)
+            return false;
+        lock (overflowGate)
+        {
+            return overflow.ContainsKey(streamId);
         }
     }
 
@@ -137,16 +141,14 @@ internal sealed class StreamSlotTable<T> where T : class
     {
         var idx = SlotIndex(streamId);
         var entry = Volatile.Read(ref slots[idx]);
-        if (entry is not null && entry.Id == streamId)
+        // Only clear the slot if it still holds the exact entry being removed, so a finished
+        // stream is never resurrected and a live stream is never clobbered.
+        if (entry is not null && entry.Id == streamId
+            && Interlocked.CompareExchange(ref slots[idx], null, entry) == entry)
         {
-            // Only clear the slot if it still holds the exact entry being removed, so a finished
-            // stream is never resurrected and a live stream is never clobbered.
-            if (Interlocked.CompareExchange(ref slots[idx], null, entry) == entry)
-            {
-                value = entry.Value;
-                Interlocked.Decrement(ref count);
-                return true;
-            }
+            value = entry.Value;
+            Interlocked.Decrement(ref count);
+            return true;
         }
 
         if (Volatile.Read(ref overflowCount) > 0)

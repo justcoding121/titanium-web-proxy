@@ -25,7 +25,7 @@ internal sealed partial class Http2OriginConnection
         CancellationToken cancellationToken)
     {
         if (!IsUsable)
-            throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+            throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
 
         Touch();
         AcquireLease();
@@ -81,7 +81,7 @@ internal sealed partial class Http2OriginConnection
                     sendFlow.RegisterStream(streamId);
                     opened = true;
                     if (faulted)
-                        throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+                        throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
                     var frameHeader = encodeFrameHeader ??= new Http2FrameHeader();
                     frameHeader.StreamId = streamId;
                     var headersEndStream = bufferedBody == null && !enqueueTrailers;
@@ -93,7 +93,7 @@ internal sealed partial class Http2OriginConnection
                     {
                         Http2Helper.EnqueueDataFrames(Writer, streamId, bufferedBody, endStream: true, SafeMaxFrameSize);
                         coalesced = true;
-                        Interlocked.Increment(ref CoalescedBodySends);
+                        Interlocked.Increment(ref coalescedBodySends);
                     }
                 }
                 finally
@@ -161,7 +161,7 @@ internal sealed partial class Http2OriginConnection
                             TryUnregisterStream(streamId, out _);
                             pending.Dispose();
                             sendFlow.RemoveStream(streamId);
-                            gate!.Release();
+                            gate.Release();
                             ReleaseLease();
                         }
                     };
@@ -183,8 +183,8 @@ internal sealed partial class Http2OriginConnection
         }
         finally
         {
-            if (gateHeld)
-                gate!.Release();
+            if (gateHeld && gate != null)
+                gate.Release();
             if (leaseOwned)
                 ReleaseLease();
         }

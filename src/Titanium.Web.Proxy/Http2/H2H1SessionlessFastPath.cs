@@ -39,8 +39,11 @@ namespace Titanium.Web.Proxy.Http2;
 /// </summary>
 internal static partial class H2H1SessionlessFastPath
 {
-    internal static long FastRequests;
-    internal static long FallbackRequests;
+    private const string CanceledReason = "canceled";
+    private static long fastRequests;
+    internal static long FastRequests => Volatile.Read(ref fastRequests);
+    private static long fallbackRequests;
+    internal static long FallbackRequests => Volatile.Read(ref fallbackRequests);
 
     /// <summary>
     ///     Request bodies at or below this size are buffered and sent with the headers (the original fast
@@ -222,7 +225,7 @@ internal static partial class H2H1SessionlessFastPath
 
         if (decoded.RstReason != null || !decoded.IsFast(endStream))
         {
-            Interlocked.Increment(ref FallbackRequests);
+            Interlocked.Increment(ref fallbackRequests);
             task = Fallback(connectionState, cancellationToken, syntheticStreams, sessionFactory, onBeforeRequest,
                 streamId, decoded, endStream);
             return true;
@@ -247,11 +250,12 @@ internal static partial class H2H1SessionlessFastPath
         else
         {
             state = connectionState.RegisterSessionless(streamId);
-            state.SessionlessBody = chunked
-                ? H2H1InboundBody.OpenStream()
-                : streaming
-                    ? H2H1InboundBody.OpenDeclaredStream((int)decoded.ContentLength)
-                    : new H2H1InboundBody((int)decoded.ContentLength);
+            if (chunked)
+                state.SessionlessBody = H2H1InboundBody.OpenStream();
+            else if (streaming)
+                state.SessionlessBody = H2H1InboundBody.OpenDeclaredStream((int)decoded.ContentLength);
+            else
+                state.SessionlessBody = new H2H1InboundBody((int)decoded.ContentLength);
         }
         // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
         // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
@@ -260,9 +264,9 @@ internal static partial class H2H1SessionlessFastPath
         {
             var reserve = !endStream && !streaming && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
             var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, chunked);
-            string? pathLog = context.Server.LiteAccessLogSink == null
-                ? null
-                : decoded.PathLength == 0 ? "/" : decoded.Path;
+            string? pathLog = null;
+            if (context.Server.LiteAccessLogSink != null)
+                pathLog = decoded.PathLength == 0 ? "/" : decoded.Path;
             work = new FastWork(wired.Buffer, wired.Length, wired.ResponsePatch, decoded.Method,
                 AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming, !endStream && !streaming);
         }
@@ -297,7 +301,7 @@ internal static partial class H2H1SessionlessFastPath
         TcpServerConnection? resumeOrigin = null,
         bool resumeBuffered = false)
     {
-        Interlocked.Increment(ref FastRequests);
+        Interlocked.Increment(ref fastRequests);
         Interlocked.Increment(ref context.Server.SessionlessH2H1Requests);
         var started = context.Server.LiteAccessLogSink == null && !ProxyMetrics.RequestMetricsEnabled
             ? 0L
@@ -318,7 +322,7 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (Stopped(state, connectionToken))
             {
-                error = "canceled";
+                error = CanceledReason;
                 return;
             }
 
@@ -327,7 +331,7 @@ internal static partial class H2H1SessionlessFastPath
                 await state.SessionlessBody!.WaitAsync(connectionToken).ConfigureAwait(false);
                 if (Stopped(state, connectionToken))
                 {
-                    error = "canceled";
+                    error = CanceledReason;
                     return;
                 }
 
@@ -363,7 +367,7 @@ internal static partial class H2H1SessionlessFastPath
             {
                 if (Stopped(state, connectionToken))
                 {
-                    error = "canceled";
+                    error = CanceledReason;
                     return;
                 }
 
@@ -449,12 +453,17 @@ internal static partial class H2H1SessionlessFastPath
                             CancelQuiet(linked);
                             body.Cancel();
                             pumped = pumpTask.IsCompletedSuccessfully ? pumpTask.Result : 0;
-                            coldChunk = responseTask.IsCompletedSuccessfully
-                                ? responseTask.Result
-                                : new ColdResult
+                            if (responseTask.IsCompletedSuccessfully)
+                            {
+                                coldChunk = responseTask.Result;
+                            }
+                            else
+                            {
+                                coldChunk = new ColdResult
                                 {
                                     Error = ex is AggregateException aggregate ? aggregate.GetBaseException() : ex,
                                 };
+                            }
                         }
 
                         bytesIn = wireLen + pumped;
@@ -553,7 +562,7 @@ internal static partial class H2H1SessionlessFastPath
                 await EnsureClientSettingsAsync(connectionState, connectionToken).ConfigureAwait(false);
                 if (Stopped(state, connectionToken))
                 {
-                    error = "canceled";
+                    error = CanceledReason;
                     closeOrigin = true;
                     return;
                 }
@@ -601,7 +610,7 @@ internal static partial class H2H1SessionlessFastPath
         }
         catch (Exception ex) when (state.IsReset || state.Cancellation.IsCancellationRequested || connectionToken.IsCancellationRequested)
         {
-            error = "canceled";
+            error = CanceledReason;
             closeOrigin = true;
             _ = ex;
         }
@@ -733,6 +742,7 @@ internal static partial class H2H1SessionlessFastPath
         }
         catch (ObjectDisposedException)
         {
+            // The token source was already disposed; cancellation has already completed.
         }
     }
 
@@ -878,8 +888,10 @@ internal static partial class H2H1SessionlessFastPath
         var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
         try
         {
-            while (await limited.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
+            while (true)
             {
+                if (await limited.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) <= 0)
+                    break;
             }
         }
         finally
@@ -1020,10 +1032,12 @@ internal static partial class H2H1SessionlessFastPath
     private const int DataFrameHeaderBytes = 9;
 
     /// <summary>Bulk ping-pong slot buffers rented from the pool (tests assert rents balance returns).</summary>
-    internal static long BulkSlotRents;
+    private static long bulkSlotRents;
+    internal static long BulkSlotRents => Volatile.Read(ref bulkSlotRents);
 
     /// <summary>Bulk ping-pong slot buffers returned to the pool.</summary>
-    internal static long BulkSlotReturns;
+    private static long bulkSlotReturns;
+    internal static long BulkSlotReturns => Volatile.Read(ref bulkSlotReturns);
 
     /// <summary>
     ///     Reads the origin body into TLS-aligned DATA batches, handing each batch's buffer straight to
@@ -1200,7 +1214,7 @@ internal static partial class H2H1SessionlessFastPath
             if (Buffer == null && ownsBuffer)
             {
                 Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(rentBytes, 1));
-                Interlocked.Increment(ref BulkSlotRents);
+                Interlocked.Increment(ref bulkSlotRents);
             }
         }
 
@@ -1260,7 +1274,7 @@ internal static partial class H2H1SessionlessFastPath
                 return;
             ArrayPool<byte>.Shared.Return(Buffer);
             Buffer = null;
-            Interlocked.Increment(ref BulkSlotReturns);
+            Interlocked.Increment(ref bulkSlotReturns);
         }
 
         public bool GetResult(short token) => written.GetResult(token);
@@ -2684,9 +2698,12 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
         else if (name.SequenceEqual(":scheme"u8))
         {
             IsHttps = value.SequenceEqual("https"u8);
-            Scheme = value.SequenceEqual("https"u8) ? "https"
-                : value.SequenceEqual("http"u8) ? "http"
-                : Encoding.UTF8.GetString(value);
+            if (value.SequenceEqual("https"u8))
+                Scheme = "https";
+            else if (value.SequenceEqual("http"u8))
+                Scheme = "http";
+            else
+                Scheme = Encoding.UTF8.GetString(value);
         }
         else if (name.SequenceEqual(":protocol"u8))
             Protocol = Encoding.UTF8.GetString(value);
