@@ -84,7 +84,7 @@ public sealed partial class ManagedQuicListener
     internal static int FailNextEpollWaitErrnoForTest;
 
     /// <summary>Test hook. The last loop fault errno, or 0.</summary>
-    internal int LastOneThreadFaultForTest => _oneThreadFault;
+    internal int LastOneThreadFaultForTest => Volatile.Read(ref _oneThreadFault);
 
     private int _oneThreadFault;
 
@@ -2322,7 +2322,6 @@ public sealed partial class ManagedQuicListener
 
         private void FailLoop(int errno)
         {
-            Volatile.Write(ref _owner._oneThreadFault, errno);
             Trace.TraceError("The HTTP/3 one-thread loop stopped after epoll_wait errno " + errno.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
             Tracked[] snapshot;
             lock (_owned)
@@ -2342,6 +2341,7 @@ public sealed partial class ManagedQuicListener
             }
 
             Interlocked.Exchange(ref _stop, 1);
+            Volatile.Write(ref _owner._oneThreadFault, errno);
         }
 
         private void CloseOwned(Tracked tracked)
