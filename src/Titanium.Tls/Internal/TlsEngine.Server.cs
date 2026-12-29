@@ -740,7 +740,7 @@ internal sealed partial class TlsEngine
     /// <param name="iv">The application traffic IV.</param>
     /// <param name="requireFips">True when the effective policy requires FIPS-approved platform crypto only.</param>
     /// <returns>The protector to use for the direction from now on.</returns>
-    internal static TlsRecordProtector InstallDirection(TlsRecordProtector? protector, TlsAeadSuite aead, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool requireFips)
+    internal static TlsRecordProtector InstallDirection(TlsRecordProtector? protector, TlsAeadSuite aead, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool requireFips = false)
     {
         if (protector is null || protector.Suite != aead)
         {

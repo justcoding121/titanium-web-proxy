@@ -250,7 +250,7 @@ internal static class ClientHelloBuilder
             ExtensionKind.ServerName => ServerName(context.ServerName),
             ExtensionKind.Alpn => ApplicationProtocols(context, template),
             ExtensionKind.NamedGroups => Codes(template.Groups, grease.Group, template.Fidelity),
-            ExtensionKind.Versions => VersionList(template.Versions, grease.Version),
+            ExtensionKind.Versions => VersionList(template.Versions, grease.Version, template.Fidelity),
             ExtensionKind.SignatureAlgorithms => Codes(template.SignatureAlgorithms, grease.Signature, template.Fidelity),
             ExtensionKind.KeyShare => KeyShares(template, context, entropy, grease),
             ExtensionKind.QuicTransportParameters => context.QuicTransportParameters?.ToArray(),
@@ -344,19 +344,43 @@ internal static class ClientHelloBuilder
         return buffer;
     }
 
-    private static byte[] VersionList(AdvertisedCode[] versions, ushort grease)
+    private static byte[] VersionList(AdvertisedCode[] versions, ushort grease, TlsFingerprintFidelity fidelity)
     {
-        var buffer = new byte[1 + (versions.Length * 2)];
-        buffer[0] = (byte)(versions.Length * 2);
+        int count = 0;
+        for (int i = 0; i < versions.Length; i++)
+        {
+            if (IncludeVersion(versions[i], fidelity))
+            {
+                count++;
+            }
+        }
+
+        var buffer = new byte[1 + (count * 2)];
+        buffer[0] = (byte)(count * 2);
         int offset = 1;
         foreach (AdvertisedCode version in versions)
         {
+            if (!IncludeVersion(version, fidelity))
+            {
+                continue;
+            }
+
             ushort value = version.Grease ? grease : version.Value;
             buffer[offset++] = (byte)(value >> 8);
             buffer[offset++] = (byte)value;
         }
 
         return buffer;
+    }
+
+    private static bool IncludeVersion(AdvertisedCode version, TlsFingerprintFidelity fidelity)
+    {
+        if (fidelity == TlsFingerprintFidelity.ReducedFipsPolicy)
+        {
+            return version.Grease || version.Value == 0x0304;
+        }
+
+        return true;
     }
 
     private static byte[] KeyShares(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, GreaseDraw grease)

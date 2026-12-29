@@ -429,7 +429,8 @@ internal sealed partial class TlsEngine
         }
 
         _negotiatedVersion = 0x0304;
-        if (!OfferedCipher(hello.CipherSuite)
+        if (!TlsAlgorithmSet.AllowsCipher(_algorithmPolicy, hello.CipherSuite)
+            || !OfferedCipher(hello.CipherSuite)
             || !Suite(hello.CipherSuite, out HashAlgorithmName negotiatedHash, out TlsAeadSuite negotiatedAead, out int negotiatedKey)
             || (_hrrSeen && hello.CipherSuite != _selectedCipher))
         {
@@ -1723,6 +1724,12 @@ internal sealed partial class TlsEngine
 
         TlsReader reader = new(body);
         if (!reader.TryReadUInt16(out ushort group) || !reader.TryReadVector16(out ReadOnlySpan<byte> key) || reader.Remaining != 0)
+        {
+            secret = [];
+            return false;
+        }
+
+        if (!TlsAlgorithmSet.AllowsGroup(_algorithmPolicy, group))
         {
             secret = [];
             return false;
