@@ -72,9 +72,13 @@ internal static partial class LinuxEpollEngine
         }
     }
 
-    internal static bool TryRegister(Socket socket, out Registration? registration)
+    internal static bool TryRegister(Socket socket, out Registration? registration) =>
+        TryRegister(socket, out registration, out _);
+
+    internal static bool TryRegister(Socket socket, out Registration? registration, out int initialWriteEpoch)
     {
         registration = null;
+        initialWriteEpoch = 0;
         if (!OperatingSystem.IsLinux())
         {
             return false;
@@ -108,10 +112,11 @@ internal static partial class LinuxEpollEngine
             }
 
             Shard? shard = ShardFor((int)raw);
-            if (shard == null || !shard.TryAdd((int)raw, handle, out registration))
+            if (shard == null || !shard.TryAdd((int)raw, handle, out registration, out initialWriteEpoch))
             {
                 handle.DangerousRelease();
                 registration = null;
+                initialWriteEpoch = 0;
                 return false;
             }
 
@@ -407,9 +412,10 @@ internal static partial class LinuxEpollEngine
 
         /// <summary>
         /// Parks until a connect handshake finishes. <paramref name="epoch"/> is the write epoch
-        /// captured before the poll, so an edge that arrived after that poll is not lost. The wait
-        /// clears the optimistic writable flag only while that epoch is still current. Completions
-        /// resume asynchronously so the origin factory does not continue on the epoll thread.
+        /// captured before the fd was watched, so any edge handled since registration is seen as
+        /// a changed epoch instead of being lost. The wait clears the optimistic writable flag
+        /// only while that epoch is still current. Completions resume asynchronously so the origin
+        /// factory does not continue on the epoll thread.
         /// </summary>
         internal ValueTask WaitConnectAsync(int epoch, CancellationToken cancellationToken = default)
         {
@@ -1101,9 +1107,14 @@ internal static partial class LinuxEpollEngine
             LinuxEpollNative.Close(_epoll);
         }
 
-        internal bool TryAdd(int descriptor, SafeSocketHandle handle, out Registration? registration)
+        internal bool TryAdd(
+            int descriptor,
+            SafeSocketHandle handle,
+            out Registration? registration,
+            out int initialWriteEpoch)
         {
             registration = null;
+            initialWriteEpoch = 0;
             int slot;
             int generation;
             Registration created;
@@ -1123,6 +1134,7 @@ internal static partial class LinuxEpollEngine
 
                 _generations[slot] = generation;
                 created = new Registration(this, slot, generation, descriptor, handle);
+                initialWriteEpoch = created.WriteEpoch;
                 Volatile.Write(ref _slots[slot], created);
             }
 
