@@ -404,6 +404,7 @@ public partial class ProxyServer
                 }
             }
 
+            ApplyClientConnectionCloseHeader(response, clientRequestedClose);
             response.Locked = true;
 
             // Known-CL ≤64 KiB: one coalesced client write without assigning Response.Body.
@@ -696,6 +697,7 @@ public partial class ProxyServer
             else
                 await TryFillHttpResponseCacheAsync(args, cancellationToken);
 
+            ApplyClientConnectionCloseHeader(response, clientRequestedClose);
             response.Locked = true;
             if (!ReferenceEquals(args.HttpClient.Response, originResponse))
             {
@@ -868,6 +870,22 @@ public partial class ProxyServer
             BufferPool.ReturnBuffer(pooled);
         else
             System.Buffers.ArrayPool<byte>.Shared.Return(pooled);
+    }
+
+    /// <summary>
+    ///     Marks the response with <c>Connection: close</c> when the client asked to close, replacing
+    ///     any origin <c>Connection: keep-alive</c> so the hop-by-hop framing matches the close that
+    ///     follows the response (RFC 9112 §9.6).
+    /// </summary>
+    private static void ApplyClientConnectionCloseHeader(Response response, bool clientRequestedClose)
+    {
+        if (!clientRequestedClose)
+        {
+            return;
+        }
+
+        response.Headers.RemoveHeader(KnownHeaders.Connection);
+        response.Headers.AddHeader(KnownHeaders.Connection, KnownHeaders.ConnectionClose);
     }
 
     private static bool H1TerminateClientRequestedClose(Request request)

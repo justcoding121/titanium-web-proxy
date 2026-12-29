@@ -185,7 +185,11 @@ public partial class ProxyServer
                                         (TransparentBaseProxyEndPoint)endPoint, clientStream, preparedRequest,
                                         cancellationToken);
                                     if (!keepClient)
+                                    {
+                                        await clientStream.ShutdownWriteAsync();
                                         return;
+                                    }
+
                                     continue;
                                 }
                                 catch (H1TerminateLiteFallbackException)
@@ -583,7 +587,10 @@ public partial class ProxyServer
                                         mitmTerminateEp, clientStream, args, requestToken);
                                     args.IsClientResponseCommitted = true;
                                     if (!keepClient)
+                                    {
+                                        await clientStream.ShutdownWriteAsync();
                                         return;
+                                    }
 
                                     allowMitmUnchangedRecycle = true;
                                     continue;

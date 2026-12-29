@@ -775,6 +775,13 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// </param>
     internal bool TryTakeIoUringSocketClose() => LinuxIoUringStream.TryTakeSocketClose(BaseStream);
 
+    /// <summary>
+    ///     Sends this side's TLS <c>close_notify</c> when the transport is TLS and half-closes the
+    ///     write side (TCP FIN) so a server closing after a response ends the connection before the
+    ///     peer has to.
+    /// </summary>
+    internal Task ShutdownWriteAsync() => ProxyServer.TryHalfCloseWriteAsync(BaseStream);
+
     protected override void Dispose(bool disposing)
     {
         if (!disposed)
