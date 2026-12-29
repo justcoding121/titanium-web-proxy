@@ -211,6 +211,7 @@ public sealed class ManagedQuicStream : Stream
         _session = session;
         Id = id;
         Type = type;
+        _drainedGeneration = -1;
     }
 
     /// <summary>The connection that owns this stream. The one-thread loop scopes paused writers to it.</summary>
@@ -308,7 +309,7 @@ public sealed class ManagedQuicStream : Stream
         Id = id;
         Type = type;
         _generation = 0;
-        _drainedGeneration = 0;
+        _drainedGeneration = -1;
         _offset = 0;
         Volatile.Write(ref _readAheadClosed, 0);
         Volatile.Write(ref _peerReset, 0);

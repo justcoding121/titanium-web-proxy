@@ -33,7 +33,6 @@ public sealed class QuicBulkHandoffTests
             first[i] = (byte)(i + 1);
         }
 
-        Inject(core, 0, first);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -43,6 +42,7 @@ public sealed class QuicBulkHandoffTests
         Assert.IsFalse(read.IsCompleted, "a bulk read with nothing notified yet parks");
         Assert.IsTrue(stream.MayTakeBulkHandoff);
         Assert.IsFalse(stream.MayTakePrePulledRead, "a bulk destination must not take the small-read flag");
+        Inject(core, 0, first);
 
         ManagedQuicStream.ReadOp? handed;
         int count;
@@ -91,7 +91,6 @@ public sealed class QuicBulkHandoffTests
         using X509Certificate2 certificate = Certificate();
         using var core = new QuicConnectionCore();
         core.StartServer(ServerId, certificate, Parameters(1 << 20));
-        Inject(core, 0, [1, 2, 3, 4]);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -99,6 +98,7 @@ public sealed class QuicBulkHandoffTests
         using var readCancel = new CancellationTokenSource();
         ValueTask<int> parked = stream.ReadAsync(new byte[1024], readCancel.Token);
         Assert.IsTrue(stream.MayTakeBulkHandoff);
+        Inject(core, 0, [1, 2, 3, 4]);
         readCancel.Cancel();
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await parked);
         Assert.IsFalse(stream.MayTakeBulkHandoff);
@@ -111,16 +111,8 @@ public sealed class QuicBulkHandoffTests
 
         // The ring still holds the bytes: the handoff refused them, so the next read takes them.
         byte[] got = new byte[1024];
-        ValueTask<int> again = stream.ReadAsync(got);
-        Assert.IsTrue(stream.MayTakeBulkHandoff, "the replacement read parks for a handoff");
-        lock (gate)
-        {
-            Assert.IsTrue(stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int count, out _));
-            Assert.AreEqual(4, count);
-            handed!.CompleteFromDelivery(count);
-        }
-
-        Assert.AreEqual(4, await again);
+        int received = await stream.ReadAsync(got);
+        Assert.AreEqual(4, received);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, got[..4]);
         session.RetireStream(stream);
     }
@@ -174,7 +166,6 @@ public sealed class QuicBulkHandoffTests
             payload[i] = (byte)(i + 1);
         }
 
-        Inject(core, 0, payload);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -183,6 +174,7 @@ public sealed class QuicBulkHandoffTests
         ValueTask<int> read = stream.ReadAsync(buffer);
         Assert.IsFalse(read.IsCompleted, "a bulk read with nothing notified yet parks");
         Assert.IsTrue(stream.MayTakeBulkHandoff);
+        Inject(core, 0, payload);
 
         var queue = new ManagedQuicListener.ShortHeaderQueue { Session = session };
         try

@@ -31,7 +31,6 @@ public sealed class QuicStreamDrainTests
             payload[i] = (byte)(i + 1);
         }
 
-        Inject(core, 0, payload);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -40,6 +39,7 @@ public sealed class QuicStreamDrainTests
         ValueTask<int> read = stream.ReadAsync(buffer);
         Assert.IsFalse(read.IsCompleted, "the read parks until the connection notifies");
         Assert.IsTrue(stream.MayTakePrePulledRead, "a small destination parks for a pre-pull");
+        Inject(core, 0, payload);
 
         bool counters = QuicPathCounters.Enabled;
         QuicPathCounters.Enabled = true;
@@ -128,7 +128,6 @@ public sealed class QuicStreamDrainTests
             payload[i] = (byte)(i + 1);
         }
 
-        Inject(core, 0, payload);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -138,6 +137,7 @@ public sealed class QuicStreamDrainTests
         ValueTask<int> read = stream.ReadAsync(buffer);
         Assert.IsFalse(read.IsCompleted, "the bulk read parks until the connection notifies");
         Assert.IsTrue(stream.MayTakeBulkHandoff, "a bulk destination parks for a handoff");
+        Inject(core, 0, payload);
 
         int continuationThread = -1;
         int count = 0;
@@ -179,7 +179,6 @@ public sealed class QuicStreamDrainTests
             payload[i] = (byte)(i + 1);
         }
 
-        Inject(core, 0, payload);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -193,6 +192,7 @@ public sealed class QuicStreamDrainTests
         Assert.IsFalse(first.IsCompleted, "the first read parks until the connection notifies");
         Assert.IsFalse(second.IsCompleted, "the second read parks behind it");
         Assert.IsFalse(stream.MayTakeBulkHandoff, "two parked reads are not a single bulk handoff");
+        Inject(core, 0, payload);
 
         int continuationThread = -1;
         int count = 0;
@@ -243,7 +243,6 @@ public sealed class QuicStreamDrainTests
         using X509Certificate2 certificate = Certificate();
         using var core = new QuicConnectionCore();
         core.StartServer(ServerId, certificate, Parameters(1 << 20));
-        Inject(core, 0, new byte[1024]);
         using var session = Session(core);
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
@@ -252,6 +251,7 @@ public sealed class QuicStreamDrainTests
         byte[] buffer = new byte[2048];
         ValueTask<int> read = stream.ReadAsync(buffer);
         Assert.IsFalse(read.IsCompleted, "the bulk read parks until the connection notifies");
+        Inject(core, 0, new byte[1024]);
 
         int continuationThread = -1;
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -289,6 +289,55 @@ public sealed class QuicStreamDrainTests
         session.RetireStream(stream);
     }
 
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task FreshOutboundStreamReadsDataDeliveredBeforeFirstRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        core.StartServer(ServerId, certificate, Parameters(1 << 20));
+        using var session = Session(core);
+        var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+        session.AddStream(stream);
+
+        byte[] payload = [11, 22, 33, 44, 55];
+        Inject(core, 0, payload);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        byte[] buffer = new byte[payload.Length];
+        int count = await stream.ReadAsync(buffer, timeout.Token);
+        Assert.AreEqual(payload.Length, count);
+        CollectionAssert.AreEqual(payload, buffer);
+        session.RetireStream(stream);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ReboundOutboundStreamReadsDataDeliveredBeforeFirstRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var core = new QuicConnectionCore();
+        core.StartServer(ServerId, certificate, Parameters(1 << 20));
+        using var session = Session(core);
+
+        var first = session.RentStream(0, QuicStreamType.Bidirectional);
+        session.AddStream(first);
+        first.Dispose();
+        Assert.AreEqual(1, session.PooledStreamShells);
+
+        var rebound = session.RentStream(4, QuicStreamType.Bidirectional);
+        Assert.AreSame(first, rebound);
+        session.AddStream(rebound);
+
+        byte[] payload = [61, 62, 63, 64];
+        Inject(core, 0, payload, streamId: 4);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        byte[] buffer = new byte[payload.Length];
+        int count = await rebound.ReadAsync(buffer, timeout.Token);
+        Assert.AreEqual(payload.Length, count);
+        CollectionAssert.AreEqual(payload, buffer);
+        session.RetireStream(rebound);
+    }
+
     private static QuicConnectionSession Session(QuicConnectionCore core)
     {
         var transport = new NullTransport();
@@ -300,13 +349,13 @@ public sealed class QuicStreamDrainTests
             ownsTransport: false);
     }
 
-    private static void Inject(QuicConnectionCore server, ulong offset, byte[] data, bool fin = false)
+    private static void Inject(QuicConnectionCore server, ulong offset, byte[] data, bool fin = false, ulong streamId = 0)
     {
         Span<byte> frame = stackalloc byte[64 + data.Length];
         var stream = new QuicFrame
         {
             Kind = QuicFrameKind.Stream,
-            StreamId = 0,
+            StreamId = streamId,
             Offset = offset,
             HasLength = true,
             Fin = fin,
