@@ -1174,7 +1174,7 @@ internal static partial class Http3OriginBridge
         {
             closeConnection = true;
             if (logger.IsEnabled(LogLevel.Debug))
-                logger.LogDebug("HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
+                logger.LogDebug(ex, "HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
             return default;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1188,14 +1188,14 @@ internal static partial class Http3OriginBridge
                 FreeHeldFlat(server, ref qpack, ref qpackRented, ref bodyBytes, ref bodyRented);
             if (connection != null)
                 ReleaseFlatOrigin(server, connection, closeConnection);
-            link.Dispose();
+            await link.DisposeAsync().ConfigureAwait(false);
             if (cts != null && streamState != null
                 && Interlocked.CompareExchange(ref streamState.FinalizedFlag, 1, 0) == 0)
             {
                 try
                 {
                     if (!cts.IsCancellationRequested)
-                        cts.Cancel();
+                        await cts.CancelAsync().ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException)
                 {

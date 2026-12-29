@@ -99,7 +99,8 @@ internal static class H3SessionlessDispatch
             fwd.ActiveRequest = tracker.Health.TrackRequest(picked.Id);
 
         var https = endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
-        var port = picked.Port > 0 ? picked.Port : (https ? 443 : 80);
+        var defaultPort = https ? 443 : 80;
+        var port = picked.Port > 0 ? picked.Port : defaultPort;
         var singleMatch = cluster.Destinations.Count == 1
                           && ForwardMatches(endPoint, picked, port)
                           && route.Transforms is not { Count: > 0 }
@@ -165,22 +166,24 @@ internal static class H3SessionlessDispatch
     ///     shared read-only arrays: every consumer either writes them into a frame or hands them to a preencoded write, and
     ///     nothing mutates a QPACK block in place.
     /// </summary>
-    private static readonly byte[] StatusOkBlock = QpackEncoder.Encode([(":status", "200")]);
+    private const string StatusHeaderName = ":status";
 
-    private static readonly byte[] StatusUnavailableBlock = QpackEncoder.Encode([(":status", "503")]);
+    private static readonly byte[] StatusOkBlock = QpackEncoder.Encode([(StatusHeaderName, "200")]);
+
+    private static readonly byte[] StatusUnavailableBlock = QpackEncoder.Encode([(StatusHeaderName, "503")]);
 
     internal static byte[] StatusBlock(int status) => status switch
     {
         200 => StatusOkBlock,
         503 => StatusUnavailableBlock,
-        _ => QpackEncoder.Encode([(":status", status.ToString(System.Globalization.CultureInfo.InvariantCulture))]),
+        _ => QpackEncoder.Encode([(StatusHeaderName, status.ToString(System.Globalization.CultureInfo.InvariantCulture))]),
     };
 
     internal static int ReadStatus(ReadOnlySpan<byte> qpack)
     {
         foreach (var (name, value) in QpackDecoder.Decode(qpack))
         {
-            if (name == ":status" && int.TryParse(value, out var code))
+            if (name == StatusHeaderName && int.TryParse(value, out var code))
                 return code;
         }
 

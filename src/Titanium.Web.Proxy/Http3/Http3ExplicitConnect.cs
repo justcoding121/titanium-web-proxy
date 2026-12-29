@@ -1,4 +1,4 @@
-﻿#pragma warning disable CA1416 // QUIC stream members are reached only after an HTTP/3 listener has started.
+#pragma warning disable CA1416 // QUIC stream members are reached only after an HTTP/3 listener has started.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -132,7 +132,7 @@ public partial class ProxyServer
         return decryptSsl;
     }
 
-    private async Task<bool> TryRejectConnectAsync(
+    private static async Task<bool> TryRejectConnectAsync(
         Http3QuicStream stream, TunnelConnectSessionEventArgs connectArgs,
         QpackContext? qpackContext, CancellationToken cancellationToken)
     {
