@@ -54,10 +54,10 @@ public class QpackDecoderPrefixedWave42FatGapTests
         Assert.IsFalse(prefixed(new byte[] { 0xFF, 0x80 }, 8, out _, out _));
 
         var literal = (Wave42FatGapTestSupport.TryReadStringLiteralDelegate)Delegate.CreateDelegate(typeof(Wave42FatGapTestSupport.TryReadStringLiteralDelegate),
-            typeof(QpackDecoder).GetMethod("TryReadStringLiteral", Wave42FatGapTestSupport.PrivateStatic)!);
-        Assert.IsFalse(literal(ReadOnlySpan<byte>.Empty, out _, out _));
-        Assert.IsFalse(literal(new byte[] { 0x05, (byte)'a' }, out _, out _));
-        Assert.IsTrue(literal(new byte[] { 0x03, (byte)'a', (byte)'b', (byte)'c' }, out var plain, out _));
+            typeof(QpackDecoder).GetMethod("ReadStringLiteral", Wave42FatGapTestSupport.PrivateStatic)!);
+        Assert.IsFalse(literal(ReadOnlySpan<byte>.Empty, out _, out _, null, false));
+        Assert.IsFalse(literal(new byte[] { 0x05, (byte)'a' }, out _, out _, null, false));
+        Assert.IsTrue(literal(new byte[] { 0x03, (byte)'a', (byte)'b', (byte)'c' }, out var plain, out _, null, false));
         Assert.AreEqual("abc", plain);
 
         var huffman = (Wave42FatGapTestSupport.HuffmanDecodeDelegate)Delegate.CreateDelegate(typeof(Wave42FatGapTestSupport.HuffmanDecodeDelegate),

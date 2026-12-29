@@ -18,6 +18,7 @@ public sealed class TlsStream : Stream
 {
     private const string AuthenticatedContext = "This operation is only allowed using a successfully authenticated context.";
     private const string ShutdownWrite = "Write operations are not allowed after the channel was shutdown.";
+    private const string RecordTooLargeMessage = "The TLS record is larger than the receive buffer.";
 
     private readonly Stream _inner;
 
@@ -518,7 +519,7 @@ public sealed class TlsStream : Stream
                     CompactInbound();
                     if (_inboundCount == _inbound.Length)
                     {
-                        throw new IOException("The TLS record is larger than the receive buffer.");
+                        throw new IOException(RecordTooLargeMessage);
                     }
 
                     int read;
@@ -564,7 +565,7 @@ public sealed class TlsStream : Stream
                     CompactInbound();
                     if (_inboundCount == _inbound.Length)
                     {
-                        throw new IOException("The TLS record is larger than the receive buffer.");
+                        throw new IOException(RecordTooLargeMessage);
                     }
 
                     int read;
@@ -1233,7 +1234,7 @@ public sealed class TlsStream : Stream
         CompactInbound();
         if (_inboundCount == _inbound.Length)
         {
-            throw new IOException("The TLS record is larger than the receive buffer.");
+            throw new IOException(RecordTooLargeMessage);
         }
 
         int read = _inner.Read(_inbound.AsSpan(_inboundCount));
@@ -1251,7 +1252,7 @@ public sealed class TlsStream : Stream
         CompactInbound();
         if (_inboundCount == _inbound.Length)
         {
-            throw new IOException("The TLS record is larger than the receive buffer.");
+            throw new IOException(RecordTooLargeMessage);
         }
 
         int read;
@@ -2442,7 +2443,7 @@ public sealed class TlsStream : Stream
                         stream.CompactInbound();
                         if (stream._inboundCount == stream._inbound.Length)
                         {
-                            throw new IOException("The TLS record is larger than the receive buffer.");
+                            throw new IOException(RecordTooLargeMessage);
                         }
 
                         if (PauseRead(stream._inner.ReadAsync(stream._inbound.AsMemory(stream._inboundCount), _token), Step.AfterRead))
@@ -2513,7 +2514,7 @@ public sealed class TlsStream : Stream
                             stream.CompactInbound();
                             if (stream._inboundCount == stream._inbound.Length)
                             {
-                                throw new IOException("The TLS record is larger than the receive buffer.");
+                                throw new IOException(RecordTooLargeMessage);
                             }
 
                             if (PauseRead(stream._inner.ReadAsync(stream._inbound.AsMemory(stream._inboundCount), _token), Step.AfterSecondRead))

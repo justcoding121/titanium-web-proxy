@@ -8,7 +8,7 @@ using Titanium.Quic.UdpOffload;
 namespace Titanium.Quic.Tests;
 
 /// <summary>
-///     The Darwin read poller, driven through <see cref="KqueueHook" /> so the whole shard — registration, the
+///     The Darwin read poller, driven through <see cref="IKqueueHook" /> so the whole shard — registration, the
 ///     level-triggered wait, the park and unpark of a reader, the masking of a socket nobody reads, the cancellation, and
 ///     the shutdown path — runs and is asserted on this host as well as on macOS.
 /// </summary>
@@ -946,7 +946,7 @@ public sealed class KqueueUdpPollerTests
     ///     registration and mask behaviour, and a wait blocks until <see cref="Deliver" /> queues a report for each
     ///     descriptor the shard is watching.
     /// </summary>
-    private sealed class FakeKqueueHook : KqueueHook
+    private sealed class FakeKqueueHook : IKqueueHook
     {
         private readonly object _gate = new();
 

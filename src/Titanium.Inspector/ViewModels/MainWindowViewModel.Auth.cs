@@ -271,7 +271,7 @@ public sealed partial class MainWindowViewModel
         }
     }
 
-    private string BuildAuthDiagnosticText(SessionSnapshot selected)
+    private static string BuildAuthDiagnosticText(SessionSnapshot selected)
     {
         var diagnostics = selected.AuthDiagnostics;
         if (diagnostics is null || diagnostics.Count == 0)

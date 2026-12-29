@@ -73,7 +73,7 @@ internal static class ProxyAuthConfigApplier
     {
         if (digest is null) return;
 
-        var algorithm = string.IsNullOrWhiteSpace(digest.Algorithm) ? "MD5" : digest.Algorithm!;
+        var algorithm = string.IsNullOrWhiteSpace(digest.Algorithm) ? "MD5" : digest.Algorithm;
         var realm = proxy.ProxyAuthenticationRealm;
 
         // HA1 entries are preferred: they verify a Digest response without the proxy ever holding a
@@ -136,7 +136,7 @@ internal static class ProxyAuthConfigApplier
 
         if (!string.IsNullOrWhiteSpace(file))
         {
-            var text = TryRead(key, file!, readFile, errors);
+            var text = TryRead(key, file, readFile, errors);
             if (text != null) entries.AddRange(SplitLines(text));
         }
 
@@ -165,7 +165,7 @@ internal static class ProxyAuthConfigApplier
 
         if (!string.IsNullOrWhiteSpace(file))
         {
-            var text = TryRead("bearerTokens", file!, readFile, errors);
+            var text = TryRead("bearerTokens", file, readFile, errors);
             if (text != null) entries.AddRange(SplitLines(text));
         }
 
