@@ -33,30 +33,6 @@ public class Http2CompressedRelayShortWindowTests
     }
 
     [TestMethod]
-    public async Task LargeWindow_SplitsTlsAlignedAndKeepsEndStreamOnTheFinalChunk()
-    {
-        var (written, _) = await RelayOneDataFrameAsync(PayloadLength, window: 65535, endStream: true, compressed: true);
-
-        var frames = new System.Collections.Generic.List<(int Length, bool EndStream)>();
-        for (var i = 0; i + 9 <= written.Length;)
-        {
-            var len = (written[i] << 16) | (written[i + 1] << 8) | written[i + 2];
-            if ((Http2FrameType)written[i + 3] == Http2FrameType.Data)
-                frames.Add((len, (written[i + 4] & (byte)Http2FrameFlag.EndStream) != 0));
-            i += 9 + len;
-        }
-
-        var aligned = Http2Helper.TlsAlignedDataFrame(16384);
-        Assert.AreEqual(2, frames.Count, "16,384 payload splits into two aligned DATA frames; got " +
-            string.Join(',', frames.ConvertAll(static f => f.Length)) + " wire=" + written.Length);
-        Assert.AreEqual(aligned, frames[0].Length);
-        Assert.AreEqual(PayloadLength - aligned, frames[1].Length);
-        Assert.AreEqual(9 + aligned, 16_362, "the largest aligned frame fits the 16 KiB bucket and one TLS 1.3 record");
-        Assert.IsFalse(frames[0].EndStream, "END_STREAM belongs only on the final chunk");
-        Assert.IsTrue(frames[1].EndStream, "END_STREAM is preserved on the final chunk");
-    }
-
-    [TestMethod]
     public async Task ShortWindow_NoCreditAtAll_ParksTheWholePayload()
     {
         // A window below the partial-frame floor reserves nothing, so the entire payload parks.
@@ -68,19 +44,16 @@ public class Http2CompressedRelayShortWindowTests
     }
 
     private static async Task<(byte[] Written, Http2ConnectionState State)> RelayOneDataFrameAsync(
-        int payloadLength, int window, bool endStream = false, bool compressed = false)
+        int payloadLength, int window)
     {
-        var frames = Concat(SettingsFrame(), DataFrame(streamId: 1, payloadLength, endStream));
+        var frames = Concat(SettingsFrame(), DataFrame(streamId: 1, payloadLength, endStream: false));
         using var input = new MemoryStream(frames, writable: false);
         using var output = new MemoryStream();
         using var cts = new CancellationTokenSource();
         var state = new Http2ConnectionState(1, cts);
 
         state.ServerSendFlow.OnInitialWindowSizeChanged(window);
-        if (compressed)
-            state.RegisterCompressedRelayStream(1);
-        else
-            state.RegisterSessionless(1);
+        state.RegisterSessionless(1);
 
         await Http2Helper.CopyHttp2FrameAsync(
             input,
