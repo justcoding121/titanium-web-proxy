@@ -140,6 +140,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int _macWakeIndex;
 
+    // Datagrams the caller took with ReceiveQueued from the kqueue wake batch, held until ReleaseQueued.
+    private PlainReceiveBatch? _macQueuedBatch;
+
+    private int _macQueuedBase;
+
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
@@ -1537,11 +1542,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
     }
 
+    // Drains one datagram through the kqueue wake batch path, leaving the rest buffered. Test hook.
+    internal bool TryReceiveMacWakeForTest(Span<byte> buffer, out UdpReceived received) =>
+        TryReceiveMacWake(buffer, out received);
+
     public int ReceiveQueued(int limit)
     {
         if (MacUdp.ReceivePathActive)
         {
-            return ReceiveQueuedPlain(limit);
+            return ReceiveQueuedMac(limit);
         }
 
         if (_gro || (_bulk && StartCoalescing()))
@@ -1579,6 +1588,38 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
 
         return count;
+    }
+
+    // The wake batch drained by a kqueue report holds datagrams older than anything still queued on the socket, so hand
+    // those out first. Draining the socket while the wake batch still held some delivered newer datagrams ahead of them.
+    private int ReceiveQueuedMac(int limit)
+    {
+        if (limit <= 0)
+        {
+            return 0;
+        }
+
+        lock (_groGate)
+        {
+            if (_macWakeBatch is { } wake)
+            {
+                // A held wake batch is cleared as soon as its index reaches Count, so it always has datagrams left.
+                int available = wake.Count - _macWakeIndex;
+                int take = Math.Min(limit, available);
+                _macQueuedBatch = wake;
+                _macQueuedBase = _macWakeIndex;
+                _macWakeIndex += take;
+                if (_macWakeIndex >= wake.Count)
+                {
+                    _macWakeBatch = null;
+                    _macWakeIndex = 0;
+                }
+
+                return take;
+            }
+        }
+
+        return ReceiveQueuedPlain(limit);
     }
 
     /// <summary>
@@ -1707,6 +1748,24 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public void ReleaseQueued()
     {
+        PlainReceiveBatch? macQueued;
+        lock (_groGate)
+        {
+            macQueued = _macQueuedBatch;
+            _macQueuedBatch = null;
+            _macQueuedBase = 0;
+            if (ReferenceEquals(macQueued, _macWakeBatch))
+            {
+                // The wake batch still owns the storage for the datagrams not handed out yet.
+                macQueued = null;
+            }
+        }
+
+        if (macQueued is not null)
+        {
+            PlainReceiveBatch.Return(macQueued);
+        }
+
         if (_plainBatch is not null)
         {
             PlainReceiveBatch held = _plainBatch;
@@ -1736,6 +1795,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public ReadOnlySpan<byte> QueuedDatagram(int index)
     {
+        if (_macQueuedBatch is not null)
+        {
+            return _macQueuedBatch.Datagram(_macQueuedBase + index);
+        }
+
         if (_plainBatch is not null)
         {
             return _plainBatch.Datagram(index);
@@ -1752,7 +1816,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // is the family of every source this socket reports, including an IPv4-mapped source on a dual-stack IPv6 socket.
         Span<byte> raw = stackalloc byte[16];
         int port;
-        if (_plainBatch is not null)
+        if (_macQueuedBatch is not null)
+        {
+            port = _macQueuedBatch.RemoteAddress(_macQueuedBase + index, raw);
+        }
+        else if (_plainBatch is not null)
         {
             port = _plainBatch.RemoteAddress(index, raw);
         }
@@ -1788,6 +1856,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int ReadQueuedRemote(int index, Span<byte> raw)
     {
+        if (_macQueuedBatch is not null)
+        {
+            return _macQueuedBatch.RemoteAddress(_macQueuedBase + index, raw);
+        }
+
         if (_plainBatch is not null)
         {
             return _plainBatch.RemoteAddress(index, raw);
@@ -1847,16 +1920,25 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         _kqueue?.Dispose();
         _socket.Dispose();
         PlainReceiveBatch? wake;
+        PlainReceiveBatch? macQueued;
         lock (_groGate)
         {
             wake = _macWakeBatch;
             _macWakeBatch = null;
             _macWakeIndex = 0;
+            macQueued = _macQueuedBatch;
+            _macQueuedBatch = null;
+            _macQueuedBase = 0;
         }
 
         if (wake is not null)
         {
             PlainReceiveBatch.Return(wake);
+        }
+
+        if (macQueued is not null && !ReferenceEquals(macQueued, wake))
+        {
+            PlainReceiveBatch.Return(macQueued);
         }
     }
 
