@@ -299,30 +299,42 @@ public sealed class QuicUdpOffloadTests
     }
 
     [TestMethod]
-    public void ABatchSendMarshalsOneHeaderPerDatagramOverOneJoinedPayload()
+    public void ABatchSendPinsEachDatagramDirectlyWithNoJoinedCopy()
     {
-        // One sendmsg_x: one msghdr_x per datagram, each pointing at its own iovec, all through one packed sockaddr, with the payloads
-        // joined back to back in the one pooled scratch.
+        // One sendmsg_x: one msghdr_x per datagram, each pointing at its own iovec, all through one packed sockaddr. Each iovec
+        // points straight at the caller's buffer (pinned for the call), with no joined scratch copy.
         using Socket socket = Bind(AddressFamily.InterNetwork, out _);
         var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        byte[] first = new byte[] { 1, 2, 3, 4 };
+        byte[] second = new byte[] { 5, 6, 7 };
+        byte[] third = new byte[] { 8 };
         ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
         {
-            new byte[] { 1, 2, 3, 4 },
-            new byte[] { 5, 6, 7 },
-            new byte[] { 8 },
+            first,
+            second,
+            third,
         };
+        GCHandle pinFirst = GCHandle.Alloc(first, GCHandleType.Pinned);
+        GCHandle pinSecond = GCHandle.Alloc(second, GCHandleType.Pinned);
+        GCHandle pinThird = GCHandle.Alloc(third, GCHandleType.Pinned);
         MacUdpNative.MessageHeaderX[]? seenHeaders = null;
         int[]? seenWidths = null;
         byte[]? seenPayload = null;
         try
         {
+            IntPtr[] expected = new[]
+            {
+                pinFirst.AddrOfPinnedObject(),
+                pinSecond.AddrOfPinnedObject(),
+                pinThird.AddrOfPinnedObject(),
+            };
             MacUdpNative.SendHook = (int descriptor, MacUdpNative.MessageHeaderX[] headers, int count, out int error) =>
             {
                 Assert.AreNotEqual(0, descriptor);
                 Assert.AreEqual(3, count);
                 seenHeaders = headers.Take(count).ToArray();
 
-                // Every header names the same sockaddr and one iovec of its own.
+                // Every header names the same sockaddr and one iovec of its own, pointing straight at the caller's array.
                 var vectors = MacUdpNative.Vectors;
                 seenWidths = new int[count];
                 for (int i = 0; i < count; i++)
@@ -333,14 +345,13 @@ public sealed class QuicUdpOffloadTests
                     Assert.AreEqual(0u, headers[i].ControlLength);
                     Assert.AreEqual(0, headers[i].Flags);
                     seenWidths[i] = (int)vectors[i].Length;
+                    Assert.AreEqual(expected[i], vectors[i].Base, "iovec points directly at caller array " + i);
                 }
 
-                // The payloads are joined in order behind the one scratch base.
                 seenPayload = new byte[seenWidths.Sum()];
                 int at = 0;
                 for (int i = 0; i < count; i++)
                 {
-                    Assert.AreEqual(vectors[0].Base + (long)at, vectors[i].Base, "contiguous iovec " + i);
                     Marshal.Copy(vectors[i].Base, seenPayload, at, (int)vectors[i].Length);
                     at += (int)vectors[i].Length;
                 }
@@ -360,6 +371,9 @@ public sealed class QuicUdpOffloadTests
         finally
         {
             MacUdpNative.SendHook = null;
+            pinFirst.Free();
+            pinSecond.Free();
+            pinThird.Free();
         }
     }
 
@@ -652,7 +666,7 @@ public sealed class QuicUdpOffloadTests
     }
 
     [TestMethod]
-    public void ABatchSendRefusesRunsTheScratchCannotHoldAndRunsShorterThanTwo()
+    public void ABatchSendRefusesRunsShorterThanTwoAndAcceptsLargeDatagramsWithoutAScratchCopy()
     {
         using Socket socket = Bind(AddressFamily.InterNetwork, out _);
         var destination = new IPEndPoint(IPAddress.Loopback, 9);
@@ -662,7 +676,7 @@ public sealed class QuicUdpOffloadTests
             MacUdpNative.SendHook = (int _, MacUdpNative.MessageHeaderX[] headers, int count, out int error) =>
             {
                 calls++;
-                // Only the runs below that are real batches, and the batch is capped at the scratch and at MaximumBatch.
+                // Only the runs below that are real batches, and the batch is capped at MaximumBatch.
                 Assert.AreEqual(2, count);
                 error = 0;
                 return count;
@@ -672,26 +686,28 @@ public sealed class QuicUdpOffloadTests
             ReadOnlyMemory<ReadOnlyMemory<byte>> single = new ReadOnlyMemory<byte>[] { new byte[] { 1, 2 } };
             Assert.IsFalse(MacUdp.TrySendBatch(socket, single, destination, out _, out _, out _));
 
-            // An empty first datagram leaves nothing to join.
+            // An empty first datagram ends the batch before it starts.
             ReadOnlyMemory<ReadOnlyMemory<byte>> emptyFirst = new ReadOnlyMemory<byte>[] { ReadOnlyMemory<byte>.Empty, new byte[] { 1, 2 } };
             Assert.IsFalse(MacUdp.TrySendBatch(socket, emptyFirst, destination, out _, out _, out _));
-
-            // The first datagram alone is larger than one pooled bucket, so nothing is batched.
-            ReadOnlyMemory<ReadOnlyMemory<byte>> oversized = new ReadOnlyMemory<byte>[] { new byte[70_000], new byte[10] };
-            Assert.IsFalse(MacUdp.TrySendBatch(socket, oversized, destination, out _, out _, out _));
-
-            // A run that would cross the bucket after the first datagram is a run of one, which is not a batch.
-            ReadOnlyMemory<ReadOnlyMemory<byte>> straddle = new ReadOnlyMemory<byte>[] { new byte[40_000], new byte[40_000] };
-            Assert.IsFalse(MacUdp.TrySendBatch(socket, straddle, destination, out _, out _, out _));
-
             Assert.AreEqual(0, calls);
 
-            // A run that fits, but only just, is still a batch.
+            // With each iovec pinned straight at the caller buffer there is no joined scratch bucket to fit into, so
+            // datagrams larger than 64 KiB still go out in one sendmsg_x.
+            ReadOnlyMemory<ReadOnlyMemory<byte>> oversized = new ReadOnlyMemory<byte>[] { new byte[70_000], new byte[10] };
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, oversized, destination, out int sent, out int bytes, out _));
+            Assert.AreEqual(2, sent);
+            Assert.AreEqual(70_010, bytes);
+
+            ReadOnlyMemory<ReadOnlyMemory<byte>> straddle = new ReadOnlyMemory<byte>[] { new byte[40_000], new byte[40_000] };
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, straddle, destination, out sent, out bytes, out _));
+            Assert.AreEqual(2, sent);
+            Assert.AreEqual(80_000, bytes);
+
             ReadOnlyMemory<ReadOnlyMemory<byte>> exact = new ReadOnlyMemory<byte>[] { new byte[32_768], new byte[32_768] };
-            Assert.IsTrue(MacUdp.TrySendBatch(socket, exact, destination, out int sent, out int bytes, out _));
-            Assert.AreEqual(1, calls);
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, exact, destination, out sent, out bytes, out _));
             Assert.AreEqual(2, sent);
             Assert.AreEqual(65_536, bytes);
+            Assert.AreEqual(3, calls);
         }
         finally
         {

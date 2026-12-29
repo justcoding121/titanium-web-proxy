@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -939,6 +940,66 @@ public sealed class MacUdpTests
         {
             MacUdp.SendProbe = null;
             QuicPathCounters.Enabled = counters;
+        }
+    }
+
+    [TestMethod]
+    public void AZeroCopyBatchRejectsMemoryThatCannotBePinnedAsAnArray()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        var owner = new OwnerMemoryManager(new byte[] { 1, 2, 3, 4 });
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            owner.Memory,
+            new byte[] { 5, 6, 7, 8 },
+        };
+        int calls = 0;
+        try
+        {
+            MacUdpNative.SendHook = (int _, MacUdpNative.MessageHeaderX[] _, int _, out int error) =>
+            {
+                calls++;
+                error = 0;
+                return 2;
+            };
+            bool sent = MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock);
+            if (!OperatingSystem.IsMacOS())
+            {
+                Assert.IsFalse(sent, "a non-array-backed batch takes the per-datagram fallback");
+                Assert.AreEqual(0, calls);
+                Assert.AreEqual(0, sentDatagrams);
+                Assert.AreEqual(0, sentBytes);
+                Assert.IsFalse(wouldBlock);
+            }
+            else
+            {
+                Assert.IsTrue(sent || wouldBlock);
+                Assert.IsTrue(sentDatagrams is >= 0 and <= 2);
+            }
+        }
+        finally
+        {
+            MacUdpNative.SendHook = null;
+        }
+    }
+
+    private sealed class OwnerMemoryManager : MemoryManager<byte>
+    {
+        private readonly byte[] _buffer;
+
+        internal OwnerMemoryManager(byte[] buffer) => _buffer = buffer;
+
+        public override Span<byte> GetSpan() => _buffer;
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
         }
     }
 

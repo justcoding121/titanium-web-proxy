@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -136,14 +137,15 @@ internal static unsafe partial class MacUdpNative // NOSONAR S6640 -- the socket
     private static IoVector[]? t_vectors;
 
     [ThreadStatic]
-    private static byte[]? t_payload;
+    private static MemoryHandle[]? t_handles;
 
     // Each scratch array is pinned once. A batch call does not wait, so nothing else reads them while it is in flight.
     internal static MessageHeaderX[] Headers => t_headers ??= GC.AllocateUninitializedArray<MessageHeaderX>(MaximumBatch, pinned: true);
 
     internal static IoVector[] Vectors => t_vectors ??= GC.AllocateUninitializedArray<IoVector>(MaximumBatch, pinned: true);
 
-    private static byte[] Payload => t_payload ??= GC.AllocateUninitializedArray<byte>(BatchScratchBytes, pinned: true);
+    // Caller datagrams are pinned for the single sendmsg_x call and unpinned in a finally, so no payload is copied.
+    private static MemoryHandle[] Handles => t_handles ??= new MemoryHandle[MaximumBatch];
 
     /// <summary>True when a refused batch send left this host on one syscall per datagram.</summary>
     internal static bool SendBatchUnavailable => Volatile.Read(ref _sendUnavailable);
@@ -183,75 +185,88 @@ internal static unsafe partial class MacUdpNative // NOSONAR S6640 -- the socket
             return false;
         }
 
-        byte[] payload = Payload;
-        int offset = 0;
-        for (int i = 0; i < count; i++)
-        {
-            items[i].Span.CopyTo(payload.AsSpan(offset));
-            offset += items[i].Length;
-        }
-
         MessageHeaderX[] headers = Headers;
         IoVector[] vectors = Vectors;
-        fixed (byte* raw = payload)
-        fixed (byte* name = address)
-        fixed (IoVector* vectorBase = vectors)
+        MemoryHandle[] handles = Handles;
+        int pinned = 0;
+        try
         {
-            offset = 0;
             for (int i = 0; i < count; i++)
             {
-                int length = items[i].Length;
-                vectors[i].Base = (IntPtr)(raw + offset);
-                vectors[i].Length = (nuint)length;
-                headers[i].Name = (IntPtr)name;
-                headers[i].NameLength = (uint)address.Length;
-                headers[i].Vector = (IntPtr)(vectorBase + i);
-                headers[i].VectorCount = 1;
-                headers[i].Control = IntPtr.Zero;
-                headers[i].ControlLength = 0;
-                headers[i].Flags = 0;
-                headers[i].DataLength = 0;
-                offset += length;
+                // Only array-backed slices are pinned directly; any other memory takes the per-datagram fallback.
+                if (!MemoryMarshal.TryGetArray(items[i], out _))
+                {
+                    return false;
+                }
+
+                handles[i] = items[i].Pin();
+                pinned++;
             }
 
-            for (int attempt = 0; attempt < 5; attempt++)
+            fixed (byte* name = address)
+            fixed (IoVector* vectorBase = vectors)
             {
-                int result = SendMany(descriptor, headers, count, out int error);
-                if (result >= 0)
+                for (int i = 0; i < count; i++)
                 {
-                    int accepted = result < count ? result : count;
-                    for (int i = 0; i < accepted; i++)
+                    int length = items[i].Length;
+                    vectors[i].Base = (IntPtr)handles[i].Pointer;
+                    vectors[i].Length = (nuint)length;
+                    headers[i].Name = (IntPtr)name;
+                    headers[i].NameLength = (uint)address.Length;
+                    headers[i].Vector = (IntPtr)(vectorBase + i);
+                    headers[i].VectorCount = 1;
+                    headers[i].Control = IntPtr.Zero;
+                    headers[i].ControlLength = 0;
+                    headers[i].Flags = 0;
+                    headers[i].DataLength = 0;
+                }
+
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    int result = SendMany(descriptor, headers, count, out int error);
+                    if (result >= 0)
                     {
-                        sentBytes += items[i].Length;
+                        int accepted = result < count ? result : count;
+                        for (int i = 0; i < accepted; i++)
+                        {
+                            sentBytes += items[i].Length;
+                        }
+
+                        sentDatagrams = accepted;
+                        return true;
                     }
 
-                    sentDatagrams = accepted;
-                    return true;
+                    if (error == Interrupted)
+                    {
+                        continue;
+                    }
+
+                    if (error == Again || error == NoBuffers)
+                    {
+                        // The queue is full. What earlier calls accepted stays in the out values, and the caller drains the rest.
+                        wouldBlock = true;
+                        return true;
+                    }
+
+                    if (error == NotSupported || error == NoSystemCall)
+                    {
+                        // This kernel has no such call for this socket, so no later run tries it again.
+                        Volatile.Write(ref _sendUnavailable, true);
+                    }
+
+                    // A refused batch leaves the caller on one sendto per datagram, which reports the real error itself.
+                    return false;
                 }
 
-                if (error == Interrupted)
-                {
-                    continue;
-                }
-
-                if (error == Again || error == NoBuffers)
-                {
-                    // The queue is full. What earlier calls accepted stays in the out values, and the caller drains the rest.
-                    wouldBlock = true;
-                    return true;
-                }
-
-                if (error == NotSupported || error == NoSystemCall)
-                {
-                    // This kernel has no such call for this socket, so no later run tries it again.
-                    Volatile.Write(ref _sendUnavailable, true);
-                }
-
-                // A refused batch leaves the caller on one sendto per datagram, which reports the real error itself.
                 return false;
             }
-
-            return false;
+        }
+        finally
+        {
+            for (int i = 0; i < pinned; i++)
+            {
+                handles[i].Dispose();
+            }
         }
     }
 
@@ -358,21 +373,18 @@ internal static unsafe partial class MacUdpNative // NOSONAR S6640 -- the socket
         }
     }
 
-    // How many datagrams one call carries: at most MaximumBatch, and never more bytes than the scratch holds, which is one pooled bucket.
+    // How many datagrams one call carries: at most MaximumBatch, stopping at the first empty or missing datagram.
     private static int BatchCount(ReadOnlySpan<ReadOnlyMemory<byte>> items)
     {
         int count = items.Length < MaximumBatch ? items.Length : MaximumBatch;
-        int total = 0;
         int fits = 0;
         for (int i = 0; i < count; i++)
         {
-            int length = items[i].Length;
-            if (length <= 0 || total + length > BatchScratchBytes)
+            if (items[i].Length <= 0)
             {
                 break;
             }
 
-            total += length;
             fits++;
         }
 
