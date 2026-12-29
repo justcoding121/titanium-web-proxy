@@ -354,7 +354,7 @@ public sealed class ManagedAesGcmTests
         Assert.IsFalse(gcm.Decrypt(bulkNonce, bulkBadCipher, bulkTag, new byte[bulkPlain.Length], aad));
 
         Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.Create(new byte[24]));
-        Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.Create(new byte[0]));
+        Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.Create(Array.Empty<byte>()));
         Assert.IsNull(ManagedAesGcm.TryCreate(new byte[31]));
         Assert.IsNull(ManagedAesGcm.TryCreate(new byte[33]));
         Assert.ThrowsExactly<ArgumentException>(() => ManagedAesGcm.WriteArmRoundKeys(new byte[24], new System.Runtime.Intrinsics.Vector128<byte>[15]));

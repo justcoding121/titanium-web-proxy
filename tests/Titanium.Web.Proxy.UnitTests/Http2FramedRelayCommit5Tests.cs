@@ -56,9 +56,9 @@ public class Http2FramedRelayCommit5Tests
         var dest = new byte[9 + 4];
         Assert.IsFalse(await intake.ReadFramedPayloadAsync(dest, 4, CancellationToken.None));
         Assert.IsTrue(await intake.ReadFramedPayloadAsync(dest, 0, CancellationToken.None));
-        await Assert.ThrowsExceptionAsync<ArgumentOutOfRangeException>(async () =>
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(async () =>
             await intake.ReadFramedPayloadAsync(dest, -1, CancellationToken.None));
-        await Assert.ThrowsExceptionAsync<ArgumentException>(async () =>
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
             await intake.ReadFramedPayloadAsync(new byte[8], 1, CancellationToken.None));
     }
 
@@ -254,6 +254,7 @@ public class Http2FramedRelayCommit5Tests
             await Task.Delay(10);
         writer.EnqueueRented(second, 16, flushImmediately: true);
         await writer.DisposeAsync();
+        Assert.AreEqual(0, writer.PendingFrameCount, "the queued frame is returned when the writer is disposed");
     }
 
     [TestMethod]

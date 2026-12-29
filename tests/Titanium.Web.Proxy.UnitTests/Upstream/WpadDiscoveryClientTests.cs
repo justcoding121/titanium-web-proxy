@@ -13,6 +13,10 @@ namespace Titanium.Web.Proxy.UnitTests.UpstreamDiscovery;
 [TestClass]
 public class WpadDiscoveryClientTests
 {
+    private static readonly string[] ExpectedAttemptedHosts = new[] { "wpad.www.example.com", "wpad.example.com" };
+    private static readonly string[] ExpectedPublicSuffix = new[] { "wpad.www.example.co.uk", "wpad.example.co.uk" };
+    private static readonly string[] ExpectedSingleLabel = new[] { "wpad.example.com" };
+    private static readonly string[] ExpectedDevolved = new[] { "wpad.www.a.example.com", "wpad.a.example.com", "wpad.example.com" };
     [TestMethod]
     public void BuildCandidates_DevolvesOneLabelAtATime()
     {
@@ -20,7 +24,7 @@ public class WpadDiscoveryClientTests
         var candidates = client.BuildCandidates("www.a.example.com");
 
         CollectionAssert.AreEqual(
-            new[] { "wpad.www.a.example.com", "wpad.a.example.com", "wpad.example.com" },
+            ExpectedDevolved,
             System.Linq.Enumerable.ToArray(candidates));
     }
 
@@ -30,7 +34,7 @@ public class WpadDiscoveryClientTests
         var client = new WpadDiscoveryClient();
         var candidates = client.BuildCandidates("example.com");
 
-        CollectionAssert.AreEqual(new[] { "wpad.example.com" }, System.Linq.Enumerable.ToArray(candidates));
+        CollectionAssert.AreEqual(ExpectedSingleLabel, System.Linq.Enumerable.ToArray(candidates));
     }
 
     [TestMethod]
@@ -40,7 +44,7 @@ public class WpadDiscoveryClientTests
         var candidates = client.BuildCandidates("www.example.co.uk");
 
         CollectionAssert.AreEqual(
-            new[] { "wpad.www.example.co.uk", "wpad.example.co.uk" },
+            ExpectedPublicSuffix,
             System.Linq.Enumerable.ToArray(candidates),
             "Devolution must stop at the registrable domain, not query wpad.co.uk.");
     }
@@ -68,7 +72,7 @@ public class WpadDiscoveryClientTests
     public void BuildCandidates_TrimsTheRootDot()
     {
         var client = new WpadDiscoveryClient();
-        CollectionAssert.AreEqual(new[] { "wpad.example.com" },
+        CollectionAssert.AreEqual(ExpectedSingleLabel,
             System.Linq.Enumerable.ToArray(client.BuildCandidates("example.com.")));
     }
 
@@ -111,7 +115,7 @@ public class WpadDiscoveryClientTests
         var script = await client.DiscoverAsync("www.example.com", CancellationToken.None);
 
         Assert.IsNotNull(script);
-        CollectionAssert.AreEqual(new[] { "wpad.www.example.com", "wpad.example.com" },
+        CollectionAssert.AreEqual(ExpectedAttemptedHosts,
             attempted.ToArray());
     }
 

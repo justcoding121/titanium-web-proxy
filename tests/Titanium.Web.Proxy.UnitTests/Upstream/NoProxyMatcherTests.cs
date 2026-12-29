@@ -7,6 +7,7 @@ namespace Titanium.Web.Proxy.UnitTests.UpstreamDiscovery;
 [TestClass]
 public class NoProxyMatcherTests
 {
+    private static readonly string[] ExpectedEntries = new[] { "a.example", "b.example", "c.example", "d.example" };
     [TestMethod]
     public void IsMatch_EmptyValue_MatchesNothing()
     {
@@ -104,7 +105,7 @@ public class NoProxyMatcherTests
     public void SplitEntries_AcceptsCommasSpacesSemicolonsAndTabs()
     {
         var entries = NoProxyMatcher.SplitEntries(" a.example,b.example c.example;\td.example ");
-        CollectionAssert.AreEqual(new[] { "a.example", "b.example", "c.example", "d.example" },
+        CollectionAssert.AreEqual(ExpectedEntries,
             System.Linq.Enumerable.ToArray(entries));
         Assert.AreEqual(0, NoProxyMatcher.SplitEntries(null).Count);
     }

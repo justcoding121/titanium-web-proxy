@@ -206,11 +206,11 @@ public sealed class QuicFlowEdgeTests
         rewindable.SetLocal(Parameters(100, 100, 100, 100, 4, 4), client: true);
         rewindable.SetPeer(Parameters(100, 100, 100, 100, 4, 4));
         Assert.AreEqual(3, rewindable.Queue(0, [6, 7, 8], out _));
-        IReadOnlyList<Outgoing> taken = rewindable.TakeReady();
+        List<Outgoing> taken = rewindable.TakeReady();
         Assert.AreEqual(0L, taken[0].Offset);
         Assert.AreEqual(3, taken[0].Length);
         rewindable.ReturnReady(0, 2);
-        IReadOnlyList<Outgoing> returned = rewindable.TakeReady();
+        List<Outgoing> returned = rewindable.TakeReady();
         Assert.AreEqual(2L, returned[0].Offset);
         CollectionAssert.AreEqual(new byte[] { 8 }, returned[0].ToArray());
     }
@@ -394,7 +394,7 @@ public sealed class QuicFlowEdgeTests
         {
             Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId), "allocation {0}", i);
             Assert.AreEqual(4, flow.Queue(streamId, [1, 2, 3, 4], out _));
-            IReadOnlyList<Outgoing> ready = flow.TakeReady();
+            List<Outgoing> ready = flow.TakeReady();
             Assert.AreEqual(1, ready.Count);
             Assert.AreEqual(4, ready[0].Length);
             flow.NoteLocalSendClosed(streamId);
@@ -495,6 +495,32 @@ public sealed class QuicFlowEdgeTests
         Assert.AreEqual(0, flow.LiveStreamCount);
         Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out ulong error, fin: true), "duplicate error 0x{0:x}", error);
         Assert.AreEqual(0, flow.LiveStreamCount, "the raised record still drops the duplicate");
+    }
+
+    [TestMethod]
+    public void AMaxStreamDataForARetiredLocalStreamIsDroppedNotAnError()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(3, flow.Queue(streamId, [1, 2, 3], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out _, fin: true));
+        byte[] reply = new byte[1];
+        Assert.AreEqual(1, flow.CopyDelivered(streamId, 0, reply));
+        flow.TryExtendReadWindow(streamId, 1, out _, out _);
+        Assert.AreEqual(0, flow.LiveStreamCount, "the stream retired");
+
+        // A MAX_STREAM_DATA that races the retirement names a locally initiated stream this endpoint already retired.
+        // RFC 9000 section 19.10: the credit is dropped, not a STREAM_STATE_ERROR, and the stream is not reopened.
+        Assert.IsTrue(flow.RaiseSend(null, streamId, 1 << 20), "MAX_STREAM_DATA for a retired local stream must be dropped");
+        Assert.AreEqual(0, flow.LiveStreamCount, "the dropped credit did not reopen the stream");
+
+        // A local id this endpoint never allocated is still a peer error.
+        Assert.IsFalse(flow.RaiseSend(null, streamId + 4, 1 << 20), "a never-created local stream id is still STREAM_STATE_ERROR");
     }
 
     [TestMethod]

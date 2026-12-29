@@ -10,8 +10,11 @@ namespace Titanium.Quic.UdpOffload;
 /// </summary>
 internal interface IKqueueWaiter
 {
-    /// <summary>The descriptor reported readable. Runs on the shard thread.</summary>
-    void OnReadable();
+    /// <summary>
+    ///     The descriptor reported readable. Runs on the shard thread. Returns true when the callback left datagrams
+    ///     buffered for another parked reader, so the shard serves the next waiter without waiting for another report.
+    /// </summary>
+    bool OnReadable();
 
     /// <summary>
     ///     No report will come: the registration is going away (its socket is closing) or the shard stopped. A parked
@@ -211,32 +214,40 @@ internal sealed class KqueueUdpRegistration : IDisposable
     /// </summary>
     internal void Deliver()
     {
-        IKqueueWaiter? waiter;
-        lock (_gate)
+        while (true)
         {
-            if (_waiters.Count == 0)
+            IKqueueWaiter? waiter;
+            lock (_gate)
             {
-                Volatile.Write(ref _pending, 1);
-                return;
+                if (_waiters.Count == 0)
+                {
+                    Volatile.Write(ref _pending, 1);
+                    return;
+                }
+
+                waiter = _waiters.Dequeue();
+
+                // Recorded while it is being served, so a retirement caused by this very callback can fail it too. The waiter
+                // that threw has already left the queue, and without this it would be the one reader a fault never reaches.
+                // It is deliberately not cleared on the way out: the unwinding path is exactly the one that needs it, and
+                // Retire clears it once it has failed the reader.
+                _inFlight = waiter;
             }
 
-            waiter = _waiters.Dequeue();
+            Shard.NoteUnparked();
+            bool more = waiter.OnReadable();
 
-            // Recorded while it is being served, so a retirement caused by this very callback can fail it too. The waiter
-            // that threw has already left the queue, and without this it would be the one reader a fault never reaches.
-            // It is deliberately not cleared on the way out: the unwinding path is exactly the one that needs it, and
-            // Retire clears it once it has failed the reader.
-            _inFlight = waiter;
-        }
-
-        Shard.NoteUnparked();
-        waiter.OnReadable();
-
-        lock (_gate)
-        {
-            if (ReferenceEquals(_inFlight, waiter))
+            lock (_gate)
             {
-                _inFlight = null;
+                if (ReferenceEquals(_inFlight, waiter))
+                {
+                    _inFlight = null;
+                }
+            }
+
+            if (!more)
+            {
+                return;
             }
         }
     }
@@ -362,10 +373,11 @@ internal sealed class KqueueUdpPoller : IDisposable
     internal const int NoEntry = 2;
 
     /// <summary>
-    ///     Longest the idle pass sleeps. Five milliseconds keeps a datagram that arrives with nothing reading it from
-    ///     waiting on a report that will not come, at two hundred wakeups a second per shard.
+    ///     Longest the idle pass blocks on the queue. With nobody reading, the wait still wakes the moment a socket
+    ///     becomes readable, so a datagram is recorded at once; the timeout only bounds how long an idle shard sleeps
+    ///     before re-checking, instead of waking two hundred times a second.
     /// </summary>
-    private const int IdleWaitMilliseconds = 5;
+    private const int IdleWaitMilliseconds = 250;
 
     /// <summary>Longest one queue wait blocks, so a stop is observed even if a wake is missed.</summary>
     private const int WaitMilliseconds = 200;
@@ -613,19 +625,21 @@ internal sealed class KqueueUdpPoller : IDisposable
             {
                 if (Volatile.Read(ref _parked) == 0)
                 {
-                    // Nobody is reading, so this pass asks the kernel without waiting. It records a datagram that arrived
-                    // with no reader parked, which is what DatagramPending answers, and it cannot spin: once a socket's
-                    // report has been recorded the bytes are still there, so the next pass repeats nothing and the monitor
-                    // wait below is what holds the thread for the interval. The wait is unconditional here — a dispatched
-                    // report does not mean a park is coming, and the level-triggered filter keeps reporting a socket
-                    // nobody drains, so skipping the sleep would spin this core.
-                    _ = Dispatch(Wait(0));
-
-                    lock (_idle)
+                    // Nobody is reading, so this pass blocks on the kernel queue with a long idle timeout: a datagram
+                    // arriving on a watched socket wakes it immediately and is recorded, while an idle shard sleeps
+                    // instead of polling five milliseconds at a time. A report that no reader drained leaves the
+                    // level-triggered filter ready, so the monitor wait below holds the thread after one recorded pass
+                    // rather than spinning on the same readiness.
+                    int idleReady = Wait(IdleWaitMilliseconds);
+                    _ = Dispatch(idleReady);
+                    if (idleReady > 0)
                     {
-                        if (Volatile.Read(ref _parked) == 0 && Volatile.Read(ref _stopped) == 0)
+                        lock (_idle)
                         {
-                            _ = Monitor.Wait(_idle, IdleWaitMilliseconds);
+                            if (Volatile.Read(ref _parked) == 0 && Volatile.Read(ref _stopped) == 0)
+                            {
+                                _ = Monitor.Wait(_idle, IdleWaitMilliseconds);
+                            }
                         }
                     }
 

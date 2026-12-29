@@ -63,6 +63,9 @@ public partial class ProxyServer
 
         if (request is null)
         {
+            // A protocol error reply was just written (or the client left). Close with a FIN so the peer
+            // can still read that reply; the default abortive close discards it via RST on Windows.
+            clientConnection.CloseGracefully();
             ReturnSessionCancellation(cancellationTokenSource);
             return;
         }

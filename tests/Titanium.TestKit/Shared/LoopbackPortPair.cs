@@ -29,8 +29,7 @@ internal sealed class LoopbackPortPair : IDisposable
 
     public static LoopbackPortPair Bind(int maxAttempts = DefaultMaxAttempts)
     {
-        if (maxAttempts < 1)
-            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxAttempts, 1);
 
         Exception? lastFailure = null;
         var tried = new HashSet<int>();
