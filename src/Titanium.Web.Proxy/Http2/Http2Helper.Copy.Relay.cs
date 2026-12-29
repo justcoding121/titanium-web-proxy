@@ -121,7 +121,7 @@ namespace Titanium.Web.Proxy.Http2
                         default:
                             if (decodedRequest != null)
                             {
-                                blockToRelay = ReencodeCompressedRequestBlock(remoteSettings, decodedRequest,
+                                blockToRelay = ReencodeDecodedRequestBlock(remoteSettings, decodedRequest,
                                     compressedRelaySchemeOverride);
                                 appendSuffix = null;
                                 break;

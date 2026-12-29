@@ -696,7 +696,7 @@ namespace Titanium.Web.Proxy.Http2
             }
         }
 
-        private static byte[] ReencodeCompressedRequestBlock(Http2Settings settings, Request request, ByteString scheme)
+        private static byte[] ReencodeDecodedRequestBlock(Http2Settings settings, Request request, ByteString scheme)
         {
             lock (settings.Sync)
             {
@@ -740,7 +740,15 @@ namespace Titanium.Web.Proxy.Http2
                     var nameData = header.NameData;
                     if (HasUpperCaseAscii(nameData))
                         nameData = AsciiToLowerByteString(nameData);
-                    encoder.EncodeHeader(writer, nameData, header.ValueData);
+
+                    if (ShouldOmitHttp2Header(nameData, header.ValueData))
+                        continue;
+
+                    if (nameData.Equals(ViaHeaderLower) || nameData.EqualsIgnoreCaseAscii(ViaHeaderLower))
+                        encoder.EncodeHeader(writer, nameData, header.ValueData, false,
+                            HpackUtil.IndexType.None);
+                    else
+                        encoder.EncodeHeader(writer, nameData, header.ValueData);
                 }
 
                 writer.Flush();
