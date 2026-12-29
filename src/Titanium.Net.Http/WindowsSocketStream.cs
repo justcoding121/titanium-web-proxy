@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -15,6 +16,8 @@ namespace Titanium.Net.Http;
 /// </summary>
 internal sealed class WindowsSocketStream : Stream, ISyscallTransport
 {
+    private const string ResetMessage = "The connection was closed by the peer.";
+
     private readonly Socket _socket;
     private bool _disposed;
 
@@ -68,11 +71,27 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
         }
         catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
         {
-            return ReadAsync(buffer.ToArray(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            return ReadAfterWouldBlock(buffer);
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+        catch (SocketException e)
         {
-            throw new IOException("The connection was closed by the peer.", e);
+            throw MapSocketException(e);
+        }
+    }
+
+    private int ReadAfterWouldBlock(Span<byte> buffer)
+    {
+        int size = Math.Min(buffer.Length, 65536);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            int read = ReadAsync(rented.AsMemory(0, size), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            rented.AsSpan(0, read).CopyTo(buffer);
+            return read;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -85,18 +104,26 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (buffer.Length == 0)
+        while (buffer.Length > 0)
         {
-            return;
-        }
+            try
+            {
+                int sent = _socket.Send(buffer, SocketFlags.None);
+                if (sent <= 0)
+                {
+                    throw new IOException(ResetMessage);
+                }
 
-        try
-        {
-            _socket.Send(buffer, SocketFlags.None);
-        }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
-        {
-            WriteAsync(buffer.ToArray(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                buffer = buffer.Slice(sent);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+            {
+                _socket.Poll(Timeout.Infinite, SelectMode.SelectWrite);
+            }
+            catch (SocketException e)
+            {
+                throw MapSocketException(e);
+            }
         }
     }
 
@@ -126,9 +153,9 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
         {
             return ReceiveSlowAsync(buffer, cancellationToken);
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+        catch (SocketException e)
         {
-            return ValueTask.FromException<int>(new IOException("The connection was closed by the peer.", e));
+            return ValueTask.FromException<int>(MapSocketException(e));
         }
     }
 
@@ -138,9 +165,13 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
         {
             return await _socket.ReceiveAsync(buffer, SocketFlags.None, cancellationToken).ConfigureAwait(false);
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+        catch (SocketException) when (cancellationToken.IsCancellationRequested)
         {
-            throw new IOException("The connection was closed by the peer.", e);
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (SocketException e)
+        {
+            throw MapSocketException(e);
         }
     }
 
@@ -161,20 +192,61 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
             return default;
         }
 
-        try
+        while (buffer.Length > 0)
         {
-            _socket.Send(buffer.Span, SocketFlags.None);
-            return default;
+            try
+            {
+                int sent = _socket.Send(buffer.Span, SocketFlags.None);
+                if (sent <= 0)
+                {
+                    return ValueTask.FromException(new IOException(ResetMessage));
+                }
+
+                buffer = buffer.Slice(sent);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+            {
+                return SendSlowAsync(buffer, cancellationToken);
+            }
+            catch (SocketException e)
+            {
+                return ValueTask.FromException(MapSocketException(e));
+            }
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
-        {
-            return SendSlowAsync(buffer, cancellationToken);
-        }
+
+        return default;
     }
 
     private async ValueTask SendSlowAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        await _socket.SendAsync(buffer, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+        while (buffer.Length > 0)
+        {
+            try
+            {
+                int sent = await _socket.SendAsync(buffer, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+                if (sent <= 0)
+                {
+                    throw new IOException(ResetMessage);
+                }
+
+                buffer = buffer.Slice(sent);
+            }
+            catch (SocketException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (SocketException e)
+            {
+                throw MapSocketException(e);
+            }
+        }
+    }
+
+    private static IOException MapSocketException(SocketException e)
+    {
+        return e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.OperationAborted
+            ? new IOException(ResetMessage, e)
+            : new IOException(e.Message, e);
     }
 
     protected override void Dispose(bool disposing)
