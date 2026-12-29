@@ -91,6 +91,14 @@ public sealed class ManagedQuicClientConnectionOptions
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
+    /// Gets or sets which algorithms the handshake may offer or select.
+    /// <see cref="TlsAlgorithmPolicy.FipsApprovedOnly"/> keeps AES-GCM, NIST P-256 and P-384,
+    /// and the approved ECDSA and RSA-PSS schemes, and fails closed on a non-FIPS cipher or group.
+    /// When the operating system reports FIPS mode on, the handshake already uses the approved set.
+    /// </summary>
+    public TlsAlgorithmPolicy AlgorithmPolicy { get; set; }
+
+    /// <summary>
     /// When true on Linux, datagrams use <c>io_uring</c> after the probe accepts the kernel.
     /// A miss uses the socket transport. Other operating systems ignore this switch.
     /// </summary>

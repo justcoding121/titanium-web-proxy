@@ -133,7 +133,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
                 default,
                 serverName,
                 QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
-                options.FingerprintProfile);
+                options.FingerprintProfile,
+                entropy: null,
+                algorithmPolicy: options.AlgorithmPolicy);
             session.StartClientLoop();
             var connection = new ManagedQuicConnection(session);
             using var timeout = new CancellationTokenSource(budget);

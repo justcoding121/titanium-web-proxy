@@ -2,6 +2,8 @@
 Titanium.Quic.ManagedQuicClientConnectionOptions
 Titanium.Quic.ManagedQuicClientConnectionOptions.AllowManagedStackUnderFips.get -> bool
 Titanium.Quic.ManagedQuicClientConnectionOptions.AllowManagedStackUnderFips.set -> void
+Titanium.Quic.ManagedQuicClientConnectionOptions.AlgorithmPolicy.get -> Titanium.Tls.TlsAlgorithmPolicy
+Titanium.Quic.ManagedQuicClientConnectionOptions.AlgorithmPolicy.set -> void
 Titanium.Quic.ManagedQuicClientConnectionOptions.ClientAuthenticationOptions.get -> System.Net.Security.SslClientAuthenticationOptions?
 Titanium.Quic.ManagedQuicClientConnectionOptions.ClientAuthenticationOptions.set -> void
 Titanium.Quic.ManagedQuicClientConnectionOptions.DefaultStreamErrorCode.get -> long

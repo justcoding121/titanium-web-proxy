@@ -131,6 +131,16 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
+    /// Gets or sets which algorithms the managed TLS and QUIC handshakes may offer or select.
+    /// <see cref="TlsAlgorithmPolicy.Default"/> keeps the ordinary set.
+    /// <see cref="TlsAlgorithmPolicy.FipsApprovedOnly"/> offers AES-GCM, NIST P-256 and P-384, and the
+    /// approved ECDSA and RSA-PSS schemes, and fails closed when the server offers only a non-FIPS cipher
+    /// or group or a protocol older than TLS 1.2. When the operating system reports FIPS mode on, the
+    /// handshake already uses the approved set.
+    /// </summary>
+    public TlsAlgorithmPolicy AlgorithmPolicy { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a managed handshake may resume a TLS 1.3 session ticket this handler stored for
     /// the same origin. True by default, which is what <see cref="SocketsHttpHandler"/> does and what makes a
     /// pooled client cheap: the second and later connections to an origin skip the certificate and the
@@ -828,6 +838,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         {
             FingerprintProfile = FingerprintProfile,
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
+            AlgorithmPolicy = AlgorithmPolicy,
             SessionCache = Sessions,
         });
         bool handedOff = false;
