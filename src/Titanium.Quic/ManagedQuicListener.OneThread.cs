@@ -855,8 +855,30 @@ public sealed partial class ManagedQuicListener
             DrainPosts();
             DrainCoalescedFlushes();
             FailFlushWaits();
+            ClearOwnedReferences();
             CloseDescriptors();
             _running.TrySetResult(true);
+        }
+
+        private void ClearOwnedReferences()
+        {
+            lock (_owned)
+            {
+                _owned.Clear();
+            }
+
+            _dirty.Clear();
+            _scratchDirty.Clear();
+            _pendingSends.Clear();
+            _scratchPendingSends.Clear();
+            _progressSessions.Clear();
+            _scratchProgress.Clear();
+            _pausedBySession.Clear();
+            _unscopedPausedWriters.Clear();
+            _pausedListPool.Clear();
+            _turnTouched.Clear();
+            _lastShort = null;
+            Array.Clear(_shortTracked, 0, _shortTracked.Length);
         }
 
         /// <summary>Test hook. Calls the deadline publication path for a tracked connection, live or removed, as a session does.</summary>

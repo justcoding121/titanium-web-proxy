@@ -2080,6 +2080,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         var session = new QuicConnectionSession(core, owner.Transport, owner.Transport.LocalEndpoint, remote, ownsTransport: false);
         var tracked = new Tracked(session, new ManagedQuicConnection(session), serverId, key, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this, owner);
+        session.SetDisposedObserver(() => Forget(tracked.Key, tracked));
         if (stamped)
         {
             tracked.SecondaryKey = Convert.ToHexString(serverId);
@@ -2551,6 +2552,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         tracked.Session.Close(0);
         FailClaimed(new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
+        Forget(tracked.Key, tracked);
         return true;
     }
 
