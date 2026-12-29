@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3.Qpack;
@@ -43,7 +44,6 @@ internal sealed class H3OneThreadH2Connection : IDisposable
     private const long ErrorProtocol = 1;
     private const long ErrorFlowControl = 3;
     private const long ErrorFrameSize = 6;
-    private const long ErrorRefusedStream = 7;
     internal const long ErrorInternal = 2;
     internal const long ErrorCancel = 8;
 
@@ -491,16 +491,11 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             GoAwayLastStreamId = 0;
         }
 
-        List<int>? aborted = null;
-        foreach (var id in _streams.Keys)
-        {
-            if (errorCode != ErrorNoError || id > GoAwayLastStreamId)
-            {
-                (aborted ??= new List<int>()).Add(id);
-            }
-        }
+        var aborted = errorCode != ErrorNoError
+            ? _streams.Keys.ToList()
+            : _streams.Keys.Where(id => id > GoAwayLastStreamId).ToList();
 
-        if (aborted != null)
+        if (aborted.Count != 0)
         {
             foreach (var id in aborted)
             {
@@ -757,6 +752,7 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             }
             catch (Exception)
             {
+                // Best-effort sink notification during stream teardown; failure must not block cleanup.
             }
         }
     }
@@ -868,10 +864,7 @@ internal sealed class H3OneThreadH2Connection : IDisposable
 
     private void ThrowIfDisposed()
     {
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(H3OneThreadH2Connection));
-        }
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     public void Dispose()

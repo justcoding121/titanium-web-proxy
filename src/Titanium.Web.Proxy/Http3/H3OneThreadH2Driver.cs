@@ -337,7 +337,7 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
     private byte[]? _readBuf;
     private byte[]? _pendingPlain;
     private int _pendingOffset;
-    private int _fd = -1;
+    private int _fd;
     private bool _writeArmed;
     private bool _closed;
     private bool _disposed;
@@ -522,12 +522,9 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
             return;
         }
 
-        if (_writeArmed || _tls.HasPendingWrite || _pendingPlain != null)
+        if ((_writeArmed || _tls.HasPendingWrite || _pendingPlain != null) && !TryFlushOutput())
         {
-            if (!TryFlushOutput())
-            {
-                return;
-            }
+            return;
         }
 
         PumpRead();
@@ -658,6 +655,7 @@ internal sealed class H3OneThreadH2Origin : IH3OneThreadH2Owner
                 }
                 catch (Exception)
                 {
+                    // Best-effort connection reset during teardown; the origin is already closing.
                 }
             }
         }

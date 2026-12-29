@@ -632,6 +632,7 @@ internal sealed class Http3Connection
         }
         catch (OperationCanceledException)
         {
+            // The client or server cancelled the relay; teardown continues below.
         }
         catch (Http3ConnectionException ex)
         {
@@ -647,6 +648,7 @@ internal sealed class Http3Connection
             }
             catch (Exception)
             {
+                // Best-effort teardown of the origin relay; the connection is already closing.
             }
         }
         finally
@@ -679,7 +681,7 @@ internal sealed class Http3Connection
 
     internal BeforeQuicAuthenticateEventArgs AuthForRunner => _authArgs;
 
-    internal ILogger LoggerForRunner => _logger;
+    internal ILogger Logger => _logger;
 
     internal static Http3Connection CreateForTest(
         IHttp3QuicConnection connection,
