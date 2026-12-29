@@ -315,7 +315,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 return _socket.Available > 0;
             }
 
-            return _kqueue is not null ? _kqueue.HasBuffered : _socket.Poll(0, SelectMode.SelectRead);
+            if (_kqueue is not null)
+            {
+                return _kqueue.HasBuffered;
+            }
+
+            return _socket.Poll(0, SelectMode.SelectRead);
         }
     }
 
