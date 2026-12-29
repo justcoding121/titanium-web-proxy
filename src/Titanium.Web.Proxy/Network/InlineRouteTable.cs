@@ -103,12 +103,10 @@ internal sealed class InlineRouteTable
     /// </summary>
     internal bool AllowsRequest(in H1FlatRequestHead head, ReadOnlySpan<byte> message)
     {
-        if (HasUnmatchableRoute)
-        {
-            return false;
-        }
-
-        if (head.TargetLength <= 0 || head.TargetOffset < 0 || head.TargetOffset + head.TargetLength > message.Length)
+        if (HasUnmatchableRoute
+            || head.TargetLength <= 0
+            || head.TargetOffset < 0
+            || head.TargetOffset + head.TargetLength > message.Length)
         {
             return false;
         }
@@ -121,14 +119,22 @@ internal sealed class InlineRouteTable
 
         var pathEnd = target.IndexOf((byte)'?');
         var path = pathEnd < 0 ? target : target.Slice(0, pathEnd);
+        return MatchesEligibleRoute(ReadHost(head, message), path);
+    }
 
-        ReadOnlySpan<byte> host = default;
-        if (head.HostValueOffset >= 0 && head.HostValueLength > 0
-            && head.HostValueOffset + head.HostValueLength <= message.Length)
+    private static ReadOnlySpan<byte> ReadHost(in H1FlatRequestHead head, ReadOnlySpan<byte> message)
+    {
+        if (head.HostValueOffset < 0 || head.HostValueLength <= 0
+            || head.HostValueOffset + head.HostValueLength > message.Length)
         {
-            host = TrimHostPort(message.Slice(head.HostValueOffset, head.HostValueLength));
+            return default;
         }
 
+        return TrimHostPort(message.Slice(head.HostValueOffset, head.HostValueLength));
+    }
+
+    private bool MatchesEligibleRoute(ReadOnlySpan<byte> host, ReadOnlySpan<byte> path)
+    {
         var best = -1;
         var bestOrder = int.MaxValue;
         for (var i = 0; i < _entries.Length; i++)
@@ -178,13 +184,13 @@ internal sealed class InlineRouteTable
             if (!IsSimpleMatch(route.Match))
             {
                 hasUnmatchable = true;
-                entries[i] = Entry.For(route, eligible: false, evaluable: false);
+                entries[i] = Entry.Create(route, eligible: false, evaluable: false);
                 continue;
             }
 
             var eligible = IsEligibleRoute(route, snapshot, forwardHost, forwardPort, forwardCleartext, forwarded);
             hasEligible |= eligible;
-            entries[i] = Entry.For(route, eligible, evaluable: true);
+            entries[i] = Entry.Create(route, eligible, evaluable: true);
         }
 
         return new InlineRouteTable(entries, hasEligible, hasUnmatchable);
@@ -242,7 +248,11 @@ internal sealed class InlineRouteTable
         }
 
         var https = dest.UseHttps && !forwardCleartext;
-        var port = dest.Port == 0 ? (https ? 443 : 80) : dest.Port;
+        var port = dest.Port;
+        if (port == 0)
+        {
+            port = https ? 443 : 80;
+        }
         if (https == forwardCleartext)
         {
             return false;
@@ -460,7 +470,7 @@ internal sealed class InlineRouteTable
         internal int PathLength { get; init; }
         internal int ConstraintCount { get; init; }
 
-        internal static Entry For(RouteConfig route, bool eligible, bool evaluable)
+        internal static Entry Create(RouteConfig route, bool eligible, bool evaluable)
         {
             var match = route.Match;
             var hosts = match.Hosts is { Count: > 0 } list ? list : null;

@@ -131,6 +131,8 @@ internal struct H1FlatRewrite
 /// </summary>
 internal static partial class H1FlatWireRelay
 {
+    private const string KeepAlive = "keep-alive";
+
     internal const int MaxFlatBodyBytes = 65536;
 
     /// <summary>
@@ -871,10 +873,10 @@ internal static partial class H1FlatWireRelay
         }
 
         if (rewrite.AddKeepAlive && !patch.Contains("Connection"))
-            patch.TrySet("Connection", "keep-alive");
+            patch.TrySet("Connection", KeepAlive);
         if (rewrite.ProxyAuthorizationValue != null)
         {
-            patch.TrySet("Proxy-Connection", "keep-alive");
+            patch.TrySet("Proxy-Connection", KeepAlive);
             patch.TrySet("Proxy-Authorization", rewrite.ProxyAuthorizationValue);
         }
 
@@ -1034,11 +1036,11 @@ internal static partial class H1FlatWireRelay
             written += WriteAsciiLine(destination.AsSpan(written), "Host"u8, ": ", rewrite.HostOverride);
 
         if (rewrite.AddKeepAlive)
-            written += WriteAsciiLine(destination.AsSpan(written), "Connection"u8, ": ", "keep-alive");
+            written += WriteAsciiLine(destination.AsSpan(written), "Connection"u8, ": ", KeepAlive);
 
         if (rewrite.ProxyAuthorizationValue != null)
         {
-            written += WriteAsciiLine(destination.AsSpan(written), "Proxy-Connection"u8, ": ", "keep-alive");
+            written += WriteAsciiLine(destination.AsSpan(written), "Proxy-Connection"u8, ": ", KeepAlive);
             written += WriteAsciiLine(destination.AsSpan(written), "Proxy-Authorization"u8, ": ", rewrite.ProxyAuthorizationValue);
         }
 

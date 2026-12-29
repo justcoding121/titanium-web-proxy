@@ -103,7 +103,7 @@ internal sealed class MacH1InlineReactor
     internal int ShardCount => _shards.Length;
 
     /// <summary>The shard that accepts, and therefore the one that owns the shared listening socket.</summary>
-    internal int AcceptShardIndex => 0;
+    internal static int AcceptShardIndex => 0;
 
     /// <summary>The largest shard count this reactor will start, whatever the host reports.</summary>
     internal const int MaxShards = 8;
@@ -173,7 +173,7 @@ internal sealed class MacH1InlineReactor
         // own queue, its wake event, and its intake event, so a handoff and a stop are delivered the same way.
         for (var i = 0; i < shardCount; i++)
         {
-            if (!reactor._shards[i].TryCreateQueue(ownsListener: i == reactor.AcceptShardIndex))
+            if (!reactor._shards[i].TryCreateQueue(ownsListener: i == AcceptShardIndex))
             {
                 reactor.CloseResources();
                 return null;

@@ -14,10 +14,10 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 internal static class LinuxOriginConnect
 {
     /// <summary>Test seam that runs after the connect poll and before the epoll wait, with the pre-registration write epoch.</summary>
-    internal static Action<LinuxEpollEngine.Registration, int>? AfterPollBeforeWaitForTest;
+    internal static Action<LinuxEpollEngine.Registration, int>? AfterPollBeforeWaitForTest { get; set; }
 
     /// <summary>Test seam that makes registration fail after a connect is already in progress.</summary>
-    internal static bool FailRegisterForTest;
+    internal static bool FailRegisterForTest { get; set; }
 
     internal static bool ShouldUse(bool socks, LinuxTransportMode mode) =>
         !socks && OperatingSystem.IsLinux()
