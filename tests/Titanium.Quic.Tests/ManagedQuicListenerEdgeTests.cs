@@ -272,6 +272,54 @@ public sealed class ManagedQuicListenerEdgeTests
     }
 
     [TestMethod]
+    public async Task AFailedEarlierHandshakeDoesNotFailALaterAccept()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var firstStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            HandshakeTimeout = TimeSpan.FromSeconds(10),
+            ConnectionOptionsCallback = async (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    firstStarted.TrySetResult(true);
+                    await releaseFirst.Task.ConfigureAwait(false);
+                    throw new InvalidOperationException("first handshake rejected");
+                }
+
+                return new ManagedQuicServerConnectionOptions
+                {
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+                };
+            },
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task first = ConnectQuietly(listener.LocalEndPoint, cancel.Token);
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        releaseFirst.TrySetResult(true);
+        DateTimeOffset giveUp = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (listener.ConnectionCountForTest != 0 && DateTimeOffset.UtcNow < giveUp)
+        {
+            await Task.Delay(10, cancel.Token);
+        }
+
+        Assert.AreEqual(0, listener.ConnectionCountForTest, "the failed handshake was not retired");
+        Assert.IsFalse(accepted.IsCompleted, "the earlier handshake failure must not fail a later accept");
+        await first;
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        Assert.IsTrue(client.HandshakeCompleted);
+        Assert.IsTrue(server.HandshakeCompleted);
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
     public async Task ADisposedConnectionDoesNotStopTheListener()
     {
         using X509Certificate2 certificate = Certificate();
