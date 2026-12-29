@@ -18,21 +18,9 @@ internal sealed class QuicNumberRanges
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Add(ulong number)
     {
-        int count = _ranges.Count;
-        if (count > 0)
+        if (TryExtendNewest(number))
         {
-            Range newest = _ranges[0];
-            ulong largest = newest.Largest;
-            if (number == largest)
-            {
-                return;
-            }
-
-            if (largest != ulong.MaxValue && number == largest + 1)
-            {
-                _ranges[0] = new Range(newest.Smallest, number);
-                return;
-            }
+            return;
         }
 
         for (int i = 0; i < _ranges.Count; i++)
@@ -65,6 +53,30 @@ internal sealed class QuicNumberRanges
         }
 
         _ranges.Add(new Range(number, number));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryExtendNewest(ulong number)
+    {
+        if (_ranges.Count == 0)
+        {
+            return false;
+        }
+
+        Range newest = _ranges[0];
+        ulong largest = newest.Largest;
+        if (number == largest)
+        {
+            return true;
+        }
+
+        if (largest != ulong.MaxValue && number == largest + 1)
+        {
+            _ranges[0] = new Range(newest.Smallest, number);
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>True when every number from <paramref name="smallest"/> through <paramref name="largest"/> was added.</summary>

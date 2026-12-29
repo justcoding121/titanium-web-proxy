@@ -166,12 +166,7 @@ internal sealed class QuicIdentity
         byte[]? match = null;
         foreach (Issued issued in _issued)
         {
-            if (issued.Retired || datagram.Length < issued.Id.Length)
-            {
-                continue;
-            }
-
-            if (!datagram[..issued.Id.Length].SequenceEqual(issued.Id))
+            if (issued.Retired || !MatchesPrefix(datagram, issued.Id))
             {
                 continue;
             }
@@ -184,7 +179,7 @@ internal sealed class QuicIdentity
 
         foreach (byte[] extra in _ownedExtra)
         {
-            if (datagram.Length < extra.Length || !datagram[..extra.Length].SequenceEqual(extra))
+            if (!MatchesPrefix(datagram, extra))
             {
                 continue;
             }
@@ -197,6 +192,10 @@ internal sealed class QuicIdentity
 
         return match;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MatchesPrefix(ReadOnlySpan<byte> datagram, ReadOnlySpan<byte> id) =>
+        datagram.Length >= id.Length && datagram[..id.Length].SequenceEqual(id);
 
     internal (ulong Sequence, byte[] Id, byte[] Token) Issue()
     {
