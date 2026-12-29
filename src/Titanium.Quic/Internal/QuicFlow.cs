@@ -307,18 +307,20 @@ internal sealed class QuicFlow
         Flush();
     }
 
-    /// <summary>Returns every pooled block once the connection is gone.</summary>
+    /// <summary>
+    /// Returns every pooled block once the connection is gone, while keeping the final-size records of the streams that were
+    /// still live so a read observing the close still sees the peer FIN, reset, or peer stop that arrived before it.
+    /// </summary>
     internal void Discard()
     {
-        foreach (StreamFlow stream in _streams.Values)
+        foreach (KeyValuePair<ulong, StreamFlow> entry in _streams)
         {
-            stream.Retire();
+            Record(entry.Key, entry.Value);
+            entry.Value.Retire();
         }
 
         _sending.Clear();
         _streams.Clear();
-        _retired.Clear();
-        _retiredOrder.Clear();
         _initialCrypto.Discard();
         _handshakeCrypto.Discard();
         for (int i = 0; i < _shellCount; i++)
