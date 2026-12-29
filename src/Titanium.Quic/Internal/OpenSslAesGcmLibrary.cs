@@ -19,7 +19,7 @@ internal static unsafe class OpenSslAesGcmLibrary
 
     private static readonly string[] OffValues = ["0", "false", "off", "no"];
 
-    private static readonly object LoadGate = new();
+    private static readonly Lock LoadGate = new();
 
     private static readonly byte[] SelfTestKey = new byte[16];
 
@@ -64,7 +64,13 @@ internal static unsafe class OpenSslAesGcmLibrary
 
     internal static delegate* unmanaged[Cdecl]<void> ErrorClear;
 
-    internal static bool UseNormalPointersForTest;
+    private static bool _useNormalPointersForTest;
+
+    internal static bool UseNormalPointersForTest
+    {
+        get => _useNormalPointersForTest;
+        set => _useNormalPointersForTest = value;
+    }
 
     private static delegate* unmanaged[Cdecl]<uint> _versionNum;
 

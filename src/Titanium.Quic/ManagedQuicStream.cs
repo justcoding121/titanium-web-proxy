@@ -19,6 +19,8 @@ public sealed class ManagedQuicStream : Stream
 {
     private const string StreamAborted = "The stream was aborted.";
 
+    private const string WriteAlreadyWaiting = "A write is already waiting for send room on this stream.";
+
     internal static QuicException StreamAbortedException(long applicationError) =>
         new(QuicError.OperationAborted, applicationError, StreamAborted);
 
@@ -443,7 +445,7 @@ public sealed class ManagedQuicStream : Stream
 
         if (Volatile.Read(ref _sendPaused) != 0)
         {
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (buffer.IsEmpty && !completeWrites)
@@ -516,7 +518,7 @@ public sealed class ManagedQuicStream : Stream
         if (Volatile.Read(ref _sendPaused) != 0)
         {
             returnBuffer(buffer);
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (length <= 0 && !completeWrites)
@@ -1489,7 +1491,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (_session.WriteShouldPause((ulong)Id, resume: false))
@@ -1573,7 +1575,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         if (!TrySendWrite(buffer, completeWrites, ownedBuffer, returner, ownedOffset))
@@ -1653,7 +1655,7 @@ public sealed class ManagedQuicStream : Stream
     {
         if (Volatile.Read(ref _sendPaused) != 0)
         {
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         _writeWait ??= new WriteWait(this);
@@ -1904,7 +1906,7 @@ public sealed class ManagedQuicStream : Stream
                 returner!(ownedBuffer);
             }
 
-            throw new InvalidOperationException("A write is already waiting for send room on this stream.");
+            throw new InvalidOperationException(WriteAlreadyWaiting);
         }
 
         _pausedWrite = buffer;

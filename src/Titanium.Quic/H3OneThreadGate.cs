@@ -42,7 +42,9 @@ internal static class H3OneThreadGate
     }
 
     /// <summary>How many one-thread loops the listener started. Zero when the switch is off.</summary>
-    internal static int LoopCount;
+    internal static int LoopCount { get; private set; }
+
+    internal static void SetLoopCount(int count) => LoopCount = count;
 
     /// <summary>True when this process should start the Linux one-thread loops.</summary>
     internal static bool IsEnabled
@@ -99,8 +101,8 @@ internal static class H3OneThreadGate
     }
 
     /// <summary>Test seam. Forces the next loop start to fail so the listener falls back.</summary>
-    internal static bool FailStartForTest;
+    internal static bool FailStartForTest { get; set; }
 
     /// <summary>Test seam. Makes epoll, eventfd, or the socket watch fail during start.</summary>
-    internal static bool FailDescriptorsForTest;
+    internal static bool FailDescriptorsForTest { get; set; }
 }

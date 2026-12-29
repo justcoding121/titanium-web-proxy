@@ -48,7 +48,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     /// </summary>
     private const int ListenerSendBufferBytes = 1024 * 1024;
 
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     private readonly UdpShard[] _shards;
 
@@ -68,7 +68,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
     // update it when they publish a new deadline, so the receive loop reads the earliest deadline in O(1) instead of
     // walking the connection map every pass. When the connection holding the minimum moves later or is removed, the
     // cache is marked dirty and the next pass recomputes the true minimum.
-    private readonly object _deadlineGate = new();
+    private readonly Lock _deadlineGate = new();
 
     private long _cachedMin = long.MaxValue;
 
@@ -4021,7 +4021,7 @@ internal sealed class ShortHeaderDatagramSlab
     // power-of-two bucket >= the request, so a buffer's Length maps back to its class unambiguously.
     private static readonly int[] ClassSizes = [2048, 4096, 16384, 65536];
 
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     private readonly byte[][][] _stacks = new byte[ClassSizes.Length][][];
 

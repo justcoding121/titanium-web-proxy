@@ -10,7 +10,7 @@ namespace Titanium.Quic;
 /// </summary>
 internal sealed class QuicDeadlineWake : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     private readonly Func<long> _earliestTicks;
 
