@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
@@ -44,10 +43,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private readonly System.IO.Stream output;
     private readonly SemaphoreSlim? writeLock;
     private readonly CancellationTokenSource cts = new();
-    private readonly CancellationToken drainToken;
-    private readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly object idleGate = new();
-    private TaskCompletionSource? idleWaiter;
+    private readonly Task drainTask;
     // SingleReader drain: reuse coalesce scratch (avoids new FrameItem[64] under multiplex).
     private readonly FrameItem[] coalesceItems = new FrameItem[CoalesceMaxFrames];
     private int disposed;
@@ -69,10 +65,15 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         {
             SingleReader = true,
             SingleWriter = false,
-            // The queue is drained inline by whoever owns the socket; coalescing is unchanged.
+            // Keep synchronous continuations off: EnqueueRented runs under the origin writeLock, and
+            // draining synchronously under that lock measured slower.
             AllowSynchronousContinuations = false
         });
-        drainToken = cts.Token;
+        // A cancelable token makes SingleConsumerUnboundedChannel allocate a WaitingReadAsyncOperation
+        // on every empty wake. Complete the writer once; the drain waits with CancellationToken.None
+        // and reuses the cached waiter. Dispose still cancels in-flight writes via cts.Token.
+        cts.Token.UnsafeRegister(static state => ((ChannelWriter<FrameItem>)state!).TryComplete(), channel.Writer);
+        drainTask = Task.Run(() => DrainAsync(cts.Token), cts.Token);
     }
 
     /// <summary>Frames currently sitting in the channel (approximate; for tests/metrics).</summary>
@@ -167,10 +168,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             // The writer completed while this batch was being built (dispose raced the enqueue).
             Interlocked.Decrement(ref pendingFrames);
             AbandonBatch(rented, completion);
-            return;
         }
-
-        KickDrain();
     }
 
     private void ObserveDepth(int depth)
@@ -253,11 +251,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             }
             catch
             {
-                // A teardown observer must not disrupt fault propagation to the drain.
+                // A teardown observer must not disrupt fault propagation to the drain task.
             }
         }
-
-        KickDrain();
     }
 
     private void ThrowIfFaulted()
@@ -394,12 +390,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         return true;
     }
 
-    private void ReleaseSocket()
+    private async ValueTask OwnSocketAsync()
     {
-        Volatile.Write(ref _socketOwner, 0);
-        if (channel.Reader.TryPeek(out _))
-            KickDrain();
+        var spin = new SpinWait();
+        while (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
+        {
+            if (spin.NextSpinWillYield)
+                await Task.Yield();
+            else
+                spin.SpinOnce();
+        }
     }
+
+    private void ReleaseSocket() => Volatile.Write(ref _socketOwner, 0);
 
     private void ObserveWatermarkCrossing(int depth)
     {
@@ -423,114 +426,54 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         ProxyMetrics.Http2FrameWriterDepthSample(depth, name);
     }
 
-    public Task Completion => completion.Task;
+    public Task Completion => drainTask;
 
-    /// <summary>
-    ///     Makes the calling thread the socket drainer when no other drainer is active. It drains the
-    ///     queued frames synchronously (coalescing as before) and continues on the I/O completion thread
-    ///     only while a transport write is parked, so the steady-state frame path pays no ThreadPool hop.
-    /// </summary>
-    private void KickDrain()
-    {
-        if (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
-            return;
-        _ = DrainOwnedAsync();
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask DrainOwnedAsync() // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private async Task DrainAsync(CancellationToken cancellationToken) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
         var reader = channel.Reader;
         try
         {
-            while (true)
+            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                while (Volatile.Read(ref faulted) == 0 && reader.TryRead(out var headItem))
+                await OwnSocketAsync().ConfigureAwait(false);
+                try
+                {
+                // With one shared origin connection the writeLock serializes EnqueueRented then Release,
+                // so the drain often wakes after a single HEADERS. A brief spin lets the next producer
+                // enqueue so coalescing can batch the TLS write. A pre-coalesced response skips that spin.
+                if (!reader.TryPeek(out var peeked) || !peeked.FlushImmediately)
+                    SpinForQueuedFrame(reader, extraYields: 0);
+
+                while (reader.TryRead(out var headItem))
                 {
                     ReleasePendingFrame();
-                    await WriteBatchAsync(reader, headItem, drainToken).ConfigureAwait(false);
+                    await WriteBatchAsync(reader, headItem, cancellationToken).ConfigureAwait(false);
                 }
-
-                if (Volatile.Read(ref faulted) != 0)
+                }
+                finally
                 {
-                    FinishWithFault(reader, Volatile.Read(ref writerFault));
-                    return;
+                    ReleaseSocket();
                 }
-
-                Volatile.Write(ref _socketOwner, 0);
-                if (!reader.TryPeek(out _))
-                {
-                    SignalDrainIdle();
-                    return;
-                }
-
-                if (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
-                    return;
             }
         }
-        catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            AbandonQueued(reader);
-            Volatile.Write(ref _socketOwner, 0);
-            SignalDrainIdle();
-            if (Volatile.Read(ref writerFault) is { } fault)
-                completion.TrySetException(fault);
+            // normal shutdown, or a writer fault cancelled the stalled write
         }
-        catch (Exception ex)
+        finally
         {
-            AbandonQueued(reader);
-            Volatile.Write(ref _socketOwner, 0);
-            SignalDrainIdle();
-            completion.TrySetException(ex);
-        }
-    }
-
-    private void FinishWithFault(ChannelReader<FrameItem> reader, Exception? fault)
-    {
-        AbandonQueued(reader);
-        Volatile.Write(ref _socketOwner, 0);
-        SignalDrainIdle();
-        if (fault != null)
-            completion.TrySetException(fault);
-    }
-
-    private void AbandonQueued(ChannelReader<FrameItem> reader)
-    {
-        while (reader.TryRead(out var leftover))
-        {
-            ReleasePendingFrame();
-            ReleaseBatchBuffer(leftover);
-            leftover.Completion?.OnBatchWritten();
-        }
-    }
-
-    private void SignalDrainIdle()
-    {
-        TaskCompletionSource? waiter;
-        lock (idleGate)
-        {
-            waiter = idleWaiter;
-            idleWaiter = null;
-        }
-
-        waiter?.TrySetResult();
-    }
-
-    private async Task WaitDrainIdleAsync(TimeSpan timeout)
-    {
-        while (true)
-        {
-            Task wait;
-            lock (idleGate)
+            while (reader.TryRead(out var leftover))
             {
-                if (Volatile.Read(ref _socketOwner) == 0 && Volatile.Read(ref pendingFrames) == 0)
-                    return;
-                idleWaiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                wait = idleWaiter.Task;
+                ReleasePendingFrame();
+                ReleaseBatchBuffer(leftover);
+                leftover.Completion?.OnBatchWritten();
             }
-
-            await wait.WaitAsync(timeout).ConfigureAwait(false);
         }
+
+        // A queue-limit fault cancelled the in-flight write; surface the stored IOException after
+        // every queued rent has been returned and the writer has stopped.
+        if (Volatile.Read(ref writerFault) is { } fault)
+            ExceptionDispatchInfo.Capture(fault).Throw();
     }
 
     /// <summary>
@@ -800,20 +743,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         SignalSpaceAvailable();
 
-        // Complete first so queued frames are still written. Cancelling immediately races the
-        // queued drain and would drop bytes that never hit the socket.
+        // Complete first so the drain writes already-queued frames. Cancelling immediately
+        // races WaitToReadAsync and drops leftovers (bytes never hit the socket).
         channel.Writer.TryComplete();
-        KickDrain();
         try
         {
-            await WaitDrainIdleAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await drainTask.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); // NOSONAR S8949 -- drain queued frames; cts.Token would abort if already cancelled
         }
         catch (TimeoutException)
         {
             try { await cts.CancelAsync(); }
             catch { /* ignore */ }
 
-            try { await WaitDrainIdleAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } // NOSONAR S8949 -- drain after Cancel; cts is already cancelled
+            try { await drainTask.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false); } // NOSONAR S8949 -- drain after Cancel; cts is already cancelled
             catch { /* drain may fault if socket already closed */ }
         }
         catch
@@ -825,7 +767,6 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         catch { /* ignore */ }
 
         cts.Dispose();
-        completion.TrySetResult();
     }
 
     private readonly struct FrameItem

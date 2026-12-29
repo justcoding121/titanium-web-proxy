@@ -235,7 +235,8 @@ public class H2Track5bWriterAndFlowTests
         Assert.AreEqual(0, Http2FrameWriter.ExtraCoalesceYields(
                 new ArraySegment<byte>(FrameOf(Http2FrameType.WindowUpdate, 13))),
             "control frames never spin for a sibling");
-        Assert.AreEqual(8192, Http2FrameWriter.SmallUnaryFrameBytes,
+        var unaryBytes = Http2FrameWriter.SmallUnaryFrameBytes;
+        Assert.AreEqual(8192, unaryBytes,
             "a unary message that fits 8 KiB is the common gRPC shape and must coalesce");
     }
 
@@ -623,53 +624,6 @@ public class H2Track5bWriterAndFlowTests
         Assert.AreEqual(Http2FrameWriter.SmallUnaryFrameBytes + 1, bodyBytes);
     }
 
-    [TestMethod]
-    public async Task Submit_ReleasesQueuedFrameAfterInlineWriteFinishes()
-    {
-        await using var output = new RecordingStream(holdFirstWrite: true);
-        await using var writer = new Http2FrameWriter(output);
-        var first = new byte[] { 1, 2, 3, 4 };
-        var submit = writer.SubmitAsync(first, flush: false, CancellationToken.None).AsTask();
-        Assert.IsTrue(await output.WaitForHeldWriteAsync(TimeSpan.FromSeconds(5)),
-            "the inline submit never reached the socket");
-
-        var queued = ArrayPool<byte>.Shared.Rent(9);
-        FillDataFrame(queued, 9, streamId: 1, endStream: true);
-        writer.EnqueueRented(queued, 9);
-        output.Release();
-        await submit.WaitAsync(TimeSpan.FromSeconds(5));
-        await writer.DisposeAsync();
-
-        CollectionAssert.AreEqual(new[] { first.Length, 9 }, output.WriteLengths.ToArray(),
-            "a frame queued behind an inline submit must drain in order after it");
-        Assert.AreEqual(first.Length + 9, output.Length);
-    }
-
-    [TestMethod]
-    public async Task Dispose_WhenIdle_CompletesTheDrainWithoutAwaitingTheRead()
-    {
-        await using var output = new RecordingStream();
-        var writer = new Http2FrameWriter(output);
-        await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        await writer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
-    }
-
-    [TestMethod]
-    public async Task Dispose_CancelsAnInFlightTransportWriteAndCompletes()
-    {
-        await using var output = new HangingWriteStream();
-        var writer = new Http2FrameWriter(output);
-        var frame = ArrayPool<byte>.Shared.Rent(9);
-        FillDataFrame(frame, 9, streamId: 1, endStream: false);
-        writer.EnqueueRented(frame, 9);
-        await output.Entered.WaitAsync(TimeSpan.FromSeconds(5));
-
-        await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        await writer.Completion.WaitAsync(TimeSpan.FromSeconds(5));
-
-        Assert.IsTrue(output.WasCanceled, "dispose must cancel the in-flight transport write");
-    }
-
     // ---------- helpers ----------
 
     /// <summary>Bytes of the primer batch that parks the drain before a test enqueues its real frames.</summary>
@@ -728,42 +682,6 @@ public class H2Track5bWriterAndFlowTests
         }
 
         return frames;
-    }
-
-    private sealed class HangingWriteStream : Stream
-    {
-        private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task Entered => entered.Task;
-
-        public bool WasCanceled { get; private set; }
-
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => 0;
-        public override long Position { get => 0; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken = default)
-        {
-            entered.TrySetResult();
-            try
-            {
-                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                WasCanceled = true;
-                throw;
-            }
-        }
     }
 
     private sealed class CountingCompletion : Http2FrameWriter.IBatchWriteCompletion

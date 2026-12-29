@@ -68,6 +68,23 @@ namespace Titanium.Web.Proxy.Http2
             ClientInitialConnectionWindowSize - Http2FlowController.InitialConnectionWindow;
 
         /// <summary>
+        ///     Maximum stream-state shells retained per connection for reuse. The pool cap only bounds
+        ///     retained allocations (RSS); it does not change <c>EnforcedMaxConcurrentStreamsTowardClient</c>
+        ///     admission, which still honours the configured <c>MaxConcurrentStreamsPerConnection</c>.
+        /// </summary>
+        private const int MaxPooledStreamStatesPerConnection = 64;
+
+        /// <summary>
+        ///     Resolves the per-connection stream-state pool cap from the configured stream admission
+        ///     limit, never exceeding <see cref="MaxPooledStreamStatesPerConnection"/> so large
+        ///     concurrency settings cannot pin unbounded shells in memory.
+        /// </summary>
+        internal static int ResolveMaxPooledStreamStates(int maxConcurrentStreamsPerConnection)
+        {
+            return Math.Min(maxConcurrentStreamsPerConnection, MaxPooledStreamStatesPerConnection);
+        }
+
+        /// <summary>
         ///     Batch threshold for receive-side WINDOW_UPDATE (half of <see cref="ClientInitialStreamWindowSize"/>),
         ///     matching a batched half-window credit strategy so credit is not drip-fed under the write lock.
         /// </summary>
@@ -262,7 +279,7 @@ namespace Titanium.Web.Proxy.Http2
             var connectionAdvertisesConnect = ExtendedConnectProtocols.ConnectionAdvertisesConnect(
                 enableRfc8441, advertisesConnectProtocol);
             var connectionState = new Http2ConnectionState(connectionId, cancellationTokenSource,
-                Math.Min(resourceLimits.MaxConcurrentStreamsPerConnection, 64),
+                ResolveMaxPooledStreamStates(resourceLimits.MaxConcurrentStreamsPerConnection),
                 resourceLimits.MaxDeferredOutboundBytesPerStream,
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;
