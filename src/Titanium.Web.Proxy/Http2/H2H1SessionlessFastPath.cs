@@ -1069,6 +1069,13 @@ internal static partial class H2H1SessionlessFastPath
         var rotate = 0;
         var prefix = headWritten;
         var payloadCap = firstBatchPayload;
+        // Pre-read the origin body in a 64 KiB small-object rent so the credits for several consecutive
+        // DATA frames are served from memory: one origin-socket ReadAsync fills up to four 16 KiB frames
+        // instead of parking on the origin socket once per client WINDOW_UPDATE chunk.
+        var prefetchBudget = Math.Max(slotPayload, 1);
+        var prefetch = ArrayPool<byte>.Shared.Rent(Math.Max((int)Math.Min(remaining, prefetchBudget), 1));
+        var prefetchOffset = 0;
+        var prefetchCount = 0;
         try
         {
             var next = head;
@@ -1095,7 +1102,27 @@ internal static partial class H2H1SessionlessFastPath
                     payloadCap = firstBatchPayload;
                 }
 
-                var want = (int)Math.Min(payloadCap, remaining);
+                var available = prefetchCount - prefetchOffset;
+                if (available == 0 || (available % framePayload != 0 && remaining > available))
+                {
+                    if (available > 0)
+                        Buffer.BlockCopy(prefetch, prefetchOffset, prefetch, 0, available);
+                    prefetchOffset = 0;
+                    var readWant = (int)Math.Min(remaining, prefetchBudget);
+                    var read = available;
+                    while (read < readWant)
+                    {
+                        var n = await origin.Stream.ReadAsync(prefetch.AsMemory(read, readWant - read),
+                            cancellationToken).ConfigureAwait(false);
+                        if (n == 0)
+                            throw new IOException("HTTP/1 origin response body ended early.");
+                        read += n;
+                    }
+                    prefetchCount = read;
+                    available = read;
+                }
+
+                var want = Math.Min((int)Math.Min(payloadCap, remaining), available);
                 var reserved = flow.TryReservePartial(streamId, want);
                 if (reserved == 0)
                 {
@@ -1120,16 +1147,8 @@ internal static partial class H2H1SessionlessFastPath
                     var flags = end ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
                     Http2FrameHeader.Write(buffer.AsSpan(cursor), take, Http2FrameType.Data, flags, streamId);
                     cursor += 9;
-                    var got = 0;
-                    while (got < take)
-                    {
-                        var n = await origin.Stream.ReadAsync(buffer.AsMemory(cursor + got, take - got), cancellationToken)
-                            .ConfigureAwait(false);
-                        if (n == 0)
-                            throw new IOException("HTTP/1 origin response body ended early.");
-                        got += n;
-                    }
-
+                    prefetch.AsSpan(prefetchOffset, take).CopyTo(buffer.AsSpan(cursor));
+                    prefetchOffset += take;
                     cursor += take;
                     produced += take;
                 }
@@ -1147,6 +1166,7 @@ internal static partial class H2H1SessionlessFastPath
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(prefetch);
             // Every batch already handed over is still owned by its slot; wait for the socket write before
             // the buffers go back to the pool. A timed-out drain keeps the buffer out of the pool rather
             // than handing live bytes to the next renter.
@@ -1181,7 +1201,9 @@ internal static partial class H2H1SessionlessFastPath
         {
             this.ownsBuffer = ownsBuffer;
             Buffer = buffer;
-            written.RunContinuationsAsynchronously = true;
+            // Completions are signalled outside every writer lock with socket ownership already released;
+            // resume the body pump inline instead of paying a thread-pool hop per written slot.
+            written.RunContinuationsAsynchronously = false;
         }
 
         /// <summary>The framed batch this slot currently owns, or <see langword="null" /> before its first rent.</summary>
