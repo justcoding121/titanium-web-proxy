@@ -2325,8 +2325,21 @@ public sealed partial class ManagedQuicListener
                             RemoveOwned(tracked);
                             _owner.Forget(tracked.Key, tracked);
                         }
+                        else if (tracked.Session.IsClosed && !tracked.Connection.HandshakeCompleted)
+                        {
+                            tracked.Session.Dispose();
+                            RemoveOwned(tracked);
+                            _owner.Forget(tracked.Key, tracked);
+                        }
                         else
                         {
+                            if (tracked.Session.IdleTimedOut)
+                            {
+                                RemoveOwned(tracked);
+                                _owner.Forget(tracked.Key, tracked);
+                                continue;
+                            }
+
                             _owner.Publish(tracked);
                         }
                     }

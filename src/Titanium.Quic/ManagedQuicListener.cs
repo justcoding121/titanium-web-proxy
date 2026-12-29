@@ -2087,6 +2087,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         session.SetNextTimeoutObserver(ticks => NoteNextTimeout(tracked, ticks));
+        NoteNextTimeout(tracked, tracked.Deadline.UtcTicks);
         BindOneThreadLoop(tracked);
         // A server response sends on the writer that produced it. Packing several responses into one actor
         // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
@@ -2222,6 +2223,20 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 // RFC 9000 section 10.1: an idle timeout discards the connection without a close packet, so no later
                 // datagram arrives to retire the map entry. Drop it on the tick that closed it.
                 if (tracked.Session.IdleTimedOut)
+                {
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
+
+                if (tracked.Session.IsClosed && !tracked.Connection.HandshakeCompleted)
+                {
+                    // A peer that closed during the handshake will never produce an accepted connection.
+                    tracked.Session.Dispose();
+                    Forget(entry.Key, tracked);
+                    continue;
+                }
+
+                if (tracked.Session.IsClosed && tracked.Queue is null)
                 {
                     Forget(entry.Key, tracked);
                     continue;
@@ -2469,6 +2484,15 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 }
 
                 long dueTicks = tracked.Session.NextTimeoutTicksFast();
+                if (!tracked.Connection.HandshakeCompleted)
+                {
+                    long handshakeTicks = tracked.Deadline.UtcTicks;
+                    if (dueTicks == 0 || handshakeTicks < dueTicks)
+                    {
+                        dueTicks = handshakeTicks;
+                    }
+                }
+
                 if (dueTicks != 0 && dueTicks < earliest)
                 {
                     earliest = dueTicks;
@@ -2552,6 +2576,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         tracked.Session.Close(0);
         FailClaimed(new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
+        tracked.Session.Dispose();
         Forget(tracked.Key, tracked);
         return true;
     }
@@ -2602,6 +2627,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         FailClaimed(error);
+        tracked.Session.Close(0);
+        tracked.Session.Dispose();
+        Forget(tracked.Key, tracked);
     }
 
     private bool ShouldContain(Exception exception) =>
