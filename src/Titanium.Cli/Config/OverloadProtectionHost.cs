@@ -20,16 +20,33 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
 
     private readonly ProxyServer _proxy;
     private readonly Action<string> _warn;
+    private readonly Func<EffectiveHardwareLimits> _probeHardwareLimits;
     private readonly System.Threading.Lock _gate = new();
     private volatile Settings? _settings;
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private bool _disposed;
 
-    public OverloadProtectionHost(ProxyServer proxy, Action<string>? warn = null)
+    public OverloadProtectionHost(
+        ProxyServer proxy,
+        Action<string>? warn = null,
+        Func<EffectiveHardwareLimits>? probeHardwareLimits = null)
     {
         _proxy = proxy;
         _warn = warn ?? (static _ => { });
+        _probeHardwareLimits = probeHardwareLimits ?? EffectiveHardwareLimits.Probe;
+    }
+
+    /// <summary>Effective hardware limits captured by the last applied config; null while disabled.</summary>
+    internal EffectiveHardwareLimits? CurrentLimits
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _settings?.Limits;
+            }
+        }
     }
 
     /// <summary>True while overload is critical and <c>actions.readyzFailsOnCritical</c> is on. Read by <c>/readyz</c> only.</summary>
@@ -69,7 +86,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
                 return;
             }
 
-            var settings = Settings.From(config);
+            var settings = Settings.From(config, _probeHardwareLimits());
             _settings = settings;
             if (_loop is null)
             {
@@ -149,9 +166,10 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
         if (settings.Monitor.HeapPercent.ElevatedAt > 0)
         {
             var info = GC.GetGCMemoryInfo();
-            if (info.TotalAvailableMemoryBytes > 0)
+            if (ComputeHeapPercent(info.HeapSizeBytes, settings.Limits.EffectiveMemoryBytes,
+                    info.TotalAvailableMemoryBytes) is { } percent)
             {
-                heapPercent = info.HeapSizeBytes * 100.0 / info.TotalAvailableMemoryBytes;
+                heapPercent = percent;
             }
             else if (!warned)
             {
@@ -176,6 +194,12 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
         };
     }
 
+    internal static double? ComputeHeapPercent(long heapSizeBytes, long effectiveMemoryBytes, long gcTotalAvailableBytes)
+    {
+        var totalAvailable = effectiveMemoryBytes > 0 ? effectiveMemoryBytes : gcTotalAvailableBytes;
+        return totalAvailable > 0 ? heapSizeBytes * 100.0 / totalAvailable : null;
+    }
+
     public ValueTask DisposeAsync()
     {
         lock (_gate)
@@ -192,6 +216,14 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
     {
         public required OverloadMonitorConfig Monitor { get; init; }
 
+        public required EffectiveHardwareLimits Limits { get; init; }
+
+        public double HeapElevatedBytes =>
+            Limits.EffectiveMemoryBytes > 0 ? Limits.EffectiveMemoryBytes * Monitor.HeapPercent.ElevatedAt / 100.0 : 0;
+
+        public double HeapCriticalBytes =>
+            Limits.EffectiveMemoryBytes > 0 ? Limits.EffectiveMemoryBytes * Monitor.HeapPercent.CriticalAt / 100.0 : 0;
+
         public required TimeSpan Interval { get; init; }
 
         public required bool StopAccepting { get; init; }
@@ -204,11 +236,14 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
 
         public required int RetryAfterSeconds { get; init; }
 
-        public static Settings From(OverloadConfig config)
+        public static Settings From(OverloadConfig config) => From(config, EffectiveHardwareLimits.Probe());
+
+        public static Settings From(OverloadConfig config, EffectiveHardwareLimits limits)
         {
             var actions = config.Actions ?? new OverloadActionsConfig();
             return new Settings
             {
+                Limits = limits,
                 Monitor = new OverloadMonitorConfig
                 {
                     HeapPercent = ToThresholds(config.HeapPercent, DefaultHeapElevated, DefaultHeapCritical),
