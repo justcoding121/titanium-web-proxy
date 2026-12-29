@@ -235,7 +235,8 @@ public class H2Track5bWriterAndFlowTests
         Assert.AreEqual(0, Http2FrameWriter.ExtraCoalesceYields(
                 new ArraySegment<byte>(FrameOf(Http2FrameType.WindowUpdate, 13))),
             "control frames never spin for a sibling");
-        Assert.AreEqual(8192, Http2FrameWriter.SmallUnaryFrameBytes,
+        var unaryBytes = Http2FrameWriter.SmallUnaryFrameBytes;
+        Assert.AreEqual(8192, unaryBytes,
             "a unary message that fits 8 KiB is the common gRPC shape and must coalesce");
     }
 

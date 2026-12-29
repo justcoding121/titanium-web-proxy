@@ -84,11 +84,33 @@ internal static class Tls12ServerSessions
 
     internal const int LifetimeSeconds = 3600;
 
-    private static readonly Dictionary<Tls12SessionId, Tls12ServerSession> Items = new();
+    private const int ShardCount = 32;
 
-    private static readonly Queue<Tls12SessionId> Order = new();
+    private const int ShardCapacity = Capacity / ShardCount;
 
-    private static readonly System.Threading.Lock Gate = new();
+    private static readonly Shard[] Shards = CreateShards();
+
+    private sealed class Shard
+    {
+        internal readonly Dictionary<Tls12SessionId, Tls12ServerSession> Items = new();
+
+        internal readonly Queue<Tls12SessionId> Order = new();
+
+        internal readonly System.Threading.Lock Gate = new();
+    }
+
+    private static Shard[] CreateShards()
+    {
+        var shards = new Shard[ShardCount];
+        for (int i = 0; i < shards.Length; i++)
+        {
+            shards[i] = new Shard();
+        }
+
+        return shards;
+    }
+
+    private static Shard ShardFor(Tls12SessionId key) => Shards[(uint)key.GetHashCode() % ShardCount];
 
     internal readonly struct Tls12Copied
     {
@@ -116,9 +138,10 @@ internal static class Tls12ServerSessions
             return false;
         }
 
-        lock (Gate)
+        Shard shard = ShardFor(key);
+        lock (shard.Gate)
         {
-            if (!Items.TryGetValue(key, out Tls12ServerSession? stored))
+            if (!shard.Items.TryGetValue(key, out Tls12ServerSession? stored))
             {
                 return false;
             }
@@ -126,7 +149,7 @@ internal static class Tls12ServerSessions
             if (nowUnixSeconds > stored.ExpiresUnixSeconds)
             {
                 stored.Clear();
-                Items.Remove(key);
+                shard.Items.Remove(key);
                 return false;
             }
 
@@ -151,21 +174,22 @@ internal static class Tls12ServerSessions
             return;
         }
 
-        lock (Gate)
+        Shard shard = ShardFor(key);
+        lock (shard.Gate)
         {
-            if (Items.TryGetValue(key, out Tls12ServerSession? previous))
+            if (shard.Items.TryGetValue(key, out Tls12ServerSession? previous))
             {
                 previous.Clear();
             }
             else
             {
-                Order.Enqueue(key);
+                shard.Order.Enqueue(key);
             }
 
-            Items[key] = session;
-            while (Items.Count > Capacity && Order.TryDequeue(out Tls12SessionId old))
+            shard.Items[key] = session;
+            while (shard.Items.Count > ShardCapacity && shard.Order.TryDequeue(out Tls12SessionId old))
             {
-                if (Items.Remove(old, out Tls12ServerSession? evicted))
+                if (shard.Items.Remove(old, out Tls12ServerSession? evicted))
                 {
                     evicted.Clear();
                 }

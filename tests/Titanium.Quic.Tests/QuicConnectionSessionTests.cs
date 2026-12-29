@@ -124,7 +124,7 @@ public sealed class QuicConnectionSessionTests
         Assert.IsFalse(first.IsCompleted);
         Assert.AreEqual(1, session.PeerStickyAdopts);
         using var other = new CancellationTokenSource();
-        Assert.ThrowsException<InvalidOperationException>(() => session.WaitPeerStreamAsync(other.Token));
+        Assert.ThrowsExactly<InvalidOperationException>(() => session.WaitPeerStreamAsync(other.Token).AsTask().GetAwaiter().GetResult());
         Assert.IsTrue(session.CompletePeerAcceptForTest(4));
         Assert.AreEqual(4UL, await first);
 
@@ -132,7 +132,7 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(1, session.PeerStickyAdopts);
         Assert.IsFalse(second.IsCompleted);
         cts.Cancel();
-        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await second);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await second);
     }
 
     [TestMethod]
@@ -573,7 +573,7 @@ public sealed class QuicConnectionSessionTests
 
         var aborted = session.RentStream(8, QuicStreamType.Bidirectional);
         aborted.Abort(QuicAbortDirection.Write, 9);
-        Assert.ThrowsException<QuicException>(() =>
+        Assert.ThrowsExactly<QuicException>(() =>
             aborted.WriteAsync(new byte[] { 1 }, completeWrites: false).AsTask().GetAwaiter().GetResult());
         aborted.Dispose();
         session.Dispose();
@@ -730,7 +730,7 @@ public sealed class QuicConnectionSessionTests
         Assert.IsFalse(session.HasPendingTransmit);
         Assert.IsFalse(session.HasPendingTransmitFast);
         session.NotifyStreamSendRoom();
-        Assert.IsTrue(session.WaitForStreamSendRoom(4).IsCompletedSuccessfully);
+        Assert.IsTrue(session.WaitForStreamSendRoom(4).AsTask().IsCompletedSuccessfully);
     }
 
     [TestMethod]

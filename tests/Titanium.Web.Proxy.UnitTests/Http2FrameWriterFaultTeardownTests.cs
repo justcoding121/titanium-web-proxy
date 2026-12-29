@@ -44,7 +44,7 @@ public class Http2FrameWriterFaultTeardownTests
         var rejected = ArrayPool<byte>.Shared.Rent(32);
         writer.EnqueueRented(rejected, 32);
 
-        Assert.IsInstanceOfType(writer.WriterFault, typeof(IOException));
+        Assert.IsInstanceOfType<IOException>(writer.WriterFault);
         Assert.AreSame(writer.WriterFault, state.WriterFault);
         Assert.IsTrue(state.CancellationTokenSource.IsCancellationRequested,
             "the connection CTS must be cancelled on writer overflow");
@@ -102,7 +102,7 @@ public class Http2FrameWriterFaultTeardownTests
             var rejected = ArrayPool<byte>.Shared.Rent(32);
             writer.EnqueueRented(rejected, 32);
 
-            Assert.IsInstanceOfType(writer.WriterFault, typeof(IOException));
+            Assert.IsInstanceOfType<IOException>(writer.WriterFault);
             Assert.IsFalse(connection.IsUsable, "a faulted origin writer must make the connection unusable");
             var connectionCts = (CancellationTokenSource)typeof(Http2OriginConnection)
                 .GetField("connectionCts", BindingFlags.Instance | BindingFlags.NonPublic)!

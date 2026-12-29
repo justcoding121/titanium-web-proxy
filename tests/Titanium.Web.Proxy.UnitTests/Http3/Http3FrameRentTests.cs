@@ -1,4 +1,4 @@
-#pragma warning disable CA1416
+﻿#pragma warning disable CA1416
 #pragma warning disable TWP001
 using System;
 using System.IO;
@@ -78,7 +78,7 @@ public sealed class Http3FrameRentTests
         decl.AsSpan(0, n).CopyTo(truncated);
 
         using var source = new MemoryStream(truncated);
-        await Assert.ThrowsExceptionAsync<Http3ConnectionException>(async () =>
+        await Assert.ThrowsExactlyAsync<Http3ConnectionException>(async () =>
             await Http3Frame.ReadAsync(source, maxPayloadBytes: 0, CancellationToken.None));
     }
 

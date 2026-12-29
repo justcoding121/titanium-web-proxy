@@ -46,7 +46,7 @@ public sealed partial class H3OneThreadLoopTests
         }
 
         Assert.IsFalse(pair.Server.SessionForTest.HasPendingHello, "an established connection has no pending hello");
-        Assert.IsTrue(pair.Server.SessionForTest.NextTimeoutTicksFast() != 0, "idle or loss timer stays armed after a receive batch");
+        Assert.AreNotEqual(0, pair.Server.SessionForTest.NextTimeoutTicksFast(), "idle or loss timer stays armed after a receive batch");
         await outbound.CompleteWritesAsync(cancel.Token);
     }
 

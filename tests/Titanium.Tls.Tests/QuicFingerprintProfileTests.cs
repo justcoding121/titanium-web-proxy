@@ -18,6 +18,7 @@ public sealed class QuicFingerprintProfileTests
 {
     private static readonly byte[] ClientTransportParameters = [0x01, 0x02, 0x03, 0x04, 0x05];
     private static readonly byte[] ServerTransportParameters = [0x0A, 0x0B, 0x0C];
+    private static readonly string[] H3Alpn = ["h3"];
 
     [TestMethod]
     public void AProfileHelloOverADatagramIsRawHandshakeWithAnEmptySessionId()
@@ -54,7 +55,7 @@ public sealed class QuicFingerprintProfileTests
         CollectionAssert.AreEquivalent(new List<ushort> { 0x1301, 0x1302, 0x1303 }, ciphers, "only TLS 1.3 suites");
 
         string[] alpn = Alpn(view);
-        CollectionAssert.AreEqual(new[] { "h3" }, alpn);
+        CollectionAssert.AreEqual(H3Alpn, alpn);
 
         // ALPS is an HTTP/2 settings exchange, so the datagram hello must not carry it.
         Assert.IsFalse(Has(view, ExtensionType.ApplicationSettings));
