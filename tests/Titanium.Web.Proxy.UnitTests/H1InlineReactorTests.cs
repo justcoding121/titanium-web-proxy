@@ -37,6 +37,12 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class H1InlineReactorTests
 {
+    private static readonly int[] Pair41_42 = new[] { 41, 42 };
+    private static readonly int[] Pair11_12 = new[] { 11, 12 };
+    private static readonly int[] Pair31_32 = new[] { 31, 32 };
+    private static readonly int[] Single7 = new[] { 7 };
+    private static readonly int[] Single21 = new[] { 21 };
+
     private static bool IsLinux => OperatingSystem.IsLinux();
 
     /// <summary>Both inline hosts: Linux over <c>epoll</c>, Darwin over <c>kqueue</c>.</summary>
@@ -1794,6 +1800,8 @@ public class H1InlineReactorTests
                 CollectionAssert.AreEqual(recorded, handoff.Ciphertext[^recorded.Length..],
                     "the drained read-ahead record must follow the ciphertext tail in the handoff");
                 handoff.DisposeKeys();
+        Assert.IsTrue(handoff.Keys.Read is null);
+        Assert.IsTrue(handoff.Keys.Write is null);
                 LinuxEpollNative.Close(GetClient(intake));
             }
             else
@@ -2119,6 +2127,8 @@ public class H1InlineReactorTests
             new TlsTrafficKeys(null!, null!, false, default),
             Array.Empty<byte>(), Array.Empty<byte>(), default, default);
         handoff.DisposeKeys();
+        Assert.IsTrue(handoff.Keys.Read is null);
+        Assert.IsTrue(handoff.Keys.Write is null);
     }
 
     [TestMethod]
@@ -2128,9 +2138,13 @@ public class H1InlineReactorTests
             new TlsTrafficKeys(null!, null!, false, default),
             Array.Empty<byte>(), Array.Empty<byte>(), default, default);
         handoff.DisposeKeys();
-        Assert.IsNull(handoff.Keys.Read);
-        Assert.IsNull(handoff.Keys.Write);
+        Assert.IsTrue(handoff.Keys.Read is null);
+        Assert.IsTrue(handoff.Keys.Write is null);
+        Assert.IsTrue(handoff.Keys.Read is null);
+        Assert.IsTrue(handoff.Keys.Write is null);
         handoff.DisposeKeys();
+        Assert.IsTrue(handoff.Keys.Read is null);
+        Assert.IsTrue(handoff.Keys.Write is null);
     }
 
     [TestMethod]
@@ -3246,7 +3260,7 @@ public class H1InlineReactorTests
     [TestMethod]
     public void RefuseBacklog_GivesEveryQueuedClientItsOwnQuietWindow()
     {
-        var accepted = new Queue<int>(new[] { 41, 42 });
+        var accepted = new Queue<int>(Pair41_42);
         var closed = new List<int>();
         var drains = new Dictionary<int, int>();
         var shut = new List<int>();
@@ -3266,7 +3280,7 @@ public class H1InlineReactorTests
             close: closed.Add,
             setLinger: (_, _) => true), TimeSpan.FromMilliseconds(20));
 
-        CollectionAssert.AreEqual(new[] { 41, 42 }, shut.ToArray(), "both clients get a FIN");
+        CollectionAssert.AreEqual(Pair41_42, shut.ToArray(), "both clients get a FIN");
         Assert.AreEqual(2, drains.Count, "both clients were drained");
         foreach (var drain in drains)
         {
@@ -3280,7 +3294,7 @@ public class H1InlineReactorTests
     {
         // The refusal is one decision shared by both hosts, so it is driven here with fake descriptors: the ordering it
         // must produce is read-then-linger-then-FIN-then-close, and a host that closed first would reset the client.
-        var accepted = new Queue<int>(new[] { 11, 12 });
+        var accepted = new Queue<int>(Pair11_12);
         var reads = new Dictionary<int, int> { [11] = 3, [12] = 1 };
         var lingerSeconds = new List<int>();
         var shut = new List<int>();
@@ -3304,8 +3318,8 @@ public class H1InlineReactorTests
                 return true;
             }), TimeSpan.FromMilliseconds(2));
 
-        CollectionAssert.AreEqual(new[] { 11, 12 }, shut.ToArray(), "every queued client gets a FIN");
-        CollectionAssert.AreEqual(new[] { 11, 12 }, closed.ToArray(), "and is then closed");
+        CollectionAssert.AreEqual(Pair11_12, shut.ToArray(), "every queued client gets a FIN");
+        CollectionAssert.AreEqual(Pair11_12, closed.ToArray(), "and is then closed");
         Assert.AreEqual(2, lingerSeconds.Count, "the close waits briefly for the FIN to leave");
         Assert.IsTrue(lingerSeconds.TrueForAll(seconds => seconds == 1));
 
@@ -3333,7 +3347,7 @@ public class H1InlineReactorTests
             close: closed.Add,
             setLinger: (_, _) => true), TimeSpan.FromMilliseconds(1));
 
-        CollectionAssert.AreEqual(new[] { 7 }, closed.ToArray());
+        CollectionAssert.AreEqual(Single7, closed.ToArray());
         Assert.AreEqual(2, acceptedCalls, "an empty backlog ends the loop rather than spinning");
     }
 
@@ -3367,9 +3381,9 @@ public class H1InlineReactorTests
             close: closed.Add,
             setLinger: (_, _) => true), TimeSpan.FromMilliseconds(20));
 
-        CollectionAssert.AreEqual(new[] { 21 }, shut.ToArray(),
+        CollectionAssert.AreEqual(Single21, shut.ToArray(),
             "a client whose request is still in flight is still half-closed rather than reset");
-        CollectionAssert.AreEqual(new[] { 21 }, closed.ToArray());
+        CollectionAssert.AreEqual(Single21, closed.ToArray());
 
         // At least one read proves the descriptor was drained rather than closed on sight: a close-on-sight refusal never
         // calls receive at all. Counting further would measure the host's sleep granularity under CI load, so it is
@@ -3385,7 +3399,7 @@ public class H1InlineReactorTests
     [TestMethod]
     public void RefuseBacklog_ContinuesAfterADescriptorThatIsAlreadyGone()
     {
-        var accepted = new Queue<int>(new[] { 31, 32 });
+        var accepted = new Queue<int>(Pair31_32);
         var closed = new List<int>();
         var shut = new List<int>();
 
@@ -3404,8 +3418,8 @@ public class H1InlineReactorTests
             close: closed.Add,
             setLinger: (_, _) => true), TimeSpan.FromMilliseconds(1));
 
-        CollectionAssert.AreEqual(new[] { 31, 32 }, shut.ToArray(), "both clients were attempted");
-        CollectionAssert.AreEqual(new[] { 31, 32 }, closed.ToArray(),
+        CollectionAssert.AreEqual(Pair31_32, shut.ToArray(), "both clients were attempted");
+        CollectionAssert.AreEqual(Pair31_32, closed.ToArray(),
             "a failed half-close still closes its descriptor and does not skip the rest of the backlog");
     }
 

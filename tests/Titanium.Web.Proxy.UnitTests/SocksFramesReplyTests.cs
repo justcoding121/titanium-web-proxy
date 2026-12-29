@@ -174,6 +174,7 @@ public class SocksFramesReplyTests
         Assert.IsTrue(Socks5AddressType.IsSupported(Socks5AddressType.Domain));
         Assert.IsTrue(Socks5AddressType.IsSupported(Socks5AddressType.IPv6));
         Assert.IsFalse(Socks5AddressType.IsSupported(0x09));
-        Assert.AreEqual(0xFF, Socks5AuthMethod.NoAcceptable);
+        var actual1 = Socks5AuthMethod.NoAcceptable;
+        Assert.AreEqual(0xFF, actual1);
     }
 }

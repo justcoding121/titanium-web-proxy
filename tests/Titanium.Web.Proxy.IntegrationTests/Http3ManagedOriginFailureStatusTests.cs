@@ -1,4 +1,4 @@
-﻿#pragma warning disable CA1416
+#pragma warning disable CA1416
 #pragma warning disable TWP001
 
 using System;
@@ -11,6 +11,7 @@ using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -37,8 +38,11 @@ namespace Titanium.Web.Proxy.IntegrationTests;
 [DoNotParallelize]
 [TestClass]
 [TestCategory("Regression-2026-10-07")]
-public class Http3ManagedOriginFailureStatusTests
+public partial class Http3ManagedOriginFailureStatusTests
 {
+    [GeneratedRegex("at Titanium|SocketException|Stack")]
+    private static partial Regex FailureDetailRegex();
+
     private static int RefusedPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -141,7 +145,7 @@ public class Http3ManagedOriginFailureStatusTests
         Assert.AreEqual(502, response.StatusCode, response.TextBody);
         Assert.IsFalse(string.IsNullOrWhiteSpace(response.TextBody));
         StringAssert.Contains(response.TextBody, "Bad Gateway");
-        StringAssert.DoesNotMatch(response.TextBody, new System.Text.RegularExpressions.Regex("at Titanium|SocketException|Stack"));
+        StringAssert.DoesNotMatch(response.TextBody, FailureDetailRegex());
 
         await started.Manager.ApplyAsync(
         [
@@ -681,7 +685,7 @@ public class Http3ManagedOriginFailureStatusTests
             await using var started = await StartManagedReverseProxyAsync(port, port);
             await using var client = await ManagedH3Client.ConnectAsync(started.Quic.Port);
             using var cancel = new CancellationTokenSource();
-            var send = client.SendAsync($"127.0.0.1:{port}", "/cancel", cancel.Token);
+            var send = client.SendAsync($"127.0.0.1:{port}", "/cancel", cancellationToken: cancel.Token);
             await requestSeen.Task.WaitAsync(TimeSpan.FromSeconds(10));
             await cancel.CancelAsync();
 
@@ -989,8 +993,8 @@ public class Http3ManagedOriginFailureStatusTests
         }
 
         internal async Task<ManagedH3Response> SendAsync(
-            string authority, string path, CancellationToken cancellationToken = default,
-            Action? onResponseHeaders = null)
+            string authority, string path, Action? onResponseHeaders = null,
+            CancellationToken cancellationToken = default)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
             var token = linked.Token;

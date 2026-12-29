@@ -20,7 +20,7 @@ namespace Titanium.Web.Proxy.UnitTests;
 /// </summary>
 [TestClass]
 [DoNotParallelize]
-public class H1InlineContentLengthIntMaxTests
+public partial class H1InlineContentLengthIntMaxTests
 {
     private const int ClientDescriptor = 10;
     private const int OriginDescriptor = 11;
@@ -31,14 +31,14 @@ public class H1InlineContentLengthIntMaxTests
     private const string PostRequest =
         "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3000000000\r\n\r\n";
 
-    [DllImport("libc", EntryPoint = "socketpair", SetLastError = true)]
-    private static extern int SocketPair(int domain, int type, int protocol, int[] fds);
+    [LibraryImport("libc", EntryPoint = "socketpair", SetLastError = true)]
+    private static partial int SocketPair(int domain, int type, int protocol, [In, Out] int[] fds);
 
-    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
-    private static extern int CloseFd(int fd);
+    [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static partial int CloseFd(int fd);
 
-    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
-    private static extern int Fcntl(int fd, int cmd, int arg);
+    [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static partial int Fcntl(int fd, int cmd, int arg);
 
     /// <summary>
     ///     Creates a connected AF_UNIX socket pair so the plain-leg handoff's real
@@ -69,7 +69,7 @@ public class H1InlineContentLengthIntMaxTests
             Thread.Sleep(5);
         }
 
-        CloseFd(fd);
+        Assert.AreEqual(0, CloseFd(fd), "fallback close after timeout failed");
     }
 
     private static bool IsInlineHost => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
@@ -156,7 +156,7 @@ public class H1InlineContentLengthIntMaxTests
             }
             finally
             {
-                CloseFd(peerFd);
+                Assert.AreEqual(0, CloseFd(peerFd));
                 WaitForFdClosed(clientFd);
             }
         }
@@ -224,7 +224,7 @@ public class H1InlineContentLengthIntMaxTests
             }
             finally
             {
-                CloseFd(peerFd);
+                Assert.AreEqual(0, CloseFd(peerFd));
                 WaitForFdClosed(clientFd);
             }
         }
@@ -304,7 +304,7 @@ public class H1InlineContentLengthIntMaxTests
             }
             finally
             {
-                CloseFd(peerFd);
+                Assert.AreEqual(0, CloseFd(peerFd));
                 WaitForFdClosed(clientFd);
             }
         }

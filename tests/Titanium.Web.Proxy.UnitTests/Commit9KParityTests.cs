@@ -270,7 +270,7 @@ public class Commit9KParityTests
             using var cts = new CancellationTokenSource();
             var cancelWait = cancelPool.WaitForLegAddedAsync(cts.Token);
             cts.Cancel();
-            await Assert.ThrowsExceptionAsync<TaskCanceledException>(async () => await cancelWait);
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await cancelWait);
         }
         finally
         {
@@ -319,7 +319,7 @@ public class Commit9KParityTests
             new byte[] { 1, 2, 3 }, ReadOnlyMemory<byte>.Empty);
         await Http2Helper.LockedWriteExactAsync(gate, CancellationToken.None, output,
             new byte[] { 4 }, new byte[] { 5, 6 });
-        Assert.IsTrue(gate.CurrentCount == 1);
+        Assert.AreEqual(1, gate.CurrentCount);
     }
 
     [TestMethod]
