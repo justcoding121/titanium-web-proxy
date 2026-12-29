@@ -535,10 +535,11 @@ public class H1FlatWireRelayTests
     [TestMethod]
     public void StreamChunk_MatchesFourTls13RecordsAndStaysOffTheLargeObjectHeap()
     {
-        Assert.AreEqual(TlsStream.Tls13BatchPlaintext, H1FlatWireRelay.StreamChunkBytes);
-        Assert.IsTrue(H1FlatWireRelay.StreamChunkBytes <= 65536);
-        Assert.IsTrue(H1FlatWireRelay.StreamChunkBytes < 85000);
-        var rented = ArrayPool<byte>.Shared.Rent(H1FlatWireRelay.StreamChunkBytes);
+        var actual1 = H1FlatWireRelay.StreamChunkBytes;
+        Assert.AreEqual(TlsStream.Tls13BatchPlaintext, actual1);
+        Assert.IsTrue(actual1 <= 65536);
+        Assert.IsTrue(actual1 < 85000);
+        var rented = ArrayPool<byte>.Shared.Rent(actual1);
         try
         {
             Assert.AreEqual(65536, rented.Length);

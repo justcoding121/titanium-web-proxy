@@ -19,7 +19,7 @@ public sealed class PeerStreamAcceptResumeTests
     public async Task InlineAcceptResumesOnTheCompletingThreadWithoutTheLock()
     {
         await using SessionPair pair = await SessionPair.StartAsync();
-        ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
+        Task<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None).AsTask();
         Assert.IsFalse(wait.IsCompleted);
 
         int resumeThread = 0;
@@ -44,7 +44,7 @@ public sealed class PeerStreamAcceptResumeTests
     public async Task ListenerFlushResumesTheAcceptAsynchronously()
     {
         await using SessionPair pair = await SessionPair.StartAsync();
-        ValueTask<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None);
+        Task<ulong> wait = pair.Server.SessionForTest.WaitPeerStreamAsync(CancellationToken.None).AsTask();
         Assert.IsFalse(wait.IsCompleted);
 
         int resumeThread = 0;
@@ -126,7 +126,7 @@ public sealed class PeerStreamAcceptResumeTests
 
         var entered = new ManualResetEventSlim(false);
         var release = new ManualResetEventSlim(false);
-        ValueTask<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token);
+        Task<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token).AsTask();
         waitA.GetAwaiter().OnCompleted(() =>
         {
             entered.Set();
@@ -163,7 +163,7 @@ public sealed class PeerStreamAcceptResumeTests
 
         var hold = new ManualResetEventSlim(false);
         var entered = new ManualResetEventSlim(false);
-        ValueTask<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token);
+        Task<ulong> waitA = serverA.SessionForTest.WaitPeerStreamAsync(cancel.Token).AsTask();
         waitA.GetAwaiter().OnCompleted(() =>
         {
             entered.Set();

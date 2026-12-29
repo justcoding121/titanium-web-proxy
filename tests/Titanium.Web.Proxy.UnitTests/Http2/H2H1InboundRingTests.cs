@@ -307,6 +307,7 @@ public class H2H1InboundRingTests
         {
             ring.Complete();
             await ring.WaitAsync(CancellationToken.None);
+            Assert.IsTrue(ring.IsCompleted);
         }
         finally
         {

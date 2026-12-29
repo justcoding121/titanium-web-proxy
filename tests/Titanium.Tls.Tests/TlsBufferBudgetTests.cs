@@ -13,17 +13,24 @@ public sealed class TlsBufferBudgetTests
     [TestMethod]
     public void BatchCapacity_StaysInTheSixtyFourKibibytePoolBucket()
     {
-        Assert.AreEqual(4, TlsStream.RecordsPerTransportWrite);
-        Assert.AreEqual(22, TlsStream.Tls13RecordOverhead);
-        Assert.AreEqual(29, TlsStream.Tls12RecordOverhead);
-        Assert.AreEqual(16362, TlsStream.Tls13BatchedPlaintext);
-        Assert.AreEqual(16355, TlsStream.Tls12BatchedPlaintext);
-        Assert.AreEqual(65448, TlsStream.Tls13BatchPlaintext);
-        Assert.AreEqual(65536, TlsStream.BatchCapacity);
-        Assert.AreEqual(65536, TlsStream.RecordsPerTransportWrite * (TlsStream.Tls13BatchedPlaintext + TlsStream.Tls13RecordOverhead));
-        Assert.AreEqual(65536, TlsStream.RecordsPerTransportWrite * (TlsStream.Tls12BatchedPlaintext + TlsStream.Tls12RecordOverhead));
-        Assert.IsTrue(TlsStream.BatchCapacity <= 65536);
-        var rented = ArrayPool<byte>.Shared.Rent(TlsStream.BatchCapacity);
+        int recordsPerWrite = TlsStream.RecordsPerTransportWrite;
+        int tls13Overhead = TlsStream.Tls13RecordOverhead;
+        int tls12Overhead = TlsStream.Tls12RecordOverhead;
+        int tls13BatchedPlaintext = TlsStream.Tls13BatchedPlaintext;
+        int tls12BatchedPlaintext = TlsStream.Tls12BatchedPlaintext;
+        int tls13BatchPlaintext = TlsStream.Tls13BatchPlaintext;
+        int batchCapacity = TlsStream.BatchCapacity;
+        Assert.AreEqual(4, recordsPerWrite);
+        Assert.AreEqual(22, tls13Overhead);
+        Assert.AreEqual(29, tls12Overhead);
+        Assert.AreEqual(16362, tls13BatchedPlaintext);
+        Assert.AreEqual(16355, tls12BatchedPlaintext);
+        Assert.AreEqual(65448, tls13BatchPlaintext);
+        Assert.AreEqual(65536, batchCapacity);
+        Assert.AreEqual(65536, recordsPerWrite * (tls13BatchedPlaintext + tls13Overhead));
+        Assert.AreEqual(65536, recordsPerWrite * (tls12BatchedPlaintext + tls12Overhead));
+        Assert.IsTrue(batchCapacity <= 65536);
+        var rented = ArrayPool<byte>.Shared.Rent(batchCapacity);
         try
         {
             Assert.IsTrue(rented.Length <= 65536);
@@ -33,11 +40,13 @@ public sealed class TlsBufferBudgetTests
         {
             ArrayPool<byte>.Shared.Return(rented);
         }
-        Assert.AreEqual(16645, InboundBufferPool.BufferLength);
-        Assert.AreEqual(
-            TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext,
-            InboundBufferPool.BufferLength);
-        Assert.AreEqual(512, InboundBufferPool.MaxPooled);
+        int inboundBufferLength = InboundBufferPool.BufferLength;
+        int recordHeaderLength = TlsRecordProtector.HeaderLength;
+        int maxCiphertext = TlsRecordProtector.MaxCiphertext;
+        Assert.AreEqual(16645, inboundBufferLength);
+        Assert.AreEqual(recordHeaderLength + maxCiphertext, inboundBufferLength);
+        int maxPooled = InboundBufferPool.MaxPooled;
+        Assert.AreEqual(512, maxPooled);
     }
 
     [TestMethod]
@@ -109,8 +118,10 @@ public sealed class PooledFlightWriterTests
     {
         // A flight that fits one 64 KiB pool bucket never reaches the large object heap, whatever the
         // certificate chain size.
-        Assert.AreEqual(65536, PooledBufferWriter.MaxLength);
-        Assert.AreEqual(TlsStream.BatchCapacity, PooledBufferWriter.MaxLength);
+        int maxLength = PooledBufferWriter.MaxLength;
+        int batchCapacity = TlsStream.BatchCapacity;
+        Assert.AreEqual(65536, maxLength);
+        Assert.AreEqual(batchCapacity, maxLength);
     }
 
     [TestMethod]

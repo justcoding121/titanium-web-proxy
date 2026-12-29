@@ -12,9 +12,11 @@ public sealed class QuicBufferCacheTests
     {
         // The bulk bodies that filled server GC Gen0 were the per-packet buffers. A slab slot above the large-object
         // threshold would move the same traffic to the large-object heap and reintroduce the footprint.
-        Assert.IsTrue(QuicBufferCache.SmallBytes < 85_000);
-        Assert.IsTrue(QuicBufferCache.LargeBytes < 85_000);
-        Assert.IsTrue(QuicBufferCache.SmallBytes <= QuicBufferCache.LargeBytes);
+        int smallBytes = QuicBufferCache.SmallBytes;
+        int largeBytes = QuicBufferCache.LargeBytes;
+        Assert.IsTrue(smallBytes < 85_000);
+        Assert.IsTrue(largeBytes < 85_000);
+        Assert.IsTrue(smallBytes <= largeBytes);
     }
 
     [TestMethod]
@@ -71,7 +73,8 @@ public sealed class QuicBufferCacheTests
         //  256 slots ->  668 MiB RSS, 389 rps
         //  512 slots ->  594 MiB RSS, 393 rps
         // 1024 slots ->  657 MiB RSS, 385 rps
-        Assert.IsTrue(QuicBufferCache.SmallSlots >= 2 * QuicConnectionSession.MaxPacketsPerDrain, "the slab covers more than one drain");
+        int smallSlots = QuicBufferCache.SmallSlots;
+        Assert.IsTrue(smallSlots >= 2 * QuicConnectionSession.MaxPacketsPerDrain, "the slab covers more than one drain");
 
         long windowPackets = QuicFlow.ApplicationFlightCap / QuicNewReno.MaxDatagramSize;
         Assert.IsTrue(

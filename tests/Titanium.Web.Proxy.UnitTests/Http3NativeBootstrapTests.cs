@@ -10,7 +10,7 @@ using Titanium.Web.Proxy.Http3;
 namespace Titanium.Web.Proxy.UnitTests;
 
 [TestClass]
-public class Http3NativeBootstrapTests
+public partial class Http3NativeBootstrapTests
 {
     [TestMethod]
     public void ForwardUnixSignalsToChild_ReturnsDisposableLease()
@@ -224,19 +224,19 @@ public class Http3NativeBootstrapTests
             System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name));
     }
 
-    private static class SighupProbe
+    private static partial class SighupProbe
     {
         internal static readonly IntPtr SigIgn = new(1);
         internal static readonly IntPtr SigDfl = IntPtr.Zero;
 
-        [DllImport("libc", EntryPoint = "signal", SetLastError = true)]
-        internal static extern IntPtr Signal(int signum, IntPtr handler);
+        [LibraryImport("libc", EntryPoint = "signal", SetLastError = true)]
+        internal static partial IntPtr Signal(int signum, IntPtr handler);
 
-        [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
-        internal static extern int Sigaction(int signum, [In, Out] byte[]? act, [In, Out] byte[]? oldact);
+        [LibraryImport("libc", EntryPoint = "sigaction", SetLastError = true)]
+        internal static partial int Sigaction(int signum, [In, Out] byte[]? act, [In, Out] byte[]? oldact);
 
-        [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
-        internal static extern int Kill(int pid, int sig);
+        [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
+        internal static partial int Kill(int pid, int sig);
 
         internal static byte[] Capture()
         {

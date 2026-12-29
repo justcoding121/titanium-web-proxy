@@ -115,7 +115,7 @@ public class Phase5ForwardParityTests
         for (var i = 0; i < 32; i++)
         {
             var poisoned = ArrayPool<byte>.Shared.Rent(1);
-            poisoned.AsSpan().Fill(Socks5AuthMethod.None);
+            poisoned.AsSpan().Clear();
             ArrayPool<byte>.Shared.Return(poisoned);
         }
 

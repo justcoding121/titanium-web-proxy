@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Titanium.Quic;
 
@@ -854,17 +855,27 @@ internal sealed class QuicFlow
         TryAllocate(unidirectional, local: true, out id);
 
     /// <summary>The next local bidirectional sequence (<c>0</c>, then <c>1</c>, …) this flow will allocate.</summary>
-    internal ulong LocalBidirectionalAllocated => _nextLocalBidi;
+    internal ulong LocalBidirectionalAllocated => Volatile.Read(ref _nextLocalBidi);
 
     /// <summary>
-    /// Advances the local bidirectional counter to ids already claimed outside the gate. Does not create stream entries;
-    /// those appear on the first send or the first inbound frame.
+    /// Advances the local bidirectional counter to ids already claimed outside the gate. Safe to call without the connection
+    /// gate: every writer advances monotonically, so a concurrent opener can publish its claim before an inbound frame is
+    /// checked against <see cref="AllocatedLocally"/>.
     /// </summary>
     internal void CatchUpLocalBidirectional(ulong claimed)
     {
-        if (claimed > _nextLocalBidi)
+        while (true)
         {
-            _nextLocalBidi = claimed;
+            ulong seen = Volatile.Read(ref _nextLocalBidi);
+            if (seen >= claimed)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _nextLocalBidi, claimed, seen) == seen)
+            {
+                return;
+            }
         }
     }
 
@@ -872,7 +883,7 @@ internal sealed class QuicFlow
     {
         ulong sequence = streamId >> 2;
         bool uni = (streamId & 2) != 0;
-        ulong next = uni ? _nextLocalUni : _nextLocalBidi;
+        ulong next = uni ? Volatile.Read(ref _nextLocalUni) : Volatile.Read(ref _nextLocalBidi);
         return sequence < next;
     }
 
@@ -1951,7 +1962,7 @@ internal sealed class QuicFlow
 
         if (local)
         {
-            next = _nextLocalBidi;
+            next = Volatile.Read(ref _nextLocalBidi);
             limit = _peerMaxBidi;
             return;
         }
@@ -1997,7 +2008,7 @@ internal sealed class QuicFlow
 
         if (local)
         {
-            _nextLocalBidi = updated;
+            CatchUpLocalBidirectional(updated);
             return;
         }
 

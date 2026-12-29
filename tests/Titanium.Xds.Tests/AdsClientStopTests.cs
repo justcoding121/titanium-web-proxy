@@ -59,6 +59,7 @@ public class AdsClientStopTests
         var stop = client.StopAsync();
         resume.TrySetResult();
         await stop.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(created.Task.IsCompletedSuccessfully, "the creation pause must have run before the client stopped.");
     }
 
     [TestMethod]

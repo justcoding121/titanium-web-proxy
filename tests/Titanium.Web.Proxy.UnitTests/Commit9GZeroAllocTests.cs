@@ -32,6 +32,7 @@ public class Commit9GZeroAllocTests
         writer.EnqueueRented(rented, 8);
         await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         await writer.DisposeAsync();
+        Assert.AreEqual(0, writer.PendingFrameCount);
     }
 
     [TestMethod]

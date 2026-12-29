@@ -137,6 +137,7 @@ public class H3Commit9BTests
         using var listener = new HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         listener.Start();
+        var served = 0;
         _ = Task.Run(async () =>
         {
             while (listener.IsListening)
@@ -145,6 +146,7 @@ public class H3Commit9BTests
                 try { ctx = await listener.GetContextAsync(); }
                 catch (HttpListenerException) { return; }
                 catch (ObjectDisposedException) { return; }
+                System.Threading.Interlocked.Increment(ref served);
                 var payload = Encoding.UTF8.GetBytes("hello-flat");
                 ctx.Response.StatusCode = 200;
                 ctx.Response.ContentType = "text/plain";
@@ -180,6 +182,8 @@ public class H3Commit9BTests
             await Http3RequestStream.HandleAsync(
                 await RequestStream(port, atReadEnd: false), new LoopbackConnection(), ep, auth, proxy,
                 NullLogger.Instance, cts.Token, (_, _) => { }, Nop, Nop, Nop, clientConnection: client);
+            Assert.AreEqual(2, System.Threading.Volatile.Read(ref served),
+                "both the flat path and the logged path reached the origin");
         }
         finally
         {

@@ -257,7 +257,7 @@ public sealed class ManagedQuicStream : Stream
     /// <summary>True when a completed client bidirectional shell can return to the connection pool.</summary>
     internal bool TryScrubForPool()
     {
-        if (_parked is not null || _parkedMore is { Count: > 0 })
+        if (_parked is not null || _parkedMore is not null)
         {
             return false;
         }
@@ -305,6 +305,9 @@ public sealed class ManagedQuicStream : Stream
         _pausedReturner = null;
         _finAfterPause = 0;
         _finWait = null;
+        _writeWait = null;
+        _parked = null;
+        _parkedMore = null;
         Interlocked.Increment(ref _pauseGeneration);
         Id = id;
         Type = type;
@@ -778,6 +781,7 @@ public sealed class ManagedQuicStream : Stream
         lock (_readGate)
         {
             _generation++;
+            _drainedGeneration = -1;
             first = _parked;
             more = _parkedMore;
             _parked = null;

@@ -110,15 +110,15 @@ internal static class TlsChainValidator
             return EvaluateUncached(certificateList, targetHost, trustAnchors, serverCertificate, revocationMode);
         }
 
-        if (Cache.Count >= CacheLimit)
-        {
-            TrimCache();
-        }
-
         ChainCacheKey key = KeyFor(certificateList, targetHost, trustAnchors, serverCertificate, revocationMode);
         if (Cache.TryGetValue(key, out Lazy<SslPolicyErrors>? cached))
         {
             return FromCached(cached.Value, certificateList);
+        }
+
+        if (Cache.Count >= CacheLimit)
+        {
+            TrimCache();
         }
 
         byte[] ownedBytes = certificateList.ToArray();

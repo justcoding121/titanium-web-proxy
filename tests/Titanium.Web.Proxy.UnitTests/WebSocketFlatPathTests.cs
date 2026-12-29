@@ -19,6 +19,7 @@ namespace Titanium.Web.Proxy.UnitTests;
 [TestClass]
 public sealed class WebSocketFlatPathTests
 {
+    private static readonly string[] ExpectedRelayedTexts = new[] { "one", "two" };
     [TestMethod]
     public async Task CopyToNoTap_DrainsUnreadThenReadsTheTransport()
     {
@@ -255,7 +256,7 @@ public sealed class WebSocketFlatPathTests
         await using var client = new DuplexBuffer(frames, holdOpen: false);
         await using var server = new DuplexBuffer([], holdOpen: true);
         await WebSocketInterceptRelay.RelayAsync(client, server, proxy.BufferPool, session, cts);
-        CollectionAssert.AreEqual(new[] { "one", "two" }, texts);
+        CollectionAssert.AreEqual(ExpectedRelayedTexts, texts);
         Assert.AreSame(first, second);
         Assert.AreEqual(9, server.Written.Length);
     }

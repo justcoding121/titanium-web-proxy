@@ -38,6 +38,7 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public sealed class H3H2PooledRunnerTests
 {
+    private static readonly int[] InterimAndFinal = new[] { 103, 200 };
     private const byte EndStream = 0x1;
     private const byte EndHeaders = 0x4;
 
@@ -98,7 +99,7 @@ public sealed class H3H2PooledRunnerTests
             Assert.AreEqual(smallBodiesBefore + 1, H3SessionlessDispatch.SmallBodies,
                 "the small POST must count as one small body");
             Assert.AreEqual(200, await ReadStatusAsync(response));
-            Assert.AreEqual(1, peer.Bodies.Count, "the origin must receive the request body");
+            Assert.AreEqual(1, peer.Bodies.Length, "the origin must receive the request body");
             CollectionAssert.AreEqual(body, peer.Bodies[0], "the origin must receive the exact POST body");
         }
         finally
@@ -485,7 +486,7 @@ public sealed class H3H2PooledRunnerTests
             Assert.AreEqual(1, completions, "a small POST with trailing HEADERS must complete on the flat path");
             Assert.AreEqual(0, handoffs);
             Assert.AreEqual(200, await ReadStatusAsync(response));
-            Assert.AreEqual(1, peer.Bodies.Count);
+            Assert.AreEqual(1, peer.Bodies.Length);
             CollectionAssert.AreEqual(body, peer.Bodies[0]);
         }
         finally
@@ -542,7 +543,7 @@ public sealed class H3H2PooledRunnerTests
             Assert.AreEqual(1, completions);
             Assert.AreEqual(0, handoffs);
             var statuses = await ReadStatusesAsync(response);
-            CollectionAssert.AreEqual(new[] { 103, 200 }, statuses,
+            CollectionAssert.AreEqual(InterimAndFinal, statuses,
                 "the interim 103 must be forwarded before the final 200");
         }
         finally
@@ -617,7 +618,7 @@ public sealed class H3H2PooledRunnerTests
 
             Assert.AreEqual(1, H3FlatRequestRunner.Completions - completions,
                 "the async small-body read must complete on the continuation path");
-            Assert.AreEqual(1, peer.Bodies.Count);
+            Assert.AreEqual(1, peer.Bodies.Length);
             CollectionAssert.AreEqual(body, peer.Bodies[0]);
         }
         finally
@@ -701,7 +702,7 @@ public sealed class H3H2PooledRunnerTests
         Http3Connection connection, byte[] request, CancellationToken token)
     {
         var sink = new MemoryStream();
-        await sink.WriteAsync(request);
+        await sink.WriteAsync(request, token);
         sink.Position = 0;
         var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
         var completions = H3FlatRequestRunner.Completions;
@@ -769,7 +770,7 @@ public sealed class H3H2PooledRunnerTests
         Http3Connection connection, byte[] request, CancellationToken token)
     {
         var sink = new MemoryStream();
-        await sink.WriteAsync(request);
+        await sink.WriteAsync(request, token);
         sink.Position = 0;
         var stream = new Http3QuicStream(sink, requiresExplicitFlush: false, atReadEnd: true);
         var completions = H3FlatRequestRunner.Completions;
@@ -983,7 +984,7 @@ public sealed class H3H2PooledRunnerTests
 
         internal IReadOnlyList<List<(string Name, string Value)>> Requests => _requests.ToArray();
 
-        internal IReadOnlyList<byte[]> Bodies => _bodies.ToArray();
+        internal byte[][] Bodies => _bodies.ToArray();
 
         internal static async Task<H2Peer> Start(params Mode[] modes)
         {

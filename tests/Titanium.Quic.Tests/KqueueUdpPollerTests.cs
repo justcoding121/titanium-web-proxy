@@ -33,8 +33,10 @@ public sealed class KqueueUdpPollerTests
         Assert.AreEqual(8, Offset<MacTimespec>(nameof(MacTimespec.Nanoseconds)));
 
         // One shard's event buffer is 256 records of 32 bytes, so 8 KiB, and it is allocated once per shard.
-        Assert.AreEqual(8192, KqueueUdpPoller.EventBufferBytes);
-        Assert.AreEqual(256, KqueueUdpPoller.EventsPerShard);
+        int eventBufferBytes = KqueueUdpPoller.EventBufferBytes;
+        int eventsPerShard = KqueueUdpPoller.EventsPerShard;
+        Assert.AreEqual(8192, eventBufferBytes);
+        Assert.AreEqual(256, eventsPerShard);
     }
 
     [TestMethod]
@@ -46,7 +48,8 @@ public sealed class KqueueUdpPollerTests
         // A host that cannot report a physical count uses half its logical count rather than one shard per hyperthread.
         Assert.AreEqual(4, KqueuePollerSet.ShardCountFor(logical: 8, physical: 0));
         Assert.AreEqual(1, KqueuePollerSet.ShardCountFor(logical: 1, physical: 0));
-        Assert.AreEqual(KqueueUdpPoller.MaxShards, KqueueUdpPoller.MaxShards);
+        int maxShards = KqueueUdpPoller.MaxShards;
+        Assert.AreEqual(8, maxShards);
         Assert.IsTrue(KqueuePollerSet.RecommendedShardCount() is >= 1 and <= KqueueUdpPoller.MaxShards);
     }
 
@@ -160,6 +163,17 @@ public sealed class KqueueUdpPollerTests
         registration.Unpark(waiter);
         Assert.AreEqual(0, shard.Parked);
         Assert.IsNull(registration.ParkedWaiter);
+        registration.Dispose();
+    }
+
+    [TestMethod]
+    public void AnIdleShardBlocksOnTheQueueWithALongTimeoutInsteadOfPolling()
+    {
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(7)!;
+        Assert.IsTrue(SpinWait.SpinUntil(() => hook.LastWaitTimeout >= 100, TimeSpan.FromSeconds(3)),
+            "an idle shard waits on the queue with a long timeout rather than a short polling interval");
         registration.Dispose();
     }
 
@@ -285,7 +299,7 @@ public sealed class KqueueUdpPollerTests
     {
         if (!OperatingSystem.IsMacOS())
         {
-            Assert.IsTrue(KqueuePollerSet.Install() is null, "a host without kqueue installs no shard set");
+            Assert.IsNull(KqueuePollerSet.Install(), "a host without kqueue installs no shard set");
             return;
         }
 
@@ -473,7 +487,7 @@ public sealed class KqueueUdpPollerTests
                 Assert.AreEqual(1, cancelled.KqueueRegistration!.ParkedWaiters);
 
                 token.Cancel();
-                await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await parked);
+                await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await parked);
                 Assert.AreEqual(0, cancelled.KqueueRegistration!.ParkedWaiters,
                     "a cancelled wait takes its park back so the slot does not hold a reader that has gone");
             }
@@ -486,7 +500,7 @@ public sealed class KqueueUdpPollerTests
 
                 // Closing the socket under a parked read tells that read the slot is gone; it must not be left waiting.
                 disposed.Dispose();
-                await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await parked);
+                await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await parked);
             }
         }
         finally
@@ -616,6 +630,29 @@ public sealed class KqueueUdpPollerTests
         // Tidy the counter so the fixture is clean.
         shard.NoteParked();
         Assert.AreEqual(0, shard.Parked);
+        registration.Dispose();
+    }
+
+    [TestMethod]
+    public void AReportWithMoreBufferedDatagramsServesTheNextParkedReaderOnTheSameWake()
+    {
+        // One recvmsg_x drains a run of datagrams into the transport, leaving the kernel queue empty so no further kqueue
+        // report will come. The callback that took the first datagram reports the rest as buffered, and the shard must serve
+        // the next parked reader without waiting for a report that cannot arrive.
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration registration = shard.Register(73)!;
+        registration.ClearPending();
+        var first = new RecordingWaiter { MoreOnReadable = true };
+        var second = new RecordingWaiter();
+        Assert.IsTrue(registration.TryPark(first));
+        Assert.IsTrue(registration.TryPark(second));
+
+        registration.Deliver();
+        Assert.AreEqual(1, first.ReadableCount);
+        Assert.AreEqual(1, second.ReadableCount, "the buffered datagram wakes the next parked reader on the same wake");
+        Assert.AreEqual(0, shard.Parked);
+        Assert.IsFalse(registration.HasBuffered, "no datagram is left and no waiter stays parked");
         registration.Dispose();
     }
 
@@ -841,12 +878,13 @@ public sealed class KqueueUdpPollerTests
 
         internal int FaultedCount => Volatile.Read(ref _faulted);
 
-        public void OnReadable()
+        public bool OnReadable()
         {
             Interlocked.Increment(ref _readable);
             // The drain found the socket empty and the armed filter will report the next arrival, so the reader parks again.
             _registration.ClearPending();
             _ = _registration.TryPark(this);
+            return false;
         }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
@@ -880,13 +918,18 @@ public sealed class KqueueUdpPollerTests
         /// <summary>When set, the report throws, which is a connection continuation that faults on the shard thread.</summary>
         internal bool ThrowOnReadable { get; init; }
 
-        public void OnReadable()
+        /// <summary>When set, the report leaves another datagram buffered for the next parked reader.</summary>
+        internal bool MoreOnReadable { get; init; }
+
+        public bool OnReadable()
         {
             Interlocked.Increment(ref _readable);
             if (ThrowOnReadable)
             {
                 throw new InvalidOperationException("a continuation faulted");
             }
+
+            return MoreOnReadable;
         }
 
         public void OnShardClosed() => Interlocked.Increment(ref _closed);
@@ -924,6 +967,10 @@ public sealed class KqueueUdpPollerTests
         private int _faultsLeft;
 
         private int _negativeWaitsLeft;
+
+        private int _lastWaitTimeout;
+
+        internal int LastWaitTimeout => Volatile.Read(ref _lastWaitTimeout);
 
         /// <summary>Makes the next <paramref name="count"/> waits throw, the way an interrupted or failing syscall would.</summary>
         internal void FaultWaits(int count) => Interlocked.Exchange(ref _faultsLeft, count);
@@ -972,6 +1019,7 @@ public sealed class KqueueUdpPollerTests
         public int Wait(int queue, Span<MacKevent> events, int timeoutMilliseconds, out int error)
         {
             error = 0;
+            Volatile.Write(ref _lastWaitTimeout, timeoutMilliseconds);
             if (Interlocked.Decrement(ref _negativeWaitsLeft) >= 0)
             {
                 // A real kevent reports failure as a negative return with the errno set, not an exception.
