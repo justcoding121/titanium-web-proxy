@@ -150,6 +150,8 @@ internal sealed class QuicFlow
 
     private ulong _peerMaxBidi;
 
+    private ulong _peerInitialBidi;
+
     private ulong _peerMaxUni;
 
     private ulong _localMaxData;
@@ -289,6 +291,11 @@ internal sealed class QuicFlow
         if (parameters.InitialMaxStreamsBidi > _peerMaxBidi)
         {
             _peerMaxBidi = parameters.InitialMaxStreamsBidi;
+        }
+
+        if (parameters.InitialMaxStreamsBidi > _peerInitialBidi)
+        {
+            _peerInitialBidi = parameters.InitialMaxStreamsBidi;
         }
 
         if (parameters.InitialMaxStreamsUni > _peerMaxUni)
@@ -551,6 +558,8 @@ internal sealed class QuicFlow
     }
 
     internal ulong PeerMaxBidirectional => _peerMaxBidi;
+
+    internal ulong PeerInitialBidirectional => _peerInitialBidi;
 
     internal ulong PeerMaxUnidirectional => _peerMaxUni;
 

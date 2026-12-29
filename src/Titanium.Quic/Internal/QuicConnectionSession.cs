@@ -4524,6 +4524,15 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>The peer's initial <c>initial_max_streams_bidi</c> transport parameter.</summary>
+    internal ulong PeerInitialBidirectionalStreamLimit()
+    {
+        lock (_gate)
+        {
+            return _core.PeerInitialBidirectionalStreamLimit;
+        }
+    }
+
     /// <summary>
     /// How many more bidirectional streams the client may open. Null until the peer has advertised a limit.
     /// </summary>
