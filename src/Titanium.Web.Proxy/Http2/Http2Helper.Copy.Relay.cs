@@ -92,30 +92,47 @@ namespace Titanium.Web.Proxy.Http2
         ILogger logger,
         Action<int> removeAndFinalizeStream,
         int hbStreamId, byte[] compressed, bool endStreamFlag,
-        byte[]? appendSuffix = null, int compressedLength = -1)
+        byte[]? appendSuffix = null, int compressedLength = -1,
+        Request? decodedRequest = null)
         {
             // Mixed-transport: prefer a structural HPACK walk that only rewrites Indexed
             // :scheme (0x86↔0x87) — no Decoder, no HeaderCollection. .NET HttpClient and most
-            // browsers emit static-indexed :scheme; decode+re-encode is the rare fallback.
-            // Same-transport relay stays verbatim (no override).
+            // browsers emit static-indexed :scheme; re-encoding from the already-decoded Request is
+            // the MITM fallback (never decode again on the connection-scoped HPACK decoder, which
+            // would advance its dynamic table a second time and desync the peer's encoder).
             var count = (uint)compressedLength > (uint)compressed.Length ? compressed.Length : compressedLength;
             ReadOnlyMemory<byte> blockToRelay = compressed.AsMemory(0, count);
             if (compressedRelaySchemeOverride.Length > 0)
             {
-                switch (TryApplyStaticIndexedSchemeOverride(compressed, compressedRelaySchemeOverride,
-                            out var patchedFast, count))
+                var alreadyMatches = decodedRequest != null
+                    && (decodedRequest.IsHttps
+                        ? ProxyServer.UriSchemeHttps8
+                        : ProxyServer.UriSchemeHttp8).Equals(compressedRelaySchemeOverride);
+                if (!alreadyMatches)
                 {
-                    case StaticSchemeOverrideResult.Patched:
-                        blockToRelay = patchedFast.AsMemory(0, count);
-                        break;
-                    case StaticSchemeOverrideResult.AlreadyMatching:
-                        break;
-                    default:
-                        return RelayCompressedWithSchemeDecodeAsync(
+                    switch (TryApplyStaticIndexedSchemeOverride(compressed, compressedRelaySchemeOverride,
+                                out var patchedFast, count))
+                    {
+                        case StaticSchemeOverrideResult.Patched:
+                            blockToRelay = patchedFast.AsMemory(0, count);
+                            break;
+                        case StaticSchemeOverrideResult.AlreadyMatching:
+                            break;
+                        default:
+                            if (decodedRequest != null)
+                            {
+                                blockToRelay = ReencodeCompressedRequestBlock(remoteSettings, decodedRequest,
+                                    compressedRelaySchemeOverride);
+                                appendSuffix = null;
+                                break;
+                            }
+
+                            return RelayCompressedWithSchemeDecodeAsync(
         connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
         compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
         maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
-                            hbStreamId, compressed, endStreamFlag, appendSuffix, count);
+                                hbStreamId, compressed, endStreamFlag, appendSuffix, count);
+                    }
                 }
             }
 

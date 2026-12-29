@@ -623,7 +623,8 @@ namespace Titanium.Web.Proxy.Http2
         compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
         maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
                                     hbStreamId,
-                                        blockToRelay, endStreamFlag, appendSuffix);
+                                        blockToRelay, endStreamFlag, appendSuffix,
+                                        decodedRequest: request);
                                     if (relayTask.IsCompletedSuccessfully)
                                     {
                                         request.ReadHttp2BeforeHandlerTaskCompletionSource = null;
@@ -900,7 +901,8 @@ namespace Titanium.Web.Proxy.Http2
         compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
         maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
                                     hbStreamId,
-                                        relayState.CapturedCompressedHeaders, endStreamFlag);
+                                        relayState.CapturedCompressedHeaders, endStreamFlag,
+                                        decodedRequest: request);
                                     relayState.EnableRequestDataCompressedRelay();
                                     requestRelayed = true;
                                 }
@@ -918,7 +920,7 @@ namespace Titanium.Web.Proxy.Http2
         compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
         maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
                                     hbStreamId, reqBlockToRelay, endStreamFlag,
-                                        reqAppendSuffix);
+                                        reqAppendSuffix, decodedRequest: request);
                                     relayState.EnableRequestDataCompressedRelay();
                                     requestRelayed = true;
                                 }

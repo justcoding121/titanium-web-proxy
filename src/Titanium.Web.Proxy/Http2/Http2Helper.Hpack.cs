@@ -316,6 +316,11 @@ namespace Titanium.Web.Proxy.Http2
             var i = 0;
             var fromAt = -1;
             var toCount = 0;
+            var literalSchemeCount = 0;
+            var literalMatches = false;
+            var literalPrefix = (byte)0;
+            var literalStart = -1;
+            var literalEnd = -1;
             while (i < end)
             {
                 var b = block[i];
@@ -346,8 +351,63 @@ namespace Titanium.Web.Proxy.Http2
                     continue;
                 }
 
-                if (!TrySkipHpackLiteral(block, ref i, end))
+                var reprStart = i;
+                byte prefix;
+                int nameIndex;
+                if ((b & 0xc0) == 0x40)
+                {
+                    prefix = 0x40;
+                    nameIndex = b & 0x3f;
+                    i++;
+                    if (nameIndex == 0x3f && !TrySkipHpackIntegerContinuation(block, ref i, end))
+                        return StaticSchemeOverrideResult.NeedFallback;
+                }
+                else if ((b & 0xf0) == 0x00 || (b & 0xf0) == 0x10)
+                {
+                    prefix = (byte)(b & 0xf0);
+                    nameIndex = b & 0x0f;
+                    i++;
+                    if (nameIndex == 0x0f && !TrySkipHpackIntegerContinuation(block, ref i, end))
+                        return StaticSchemeOverrideResult.NeedFallback;
+                }
+                else
+                {
                     return StaticSchemeOverrideResult.NeedFallback;
+                }
+
+                var isScheme = nameIndex is 6 or 7;
+                if (nameIndex == 0)
+                {
+                    if (!TryReadHpackString(block, ref i, end, out var nameHuffman, out var nameStart,
+                            out var nameLength))
+                        return StaticSchemeOverrideResult.NeedFallback;
+                    isScheme = HpackStringEquals(block, nameHuffman, nameStart, nameLength, ":scheme"u8);
+                }
+
+                if (!TryReadHpackString(block, ref i, end, out var valueHuffman, out var valueStart,
+                        out var valueLength))
+                    return StaticSchemeOverrideResult.NeedFallback;
+
+                if (isScheme)
+                {
+                    if (literalSchemeCount > 0 || fromAt >= 0 || toCount > 0)
+                        return StaticSchemeOverrideResult.NeedFallback;
+                    literalSchemeCount++;
+                    var target = to == IndexedSchemeHttps ? SchemeHttps : SchemeHttp;
+                    if (HpackStringEquals(block, valueHuffman, valueStart, valueLength, target.Span))
+                    {
+                        literalMatches = true;
+                    }
+                    else
+                    {
+                        var other = to == IndexedSchemeHttps ? SchemeHttp : SchemeHttps;
+                        if (!HpackStringEquals(block, valueHuffman, valueStart, valueLength, other.Span))
+                            return StaticSchemeOverrideResult.NeedFallback;
+                        literalPrefix = prefix;
+                        literalStart = reprStart;
+                        literalEnd = i;
+                    }
+                }
             }
 
             if (fromAt >= 0 && toCount == 0)
@@ -359,10 +419,76 @@ namespace Titanium.Web.Proxy.Http2
                 return StaticSchemeOverrideResult.Patched;
             }
 
-            if (fromAt < 0 && toCount == 1)
+            if (fromAt < 0 && toCount == 1 && literalSchemeCount == 0)
                 return StaticSchemeOverrideResult.AlreadyMatching;
 
+            if (fromAt < 0 && toCount == 0 && literalSchemeCount == 1)
+            {
+                if (literalMatches)
+                    return StaticSchemeOverrideResult.AlreadyMatching;
+
+                // Rewrite the literal :scheme value without a decoder (preserves HPACK table state).
+                var target = to == IndexedSchemeHttps ? SchemeHttps : SchemeHttp;
+                const int replacementOverhead = 2;
+                var replacementLength = replacementOverhead + target.Length;
+                var newLength = literalStart + replacementLength + (end - literalEnd);
+                patched = new byte[newLength];
+                Buffer.BlockCopy(block, 0, patched, 0, literalStart);
+                var p = literalStart;
+                patched[p++] = (byte)(literalPrefix | 0x07);
+                patched[p++] = (byte)target.Length;
+                target.Span.CopyTo(patched.AsSpan(p));
+                Buffer.BlockCopy(block, literalEnd, patched, p + target.Length, end - literalEnd);
+                return StaticSchemeOverrideResult.Patched;
+            }
+
             return StaticSchemeOverrideResult.NeedFallback;
+        }
+
+        private static bool TryReadHpackString(byte[] block, ref int i, int end, out bool huffman,
+            out int dataStart, out int dataLength)
+        {
+            huffman = false;
+            dataStart = 0;
+            dataLength = 0;
+            if (i >= end)
+                return false;
+            var first = block[i++];
+            huffman = (first & 0x80) != 0;
+            var length = first & 0x7f;
+            if (length == 0x7f)
+            {
+                if (!TrySkipHpackIntegerContinuation(block, ref i, end, out var extra))
+                    return false;
+                length = 127 + extra;
+            }
+
+            if (length < 0 || i + length > end)
+                return false;
+            dataStart = i;
+            dataLength = length;
+            i += length;
+            return true;
+        }
+
+        private static bool HpackStringEquals(byte[] block, bool huffman, int start, int length,
+            ReadOnlySpan<byte> expected)
+        {
+            var data = block.AsSpan(start, length);
+            if (!huffman)
+                return data.SequenceEqual(expected);
+            var decoded = new byte[Math.Max(1, length * 2)];
+            int decodedLength;
+            try
+            {
+                decodedLength = HuffmanDecoder.DecodeInto(data, decoded);
+            }
+            catch
+            {
+                return false;
+            }
+
+            return decoded.AsSpan(0, decodedLength).SequenceEqual(expected);
         }
 
         /// <summary>
@@ -567,6 +693,58 @@ namespace Titanium.Web.Proxy.Http2
 
                 writer.Flush();
             return GetMemoryStreamMemory(ms).ToArray();
+            }
+        }
+
+        private static byte[] ReencodeCompressedRequestBlock(Http2Settings settings, Request request, ByteString scheme)
+        {
+            lock (settings.Sync)
+            {
+                var encoder = settings.Encoder;
+                if (encoder == null)
+                {
+                    encoder = new Encoder(RfcDefaultHeaderTableSize);
+                    settings.Encoder = encoder;
+                }
+
+                var ms = settings.GetEncodeStream();
+                var writer = settings.GetEncodeWriter();
+
+                var minSize = settings.MinHeaderTableSizeSinceLastEncode;
+                var curSize = settings.HeaderTableSize;
+                if (encoder.MaxHeaderTableSize != minSize)
+                    encoder.SetMaxHeaderTableSize(writer, minSize);
+                if (encoder.MaxHeaderTableSize != curSize)
+                    encoder.SetMaxHeaderTableSize(writer, curSize);
+                settings.NotifyHeaderBlockEncoded();
+
+                encoder.EncodeHeader(writer, StaticTable.KnownHeaderMethod, MethodBytes(request.Method));
+                var authority = request.Authority.Length > 0
+                    ? request.Authority
+                    : (request.Host ?? string.Empty).GetByteString();
+                if (authority.Length > 0)
+                    encoder.EncodeHeader(writer, StaticTable.KnownHeaderAuhtority, authority);
+                var isPlainConnect = request.Method == "CONNECT"
+                                     && request.ExtendedConnectProtocol == null;
+                if (!isPlainConnect)
+                {
+                    encoder.EncodeHeader(writer, StaticTable.KnownHeaderScheme, scheme);
+                    encoder.EncodeHeader(writer, StaticTable.KnownHeaderPath, request.RequestUriString8);
+                }
+                if (request.ExtendedConnectProtocol != null)
+                    encoder.EncodeHeader(writer, StaticTable.KnownHeaderProtocol,
+                        request.ExtendedConnectProtocol.GetByteString());
+
+                foreach (var header in request.Headers)
+                {
+                    var nameData = header.NameData;
+                    if (HasUpperCaseAscii(nameData))
+                        nameData = AsciiToLowerByteString(nameData);
+                    encoder.EncodeHeader(writer, nameData, header.ValueData);
+                }
+
+                writer.Flush();
+                return GetMemoryStreamMemory(ms).ToArray();
             }
         }
 
