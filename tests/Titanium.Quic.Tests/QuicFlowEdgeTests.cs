@@ -206,11 +206,11 @@ public sealed class QuicFlowEdgeTests
         rewindable.SetLocal(Parameters(100, 100, 100, 100, 4, 4), client: true);
         rewindable.SetPeer(Parameters(100, 100, 100, 100, 4, 4));
         Assert.AreEqual(3, rewindable.Queue(0, [6, 7, 8], out _));
-        IReadOnlyList<Outgoing> taken = rewindable.TakeReady();
+        List<Outgoing> taken = rewindable.TakeReady();
         Assert.AreEqual(0L, taken[0].Offset);
         Assert.AreEqual(3, taken[0].Length);
         rewindable.ReturnReady(0, 2);
-        IReadOnlyList<Outgoing> returned = rewindable.TakeReady();
+        List<Outgoing> returned = rewindable.TakeReady();
         Assert.AreEqual(2L, returned[0].Offset);
         CollectionAssert.AreEqual(new byte[] { 8 }, returned[0].ToArray());
     }
@@ -394,7 +394,7 @@ public sealed class QuicFlowEdgeTests
         {
             Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId), "allocation {0}", i);
             Assert.AreEqual(4, flow.Queue(streamId, [1, 2, 3, 4], out _));
-            IReadOnlyList<Outgoing> ready = flow.TakeReady();
+            List<Outgoing> ready = flow.TakeReady();
             Assert.AreEqual(1, ready.Count);
             Assert.AreEqual(4, ready[0].Length);
             flow.NoteLocalSendClosed(streamId);

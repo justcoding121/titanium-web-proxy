@@ -1,4 +1,4 @@
-#pragma warning disable CA1416
+﻿#pragma warning disable CA1416
 #pragma warning disable TWP001
 
 using System;
@@ -101,7 +101,7 @@ public class ExplicitHttp3ConnectTests
         var endPoint = new ExplicitQuicProxyEndPoint(IPAddress.Loopback, 0, false);
         using var proxy = CreateProxy(endPoint, identity);
 
-        await Assert.ThrowsExceptionAsync<SocketException>(async () =>
+        await Assert.ThrowsExactlyAsync<SocketException>(async () =>
         {
             using var tcp = new TcpClient();
             await tcp.ConnectAsync(IPAddress.Loopback, endPoint.Port);
@@ -251,7 +251,7 @@ public class ExplicitHttp3ConnectTests
 
         await using var client = await QuicHttp3Client.ConnectAsync(
             new IPEndPoint(IPAddress.Loopback, endPoint.Port), "localhost");
-        await Assert.ThrowsExceptionAsync<QuicException>(
+        await Assert.ThrowsExactlyAsync<QuicException>(
             () => client.OpenClassicConnectAsync(":"));
         Assert.AreEqual(0, proxy.CertificateManager.CachedCertificateCount);
     }

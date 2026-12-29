@@ -128,7 +128,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
-    private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
+    private readonly Queue<AcceptWaiter> _waiters = new();
+
+    // Orders accept waiters against connection attempts under _gate. A waiter registered after a connection started
+    // must not be failed by that earlier connection's handshake failure.
+    private long _nextSequence;
 
     private bool _shardFailureRecorded;
 
@@ -462,7 +466,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
                 return _ready.Dequeue();
             }
 
-            _waiters.Enqueue(created);
+            _waiters.Enqueue(new AcceptWaiter(created, ++_nextSequence));
         }
 
         try
@@ -473,11 +477,11 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         {
             lock (_gate)
             {
-                var kept = new Queue<TaskCompletionSource<ManagedQuicConnection>>();
+                var kept = new Queue<AcceptWaiter>();
                 while (_waiters.Count > 0)
                 {
-                    TaskCompletionSource<ManagedQuicConnection> waiter = _waiters.Dequeue();
-                    if (!ReferenceEquals(waiter, created))
+                    AcceptWaiter waiter = _waiters.Dequeue();
+                    if (!ReferenceEquals(waiter.Completion, created))
                     {
                         kept.Enqueue(waiter);
                     }
@@ -528,7 +532,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         Tracked[] tracked;
-        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        AcceptWaiter[] waiters;
         lock (_gate)
         {
             tracked = new Tracked[_connections.Count];
@@ -541,7 +545,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         for (int i = 0; i < waiters.Length; i++)
         {
-            waiters[i].TrySetCanceled(_stop.Token);
+            waiters[i].Completion.TrySetCanceled(_stop.Token);
         }
 
         for (int i = 0; i < tracked.Length; i++)
@@ -763,7 +767,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         MoveWakeToLivingShard(shard);
         ReportFault(error);
 
-        TaskCompletionSource<ManagedQuicConnection>[]? waiters = null;
+        AcceptWaiter[]? waiters = null;
         Exception? failure = null;
         lock (_gate)
         {
@@ -781,7 +785,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         {
             for (int i = 0; i < waiters.Length; i++)
             {
-                waiters[i].TrySetException(failure);
+                waiters[i].Completion.TrySetException(failure);
             }
         }
 
@@ -917,7 +921,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private void CancelWaiters()
     {
-        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        AcceptWaiter[] waiters;
         lock (_gate)
         {
             waiters = _waiters.ToArray();
@@ -926,7 +930,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
         for (int i = 0; i < waiters.Length; i++)
         {
-            waiters[i].TrySetCanceled(_stop.Token);
+            waiters[i].Completion.TrySetCanceled(_stop.Token);
         }
     }
 
@@ -2096,6 +2100,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
 
     private void RegisterConnection(Tracked tracked)
     {
+        tracked.Sequence = ++_nextSequence;
         _connections[tracked.Key] = tracked;
         if (tracked.SecondaryKey is { } secondary)
         {
@@ -2575,7 +2580,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
 
         tracked.Session.Close(0);
-        FailClaimed(new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
+        FailClaimed(tracked, new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
         tracked.Session.Dispose();
         Forget(tracked.Key, tracked);
         return true;
@@ -2608,7 +2613,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         {
             if (_waiters.Count > 0)
             {
-                waiter = _waiters.Dequeue();
+                waiter = _waiters.Dequeue().Completion;
             }
             else
             {
@@ -2626,7 +2631,7 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
-        FailClaimed(error);
+        FailClaimed(tracked, error);
         tracked.Session.Close(0);
         tracked.Session.Dispose();
         Forget(tracked.Key, tracked);
@@ -2783,12 +2788,17 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private void FailClaimed(Exception error)
+    private void FailClaimed(Tracked tracked, Exception error)
     {
+        // Only an accept that was already waiting when this connection started may observe its failure. A waiter that
+        // arrived later belongs to the next connection attempt; failing it with an abandoned handshake's error hides
+        // the fresh connection it is waiting for.
         TaskCompletionSource<ManagedQuicConnection>? waiter;
         lock (_gate)
         {
-            waiter = _waiters.Count > 0 ? _waiters.Dequeue() : null;
+            waiter = _waiters.Count > 0 && _waiters.Peek().Sequence < tracked.Sequence
+                ? _waiters.Dequeue().Completion
+                : null;
         }
 
         waiter?.TrySetException(error);
@@ -2973,7 +2983,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         lock (_gate)
         {
             string key = Convert.ToHexString(id);
-            var tracked = new Tracked(null!, null!, id, key, DateTimeOffset.MaxValue, this);
+            var tracked = new Tracked(null!, null!, id, key, DateTimeOffset.MaxValue, this)
+            {
+                Sequence = ++_nextSequence,
+            };
             NoteIdLength(id.Length, 1);
             _connections[key] = tracked;
             return tracked;
@@ -3299,7 +3312,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         lock (_gate)
         {
             string key = Convert.ToHexString(id);
-            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this)
+            {
+                Sequence = ++_nextSequence,
+            };
             NoteIdLength(id.Length, 1);
             _connections[key] = tracked;
             return tracked;
@@ -3311,7 +3327,10 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         lock (_gate)
         {
             string key = Convert.ToHexString(id);
-            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this, _shards[shardIndex]);
+            var tracked = new Tracked(session, new ManagedQuicConnection(session), id, key, DateTimeOffset.MaxValue, this, _shards[shardIndex])
+            {
+                Sequence = ++_nextSequence,
+            };
             NoteIdLength(id.Length, 1);
             _connections[key] = tracked;
             return tracked;
@@ -3350,6 +3369,19 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         internal Action? AfterCloseWakeReadForTest;
     }
 
+    private readonly struct AcceptWaiter
+    {
+        internal AcceptWaiter(TaskCompletionSource<ManagedQuicConnection> completion, long sequence)
+        {
+            Completion = completion;
+            Sequence = sequence;
+        }
+
+        internal TaskCompletionSource<ManagedQuicConnection> Completion { get; }
+
+        internal long Sequence { get; }
+    }
+
     internal sealed class Tracked
     {
         internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, string key, DateTimeOffset deadline, ManagedQuicListener owner, UdpShard? shard = null)
@@ -3379,6 +3411,9 @@ public sealed partial class ManagedQuicListener : IAsyncDisposable
         internal string? SecondaryKey { get; set; }
 
         internal DateTimeOffset Deadline { get; }
+
+        /// <summary>Order of this connection attempt against accept waiters, assigned under the listener gate.</summary>
+        internal long Sequence { get; set; }
 
         internal QuicConnectionSession Session { get; }
 

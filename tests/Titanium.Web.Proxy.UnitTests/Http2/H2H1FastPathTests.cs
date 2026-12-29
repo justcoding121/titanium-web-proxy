@@ -538,7 +538,7 @@ public class H2H1FastPathTests
         var streamed = H2H1InboundBody.OpenStream();
         Assert.IsTrue(streamed.TryAppend("ab"u8, false));
         Assert.IsTrue(streamed.TryAppend("cd"u8, false));
-        await Assert.ThrowsExceptionAsync<IOException>(
+        await Assert.ThrowsExactlyAsync<IOException>(
             async () => await streamed.WriteChunksAsync(new ThrowingWriteStream(), CancellationToken.None).ConfigureAwait(false));
         streamed.Cancel();
         Assert.IsFalse(streamed.TryAppend("ef"u8, true));
@@ -583,7 +583,7 @@ public class H2H1FastPathTests
     {
         var body = H2H1InboundBody.OpenDeclaredStream(4);
         Assert.IsTrue(body.TryAppend("abcd"u8, true));
-        await Assert.ThrowsExceptionAsync<IOException>(
+        await Assert.ThrowsExactlyAsync<IOException>(
             async () => await body.WriteRawAsync(new ThrowingWriteStream(), CancellationToken.None).ConfigureAwait(false));
         Assert.IsFalse(body.TryAppend(ReadOnlySpan<byte>.Empty, false));
         body.Return();
@@ -600,7 +600,7 @@ public class H2H1FastPathTests
         while (sink.Lengths.Count == 0 && DateTime.UtcNow < deadline)
             await Task.Delay(10);
         body.Return();
-        await Assert.ThrowsExceptionAsync<IOException>(
+        await Assert.ThrowsExactlyAsync<IOException>(
             async () => await pumping.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
     }
 
@@ -834,13 +834,13 @@ public class H2H1FastPathTests
         Assert.IsNotNull(tooLarge);
         await tooLarge!;
 
-        await Assert.ThrowsExceptionAsync<IOException>(() => harness.Try(new byte[] { 0x80 }, 1, true)!);
+        await Assert.ThrowsExactlyAsync<IOException>(() => harness.Try(new byte[] { 0x80 }, 1, true)!);
 
         var noMethod = harness.Try(Encode((":path", "/")), 1, true);
         Assert.IsNotNull(noMethod);
         await noMethod!;
 
-        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => harness.Try(GetBlock(), 2, true)!);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => harness.Try(GetBlock(), 2, true)!);
 
         harness.State.ServerGoingAway = true;
         harness.State.ServerLastStreamId = 0;
@@ -1319,7 +1319,7 @@ public class H2H1FastPathTests
         Assert.IsNotNull(harness.Try(GetBlock(), 1, true));
         await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.IsInstanceOfType(harness.Writer.WriterFault, typeof(IOException));
+        Assert.IsInstanceOfType<IOException>(harness.Writer.WriterFault);
         Assert.IsNotNull(harness.State.WriterFault);
         Assert.IsTrue(harness.State.CancellationTokenSource.IsCancellationRequested,
             "a faulted bulk writer must abort the owning connection");

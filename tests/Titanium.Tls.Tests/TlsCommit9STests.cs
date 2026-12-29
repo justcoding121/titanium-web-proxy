@@ -82,6 +82,35 @@ public sealed class TlsCommit9STests
     }
 
     [TestMethod]
+    public void AChainHitAtTheCacheLimitDoesNotEvictCachedChains()
+    {
+        using X509Certificate2 certificate = Leaf();
+        byte[] target = CertificateList(certificate.RawData);
+        using (TlsCertificateCheck _ = TlsChainValidator.Evaluate(target, "localhost", null, serverCertificate: true))
+        {
+        }
+
+        while (ChainCacheCount() < ChainCacheLimit)
+        {
+            using X509Certificate2 extra = Leaf();
+            using TlsCertificateCheck _ = TlsChainValidator.Evaluate(
+                CertificateList(extra.RawData), "localhost", null, serverCertificate: true);
+        }
+
+        Assert.AreEqual(ChainCacheLimit, ChainCacheCount());
+        using TlsCertificateCheck hit = TlsChainValidator.Evaluate(target, "localhost", null, serverCertificate: true);
+        Assert.IsNull(hit.Chain);
+        Assert.AreEqual(ChainCacheLimit, ChainCacheCount(), "a cache hit trimmed the cache");
+    }
+
+    private static int ChainCacheCount()
+    {
+        FieldInfo field = typeof(TlsChainValidator).GetField("Cache", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object cache = field.GetValue(null)!;
+        return (int)cache.GetType().GetProperty("Count")!.GetValue(cache)!;
+    }
+
+    [TestMethod]
     public void InsertingPastTheCacheLimitKeepsTheChainsAlreadyKnown()
     {
         // Fill to the limit with distinct chains, then insert one more. Clearing the dictionary on the

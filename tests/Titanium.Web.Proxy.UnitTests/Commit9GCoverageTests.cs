@@ -54,11 +54,13 @@ public class Commit9GCoverageTests
         var settings = new Http2Settings();
         settings.UpdateHeaderTableSize(1024);
         settings.UpdateHeaderTableSize(2048);
-        await using var writer = new Http2FrameWriter(Stream.Null);
+        using var output = new MemoryStream();
+        await using var writer = new Http2FrameWriter(output);
         var bytes = "GET / HTTP/1.1\r\nHost: h\r\n\r\n"u8.ToArray();
         var head = H1FlatWireRelay.TryScanRequestHead(bytes);
         Http2Helper.EnqueueDirectRequest(settings, new Http2FrameHeader(), new byte[9], 1, true, writer, bytes, head, false, default);
         await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsTrue(output.Length > 0, "the direct request path writes its frames");
     }
 
     [TestMethod]

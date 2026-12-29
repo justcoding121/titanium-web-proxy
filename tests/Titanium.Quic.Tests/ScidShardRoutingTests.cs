@@ -11,6 +11,8 @@ namespace Titanium.Quic.Tests;
 [TestClass]
 public sealed class ScidShardRoutingTests
 {
+    private static readonly int[] BalancedShardCounts = [4, 4, 4, 4];
+
     [TestMethod]
     public void StampShardByteMapsEveryRandomByteToTheRequestedShard()
     {
@@ -77,7 +79,7 @@ public sealed class ScidShardRoutingTests
             }
 
             int[] counts = ReceiveCounts(receivers, 16);
-            CollectionAssert.AreEqual(new[] { 4, 4, 4, 4 }, counts);
+            CollectionAssert.AreEqual(BalancedShardCounts, counts);
         }
         finally
         {

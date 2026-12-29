@@ -374,8 +374,8 @@ internal sealed class QuicHttp3Client : IAsyncDisposable
         IPEndPoint remoteEndPoint,
         string sniHost,
         RemoteCertificateValidationCallback? validationCallback = null,
-        CancellationToken cancellationToken = default,
-        QuicReceiveWindowSizes? receiveWindowSizes = null)
+        QuicReceiveWindowSizes? receiveWindowSizes = null,
+        CancellationToken cancellationToken = default)
     {
         var options = new QuicClientConnectionOptions
         {

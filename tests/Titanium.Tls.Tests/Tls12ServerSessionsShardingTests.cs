@@ -12,9 +12,36 @@ namespace Titanium.Tls.Tests;
 ///     eviction, queue growth on re-store, and the defensive input guards of <c>TryCopy</c>/<c>Store</c>.
 /// </summary>
 [TestClass]
+[DoNotParallelize]
 public sealed class Tls12ServerSessionsShardingTests
 {
     private const long ExpiresAt = 1_000_000;
+
+    [TestInitialize]
+    public void ResetSessionTableBeforeTest() => ClearAllShards();
+
+    [TestCleanup]
+    public void ResetSessionTableAfterTest() => ClearAllShards();
+
+    private static void ClearAllShards()
+    {
+        FieldInfo shardsField = typeof(Tls12ServerSessions).GetField("Shards",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        var shards = (Array)shardsField.GetValue(null)!;
+        foreach (object shard in shards)
+        {
+            FieldInfo gateField = shard.GetType().GetField("Gate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            object gate = gateField.GetValue(shard)!;
+            lock (gate)
+            {
+                FieldInfo itemsField = shard.GetType().GetField("Items", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                ((System.Collections.IDictionary)itemsField.GetValue(shard)!).Clear();
+                FieldInfo orderField = shard.GetType().GetField("Order", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                object order = orderField.GetValue(shard)!;
+                order.GetType().GetMethod("Clear")!.Invoke(order, null);
+            }
+        }
+    }
 
     private static byte[] IdFor(int tag, int value)
     {

@@ -30,6 +30,8 @@ namespace Titanium.Web.Proxy.UnitTests;
 [TestClass]
 public class Commit9IParityTests
 {
+    private static readonly int[] ExpectedValues = new[] { 11, 50, 70 };
+    private static readonly int[] ExpectedKeys = new[] { 1, 5, 7 };
     [TestMethod]
     public async Task DirectH1PendingStream_RunsContinuationsAsynchronously()
     {
@@ -41,7 +43,7 @@ public class Commit9IParityTests
         Assert.IsFalse(pending.RetainsHeaderBuffers);
 
         var ran = 0;
-        var awaiter = pending.WaitAsync().GetAwaiter();
+        var awaiter = pending.WaitAsync().AsTask().GetAwaiter();
         awaiter.OnCompleted(() => Interlocked.Exchange(ref ran, 1));
         pending.Complete();
         Assert.AreEqual(0, Volatile.Read(ref ran));
@@ -198,12 +200,12 @@ public class Commit9IParityTests
         var seen = new HashSet<int>();
         foreach (var pair in table)
             seen.Add(pair.Key);
-        CollectionAssert.AreEquivalent(new[] { 1, 5, 7 }, new List<int>(seen));
-        CollectionAssert.AreEquivalent(new[] { 11, 50, 70 }, table.Values);
+        CollectionAssert.AreEquivalent(ExpectedKeys, new List<int>(seen));
+        CollectionAssert.AreEquivalent(ExpectedValues, table.Values);
 
         table.Clear();
         Assert.AreEqual(0, table.Count);
-        Assert.ThrowsException<KeyNotFoundException>(() => _ = table[1]);
+        Assert.ThrowsExactly<KeyNotFoundException>(() => _ = table[1]);
 
         var concurrent = new FastStreamTable<string>(2);
         Parallel.For(0, 64, i =>

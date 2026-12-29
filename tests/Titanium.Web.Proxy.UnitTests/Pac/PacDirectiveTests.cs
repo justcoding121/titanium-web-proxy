@@ -124,7 +124,7 @@ public class PacDirectiveTests
     [TestMethod]
     public void ToString_RendersTheDirectiveForm()
     {
-        PacDirective.TryParse("SOCKS5 10.0.0.1:1080", out var directive);
+        Assert.IsTrue(PacDirective.TryParse("SOCKS5 10.0.0.1:1080", out var directive));
         Assert.AreEqual("SOCKS5 10.0.0.1:1080", directive.ToString());
     }
 }

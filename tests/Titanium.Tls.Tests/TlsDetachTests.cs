@@ -345,8 +345,8 @@ public sealed class TlsDetachTests
         Assert.IsNotNull(first.Read);
         Assert.IsNotNull(first.Write);
         var second = detach.TakeKeys();
-        Assert.IsNull(second.Read);
-        Assert.IsNull(second.Write);
+        Assert.IsNull((object?)second.Read);
+        Assert.IsNull((object?)second.Write);
         detach.Dispose();
     }
 
@@ -535,8 +535,8 @@ public sealed class TlsDetachTests
         Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Write(new byte[1]));
         Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Flush());
         Assert.ThrowsExactly<ObjectDisposedException>(() => stream.FlushAsync());
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = stream.ReadAsync(new byte[1]));
-        Assert.ThrowsExactly<ObjectDisposedException>(() => stream.WriteAsync(new byte[1]));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = stream.ReadAsync(new byte[1]).AsTask());
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = stream.WriteAsync(new byte[1]).AsTask());
     }
 
     [TestMethod]

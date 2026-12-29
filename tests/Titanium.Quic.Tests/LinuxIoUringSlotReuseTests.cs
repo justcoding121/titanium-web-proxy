@@ -296,7 +296,7 @@ public sealed class LinuxIoUringSlotReuseTests
 
         LinuxIoUringEngine.Registration registration = drive.Adopt();
         registration.SendProbeForTests = static _ => 0;
-        _ = registration.WriteAsync(new byte[] { 1, 2 }, CancellationToken.None);
+        _ = registration.WriteAsync(new byte[] { 1, 2 }, CancellationToken.None).AsTask();
         LinuxIoUringEngine.Ticket? queued = registration.QueuedSendForTests();
         Assert.IsNotNull(queued);
         registration.Dispose();
@@ -344,7 +344,7 @@ public sealed class LinuxIoUringSlotReuseTests
 
     [TestMethod]
     [Timeout(20000)]
-    public void StaleResetOnSlotReuse_StillReadsThePeerByte()
+    public async Task StaleResetOnSlotReuse_StillReadsThePeerByte()
     {
         if (!OperatingSystem.IsLinux() || !LinuxIoUringProbe.TryProbeTcp())
         {
@@ -378,7 +378,7 @@ public sealed class LinuxIoUringSlotReuseTests
         ValueTask<int> read = second.ReadAsync(buffer, CancellationToken.None);
         Assert.IsTrue(SpinWait.SpinUntil(() => second.InFlightForTests > 0, TimeSpan.FromSeconds(2)));
         shard.DeliverForTests(LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, 1, slot), -104, 0);
-        Thread.Sleep(50);
+        await Task.Delay(50, CancellationToken.None);
         Assert.IsFalse(read.IsCompleted);
         clientB.Send(new byte[] { 0x5A });
         Task<int> pending = read.AsTask();
@@ -446,7 +446,8 @@ public sealed class LinuxIoUringSlotReuseTests
         drive.Shard.RequestCancel(sendTarget);
         Assert.AreEqual(before + 2, drive.Ring.PokesForTests);
         Assert.AreEqual(0, drive.Shard.AsleepForTests);
-        Assert.AreEqual(1u, LinuxIoUringNative.AsyncCancelAll);
+        uint asyncCancelAll = LinuxIoUringNative.AsyncCancelAll;
+        Assert.AreEqual(1u, asyncCancelAll);
 
         Assert.IsTrue(drive.Shard.DrainForTests());
         drive.Ring.ReadPendingSqeForTests(0, out byte opcode, out ulong address, out uint flags, out ulong userData);

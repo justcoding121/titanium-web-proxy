@@ -74,6 +74,6 @@ public sealed class EndpointCacheTests
     {
         using var transport = new UdpSocketTransport();
         byte[] address = [1, 2, 3, 4, 5, 6];
-        Assert.ThrowsException<ArgumentException>(() => transport.EndpointFor(address, 9));
+        Assert.ThrowsExactly<ArgumentException>(() => transport.EndpointFor(address, 9));
     }
 }

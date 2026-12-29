@@ -43,7 +43,7 @@ public class ExplicitHttp3EndpointTests
         var addressOnly = new ExplicitQuicProxyEndPoint(IPAddress.Loopback, 9444);
         var relaying = new ExplicitQuicProxyEndPoint(0, false);
 
-        Assert.IsInstanceOfType(decrypting, typeof(ExplicitProxyEndPoint));
+        Assert.IsInstanceOfType<ExplicitProxyEndPoint>(decrypting);
         Assert.IsTrue(decrypting.EnableHttp3);
         Assert.IsTrue(decrypting.DecryptSsl);
         Assert.AreEqual("localhost", decrypting.GenericCertificateName);

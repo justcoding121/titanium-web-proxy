@@ -91,7 +91,7 @@ public class SohSpscRingBufferTests
         var error = new InvalidOperationException("boom");
         ring.Complete(error);
 
-        var thrown = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+        var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             async () => await ring.ReadAsync(CancellationToken.None));
         Assert.AreSame(error, thrown);
     }
@@ -104,7 +104,7 @@ public class SohSpscRingBufferTests
         ring.Complete(first);
         ring.Complete(new ApplicationException("second"));
 
-        var thrown = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+        var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             async () => await ring.ReadAsync(CancellationToken.None));
         Assert.AreSame(first, thrown);
     }
@@ -174,6 +174,11 @@ public class SohSpscRingBufferTests
         await ring.WriteAsync(new byte[100], CancellationToken.None);
         ring.Dispose();
         ring.Dispose();
+        var slots = ((byte[]? Buffer, int Length)[])typeof(SohSpscRingBuffer)
+            .GetField("_slots", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(ring)!;
+        foreach (var entry in slots)
+            Assert.IsNull(entry.Buffer, "dispose returns every unread slot");
     }
 
     [TestMethod]
@@ -182,6 +187,7 @@ public class SohSpscRingBufferTests
         using var ring = new SohSpscRingBuffer(4);
         ring.Complete(null);
         await ring.WriteAsync(new byte[8], CancellationToken.None);
+        Assert.IsNull(await ring.ReadAsync(CancellationToken.None), "a write after completion is dropped");
     }
 
     [TestMethod]
