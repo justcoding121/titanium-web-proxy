@@ -43,7 +43,7 @@ internal struct MacTimespec
 ///         <c>unsafe</c> block.
 ///     </para>
 /// </summary>
-internal interface KqueueHook
+internal interface IKqueueHook
 {
     /// <summary>Creates a queue. Returns the descriptor, or a negative value with <paramref name="error" /> set.</summary>
     int Create(out int error);
@@ -63,7 +63,7 @@ internal interface KqueueHook
 }
 
 /// <summary>Darwin <c>kqueue</c>, <c>kevent</c>, and <c>close</c> over blittable imports.</summary>
-internal sealed partial class MacNativeKqueueHook : KqueueHook
+internal sealed partial class MacNativeKqueueHook : IKqueueHook
 {
     /// <summary>The hook a real Darwin host uses.</summary>
     internal static readonly MacNativeKqueueHook Instance = new();

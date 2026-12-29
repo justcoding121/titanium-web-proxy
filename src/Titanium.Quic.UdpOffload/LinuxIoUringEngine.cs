@@ -1936,6 +1936,7 @@ internal static class LinuxIoUringEngine
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                 {
                     // A reset peer or a closed descriptor still leaves the descriptor until the kernel drops the recv.
+                    _ = ex;
                 }
             }
 

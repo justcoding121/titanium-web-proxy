@@ -2319,25 +2319,6 @@ internal static class CertificateKeys
     /// </summary>
     internal static byte[] LeafHash(X509Certificate2 certificate) => Resolve(certificate).LeafHash;
 
-    private static ushort SchemeOf(ECDsa key)
-    {
-        try
-        {
-            string? oid = key.ExportParameters(false).Curve.Oid.Value;
-            return oid switch
-            {
-                "1.2.840.10045.3.1.7" => 0x0403,
-                "1.3.132.0.34" => 0x0503,
-                "1.3.132.0.35" => 0x0603,
-                _ => (ushort)0,
-            };
-        }
-        catch (CryptographicException)
-        {
-            return 0;
-        }
-    }
-
     /// <summary>
     /// Every cached fact about one leaf's private keys, resolved once and kept for the certificate's life:
     /// the ECDSA signer lease with its curve scheme, the RSA fallback lease, and the DER digest a ticket binds
@@ -2371,6 +2352,25 @@ internal static class CertificateKeys
             Ecdsa = CreateEcdsa(certificate, ecdsaLease);
             Rsa = CreateRsa(certificate, poolRsa);
             LeafHash = SHA256.HashData(certificate.RawData);
+        }
+
+        private static ushort SchemeOf(ECDsa key)
+        {
+            try
+            {
+                string? oid = key.ExportParameters(false).Curve.Oid.Value;
+                return oid switch
+                {
+                    "1.2.840.10045.3.1.7" => 0x0403,
+                    "1.3.132.0.34" => 0x0503,
+                    "1.3.132.0.35" => 0x0603,
+                    _ => (ushort)0,
+                };
+            }
+            catch (CryptographicException)
+            {
+                return 0;
+            }
         }
 
         /// <summary>The leaf's ECDSA signer lease, or a lease with no key when it presents an RSA key.</summary>
@@ -2529,7 +2529,7 @@ internal sealed class SlotPool<T> : IDisposable where T : class, IDisposable
     /// not stall the handshake for the caller's whole budget. Settable so a test proves the wait path
     /// without waiting out the production budget.
     /// </summary>
-    internal static readonly TimeSpan DefaultSaturationWait = TimeSpan.FromSeconds(2);
+    internal static TimeSpan DefaultSaturationWait => TimeSpan.FromSeconds(2);
 
     private readonly Func<T> _create;
     private readonly T?[] _slots;

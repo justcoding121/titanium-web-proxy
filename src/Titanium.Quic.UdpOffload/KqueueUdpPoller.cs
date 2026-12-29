@@ -36,7 +36,7 @@ internal interface IKqueueWaiter
 /// </summary>
 internal sealed class KqueueUdpRegistration : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     // Readers waiting for a report, in the order they parked. A QUIC socket overlaps a few reads, so a registration may
     // hold more than one; each report goes to the reader that has waited longest.
@@ -368,7 +368,7 @@ internal sealed class KqueueUdpPoller : IDisposable
     /// <summary>Longest one queue wait blocks, so a stop is observed even if a wake is missed.</summary>
     private const int WaitMilliseconds = 200;
 
-    private readonly KqueueHook _hook;
+    private readonly IKqueueHook _hook;
 
     private readonly object _gate = new();
 
@@ -398,7 +398,7 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private readonly bool _started;
 
-    internal KqueueUdpPoller(KqueueHook hook, int index)
+    internal KqueueUdpPoller(IKqueueHook hook, int index)
     {
         _hook = hook;
         Index = index;
@@ -828,7 +828,7 @@ internal sealed class KqueuePollerSet : IDisposable
 
     private readonly KqueueUdpPoller[] _shards;
 
-    private KqueuePollerSet(KqueueHook hook, int shardCount)
+    private KqueuePollerSet(IKqueueHook hook, int shardCount)
     {
         _shards = new KqueueUdpPoller[shardCount];
         for (int i = 0; i < shardCount; i++)
@@ -844,7 +844,7 @@ internal sealed class KqueuePollerSet : IDisposable
     ///     Installs the shared set, or returns the one already installed. Only a Darwin host creates a set unless a
     ///     <paramref name="hook" /> stands in for the kernel, which is how the poller is exercised elsewhere.
     /// </summary>
-    internal static KqueuePollerSet? Install(KqueueHook? hook = null, int shardCount = 0)
+    internal static KqueuePollerSet? Install(IKqueueHook? hook = null, int shardCount = 0)
     {
         KqueuePollerSet? existing = Volatile.Read(ref _shared);
         if (existing is not null)

@@ -436,12 +436,12 @@ public static class AuthTokenDecoder
         var lines = new List<string>
         {
             "Scheme: Bearer (JWT)",
-            "Algorithm: " + (info.Algorithm ?? "(none)"),
-            "Type: " + (info.Type ?? "(none)"),
-            "Key ID: " + (info.KeyId ?? "(none)"),
-            "Subject: " + (info.Subject ?? "(none)"),
-            "Issuer: " + (info.Issuer ?? "(none)"),
-            "Audience: " + (audience.Count == 0 ? "(none)" : string.Join(", ", audience)),
+            "Algorithm: " + (info.Algorithm ?? NoneText),
+            "Type: " + (info.Type ?? NoneText),
+            "Key ID: " + (info.KeyId ?? NoneText),
+            "Subject: " + (info.Subject ?? NoneText),
+            "Issuer: " + (info.Issuer ?? NoneText),
+            "Audience: " + (audience.Count == 0 ? NoneText : string.Join(", ", audience)),
             "Issued at: " + FormatTime(issuedAt),
             "Not before: " + FormatTime(notBefore),
             "Expires: " + FormatTime(expires),
@@ -840,7 +840,7 @@ public static class AuthTokenDecoder
             lines.Add("Key version (kvno): " + kvno.ToString(CultureInfo.InvariantCulture));
         }
 
-        lines.Add("AP options: " + (flags.Count == 0 ? "(none)" : string.Join(", ", flags)));
+        lines.Add("AP options: " + (flags.Count == 0 ? NoneText : string.Join(", ", flags)));
 
         var decrypted = TryDecrypt(apReq, keyTab, keyTabError, mechTypes, negotiationState, out var failure, out var decryptedInfo);
         if (decrypted is not null)
@@ -1009,7 +1009,7 @@ public static class AuthTokenDecoder
     {
         AddIfPresent(lines, "Client (cname)", info.ClientPrincipal);
         AddIfPresent(lines, "Client realm (crealm)", info.ClientRealm);
-        lines.Add("Ticket flags: " + (info.TicketFlags.Count == 0 ? "(none)" : string.Join(", ", info.TicketFlags)));
+        lines.Add("Ticket flags: " + (info.TicketFlags.Count == 0 ? NoneText : string.Join(", ", info.TicketFlags)));
         if (info.DelegationAllowed is { } delegateAllowed)
         {
             lines.Add("Delegation (ok-as-delegate): " + (delegateAllowed ? "allowed" : "not allowed"));
@@ -1020,7 +1020,7 @@ public static class AuthTokenDecoder
             AddIfPresent(lines, "PAC user", info.PacUserName);
             AddIfPresent(lines, "PAC domain", info.PacDomainName);
             lines.Add("PAC groups (" + info.PacGroups.Count.ToString(CultureInfo.InvariantCulture) + "): "
-                      + (info.PacGroups.Count == 0 ? "(none)" : string.Join(", ", info.PacGroups)));
+                      + (info.PacGroups.Count == 0 ? NoneText : string.Join(", ", info.PacGroups)));
         }
 
         lines.Add("Decrypted: yes (keytab)");
@@ -1059,7 +1059,7 @@ public static class AuthTokenDecoder
 
     internal static string LookupMechType(string? oid) => oid switch
     {
-        null or "" => "(none)",
+        null or "" => NoneText,
         SpnegoOid => "SPNEGO",
         KerberosOid or KerberosMsOid => "Kerberos 5",
         NtlmOid => "NTLM",
@@ -1198,7 +1198,7 @@ public static class AuthTokenDecoder
     }
 
     private static string FormatTime(DateTimeOffset? value) =>
-        value is null ? "(none)" : value.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+        value is null ? NoneText : value.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
     private static DateTimeOffset? ReadTime(JsonElement payload, string name)
     {
