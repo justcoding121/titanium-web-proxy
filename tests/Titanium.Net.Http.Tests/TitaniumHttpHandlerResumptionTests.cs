@@ -72,6 +72,27 @@ public sealed class TitaniumHttpHandlerResumptionTests
     }
 
     [TestMethod]
+    [Timeout(60000)]
+    public async Task SslOptionsAllowTlsResumeFalseKeepsEveryConnectionAFullHandshake()
+    {
+        using X509Certificate2 certificate = CreateCertificate();
+        using var tickets = new MemoryTicketProtector();
+        await using var origin = new TicketIssuingOrigin(certificate, tickets);
+        using TitaniumHttpHandler handler = Handler();
+        handler.SslOptions.AllowTlsResume = false;
+        handler.PooledConnectionLifetime = TimeSpan.FromMilliseconds(50);
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.AreEqual("ok", await GetAsync(client, origin.Port, "/ssl-off-" + i.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        await origin.WaitForFullHandshakesAsync(3, TimeSpan.FromSeconds(20));
+        Assert.AreEqual(0, origin.ResumedHandshakes, "SslOptions.AllowTlsResume false must never resume");
+    }
+
+    [TestMethod]
     public void TheCacheIsBoundedAndDisposingTheHandlerWipesIt()
     {
         TitaniumHttpHandler handler = Handler();

@@ -48,6 +48,7 @@ public sealed class TitaniumHttpHandlerReadinessTests
             StringAssert.Contains(denied.Message, "AllowManagedStackUnderFips");
             StringAssert.Contains(denied.Message, "TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1");
 
+            PlatformTls.RequireTls13();
             handler.AllowManagedStackUnderFips = true;
             using HttpRequestMessage allowed = Get(server, "/hello");
             using HttpResponseMessage response = await client.SendAsync(allowed);

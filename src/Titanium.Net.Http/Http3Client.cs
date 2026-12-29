@@ -153,27 +153,15 @@ internal static class Http3Client
                 ? TlsAlgorithmPolicy.FipsApprovedOnly
                 : TlsAlgorithmPolicy.Default,
             FingerprintProfile = handler.FingerprintProfile ?? source.FingerprintProfile,
-            ClientAuthenticationOptions = CopySsl(handler.SslOptions, uri.IdnHost),
+            ClientAuthenticationOptions = CopySsl(handler, uri.IdnHost),
         };
     }
 
-    private static SslClientAuthenticationOptions CopySsl(SslClientAuthenticationOptions source, string host)
+    private static SslClientAuthenticationOptions CopySsl(TitaniumHttpHandler handler, string host)
     {
+        SslClientAuthenticationOptions source = handler.SslOptions;
         string target = string.IsNullOrEmpty(source.TargetHost) ? host : source.TargetHost;
-        return new SslClientAuthenticationOptions
-        {
-            TargetHost = target,
-            ClientCertificates = source.ClientCertificates,
-            CertificateRevocationCheckMode = source.CertificateRevocationCheckMode,
-            CertificateChainPolicy = source.CertificateChainPolicy,
-            EncryptionPolicy = source.EncryptionPolicy,
-            EnabledSslProtocols = source.EnabledSslProtocols,
-            RemoteCertificateValidationCallback = source.RemoteCertificateValidationCallback,
-            LocalCertificateSelectionCallback = source.LocalCertificateSelectionCallback,
-            ClientCertificateContext = source.ClientCertificateContext,
-            CipherSuitesPolicy = source.CipherSuitesPolicy,
-            ApplicationProtocols = new List<SslApplicationProtocol> { H3 },
-        };
+        return TitaniumHttpHandler.CopySslOptions(source, target, handler.AllowTlsResume, new List<SslApplicationProtocol> { H3 });
     }
 
     private static IPAddress Resolve(string host)

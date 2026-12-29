@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -144,7 +145,8 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     /// Gets or sets whether a managed handshake may resume a TLS 1.3 session ticket this handler stored for
     /// the same origin. True by default, which is what <see cref="SocketsHttpHandler"/> does and what makes a
     /// pooled client cheap: the second and later connections to an origin skip the certificate and the
-    /// signature and pay one key exchange instead. The cache holds 32 origins, keeps the newest ticket per
+    /// signature and pay one key exchange instead. <see cref="SslClientAuthenticationOptions.AllowTlsResume"/>
+    /// must also be true. The cache holds 32 origins, keeps the newest ticket per
     /// origin, and is owned by this handler, so a ticket never outlives the handler that issued it.
     /// </summary>
     public bool AllowTlsResume { get; set; } = true;
@@ -226,6 +228,104 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     {
         get => _sockets.ConnectTimeout;
         set => _sockets.ConnectTimeout = value;
+    }
+
+    /// <summary>Gets or sets whether additional HTTP/2 connections may open to one server after every existing connection reaches its stream limit. The default is false.</summary>
+    public bool EnableMultipleHttp2Connections
+    {
+        get => _sockets.EnableMultipleHttp2Connections;
+        set => _sockets.EnableMultipleHttp2Connections = value;
+    }
+
+    /// <summary>Gets or sets whether additional HTTP/3 connections may open to one server after every existing connection reaches its stream limit. The default is false.</summary>
+    public bool EnableMultipleHttp3Connections
+    {
+        get => _sockets.EnableMultipleHttp3Connections;
+        set => _sockets.EnableMultipleHttp3Connections = value;
+    }
+
+    /// <summary>Gets or sets the delay before a keep-alive ping is sent on an idle connection. The default is <see cref="Timeout.InfiniteTimeSpan"/>.</summary>
+    public TimeSpan KeepAlivePingDelay
+    {
+        get => _sockets.KeepAlivePingDelay;
+        set => _sockets.KeepAlivePingDelay = value;
+    }
+
+    /// <summary>Gets or sets how long a connection waits for a keep-alive ping response before it is closed. The default is 20 seconds.</summary>
+    public TimeSpan KeepAlivePingTimeout
+    {
+        get => _sockets.KeepAlivePingTimeout;
+        set => _sockets.KeepAlivePingTimeout = value;
+    }
+
+    /// <summary>Gets or sets when the inner handler sends keep-alive pings. The default is <see cref="HttpKeepAlivePingPolicy.Always"/>.</summary>
+    public HttpKeepAlivePingPolicy KeepAlivePingPolicy
+    {
+        get => _sockets.KeepAlivePingPolicy;
+        set => _sockets.KeepAlivePingPolicy = value;
+    }
+
+    /// <summary>Gets or sets how long a request with <c>Expect: 100-continue</c> waits for the interim response. The default is 1 second.</summary>
+    public TimeSpan Expect100ContinueTimeout
+    {
+        get => _sockets.Expect100ContinueTimeout;
+        set => _sockets.Expect100ContinueTimeout = value;
+    }
+
+    /// <summary>Gets or sets the maximum response header length, in kilobytes. The default is 64.</summary>
+    public int MaxResponseHeadersLength
+    {
+        get => _sockets.MaxResponseHeadersLength;
+        set => _sockets.MaxResponseHeadersLength = value;
+    }
+
+    /// <summary>Gets or sets the maximum response body size, in bytes, that the inner handler drains to reuse a connection. The default is 1,048,576 bytes.</summary>
+    public int MaxResponseDrainSize
+    {
+        get => _sockets.MaxResponseDrainSize;
+        set => _sockets.MaxResponseDrainSize = value;
+    }
+
+    /// <summary>Gets or sets how long the inner handler may spend draining a response body after reading its headers. The default is 2 seconds.</summary>
+    public TimeSpan ResponseDrainTimeout
+    {
+        get => _sockets.ResponseDrainTimeout;
+        set => _sockets.ResponseDrainTimeout = value;
+    }
+
+    /// <summary>Gets or sets the initial HTTP/2 stream receive window, in bytes. The default is 65,535.</summary>
+    public int InitialHttp2StreamWindowSize
+    {
+        get => _sockets.InitialHttp2StreamWindowSize;
+        set => _sockets.InitialHttp2StreamWindowSize = value;
+    }
+
+    /// <summary>Gets or sets the credentials used to authenticate the request. The default is null.</summary>
+    public ICredentials? Credentials
+    {
+        get => _sockets.Credentials;
+        set => _sockets.Credentials = value;
+    }
+
+    /// <summary>Gets or sets the credentials sent to a proxy. The default is null.</summary>
+    public ICredentials? DefaultProxyCredentials
+    {
+        get => _sockets.DefaultProxyCredentials;
+        set => _sockets.DefaultProxyCredentials = value;
+    }
+
+    /// <summary>Gets or sets whether the inner handler sends an authentication header with every request after a challenge. The default is false.</summary>
+    public bool PreAuthenticate
+    {
+        get => _sockets.PreAuthenticate;
+        set => _sockets.PreAuthenticate = value;
+    }
+
+    /// <summary>Gets or sets the propagator for distributed tracing headers on inner HTTP/1.1 and HTTP/2 requests. The default is <see cref="DistributedContextPropagator.Current"/>. Null disables propagation.</summary>
+    public DistributedContextPropagator? ActivityHeadersPropagator
+    {
+        get => _sockets.ActivityHeadersPropagator;
+        set => _sockets.ActivityHeadersPropagator = value;
     }
 
     /// <summary>
@@ -384,12 +484,29 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(request);
         RequireFips();
-        if (AllowAutoRedirect && request.Content is not null)
+        if (NeedsRedirectBuffer(request))
         {
             return SendAfterBufferAsync(request, cancellationToken);
         }
 
         return SendPrepared(request, cancellationToken);
+    }
+
+    private bool NeedsRedirectBuffer(HttpRequestMessage request)
+    {
+        HttpContent? content = request.Content;
+        if (!AllowAutoRedirect || content is null)
+        {
+            return false;
+        }
+
+        if ((request.Method == HttpMethod.Get || request.Method == HttpMethod.Head)
+            && content.Headers.ContentLength is 0)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private async Task<HttpResponseMessage> SendAfterBufferAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -873,15 +990,15 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     }
 
     /// <summary>
-    /// The ticket cache this handler's managed handshakes share, or null when <see cref="AllowTlsResume"/> is
-    /// off or the handler has been disposed. It is created once, on the first handshake, so a handler that
-    /// never speaks TLS allocates nothing.
+    /// The ticket cache this handler's managed handshakes share, or null when <see cref="AllowTlsResume"/> or
+    /// <see cref="SslClientAuthenticationOptions.AllowTlsResume"/> is off, or the handler has been disposed.
+    /// It is created once, on the first handshake, so a handler that never speaks TLS allocates nothing.
     /// </summary>
     private MemoryTlsSessionCache? Sessions
     {
         get
         {
-            if (!AllowTlsResume || Volatile.Read(ref _disposeOnce) != 0)
+            if (!AllowTlsResume || !_sslOptions.AllowTlsResume || Volatile.Read(ref _disposeOnce) != 0)
             {
                 return null;
             }
@@ -1019,22 +1136,30 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         }
 
         protocols.Add(SslApplicationProtocol.Http11);
-        return new SslClientAuthenticationOptions
+        return CopySslOptions(_sslOptions, host, AllowTlsResume, protocols);
+    }
+
+    internal static SslClientAuthenticationOptions CopySslOptions(
+        SslClientAuthenticationOptions source,
+        string host,
+        bool allowTlsResume,
+        List<SslApplicationProtocol> protocols) =>
+        new()
         {
             TargetHost = host,
-            ClientCertificates = _sslOptions.ClientCertificates,
-            CertificateRevocationCheckMode = _sslOptions.CertificateRevocationCheckMode,
-            CertificateChainPolicy = _sslOptions.CertificateChainPolicy,
-            EncryptionPolicy = _sslOptions.EncryptionPolicy,
-            EnabledSslProtocols = _sslOptions.EnabledSslProtocols,
-            RemoteCertificateValidationCallback = _sslOptions.RemoteCertificateValidationCallback,
-            LocalCertificateSelectionCallback = _sslOptions.LocalCertificateSelectionCallback,
-            ClientCertificateContext = _sslOptions.ClientCertificateContext,
-            CipherSuitesPolicy = _sslOptions.CipherSuitesPolicy,
+            ClientCertificates = source.ClientCertificates,
+            CertificateRevocationCheckMode = source.CertificateRevocationCheckMode,
+            CertificateChainPolicy = source.CertificateChainPolicy,
+            EncryptionPolicy = source.EncryptionPolicy,
+            EnabledSslProtocols = source.EnabledSslProtocols,
+            RemoteCertificateValidationCallback = source.RemoteCertificateValidationCallback,
+            LocalCertificateSelectionCallback = source.LocalCertificateSelectionCallback,
+            ClientCertificateContext = source.ClientCertificateContext,
+            CipherSuitesPolicy = source.CipherSuitesPolicy,
+            AllowTlsResume = source.AllowTlsResume && allowTlsResume,
             AllowRenegotiation = false,
             ApplicationProtocols = protocols,
         };
-    }
 
     private bool TryKnownHttp11(Uri? uri)
     {
