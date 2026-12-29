@@ -624,6 +624,28 @@ public class H2Track5bWriterAndFlowTests
     }
 
     [TestMethod]
+    public async Task Submit_ReleasesQueuedFrameAfterInlineWriteFinishes()
+    {
+        await using var output = new RecordingStream(holdFirstWrite: true);
+        await using var writer = new Http2FrameWriter(output);
+        var first = new byte[] { 1, 2, 3, 4 };
+        var submit = writer.SubmitAsync(first, flush: false, CancellationToken.None).AsTask();
+        Assert.IsTrue(await output.WaitForHeldWriteAsync(TimeSpan.FromSeconds(5)),
+            "the inline submit never reached the socket");
+
+        var queued = ArrayPool<byte>.Shared.Rent(9);
+        FillDataFrame(queued, 9, streamId: 1, endStream: true);
+        writer.EnqueueRented(queued, 9);
+        output.Release();
+        await submit.WaitAsync(TimeSpan.FromSeconds(5));
+        await writer.DisposeAsync();
+
+        CollectionAssert.AreEqual(new[] { first.Length, 9 }, output.WriteLengths.ToArray(),
+            "a frame queued behind an inline submit must drain in order after it");
+        Assert.AreEqual(first.Length + 9, output.Length);
+    }
+
+    [TestMethod]
     public async Task Dispose_WhenIdle_CompletesTheDrainWithoutAwaitingTheRead()
     {
         await using var output = new RecordingStream();
