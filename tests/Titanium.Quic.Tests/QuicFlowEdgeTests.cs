@@ -498,6 +498,32 @@ public sealed class QuicFlowEdgeTests
     }
 
     [TestMethod]
+    public void AMaxStreamDataForARetiredLocalStreamIsDroppedNotAnError()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong streamId));
+        Assert.AreEqual(3, flow.Queue(streamId, [1, 2, 3], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out _, fin: true));
+        byte[] reply = new byte[1];
+        Assert.AreEqual(1, flow.CopyDelivered(streamId, 0, reply));
+        flow.TryExtendReadWindow(streamId, 1, out _, out _);
+        Assert.AreEqual(0, flow.LiveStreamCount, "the stream retired");
+
+        // A MAX_STREAM_DATA that races the retirement names a locally initiated stream this endpoint already retired.
+        // RFC 9000 section 19.10: the credit is dropped, not a STREAM_STATE_ERROR, and the stream is not reopened.
+        Assert.IsTrue(flow.RaiseSend(null, streamId, 1 << 20), "MAX_STREAM_DATA for a retired local stream must be dropped");
+        Assert.AreEqual(0, flow.LiveStreamCount, "the dropped credit did not reopen the stream");
+
+        // A local id this endpoint never allocated is still a peer error.
+        Assert.IsFalse(flow.RaiseSend(null, streamId + 4, 1 << 20), "a never-created local stream id is still STREAM_STATE_ERROR");
+    }
+
+    [TestMethod]
     public void ASendOnlyStreamRetiresOnlyAfterItsFin()
     {
         var flow = new QuicFlow();
