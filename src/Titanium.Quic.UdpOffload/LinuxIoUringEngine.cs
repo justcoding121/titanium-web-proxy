@@ -1101,11 +1101,7 @@ internal static class LinuxIoUringEngine
             _ring?.Poke();
         }
 
-        private void WakeForStop()
-        {
-            Volatile.Write(ref _asleep, 0);
-            _ring?.Poke();
-        }
+        private void WakeForStop() => Wake();
 
         /// <summary>
         /// Records that the kernel refused this receive with <c>-ENOBUFS</c>: no provided buffer was free.

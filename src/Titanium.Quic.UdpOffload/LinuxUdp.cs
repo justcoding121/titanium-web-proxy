@@ -31,8 +31,8 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
     [ThreadStatic]
     internal static LinuxSendHook? SendHook;
 
-    internal static int SendCount;
-
+    private static int _sendCount;
+    internal static int SendCount { get => Volatile.Read(ref _sendCount); set => Volatile.Write(ref _sendCount, value); }
     [ThreadStatic]
     internal static bool UseForcedErrno;
 
@@ -168,7 +168,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         LinuxSendHook? hook = SendHook;
         if (hook != null)
             return hook(flags);
-        Interlocked.Increment(ref SendCount);
+        Interlocked.Increment(ref _sendCount);
         return SendMany(descriptor, &header, 1, flags);
     }
 
@@ -370,7 +370,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
             cursor += length;
         }
 
-        Interlocked.Increment(ref SendCount);
+        Interlocked.Increment(ref _sendCount);
         int sent = SendMany(send.Descriptor, header, (uint)count, 0);
         if (sent <= 0)
         {
@@ -440,7 +440,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         header.Header.NameLength = (uint)nameLength;
         header.Header.Iov = (IntPtr)(&vector);
         header.Header.IovLength = 1;
-        Interlocked.Increment(ref SendCount);
+        Interlocked.Increment(ref _sendCount);
         return SendMany(descriptor, &header, 1, 0) == 1;
     }
 
@@ -461,7 +461,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         header.Header.IovLength = 1;
         header.Header.Control = (IntPtr)(&control);
         header.Header.ControlLength = 24;
-        Interlocked.Increment(ref SendCount);
+        Interlocked.Increment(ref _sendCount);
         return SendMany(descriptor, &header, 1, 0) == 1;
     }
 

@@ -746,7 +746,20 @@ internal sealed class KqueueUdpPoller : IDisposable
     private void Backoff()
     {
         int faults = Volatile.Read(ref _faults);
-        int milliseconds = faults >= 32 ? 50 : faults >= 8 ? 10 : 1;
+        int milliseconds;
+        if (faults >= 32)
+        {
+            milliseconds = 50;
+        }
+        else if (faults >= 8)
+        {
+            milliseconds = 10;
+        }
+        else
+        {
+            milliseconds = 1;
+        }
+
         Thread.Sleep(milliseconds);
     }
 
@@ -797,13 +810,11 @@ internal sealed class KqueueUdpPoller : IDisposable
 
         Wake();
 
-        if (_started && _thread.IsAlive && _thread != Thread.CurrentThread)
+        if (_started && _thread.IsAlive && _thread != Thread.CurrentThread
+            && !_thread.Join(TimeSpan.FromSeconds(5)))
         {
-            if (!_thread.Join(TimeSpan.FromSeconds(5)))
-            {
-                // A queue that never returned from a wait keeps its descriptor, and the thread is a background thread, so
-                // it cannot hold the process open.
-            }
+            // A queue that never returned from a wait keeps its descriptor, and the thread is a background thread, so
+            // it cannot hold the process open.
         }
     }
 }

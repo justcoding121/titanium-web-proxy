@@ -31,6 +31,8 @@ internal static class Http3Client
 
     private const int FrameHeaderBytes = 16;
 
+    private const string EarlyFrameEndMessage = "The HTTP/3 frame ended early.";
+
     private static readonly SslApplicationProtocol H3 = new("h3");
 
     internal static Task<HttpResponseMessage> SendAsync(
@@ -910,8 +912,6 @@ internal static class Http3Client
             Length = length;
         }
 
-        internal byte[]? Buffer => _buffer;
-
         internal int Length { get; }
 
         internal ReadOnlyMemory<byte> Bytes => _buffer is null ? ReadOnlyMemory<byte>.Empty : _buffer.AsMemory(0, Length);
@@ -993,7 +993,7 @@ internal static class Http3Client
                         int read = await _stream.ReadAsync(buffer[..count], cancellationToken).ConfigureAwait(false);
                         if (read == 0)
                         {
-                            throw new HttpRequestException("The HTTP/3 frame ended early.");
+                throw new HttpRequestException(EarlyFrameEndMessage);
                         }
 
                         _dataRemaining -= read;

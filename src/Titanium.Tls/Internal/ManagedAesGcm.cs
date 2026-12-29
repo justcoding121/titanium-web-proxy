@@ -463,9 +463,17 @@ internal sealed class ManagedAesGcm : IDisposable
             for (int i = 0; i < take; i++)
             {
                 int index = at + i;
-                block[i] = index < plaintext.Length
-                    ? plaintext[index]
-                    : index == plaintext.Length ? trailer : (byte)0;
+                byte value = 0;
+                if (index < plaintext.Length)
+                {
+                    value = plaintext[index];
+                }
+                else if (index == plaintext.Length)
+                {
+                    value = trailer;
+                }
+
+                block[i] = value;
             }
 
             Vector128<byte> input = Vector128.Create<byte>(block);

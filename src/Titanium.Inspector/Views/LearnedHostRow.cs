@@ -15,10 +15,12 @@ public sealed class LearnedHostRow
         Reason = reason;
         When = when;
         Details = process is null
-            ? reason + "  ·  " + When
-            : process + "  ·  " + reason + "  ·  " + When;
-        Summary = Host + "  ·  " + Details;
+            ? reason + Separator + When
+            : process + Separator + reason + Separator + When;
+        Summary = Host + Separator + Details;
     }
+
+    private const string Separator = "  ·  ";
 
     /// <summary>Learned hostname (no port).</summary>
     public string Host { get; }

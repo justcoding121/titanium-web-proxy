@@ -333,9 +333,6 @@ internal static class QpackDecoder
         return false;
     }
 
-    private static bool TryReadStringLiteral(ReadOnlySpan<byte> data, out string result, out int consumed) =>
-        ReadStringLiteral(data, out result, out consumed, null, false);
-
     private static bool ReadStringLiteral(ReadOnlySpan<byte> data, out string result, out int consumed, Http3AuthorityCache? cache, bool rememberAuthority)
     {
         result = string.Empty;

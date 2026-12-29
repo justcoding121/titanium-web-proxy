@@ -34,6 +34,12 @@ public static class AuthTokenDecoder
     internal const string NtlmOid = "1.3.6.1.4.1.311.2.2.10";
     internal const string NegoExOid = "1.3.6.1.4.1.311.2.2.30";
 
+    private const string NoneText = "(none)";
+    private const string SchemePrefix = "Scheme: ";
+    private const string SchemeNegotiateLine = "Scheme: Negotiate";
+    private const string MechanismsPrefix = "Mechanisms: ";
+    private const string NegotiationStateLabel = "Negotiation state";
+
     private static readonly string[] SchemeNames =
         [SchemeBasic, SchemeDigest, SchemeBearer, SchemeNegotiate, SchemeKerberos, SchemeNtlm];
 
@@ -184,7 +190,7 @@ public static class AuthTokenDecoder
                 Scheme = scheme,
                 Status = AuthDecodeStatus.Malformed,
                 Failure = ex.GetType().Name + ": " + ex.Message,
-                Lines = ["Scheme: " + scheme, "Status: undecodable (" + ex.GetType().Name + ")"],
+                Lines = [SchemePrefix + scheme, "Status: undecodable (" + ex.GetType().Name + ")"],
             };
         }
     }
@@ -402,9 +408,11 @@ public static class AuthTokenDecoder
             ? JwtExpiryState.Unknown
             : expires.Value <= now
                 ? JwtExpiryState.Expired
-                : notBefore is { } nbf && nbf > now
-                    ? JwtExpiryState.NotYetValid
-                    : JwtExpiryState.Valid;
+                : JwtExpiryState.Valid;
+        if (expiryState == JwtExpiryState.Valid && notBefore is { } nbf && nbf > now)
+        {
+            expiryState = JwtExpiryState.NotYetValid;
+        }
 
         var claimNames = payload.ValueKind == JsonValueKind.Object
             ? payload.EnumerateObject().Select(p => p.Name).ToArray()
@@ -485,7 +493,7 @@ public static class AuthTokenDecoder
             return Malformed(headerName, direction, scheme, "Not an NTLMSSP message.");
         }
 
-        var lines = new List<string> { "Scheme: " + scheme };
+        var lines = new List<string> { SchemePrefix + scheme };
         lines.Add("NTLM message: " + ntlm.MessageTypeName);
         lines.Add("Flags: 0x" + ntlm.Flags.ToString("X8", CultureInfo.InvariantCulture)
                   + (ntlm.FlagNames.Count == 0 ? "" : " (" + string.Join(", ", ntlm.FlagNames) + ")"));
@@ -537,7 +545,7 @@ public static class AuthTokenDecoder
                 Scheme = scheme,
                 Status = AuthDecodeStatus.Unsupported,
                 Failure = "Challenge only; no token was sent.",
-                Lines = ["Scheme: " + scheme, "Token: none (bare challenge)"],
+                Lines = [SchemePrefix + scheme, "Token: none (bare challenge)"],
             };
         }
 
@@ -597,7 +605,7 @@ public static class AuthTokenDecoder
                 // A GSS-wrapped NTLM token carries no NTLM decode here; report the mechanism only.
                 return new KerberosDecodeResult(
                     new KerberosTokenInfo { MechTypes = [LookupMechType(mech)] },
-                    ["Scheme: Negotiate", "Mechanism: " + LookupMechType(mech)],
+                    [SchemeNegotiateLine, "Mechanism: " + LookupMechType(mech)],
                     AuthDecodeStatus.Unsupported,
                     "SPNEGO selected NTLM for this hop; the NTLMSSP message itself is not in this token.");
             }
@@ -606,7 +614,7 @@ public static class AuthTokenDecoder
             {
                 return new KerberosDecodeResult(
                     new KerberosTokenInfo { MechTypes = [LookupMechType(mech)] },
-                    ["Scheme: Negotiate", "Mechanism: " + LookupMechType(mech)],
+                    [SchemeNegotiateLine, "Mechanism: " + LookupMechType(mech)],
                     AuthDecodeStatus.Unsupported,
                     "Unsupported GSSAPI mechanism " + LookupMechType(mech) + ".");
             }
@@ -655,7 +663,7 @@ public static class AuthTokenDecoder
             var mechTypes = offered.Length > 0 ? offered : outerMechs;
             return new KerberosDecodeResult(
                 new KerberosTokenInfo { MechTypes = mechTypes, NegotiationState = state },
-                ["Scheme: Negotiate", "Mechanisms: " + string.Join(", ", mechTypes), "NTLM message: " + (ntlm?.MessageTypeName ?? "unknown")],
+                [SchemeNegotiateLine, MechanismsPrefix + string.Join(", ", mechTypes), "NTLM message: " + (ntlm?.MessageTypeName ?? "unknown")],
                 AuthDecodeStatus.Unsupported,
                 "SPNEGO carried an NTLMSSP token; see the NTLM detail on the same session.");
         }
@@ -816,13 +824,13 @@ public static class AuthTokenDecoder
             MutualAuthRequested = apReq.ApOptions.HasFlag(ApOptions.MutualRequired),
         };
 
-        var lines = new List<string> { "Scheme: Negotiate" };
+        var lines = new List<string> { SchemeNegotiateLine };
         if (mechTypes.Count > 0)
         {
-            lines.Add("Mechanisms: " + string.Join(", ", mechTypes));
+            lines.Add(MechanismsPrefix + string.Join(", ", mechTypes));
         }
 
-        AddIfPresent(lines, "Negotiation state", negotiationState);
+        AddIfPresent(lines, NegotiationStateLabel, negotiationState);
         lines.Add("Message: KRB_AP_REQ");
         AddIfPresent(lines, "Realm (srealm)", info.Realm);
         AddIfPresent(lines, "Target SPN (sname)", info.TargetSpn);
@@ -868,13 +876,13 @@ public static class AuthTokenDecoder
             IsResponse = true,
         };
 
-        var lines = new List<string> { "Scheme: Negotiate" };
+        var lines = new List<string> { SchemeNegotiateLine };
         if (mechTypes.Count > 0)
         {
-            lines.Add("Mechanisms: " + string.Join(", ", mechTypes));
+            lines.Add(MechanismsPrefix + string.Join(", ", mechTypes));
         }
 
-        AddIfPresent(lines, "Negotiation state", negotiationState);
+        AddIfPresent(lines, NegotiationStateLabel, negotiationState);
         lines.Add("Message: KRB_AP_REP");
         AddIfPresent(lines, "Encryption type", info.EncryptionType);
         lines.Add("Meaning: the service accepted the client's AP-REQ and completed mutual authentication.");
@@ -901,13 +909,13 @@ public static class AuthTokenDecoder
             IsResponse = true,
         };
 
-        var lines = new List<string> { "Scheme: Negotiate" };
+        var lines = new List<string> { SchemeNegotiateLine };
         if (mechTypes.Count > 0)
         {
-            lines.Add("Mechanisms: " + string.Join(", ", mechTypes));
+            lines.Add(MechanismsPrefix + string.Join(", ", mechTypes));
         }
 
-        AddIfPresent(lines, "Negotiation state", negotiationState);
+        AddIfPresent(lines, NegotiationStateLabel, negotiationState);
         lines.Add("Message: KRB_ERROR");
         AddIfPresent(lines, "Error code", info.ErrorCode);
         AddIfPresent(lines, "Error text", info.ErrorText);
@@ -1023,9 +1031,9 @@ public static class AuthTokenDecoder
         string? negotiationState,
         KerberosTokenInfo info)
     {
-        var lines = new List<string> { "Scheme: Negotiate" };
-        lines.Add("Mechanisms: " + (mechTypes.Count == 0 ? "(none listed)" : string.Join(", ", mechTypes)));
-        AddIfPresent(lines, "Negotiation state", negotiationState);
+        var lines = new List<string> { SchemeNegotiateLine };
+        lines.Add(MechanismsPrefix + (mechTypes.Count == 0 ? "(none listed)" : string.Join(", ", mechTypes)));
+        AddIfPresent(lines, NegotiationStateLabel, negotiationState);
         lines.Add("Message: SPNEGO negotiation without a Kerberos token in this header");
         if (info.MechTypes.Count > 0)
         {
@@ -1253,7 +1261,7 @@ public static class AuthTokenDecoder
             Scheme = scheme,
             Status = AuthDecodeStatus.Malformed,
             Failure = failure,
-            Lines = ["Scheme: " + scheme, "Status: " + failure],
+            Lines = [SchemePrefix + scheme, "Status: " + failure],
         };
 
     private static string Truncate(string text, int max) => text.Length <= max ? text : text[..max] + "…";

@@ -26,7 +26,7 @@ internal static partial class LinuxEpollEngine
     private const string WriteDataTo = "write data to";
 
     /// <summary>Test seam that holds a write-ready edge until the connect wait has parked.</summary>
-    internal static ManualResetEventSlim? HoldWriteReadyForTest;
+    internal static ManualResetEventSlim? HoldWriteReadyForTest { get; set; }
 
     private static readonly System.Threading.Lock StartGate = new();
 
@@ -241,7 +241,11 @@ internal static partial class LinuxEpollEngine
             _cancel = CancelParked;
         }
 
-        private static void CancelParked(object? state) => ((Registration)state!)._reads.Cancel(((Registration)state!)._gate);
+        private static void CancelParked(object? state)
+        {
+            var registration = (Registration)state!;
+            registration._reads.Cancel(registration._gate);
+        }
 
         private static IOException DescribeReadError(int errno) => Io("read data from", errno);
 

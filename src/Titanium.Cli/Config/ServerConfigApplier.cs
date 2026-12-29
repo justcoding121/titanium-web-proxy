@@ -680,9 +680,9 @@ internal static class ServerConfigApplier
             options.ListenAddress = address;
         }
 
-        foreach (var host in config.BypassHosts ?? [])
+        foreach (var host in (config.BypassHosts ?? []).Where(h => !string.IsNullOrWhiteSpace(h)))
         {
-            if (!string.IsNullOrWhiteSpace(host)) options.BypassHosts.Add(host);
+            options.BypassHosts.Add(host);
         }
 
         options.Validate();
