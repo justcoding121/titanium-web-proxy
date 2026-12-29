@@ -48,8 +48,11 @@ public sealed class QuicConnectionFactoryFingerprintTests
 
         Assert.IsNull(factory.ManagedOptions(Platform()).FingerprintProfile);
         Assert.IsNull(proxy.ManagedFingerprintProfile());
-        // The TCP path returns null as well, so neither transport sends the captured hello.
-        Assert.IsNull(proxy.ManagedTlsOptions());
+        // The TCP path drops the captured hello too, while still carrying session tickets.
+        TlsStreamOptions? options = proxy.ManagedTlsOptions();
+        Assert.IsNotNull(options);
+        Assert.IsNull(options.FingerprintProfile);
+        Assert.IsNotNull(options.Tickets);
     }
 
     [TestMethod]

@@ -14,7 +14,7 @@ internal static class InboundBufferPool
 {
     internal const int BufferLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext;
 
-    internal const int MaxPooled = 64;
+    internal const int MaxPooled = 512;
 
     [ThreadStatic]
     private static byte[]? ThreadBuffer;

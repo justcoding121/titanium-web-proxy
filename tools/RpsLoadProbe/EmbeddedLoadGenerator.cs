@@ -375,7 +375,7 @@ internal static class EmbeddedLoadGenerator
     internal static bool ResolveAllowTlsResume(WorkloadOptions workload) =>
         workload.KeepAlive || workload.IsTlsResume;
 
-    private static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
+    internal static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
         bool pinOneConnection = false, WorkloadOptions? workload = null)
     {
         workload ??= WorkloadOptions.TinyGet;
@@ -428,9 +428,9 @@ internal static class EmbeddedLoadGenerator
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 // Avoid OCSP/CRL round-trips on every new-connection TLS request (Darwin especially).
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                // New-connection arms must be allowed to offer a resumption PSK, otherwise the
-                // h1tls-h1c-nc-resume row would silently measure the same handshake as nc-tiny.
-                AllowTlsResume = true,
+                // New-connection arms follow the workload: nc-resume offers a resumption PSK while
+                // nc-tiny disables it, otherwise both rows would silently measure the same handshake.
+                AllowTlsResume = allowTlsResume,
                 ClientCertificates = clientCertificates,
                 EnabledSslProtocols = ResolveSslProtocols(workload)
             }

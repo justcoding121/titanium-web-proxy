@@ -241,7 +241,9 @@ public sealed class ManagedStackFlagTests
             Assert.IsFalse(options.AllowManagedStackUnderFips);
 
             on.UseChromeFingerprintForManagedTls = false;
-            Assert.IsNull(on.ManagedTlsOptions());
+            TlsStreamOptions? withoutFingerprint = on.ManagedTlsOptions();
+            Assert.IsNotNull(withoutFingerprint);
+            Assert.IsNull(withoutFingerprint.FingerprintProfile);
             on.AllowManagedStackUnderFips = true;
             on.UseChromeFingerprintForManagedTls = true;
             TlsStreamOptions? both = on.ManagedTlsOptions();
@@ -252,7 +254,9 @@ public sealed class ManagedStackFlagTests
             Environment.SetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT", "0");
             using var off = new ProxyServer(false, false, false);
             Assert.IsFalse(off.UseChromeFingerprintForManagedTls);
-            Assert.IsNull(off.ManagedTlsOptions());
+            TlsStreamOptions? offOptions = off.ManagedTlsOptions();
+            Assert.IsNotNull(offOptions);
+            Assert.IsNull(offOptions.FingerprintProfile);
         }
         finally
         {
@@ -273,6 +277,20 @@ public sealed class ManagedStackFlagTests
             new AuthenticationException("The remote certificate was rejected by the provided RemoteCertificateValidationCallback.")));
         Assert.IsFalse(TcpConnectionFactory.IsLegacyCipherFailure(new TimeoutException("The handshake timed out.")));
         Assert.IsFalse(TcpConnectionFactory.IsLegacyCipherFailure(new IOException("An existing connection was forcibly closed.")));
+    }
+
+    [TestMethod]
+    public void ManagedTlsOptionsKeepsSessionTicketsWhenChromeFingerprintIsOff()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        proxy.UseChromeFingerprintForManagedTls = false;
+
+        TlsStreamOptions? options = proxy.ManagedTlsOptions();
+
+        Assert.IsNotNull(options);
+        Assert.IsNull(options.FingerprintProfile);
+        Assert.IsNotNull(options.Tickets);
+        Assert.AreSame(options.Tickets, proxy.ManagedTlsOptions()?.Tickets);
     }
 
     [TestMethod]

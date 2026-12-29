@@ -1,7 +1,10 @@
 using System.Net;
+using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
+using Titanium.Net.Http;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -75,6 +78,49 @@ internal static class SelfTest
         Check("nc-tiny and nc-resume must differ in resumption",
             EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsNewConnection())
             != EmbeddedLoadGenerator.ResolveAllowTlsResume(WorkloadOptions.ForTlsResume()), failures);
+
+        CheckHandlerTlsResumption(failures, managed: false);
+        CheckHandlerTlsResumption(failures, managed: true);
+    }
+
+    private static void CheckHandlerTlsResumption(List<string> failures, bool managed)
+    {
+        string? previous = Environment.GetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable,
+                managed ? "managed" : null);
+            WorkloadOptions tiny = WorkloadOptions.ForTlsNewConnection();
+            WorkloadOptions resume = WorkloadOptions.ForTlsResume();
+            using HttpMessageHandler tinyHandler = EmbeddedLoadGenerator.CreateHandler(
+                explicitProxyUrl: null, keepAlive: tiny.KeepAlive, workload: tiny);
+            using HttpMessageHandler resumeHandler = EmbeddedLoadGenerator.CreateHandler(
+                explicitProxyUrl: null, keepAlive: resume.KeepAlive, workload: resume);
+
+            string stack = managed ? "managed" : "sockets";
+            if (managed)
+            {
+                var tinyManaged = (TitaniumHttpHandler)tinyHandler;
+                var resumeManaged = (TitaniumHttpHandler)resumeHandler;
+                Check($"managed nc-tiny handler disables TLS resumption",
+                    !tinyManaged.AllowTlsResume && tinyManaged.SslOptions?.AllowTlsResume == false, failures);
+                Check($"managed nc-resume handler enables TLS resumption",
+                    resumeManaged.AllowTlsResume && resumeManaged.SslOptions?.AllowTlsResume == true, failures);
+            }
+            else
+            {
+                var tinySockets = (SocketsHttpHandler)tinyHandler;
+                var resumeSockets = (SocketsHttpHandler)resumeHandler;
+                Check($"{stack} nc-tiny handler disables TLS resumption",
+                    tinySockets.SslOptions.AllowTlsResume == false, failures);
+                Check($"{stack} nc-resume handler enables TLS resumption",
+                    resumeSockets.SslOptions.AllowTlsResume == true, failures);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, previous);
+        }
     }
 
     /// <summary>
