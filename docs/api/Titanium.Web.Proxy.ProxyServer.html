@@ -870,6 +870,37 @@ Default value is 20 seconds.</p>
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_CurrentHardwareLimits.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.HardwareLimits.cs/#L58">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_ProxyServer_CurrentHardwareLimits_" data-uid="Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits*"></a>
+  <h4 id="Titanium_Web_Proxy_ProxyServer_CurrentHardwareLimits" data-uid="Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits">CurrentHardwareLimits</h4>
+  <div class="markdown level1 summary"><p>The last probed effective hardware limits. Probes once on first read, without raising an event.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public EffectiveHardwareLimits CurrentHardwareLimits { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html">EffectiveHardwareLimits</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_CustomUpStreamProxyFailureFunc.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.CustomUpStreamProxyFailureFunc%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
@@ -1930,6 +1961,71 @@ since this instance was created.</p>
     <tbody>
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_HardwareLimitsProbe.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.HardwareLimits.cs/#L85">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_ProxyServer_HardwareLimitsProbe_" data-uid="Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe*"></a>
+  <h4 id="Titanium_Web_Proxy_ProxyServer_HardwareLimitsProbe" data-uid="Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe">HardwareLimitsProbe</h4>
+  <div class="markdown level1 summary"><p>Probe delegate used by <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits">RefreshHardwareLimits()</a>; replaceable in tests or custom hosts.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Func&lt;EffectiveHardwareLimits&gt; HardwareLimitsProbe { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-1">Func</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html">EffectiveHardwareLimits</a>&gt;</td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_HardwareLimitsRefreshInterval.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.HardwareLimits.cs/#L43">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_ProxyServer_HardwareLimitsRefreshInterval_" data-uid="Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval*"></a>
+  <h4 id="Titanium_Web_Proxy_ProxyServer_HardwareLimitsRefreshInterval" data-uid="Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval">HardwareLimitsRefreshInterval</h4>
+  <div class="markdown level1 summary"><p>How often the running proxy re-probes effective CPU and memory limits (Linux cgroup v2 quota, cpuset and
+memory limits bound by the runtime). Defaults to 30 seconds. <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan.zero">Zero</a> or
+<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.timeout.infinitetimespan">InfiniteTimeSpan</a> disables the background watcher; <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits">RefreshHardwareLimits()</a>
+still works on demand.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public TimeSpan HardwareLimitsRefreshInterval { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></td>
         <td></td>
       </tr>
     </tbody>
@@ -4785,7 +4881,7 @@ Connections still queued unaccepted on a closed socket are reset by the OS. Not 
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_Dispose.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.Dispose%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L558">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L560">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_Dispose_" data-uid="Titanium.Web.Proxy.ProxyServer.Dispose*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_Dispose" data-uid="Titanium.Web.Proxy.ProxyServer.Dispose">Dispose()</h4>
@@ -4801,7 +4897,7 @@ Connections still queued unaccepted on a closed socket are reset by the OS. Not 
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_Dispose_System_Boolean_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.Dispose(System.Boolean)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L564">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L566">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_Dispose_" data-uid="Titanium.Web.Proxy.ProxyServer.Dispose*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_Dispose_System_Boolean_" data-uid="Titanium.Web.Proxy.ProxyServer.Dispose(System.Boolean)">Dispose(bool)</h4>
@@ -4834,7 +4930,7 @@ protected virtual void Dispose(bool disposing)</code></pre>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_DrainAsync_System_TimeSpan_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.DrainAsync(System.TimeSpan)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L416">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L417">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_DrainAsync_" data-uid="Titanium.Web.Proxy.ProxyServer.DrainAsync*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_DrainAsync_System_TimeSpan_" data-uid="Titanium.Web.Proxy.ProxyServer.DrainAsync(System.TimeSpan)">DrainAsync(TimeSpan)</h4>
@@ -4988,6 +5084,39 @@ into this process.</p>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;</td>
         <td><p>The listening ports; empty before the listeners are bound.</p>
 </td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.HardwareLimits.cs/#L98">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits_" data-uid="Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits*"></a>
+  <h4 id="Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits" data-uid="Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits">RefreshHardwareLimits()</h4>
+  <div class="markdown level1 summary"><p>Re-probes effective hardware limits outside any hot-path lock, records the snapshot, and raises
+<a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsChanged">HardwareLimitsChanged</a> when the effective CPU count or memory ceiling changed. Returns true when
+the recorded snapshot changed.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool RefreshHardwareLimits()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
       </tr>
     </tbody>
   </table>
@@ -5586,7 +5715,7 @@ the endpoint stays TCP only and the exception propagates.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_Stop.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.Stop%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L451">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L452">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_Stop_" data-uid="Titanium.Web.Proxy.ProxyServer.Stop*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_Stop" data-uid="Titanium.Web.Proxy.ProxyServer.Stop">Stop()</h4>
@@ -5601,7 +5730,7 @@ the endpoint stays TCP only and the exception propagates.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_StopAcceptingNewConnections.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.StopAcceptingNewConnections%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L408">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L409">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_StopAcceptingNewConnections_" data-uid="Titanium.Web.Proxy.ProxyServer.StopAcceptingNewConnections*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_StopAcceptingNewConnections" data-uid="Titanium.Web.Proxy.ProxyServer.StopAcceptingNewConnections">StopAcceptingNewConnections()</h4>
@@ -5619,7 +5748,7 @@ connections are closed without a response before <a class="xref" href="Titanium.
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_StopAsync_System_Nullable_System_TimeSpan__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.StopAsync(System.Nullable%7BSystem.TimeSpan%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L464">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.Lifecycle.cs/#L465">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_ProxyServer_StopAsync_" data-uid="Titanium.Web.Proxy.ProxyServer.StopAsync*"></a>
   <h4 id="Titanium_Web_Proxy_ProxyServer_StopAsync_System_Nullable_System_TimeSpan__" data-uid="Titanium.Web.Proxy.ProxyServer.StopAsync(System.Nullable{System.TimeSpan})">StopAsync(TimeSpan?)</h4>
@@ -6162,6 +6291,37 @@ Handlers must not block; Inspector marshals to the UI thread.</p>
     <tbody>
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.eventhandler-1">EventHandler</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.html">DecryptFailureBypassEntry</a>&gt;</td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_ProxyServer_HardwareLimitsChanged.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/ProxyServer.HardwareLimits.cs/#L82">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_ProxyServer_HardwareLimitsChanged" data-uid="Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged">HardwareLimitsChanged</h4>
+  <div class="markdown level1 summary"><p>Raised when a re-probe observes a different <a class="xref" href="Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveCpuCount">EffectiveCpuCount</a> or
+<a class="xref" href="Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveMemoryBytes">EffectiveMemoryBytes</a>. Runs on the watcher or caller thread.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public event EventHandler&lt;HardwareLimitsChangedEventArgs&gt;? HardwareLimitsChanged</code></pre>
+  </div>
+  <h5 class="eventType">Event Type</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.eventhandler-1">EventHandler</a>&lt;<a class="xref" href="Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html">HardwareLimitsChangedEventArgs</a>&gt;</td>
         <td></td>
       </tr>
     </tbody>

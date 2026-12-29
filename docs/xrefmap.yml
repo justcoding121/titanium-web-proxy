@@ -3831,12 +3831,127 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.Exceptions.UpstreamProxyConnectException.StatusDescription
   nameWithType: UpstreamProxyConnectException.StatusDescription
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs
+  name: HardwareLimitsChangedEventArgs
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html
+  commentId: T:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs
+  nameWithType: HardwareLimitsChangedEventArgs
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.#ctor(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits,Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits)
+  name: HardwareLimitsChangedEventArgs(EffectiveHardwareLimits, EffectiveHardwareLimits)
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs__ctor_Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_
+  commentId: M:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.#ctor(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits,Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits)
+  name.vb: New(EffectiveHardwareLimits, EffectiveHardwareLimits)
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.HardwareLimitsChangedEventArgs(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits, Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits)
+  fullName.vb: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.New(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits, Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits)
+  nameWithType: HardwareLimitsChangedEventArgs.HardwareLimitsChangedEventArgs(EffectiveHardwareLimits, EffectiveHardwareLimits)
+  nameWithType.vb: HardwareLimitsChangedEventArgs.New(EffectiveHardwareLimits, EffectiveHardwareLimits)
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.#ctor*
+  name: HardwareLimitsChangedEventArgs
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs__ctor_
+  commentId: Overload:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.HardwareLimitsChangedEventArgs
+  fullName.vb: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.New
+  nameWithType: HardwareLimitsChangedEventArgs.HardwareLimitsChangedEventArgs
+  nameWithType.vb: HardwareLimitsChangedEventArgs.New
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current
+  name: Current
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs_Current
+  commentId: P:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current
+  nameWithType: HardwareLimitsChangedEventArgs.Current
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current*
+  name: Current
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs_Current_
+  commentId: Overload:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current
+  nameWithType: HardwareLimitsChangedEventArgs.Current
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous
+  name: Previous
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs_Previous
+  commentId: P:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous
+  nameWithType: HardwareLimitsChangedEventArgs.Previous
+- uid: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous*
+  name: Previous
+  href: api/Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.html#Titanium_Web_Proxy_HardwareLimitsChangedEventArgs_Previous_
+  commentId: Overload:Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous
+  nameWithType: HardwareLimitsChangedEventArgs.Previous
 - uid: Titanium.Web.Proxy.Helpers
   name: Titanium.Web.Proxy.Helpers
   href: api/Titanium.Web.Proxy.Helpers.html
   commentId: N:Titanium.Web.Proxy.Helpers
   fullName: Titanium.Web.Proxy.Helpers
   nameWithType: Titanium.Web.Proxy.Helpers
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+  name: EffectiveHardwareLimits
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html
+  commentId: T:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+  nameWithType: EffectiveHardwareLimits
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.#ctor(System.Int32,System.Int64)
+  name: EffectiveHardwareLimits(int, long)
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits__ctor_System_Int32_System_Int64_
+  commentId: M:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.#ctor(System.Int32,System.Int64)
+  name.vb: New(Integer, Long)
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveHardwareLimits(int, long)
+  fullName.vb: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.New(Integer, Long)
+  nameWithType: EffectiveHardwareLimits.EffectiveHardwareLimits(int, long)
+  nameWithType.vb: EffectiveHardwareLimits.New(Integer, Long)
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.#ctor*
+  name: EffectiveHardwareLimits
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits__ctor_
+  commentId: Overload:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveHardwareLimits
+  fullName.vb: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.New
+  nameWithType: EffectiveHardwareLimits.EffectiveHardwareLimits
+  nameWithType.vb: EffectiveHardwareLimits.New
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount
+  name: EffectiveCpuCount
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveCpuCount
+  commentId: P:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount
+  nameWithType: EffectiveHardwareLimits.EffectiveCpuCount
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount*
+  name: EffectiveCpuCount
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveCpuCount_
+  commentId: Overload:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount
+  nameWithType: EffectiveHardwareLimits.EffectiveCpuCount
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes
+  name: EffectiveMemoryBytes
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveMemoryBytes
+  commentId: P:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes
+  nameWithType: EffectiveHardwareLimits.EffectiveMemoryBytes
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes*
+  name: EffectiveMemoryBytes
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_EffectiveMemoryBytes_
+  commentId: Overload:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes
+  nameWithType: EffectiveHardwareLimits.EffectiveMemoryBytes
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe
+  name: Probe()
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_Probe
+  commentId: M:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe()
+  nameWithType: EffectiveHardwareLimits.Probe()
+- uid: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe*
+  name: Probe
+  href: api/Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.html#Titanium_Web_Proxy_Helpers_EffectiveHardwareLimits_Probe_
+  commentId: Overload:Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe
+  nameWithType: EffectiveHardwareLimits.Probe
 - uid: Titanium.Web.Proxy.Helpers.InstalledProxyCleanup
   name: InstalledProxyCleanup
   href: api/Titanium.Web.Proxy.Helpers.InstalledProxyCleanup.html
@@ -15098,6 +15213,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.ConnectionTimeOutSeconds
   nameWithType: ProxyServer.ConnectionTimeOutSeconds
+- uid: Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits
+  name: CurrentHardwareLimits
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_CurrentHardwareLimits
+  commentId: P:Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits
+  fullName: Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits
+  nameWithType: ProxyServer.CurrentHardwareLimits
+- uid: Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits*
+  name: CurrentHardwareLimits
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_CurrentHardwareLimits_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits
+  nameWithType: ProxyServer.CurrentHardwareLimits
 - uid: Titanium.Web.Proxy.ProxyServer.CustomUpStreamProxyFailureFunc
   name: CustomUpStreamProxyFailureFunc
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_CustomUpStreamProxyFailureFunc
@@ -15616,6 +15744,38 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.GlobalAdmissionRejectionCount
   nameWithType: ProxyServer.GlobalAdmissionRejectionCount
+- uid: Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged
+  name: HardwareLimitsChanged
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsChanged
+  commentId: E:Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged
+  fullName: Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged
+  nameWithType: ProxyServer.HardwareLimitsChanged
+- uid: Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe
+  name: HardwareLimitsProbe
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsProbe
+  commentId: P:Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe
+  fullName: Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe
+  nameWithType: ProxyServer.HardwareLimitsProbe
+- uid: Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe*
+  name: HardwareLimitsProbe
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsProbe_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe
+  nameWithType: ProxyServer.HardwareLimitsProbe
+- uid: Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval
+  name: HardwareLimitsRefreshInterval
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsRefreshInterval
+  commentId: P:Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval
+  fullName: Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval
+  nameWithType: ProxyServer.HardwareLimitsRefreshInterval
+- uid: Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval*
+  name: HardwareLimitsRefreshInterval
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_HardwareLimitsRefreshInterval_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval
+  nameWithType: ProxyServer.HardwareLimitsRefreshInterval
 - uid: Titanium.Web.Proxy.ProxyServer.Http3ClientConnectionCount
   name: Http3ClientConnectionCount
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_Http3ClientConnectionCount
@@ -16250,6 +16410,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.ProxySchemeAuthenticateFunc
   nameWithType: ProxyServer.ProxySchemeAuthenticateFunc
+- uid: Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits
+  name: RefreshHardwareLimits()
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits
+  commentId: M:Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits
+  fullName: Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits()
+  nameWithType: ProxyServer.RefreshHardwareLimits()
+- uid: Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits*
+  name: RefreshHardwareLimits
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_RefreshHardwareLimits_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits
+  nameWithType: ProxyServer.RefreshHardwareLimits
 - uid: Titanium.Web.Proxy.ProxyServer.RemoveDecryptFailureBypass(System.String)
   name: RemoveDecryptFailureBypass(string)
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_RemoveDecryptFailureBypass_System_String_
