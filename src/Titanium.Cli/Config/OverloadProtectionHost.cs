@@ -1,5 +1,6 @@
 using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.Configuration.Models;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Resilience;
 
 namespace Titanium.Cli.Config;
@@ -23,6 +24,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
     private readonly Func<EffectiveHardwareLimits> _probeHardwareLimits;
     private readonly System.Threading.Lock _gate = new();
     private volatile Settings? _settings;
+    private OverloadConfig? _lastConfig;
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private volatile bool _disposed;
@@ -35,6 +37,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
         _proxy = proxy;
         _warn = warn ?? (static _ => { });
         _probeHardwareLimits = probeHardwareLimits ?? EffectiveHardwareLimits.Probe;
+        _proxy.HardwareLimitsChanged += OnHardwareLimitsChanged;
     }
 
     /// <summary>Effective hardware limits captured by the last applied config; null while disabled.</summary>
@@ -102,6 +105,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
             }
 
             _settings = settings;
+            _lastConfig = config;
             if (_loop is null)
             {
                 var cts = new CancellationTokenSource();
@@ -114,6 +118,7 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
     private void StopLocked()
     {
         _settings = null;
+        _lastConfig = null;
         var cts = _cts;
         _cts = null;
         _loop = null;
@@ -214,8 +219,29 @@ internal sealed class OverloadProtectionHost : IAsyncDisposable
         return totalAvailable > 0 ? heapSizeBytes * 100.0 / totalAvailable : null;
     }
 
+    private void OnHardwareLimitsChanged(object? sender, HardwareLimitsChangedEventArgs e)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _settings is null || _lastConfig is null)
+            {
+                return;
+            }
+
+            try
+            {
+                _settings = Settings.From(_lastConfig, e.Current);
+            }
+            catch (Exception ex)
+            {
+                _warn("Overload protection: hardware-limit rescale failed: " + ex.Message);
+            }
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
+        _proxy.HardwareLimitsChanged -= OnHardwareLimitsChanged;
         lock (_gate)
         {
             _disposed = true;

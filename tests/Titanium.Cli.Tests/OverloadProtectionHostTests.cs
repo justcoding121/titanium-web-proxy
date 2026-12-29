@@ -3,6 +3,7 @@ using Titanium.Cli.Admin;
 using Titanium.Cli.Config;
 using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.Configuration.Models;
+using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Cli.Tests;
 

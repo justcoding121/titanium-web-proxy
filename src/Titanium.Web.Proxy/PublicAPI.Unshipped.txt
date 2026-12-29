@@ -1137,3 +1137,29 @@ Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.get -> 
 Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.set -> void
 Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.get -> bool
 Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.set -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Deconstruct(out int EffectiveCpuCount, out long EffectiveMemoryBytes) -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount.get -> int
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveCpuCount.init -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveHardwareLimits() -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveHardwareLimits(int EffectiveCpuCount, long EffectiveMemoryBytes) -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes.get -> long
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.EffectiveMemoryBytes.init -> void
+Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Equals(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits other) -> bool
+~override Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Equals(object obj) -> bool
+override Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.GetHashCode() -> int
+static Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.operator ==(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits left, Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits right) -> bool
+static Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.operator !=(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits left, Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits right) -> bool
+static Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.Probe() -> Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+~override Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits.ToString() -> string
+Titanium.Web.Proxy.HardwareLimitsChangedEventArgs
+Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Current.get -> Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.HardwareLimitsChangedEventArgs(Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits previous, Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits current) -> void
+Titanium.Web.Proxy.HardwareLimitsChangedEventArgs.Previous.get -> Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+Titanium.Web.Proxy.ProxyServer.CurrentHardwareLimits.get -> Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits
+Titanium.Web.Proxy.ProxyServer.HardwareLimitsChanged -> System.EventHandler<Titanium.Web.Proxy.HardwareLimitsChangedEventArgs!>?
+Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe.get -> System.Func<Titanium.Web.Proxy.Helpers.EffectiveHardwareLimits>!
+Titanium.Web.Proxy.ProxyServer.HardwareLimitsProbe.set -> void
+Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval.get -> System.TimeSpan
+Titanium.Web.Proxy.ProxyServer.HardwareLimitsRefreshInterval.set -> void
+Titanium.Web.Proxy.ProxyServer.RefreshHardwareLimits() -> bool

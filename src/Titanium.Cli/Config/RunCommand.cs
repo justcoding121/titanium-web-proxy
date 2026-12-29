@@ -374,10 +374,11 @@ internal static class RunCommand
                     getPlugins: () => pluginHost,
                     setPlugins: next => pluginHost = next,
                     scriptPipeline: scriptPipeline,
-                    stoppingToken: ct,
                     runningListeners: runningListeners,
                     managedStackOverride: managedStackOverride,
-                    linuxTransportOverride: linuxTransportOverride).ConfigureAwait(false);
+                    linuxTransportOverride: linuxTransportOverride,
+                    stoppingToken: ct,
+                    zoneOverride: zoneOverride).ConfigureAwait(false);
                 configHash = AdminHost.ComputeConfigHash(configPath);
                 AsyncConsole.WriteLine("Config reloaded.");
                 await AsyncConsole.FlushAsync().ConfigureAwait(false);
@@ -773,7 +774,8 @@ internal static class RunCommand
         Dictionary<ListenerKey, (ListenerConfig Config, ProxyEndPoint Endpoint)>? runningListeners = null,
         bool? managedStackOverride = null,
         LinuxTransportMode? linuxTransportOverride = null,
-        CancellationToken stoppingToken = default)
+        CancellationToken stoppingToken = default,
+        string? zoneOverride = null)
     {
         if (configEditGate is not null)
         {
@@ -827,7 +829,7 @@ internal static class RunCommand
         {
             geoIpHost?.Apply(null, startup: false, warn: AsyncConsole.WriteError);
         }
-        clusterManager.LocalZone = ResolveLocalZone(loaded.Config.Server, zoneOverride: null);
+        clusterManager.LocalZone = ResolveLocalZone(loaded.Config.Server, zoneOverride);
         var host = ConfigHosts.GetValue(clusterManager, static _ => new ProxyConfigHost());
         host.RememberAppliedClusters(clusterManager.Snapshot.Clusters.Values.ToList());
 
@@ -1570,7 +1572,8 @@ internal static class RunCommand
             return;
         }
 
-        var directory = certs.AcmeDirectory ?? Environment.GetEnvironmentVariable("TITANIUM_ACME_DIRECTORY");
+        var envDirectory = Environment.GetEnvironmentVariable("TITANIUM_ACME_DIRECTORY");
+        var directory = string.IsNullOrWhiteSpace(envDirectory) ? certs.AcmeDirectory : envDirectory;
         if (string.IsNullOrWhiteSpace(directory) &&
             string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_ACME_CERT_PATH")))
         {
