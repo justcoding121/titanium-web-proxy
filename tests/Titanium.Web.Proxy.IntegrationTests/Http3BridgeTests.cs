@@ -14,6 +14,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy.Models;
@@ -88,6 +89,74 @@ public class Http3BridgeTests
                 response?.Dispose();
             }
         }
+    }
+
+    private static (QuicHttp3OriginServer Origin, TcpListener V6, TcpListener V4) StartOriginWithTcpReservation()
+    {
+        const int maxAttempts = LoopbackPortPair.DefaultMaxAttempts;
+        Exception? lastFailure = null;
+        var tried = new HashSet<int>();
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            TcpListener? v6 = null;
+            TcpListener? v4 = null;
+            QuicHttp3OriginServer? origin = null;
+            try
+            {
+                int port;
+                if (attempt == 0)
+                {
+                    // TCP picks the port so it never lands in a Windows excluded port range
+                    // (Hyper-V / WinNAT), which rejects both TCP and UDP with WSAEACCES.
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    v6.Start();
+                    port = ((IPEndPoint)v6.LocalEndpoint).Port;
+                    tried.Add(port);
+                }
+                else
+                {
+                    port = NextUntriedLoopbackPort(tried);
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, port);
+                    v6.Start();
+                }
+
+                v4 = new TcpListener(IPAddress.Loopback, port);
+                v4.Start();
+                origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate, port);
+                return (origin, v6, v4);
+            }
+            catch (Exception ex) when (QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+            {
+                lastFailure = ex;
+                ReleaseBindAttempt(origin, v6, v4);
+            }
+            catch
+            {
+                ReleaseBindAttempt(origin, v6, v4);
+                throw;
+            }
+        }
+
+        throw new AssertFailedException(
+            $"Could not bind TCP and QUIC on the same loopback port after {maxAttempts} attempts." +
+            (lastFailure is null ? string.Empty : $" Last error: {lastFailure.GetType().Name}: {lastFailure.Message}"));
+    }
+
+    private static int NextUntriedLoopbackPort(HashSet<int> tried)
+    {
+        while (true)
+        {
+            var port = Random.Shared.Next(LoopbackPortPair.DynamicPortFloor, LoopbackPortPair.DynamicPortCeiling + 1);
+            if (tried.Add(port))
+                return port;
+        }
+    }
+
+    private static void ReleaseBindAttempt(QuicHttp3OriginServer? origin, TcpListener? v6, TcpListener? v4)
+    {
+        origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        v4?.Stop();
+        v6?.Stop();
     }
 
     [TestMethod]
@@ -621,36 +690,8 @@ public class Http3BridgeTests
 
         internal static QuicOriginWithTcpReservation Start(bool holdTcpConnections = false)
         {
-            for (var attempt = 1; ; attempt++)
-            {
-                TcpListener? v6 = null;
-                TcpListener? v4 = null;
-                QuicHttp3OriginServer? origin = null;
-                try
-                {
-                    // UDP picks the port. Windows hands out TCP ports in order, so starting from TCP
-                    // can walk through a block of ports that UDP already holds and use up every attempt.
-                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
-                    v6 = new TcpListener(IPAddress.IPv6Loopback, origin.Port);
-                    v6.Start();
-                    v4 = new TcpListener(IPAddress.Loopback, origin.Port);
-                    v4.Start();
-                    return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 }, holdTcpConnections);
-                }
-                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
-                {
-                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                    v6?.Stop();
-                    v4?.Stop();
-                }
-                catch
-                {
-                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                    v6?.Stop();
-                    v4?.Stop();
-                    throw;
-                }
-            }
+            var (origin, v6, v4) = StartOriginWithTcpReservation();
+            return new QuicOriginWithTcpReservation(origin, new[] { v6, v4 }, holdTcpConnections);
         }
 
         private async Task RefuseConnectionsAsync(TcpListener listener)
@@ -728,36 +769,8 @@ public class Http3BridgeTests
 
         internal static QuicOriginWithTcpFallback Start()
         {
-            for (var attempt = 1; ; attempt++)
-            {
-                TcpListener? v6 = null;
-                TcpListener? v4 = null;
-                QuicHttp3OriginServer? origin = null;
-                try
-                {
-                    // UDP picks the port. Windows hands out TCP ports in order, so starting from TCP
-                    // can walk through a block of ports that UDP already holds and use up every attempt.
-                    origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
-                    v6 = new TcpListener(IPAddress.IPv6Loopback, origin.Port);
-                    v6.Start();
-                    v4 = new TcpListener(IPAddress.Loopback, origin.Port);
-                    v4.Start();
-                    return new QuicOriginWithTcpFallback(origin, new[] { v6, v4 });
-                }
-                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
-                {
-                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                    v6?.Stop();
-                    v4?.Stop();
-                }
-                catch
-                {
-                    origin?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                    v6?.Stop();
-                    v4?.Stop();
-                    throw;
-                }
-            }
+            var (origin, v6, v4) = StartOriginWithTcpReservation();
+            return new QuicOriginWithTcpFallback(origin, new[] { v6, v4 });
         }
 
         private async Task AcceptConnectionsAsync(TcpListener listener)

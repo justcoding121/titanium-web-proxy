@@ -20,6 +20,9 @@ namespace Titanium.Quic.Tests;
 [DoNotParallelize]
 public sealed class QuicUdpOffloadTests
 {
+    private static readonly int[] ExpectedWidths = [4, 3, 1];
+    private static readonly int[] ExpectedLengths = [3, 2, 1];
+
     [TestCleanup]
     public void Cleanup()
     {
@@ -172,7 +175,8 @@ public sealed class QuicUdpOffloadTests
         // XNU struct msghdr_x: a pointer, a socklen_t, the iovec pointer aligned to 8, an int, then control, controllen, flags, and the
         // byte count the kernel writes back. arm64 and x64 Darwin agree on every offset, so one declaration serves both, and the probe
         // compiled against the real kernel header on a local Apple Silicon macOS runner reported exactly these numbers.
-        Assert.AreEqual(56, MacUdpNative.MessageHeaderX.Size);
+        int headerSize = MacUdpNative.MessageHeaderX.Size;
+        Assert.AreEqual(56, headerSize);
         Assert.AreEqual(56, Marshal.SizeOf<MacUdpNative.MessageHeaderX>());
         Assert.AreEqual(0, Offset<MacUdpNative.MessageHeaderX>(nameof(MacUdpNative.MessageHeaderX.Name)));
         Assert.AreEqual(8, Offset<MacUdpNative.MessageHeaderX>(nameof(MacUdpNative.MessageHeaderX.NameLength)));
@@ -193,7 +197,8 @@ public sealed class QuicUdpOffloadTests
     [TestMethod]
     public void IoVectorIsOnePointerAndOneLength()
     {
-        Assert.AreEqual(16, MacUdpNative.IoVector.Size);
+        int ioVectorSize = MacUdpNative.IoVector.Size;
+        Assert.AreEqual(16, ioVectorSize);
         Assert.AreEqual(16, Marshal.SizeOf<MacUdpNative.IoVector>());
         Assert.AreEqual(0, Offset<MacUdpNative.IoVector>(nameof(MacUdpNative.IoVector.Base)));
         Assert.AreEqual(8, Offset<MacUdpNative.IoVector>(nameof(MacUdpNative.IoVector.Length)));
@@ -203,33 +208,42 @@ public sealed class QuicUdpOffloadTests
     public void TheBatchCapsStayInsideOnePooledBucket()
     {
         // Every scratch the batch allocates is one shared-pool bucket or less, so a batch send or read never rents a large-object buffer.
-        Assert.AreEqual(65_536, MacUdpNative.BatchScratchBytes);
-        Assert.IsTrue(MacUdpNative.BatchScratchBytes <= 65_536);
-        Assert.AreEqual(32, MacUdpNative.MaximumBatch);
-        Assert.IsTrue(MacUdpNative.MaximumBatch > 1);
+        int scratchBytes = MacUdpNative.BatchScratchBytes;
+        int maximumBatch = MacUdpNative.MaximumBatch;
+        Assert.AreEqual(65_536, scratchBytes);
+        Assert.IsTrue(scratchBytes <= 65_536);
+        Assert.AreEqual(32, maximumBatch);
+        Assert.IsTrue(maximumBatch > 1);
         // A full flight of 1500-byte datagrams still fits the one bucket.
-        Assert.IsTrue(MacUdpNative.MaximumBatch * 1500 <= MacUdpNative.BatchScratchBytes);
+        Assert.IsTrue(maximumBatch * 1500 <= scratchBytes);
         // Each pinned scratch behind the batch is small: two header arrays and the payload, nothing near a large object.
-        Assert.AreEqual(MacUdpNative.MaximumBatch, MacUdpNative.Headers.Length);
-        Assert.AreEqual(MacUdpNative.MaximumBatch, MacUdpNative.Vectors.Length);
+        Assert.AreEqual(maximumBatch, MacUdpNative.Headers.Length);
+        Assert.AreEqual(maximumBatch, MacUdpNative.Vectors.Length);
     }
 
     [TestMethod]
     public void TheDarwinErrnosAndSizesMatchXnu()
     {
         // These are the values a probe compiled against the real Darwin headers reported on a local Apple Silicon macOS runner, and the ones the managed code uses.
-        Assert.AreEqual(4, MacUdpNative.Interrupted);
-        Assert.AreEqual(35, MacUdpNative.Again);
-        Assert.AreEqual(78, MacUdpNative.NoSystemCall);
-        Assert.AreEqual(102, MacUdpNative.NotSupported);
-        Assert.AreEqual(0x80, MacUdpNative.MessageDontWait);
-        Assert.AreEqual(16, MacUdpNative.AddressLengthV4);
-        Assert.AreEqual(28, MacUdpNative.AddressLengthV6);
-        Assert.AreEqual(MacUdp.Interrupted, MacUdpNative.Interrupted);
-        Assert.AreEqual(MacUdp.Again, MacUdpNative.Again);
-        Assert.AreEqual(MacUdp.MessageDontWait, MacUdpNative.MessageDontWait);
-        Assert.AreEqual(MacUdp.AddressLengthV4, MacUdpNative.AddressLengthV4);
-        Assert.AreEqual(MacUdp.AddressLengthV6, MacUdpNative.AddressLengthV6);
+        int interrupted = MacUdpNative.Interrupted;
+        int again = MacUdpNative.Again;
+        int noSystemCall = MacUdpNative.NoSystemCall;
+        int notSupported = MacUdpNative.NotSupported;
+        int messageDontWait = MacUdpNative.MessageDontWait;
+        int addressLengthV4 = MacUdpNative.AddressLengthV4;
+        int addressLengthV6 = MacUdpNative.AddressLengthV6;
+        Assert.AreEqual(4, interrupted);
+        Assert.AreEqual(35, again);
+        Assert.AreEqual(78, noSystemCall);
+        Assert.AreEqual(102, notSupported);
+        Assert.AreEqual(0x80, messageDontWait);
+        Assert.AreEqual(16, addressLengthV4);
+        Assert.AreEqual(28, addressLengthV6);
+        Assert.AreEqual(MacUdp.Interrupted, interrupted);
+        Assert.AreEqual(MacUdp.Again, again);
+        Assert.AreEqual(MacUdp.MessageDontWait, messageDontWait);
+        Assert.AreEqual(MacUdp.AddressLengthV4, addressLengthV4);
+        Assert.AreEqual(MacUdp.AddressLengthV6, addressLengthV6);
     }
 
     [TestMethod]
@@ -341,7 +355,7 @@ public sealed class QuicUdpOffloadTests
             Assert.IsFalse(wouldBlock);
             Assert.IsNotNull(seenHeaders);
             CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, seenPayload);
-            CollectionAssert.AreEqual(new[] { 4, 3, 1 }, seenWidths);
+            CollectionAssert.AreEqual(ExpectedWidths, seenWidths);
         }
         finally
         {
@@ -769,7 +783,7 @@ public sealed class QuicUdpOffloadTests
 
             int received = MacUdp.TryReceiveBatch(socket, storage, 512, 3, lengths, names, nameLengths);
             Assert.AreEqual(3, received);
-            CollectionAssert.AreEqual(new[] { 3, 2, 1 }, lengths);
+            CollectionAssert.AreEqual(ExpectedLengths, lengths);
             for (int i = 0; i < payloads.Length; i++)
             {
                 CollectionAssert.AreEqual(payloads[i], storage.AsSpan(i * 512, lengths[i]).ToArray(), "datagram " + i);
@@ -821,7 +835,7 @@ public sealed class QuicUdpOffloadTests
             // A source buffer narrower than one Darwin sockaddr carries no slot at all.
             Assert.AreEqual(-1, MacUdp.TryReceiveBatch(socket, new byte[2048], 512, 4, lengths, new byte[1], nameLengths));
             // No storage, no slice size, and no limit each ask for nothing.
-            Assert.AreEqual(-1, MacUdp.TryReceiveBatch(socket, new byte[0], 512, 4, lengths, new byte[4 * MacUdp.AddressLengthV6], nameLengths));
+            Assert.AreEqual(-1, MacUdp.TryReceiveBatch(socket, Array.Empty<byte>(), 512, 4, lengths, new byte[4 * MacUdp.AddressLengthV6], nameLengths));
             Assert.AreEqual(-1, MacUdp.TryReceiveBatch(socket, new byte[2048], 0, 4, lengths, new byte[4 * MacUdp.AddressLengthV6], nameLengths));
             Assert.AreEqual(-1, MacUdp.TryReceiveBatch(socket, new byte[2048], 512, 0, lengths, new byte[4 * MacUdp.AddressLengthV6], nameLengths));
             // Too few lengths, or too few source lengths, for the count.
@@ -1353,15 +1367,19 @@ public sealed class QuicUdpOffloadTests
     {
         // WSAEOPNOTSUPP (10045) and WSAENOPROTOOPT (10042) are the only answers that mean "this stack has no such option for this socket".
         // Anything else is a real failure and must not be read as a clean fallback.
-        Assert.AreEqual(10045, (int)SocketError.OperationNotSupported);
-        Assert.AreEqual(10042, (int)SocketError.ProtocolOption);
+        SocketError operationNotSupported = SocketError.OperationNotSupported;
+        SocketError protocolOption = SocketError.ProtocolOption;
+        Assert.AreEqual(10045, (int)operationNotSupported);
+        Assert.AreEqual(10042, (int)protocolOption);
         Assert.IsTrue(WindowsUdp.IsUnsupportedSegmentError(SocketError.OperationNotSupported));
         Assert.IsTrue(WindowsUdp.IsUnsupportedSegmentError(SocketError.ProtocolOption));
         Assert.IsFalse(WindowsUdp.IsUnsupportedSegmentError(SocketError.WouldBlock));
         Assert.IsFalse(WindowsUdp.IsUnsupportedSegmentError(SocketError.MessageSize));
         Assert.IsFalse(WindowsUdp.IsUnsupportedSegmentError(SocketError.SocketError));
-        Assert.AreEqual(65_507, WindowsUdp.MaximumSendBytes);
-        Assert.AreEqual(65_527, WindowsUdp.MaximumSendBytesV6);
+        int maximumSendBytes = WindowsUdp.MaximumSendBytes;
+        int maximumSendBytesV6 = WindowsUdp.MaximumSendBytesV6;
+        Assert.AreEqual(65_507, maximumSendBytes);
+        Assert.AreEqual(65_527, maximumSendBytesV6);
     }
 
     [TestMethod]

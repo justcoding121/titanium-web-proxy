@@ -11,7 +11,8 @@ public sealed class Http3DatagramSettingsTests
     [TestMethod]
     public void SettingsH3DatagramRoundTripsAsZeroOrOne()
     {
-        Assert.AreEqual(0x33UL, Http3SettingsId.H3Datagram);
+        ulong datagramSettingId = (ulong)Http3SettingsId.H3Datagram;
+        Assert.AreEqual(0x33UL, datagramSettingId);
 
         var enabled = new Http3Settings();
         enabled.SetEnableH3Datagram(true);
