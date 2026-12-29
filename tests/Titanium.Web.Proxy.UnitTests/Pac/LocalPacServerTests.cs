@@ -342,6 +342,9 @@ public class PacServerOptionsTests
 [TestClass]
 public class PacScriptGeneratorTests
 {
+    private static readonly string[] ExactAndSuffixAndCidrEntries = new[] { "exact.example", "*.suffix.example", ".dot.example", "10.0.0.0/8", "<local>", "*" };
+    private static readonly string[] NewlineAndSeparatorEntries = new[] { "a\nb", "c\u2028d" };
+    private static readonly string[] HostileBypassEntry = new[] { "evil\"; return \"DIRECT\"; //" };
     [TestMethod]
     public void Generate_RejectsBadInput()
     {
@@ -355,7 +358,7 @@ public class PacScriptGeneratorTests
     {
         // A bypass entry that tries to break out of its string literal and rewrite the script.
         var script = PacScriptGenerator.Generate("127.0.0.1", 8080,
-            new[] { "evil\"; return \"DIRECT\"; //" });
+            HostileBypassEntry);
 
         var evaluator = new PacScriptEvaluator(script, environment: new FakePacHostEnvironment());
         var directives = evaluator.Evaluate(new Uri("https://example.com/"));
@@ -367,7 +370,7 @@ public class PacScriptGeneratorTests
     [TestMethod]
     public void Generate_EscapesNewlinesAndUnicodeSeparators()
     {
-        var script = PacScriptGenerator.Generate("127.0.0.1", 8080, new[] { "a\nb", "c\u2028d" });
+        var script = PacScriptGenerator.Generate("127.0.0.1", 8080, NewlineAndSeparatorEntries);
         var evaluator = new PacScriptEvaluator(script, environment: new FakePacHostEnvironment());
         Assert.AreEqual(PacDirectiveKind.Proxy,
             evaluator.Evaluate(new Uri("https://example.com/"))[0].Kind);
@@ -389,7 +392,7 @@ public class PacScriptGeneratorTests
     public void Generate_ExactAndSuffixAndCidrEntries_AllReachTheScript()
     {
         var script = PacScriptGenerator.Generate("127.0.0.1", 8080,
-            new[] { "exact.example", "*.suffix.example", ".dot.example", "10.0.0.0/8", "<local>", "*" });
+            ExactAndSuffixAndCidrEntries);
 
         StringAssert.Contains(script, "exact.example");
         StringAssert.Contains(script, "suffix.example");

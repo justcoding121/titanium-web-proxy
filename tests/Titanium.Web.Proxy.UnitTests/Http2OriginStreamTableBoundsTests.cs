@@ -393,7 +393,7 @@ public class Http2OriginStreamTableBoundsTests
         foreach (var id in new[] { 1, 3, 5 })
         {
             Assert.IsTrue(TryGetDirect(connection, id, out _), $"direct stream {id} must remain tracked");
-            Assert.IsFalse(pending[id].WaitAsync().IsCompleted, $"direct stream {id} must not be failed");
+            Assert.IsFalse(pending[id].WaitAsync().AsTask().IsCompleted, $"direct stream {id} must not be failed");
         }
 
         foreach (var id in new[] { 7, 9 })

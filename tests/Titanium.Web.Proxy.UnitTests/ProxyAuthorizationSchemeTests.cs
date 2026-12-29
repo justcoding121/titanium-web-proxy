@@ -493,6 +493,7 @@ public class ProxyAuthorizationSchemeTests
 
         // At the limit exactly: base64 of 12000 bytes is 16000 characters.
         ProxyServer.EnforceTokenSize(new string('A', 16000), 12288, data);
+        Assert.AreEqual(0, data.Count, "an accepted token leaves the context untouched");
     }
 
     [TestMethod]

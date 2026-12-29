@@ -1,4 +1,4 @@
-﻿#pragma warning disable CA1416
+#pragma warning disable CA1416
 #pragma warning disable TWP001
 
 using System;
@@ -1006,7 +1006,7 @@ public sealed class H3OneThreadLoopHttpTests
             H3OneThreadHttpDriver.DumpHttpCounts();
             string text = File.ReadAllText(path + ".http");
             Assert.IsTrue(text.Contains("beforeWrite=", StringComparison.Ordinal), text);
-            Assert.IsTrue(H3OneThreadHttpDriver.HandoffReasons.Count > 0, "a POST records why the loop handed off");
+            Assert.IsFalse(H3OneThreadHttpDriver.HandoffReasons.IsEmpty, "a POST records why the loop handed off");
         }
         finally
         {
@@ -4653,7 +4653,7 @@ public sealed class H3OneThreadLoopHttpTests
             return true;
         }
 
-        private static Task ReadExactAsync(SslStream ssl, byte[] buffer, CancellationToken token) =>
+        private static Task<bool> ReadExactAsync(SslStream ssl, byte[] buffer, CancellationToken token) =>
             TryReadExactAsync(ssl, buffer, token);
     }
 

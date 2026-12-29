@@ -1181,7 +1181,9 @@ internal static partial class H2H1SessionlessFastPath
         {
             this.ownsBuffer = ownsBuffer;
             Buffer = buffer;
-            written.RunContinuationsAsynchronously = true;
+            // Completions are signalled outside every writer lock with socket ownership already released;
+            // resume the body pump inline instead of paying a thread-pool hop per written slot.
+            written.RunContinuationsAsynchronously = false;
         }
 
         /// <summary>The framed batch this slot currently owns, or <see langword="null" /> before its first rent.</summary>

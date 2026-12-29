@@ -41,6 +41,7 @@ namespace Titanium.Web.Proxy.UnitTests;
 [TestClass]
 public class Phase3OriginAuthAndDelegationTests
 {
+    private static readonly string[] ExpectedNormalizedWinAuthHosts = new[] { "a.corp.example", ".b.corp.example" };
     private const int AuthChallengeRoundLimit = 3;
 
     private static readonly BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -813,11 +814,17 @@ public class Phase3OriginAuthAndDelegationTests
     public void AuthDiagnostic_AThrowingSubscriberDoesNotFailTheSession()
     {
         using var proxy = new ProxyServer(false, false, false);
-        proxy.AuthDiagnostic += (_, _) => throw new InvalidOperationException("subscriber blew up");
+        var invoked = false;
+        proxy.AuthDiagnostic += (_, _) =>
+        {
+            invoked = true;
+            throw new InvalidOperationException("subscriber blew up");
+        };
 
         // Must not propagate: a diagnostic never fails the session it describes.
         proxy.RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.Http11Required, "origin.test",
             "downgraded"));
+        Assert.IsTrue(invoked, "the diagnostic was dispatched without escaping the subscriber failure");
     }
 
     [TestMethod]
@@ -928,7 +935,7 @@ public class Phase3OriginAuthAndDelegationTests
             WinAuthHosts = new[] { "https://A.Corp.Example:443/", "*.b.corp.example", "  ", "" }
         };
 
-        CollectionAssert.AreEquivalent(new[] { "a.corp.example", ".b.corp.example" },
+        CollectionAssert.AreEquivalent(ExpectedNormalizedWinAuthHosts,
             proxy.WinAuthHosts.ToArray());
     }
 
@@ -1548,6 +1555,10 @@ public class Phase3OriginAuthAndDelegationTests
 
         provider.Dispose();
         provider.Dispose(); // idempotent
+        var disposed = (int)typeof(WindowsKerberosDelegationProvider)
+            .GetField("disposed", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(provider)!;
+        Assert.AreEqual(1, disposed, "Dispose marks the provider disposed once");
     }
 
     [TestMethod]

@@ -55,11 +55,11 @@ public sealed class Commit9JH3ZeroAllocTests
         Assert.AreEqual(0, wrapped.StreamSendPending);
         Assert.AreEqual(0, wrapped.StreamSendUnsent);
         Assert.IsFalse(wrapped.ClientResetObserved);
-        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().AsTask().IsCompletedSuccessfully);
         wrapped.Dispose();
         Assert.AreEqual(0, wrapped.StreamSendPending);
         Assert.AreEqual(0, wrapped.StreamSendUnsent);
-        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().AsTask().IsCompletedSuccessfully);
     }
 
     [TestMethod]
@@ -93,7 +93,7 @@ public sealed class Commit9JH3ZeroAllocTests
         Assert.AreEqual(0, wrapped.StreamSendPending);
         Assert.AreEqual(0, wrapped.StreamSendUnsent);
         Assert.IsFalse(wrapped.ClientResetObserved);
-        Assert.IsTrue(wrapped.WaitForSendRoomAsync().IsCompletedSuccessfully);
+        Assert.IsTrue(wrapped.WaitForSendRoomAsync().AsTask().IsCompletedSuccessfully);
 
         await wrapped.WriteAsync(new byte[] { 9, 8, 7 }, cancel.Token);
         int pendingAfterWrite = wrapped.StreamSendPending;
@@ -775,7 +775,7 @@ public sealed class Commit9JH3ZeroAllocTests
         }
     }
 
-    private async Task AssertOriginReply(string? rawReply, string expected, string? contains = null)
+    private static async Task AssertOriginReply(string? rawReply, string expected, string? contains = null)
     {
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -983,6 +983,9 @@ public sealed class Commit9JH3ZeroAllocTests
             sizedCts.Dispose();
             hugeCts.Dispose();
         }
+
+        Assert.AreEqual(0, sized.ActiveStreamCountForTest);
+        Assert.AreEqual(0, huge.ActiveStreamCountForTest);
     }
 
     [TestMethod]
@@ -1039,6 +1042,8 @@ public sealed class Commit9JH3ZeroAllocTests
         var wide = new byte[5000];
         wide[0] = 0xFF;
         await OneShot(Frame(0x1, wide));
+        Assert.IsTrue(H3FlatRequestRunner.TryTake(out var spare));
+        H3FlatRequestRunner.ReturnUnused(spare);
     }
 
     private static async Task OneShot(byte[] bytes, bool scripted = false)
@@ -1267,6 +1272,7 @@ public sealed class Commit9JH3ZeroAllocTests
             connection.DispatchForTest(await Request("GET", port, atReadEnd: true), cts.Token);
             await Answer(listener, cts.Token, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\nhello\r\n0\r\n\r\n");
             await connection.DrainBackgroundForTest();
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         }
         finally
         {

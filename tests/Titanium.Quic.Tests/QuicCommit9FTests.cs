@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -26,17 +27,18 @@ public sealed class QuicCommit9FTests
         Assert.IsFalse(wait.TryCancel(CancellationToken.None));
         Assert.IsFalse(wait.TryFail(new InvalidOperationException("idle")));
 
-        ValueTask<ulong> first = wait.Arm();
+        short firstToken = TokenOf(wait.Arm());
         Assert.IsTrue(wait.IsArmed);
         Assert.IsFalse(wait.TryComplete(9) && wait.TryComplete(8));
-        Assert.AreEqual(9UL, await first);
-        Assert.AreEqual(9UL, first.GetAwaiter().GetResult());
+        Assert.AreEqual(9UL, await new ValueTask<ulong>(wait, firstToken));
+        Assert.AreEqual(9UL, await new ValueTask<ulong>(wait, firstToken));
 
         ValueTask<ulong> second = wait.Arm();
         Assert.IsTrue(wait.TryComplete(4));
         Assert.IsFalse(wait.TryComplete(5));
-        Assert.AreEqual(4UL, second.Result);
-        Assert.ThrowsExactly<InvalidOperationException>(() => first.GetAwaiter().GetResult());
+        Assert.AreEqual(4UL, await second);
+        ValueTask<ulong> stale = new(wait, firstToken);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await stale);
 
         using var cancel = new CancellationTokenSource();
         ValueTask<ulong> third = wait.Arm();
@@ -154,7 +156,7 @@ public sealed class QuicCommit9FTests
             };
             ValueTask<int> sync = sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
             Assert.IsTrue(sync.IsCompletedSuccessfully);
-            Assert.AreEqual(payload.Length, sync.Result);
+            Assert.AreEqual(payload.Length, await sync);
 
             LinuxUdp.Probe = (ReadOnlySpan<byte> _, IPEndPoint _, out int nativeSent) =>
             {
@@ -220,14 +222,14 @@ public sealed class QuicCommit9FTests
         Assert.IsTrue(server.SessionForTest.PendingPeerCount > 0);
         ValueTask<ManagedQuicStream> immediate = server.AcceptPeerInitiatedStreamAsync(CancellationToken.None);
         Assert.IsTrue(immediate.IsCompletedSuccessfully);
-        ManagedQuicStream acceptedQueue = immediate.Result;
+        ManagedQuicStream acceptedQueue = await immediate;
         Assert.AreEqual(QuicStreamType.Unidirectional, acceptedQueue.Type);
 
         ValueTask<ManagedQuicStream> waiting = server.AcceptPeerInitiatedStreamAsync(CancellationToken.None);
         Assert.IsFalse(waiting.IsCompleted);
-        Assert.ThrowsExactly<InvalidOperationException>(() => server.AcceptPeerInitiatedStreamAsync(CancellationToken.None));
+        Assert.ThrowsExactly<InvalidOperationException>(() => server.AcceptPeerInitiatedStreamAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult());
         using var other = new CancellationTokenSource();
-        Assert.ThrowsExactly<InvalidOperationException>(() => server.AcceptPeerInitiatedStreamAsync(other.Token));
+        Assert.ThrowsExactly<InvalidOperationException>(() => server.AcceptPeerInitiatedStreamAsync(other.Token).AsTask().GetAwaiter().GetResult());
         ManagedQuicStream next = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await next.WriteAsync("n"u8.ToArray(), cancel.Token);
         ManagedQuicStream acceptedWait = await waiting.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
@@ -329,6 +331,11 @@ public sealed class QuicCommit9FTests
         LinuxUdp.UseForcedErrno = false;
         LinuxUdp.ForcedErrno = 0;
     }
+
+    private static short TokenOf(ValueTask<ulong> value) =>
+        (short)typeof(ValueTask<ulong>)
+            .GetField("_token", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(value)!;
 
     private static X509Certificate2 Certificate()
     {

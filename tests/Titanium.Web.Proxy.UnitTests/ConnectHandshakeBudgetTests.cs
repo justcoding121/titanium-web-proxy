@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -153,7 +153,7 @@ public class ConnectHandshakeBudgetTests
             () => Interlocked.Increment(ref closed), "host", 443, TimeSpan.FromSeconds(30), "30s");
 
         clientCts.Cancel();
-        var exception = await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => awaiting);
+        var exception = await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => awaiting);
         Assert.AreEqual(1, closed, exception.ToString());
         await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsFalse(budget.Expired);
@@ -175,7 +175,7 @@ public class ConnectHandshakeBudgetTests
             () => throw new InvalidOperationException("close failed"), "host", 443,
             TimeSpan.FromSeconds(30), "30s");
         clientCts.Cancel();
-        await Assert.ThrowsExceptionAsync<TaskCanceledException>(() => awaiting);
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => awaiting);
 
         gate.SetResult();
         try
@@ -290,7 +290,7 @@ public class ConnectHandshakeBudgetTests
         var handshake = Task.Delay(Timeout.InfiniteTimeSpan, budget.Token);
         var closed = 0;
 
-        var exception = await Assert.ThrowsExceptionAsync<Titanium.Web.Proxy.Exceptions.ProxyTimeoutException>(() =>
+        var exception = await Assert.ThrowsExactlyAsync<Titanium.Web.Proxy.Exceptions.ProxyTimeoutException>(() =>
             ConnectHandshakeBudget.AwaitHandshakeAsync(handshake, budget,
                 () => Interlocked.Increment(ref closed),
                 "127.0.0.1", 443, timeout, "50ms"));

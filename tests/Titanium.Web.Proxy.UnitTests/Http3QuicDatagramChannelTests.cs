@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -23,8 +23,8 @@ public class Http3QuicDatagramChannelTests
     [TestMethod]
     public void Encode_RejectsAStreamIdThatIsNotANonNegativeMultipleOfFour()
     {
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => Http3QuicDatagramChannel.Encode(-4, [1]));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => Http3QuicDatagramChannel.Encode(2, [1]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => Http3QuicDatagramChannel.Encode(-4, [1]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => Http3QuicDatagramChannel.Encode(2, [1]));
     }
 
     [TestMethod]
