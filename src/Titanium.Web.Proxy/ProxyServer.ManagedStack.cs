@@ -262,11 +262,6 @@ public partial class ProxyServer
 
     internal TlsStreamOptions? ManagedTlsOptions()
     {
-        if (!_allowManagedStackUnderFips && !_useChromeFingerprintForManagedTls)
-        {
-            return null;
-        }
-
         return new TlsStreamOptions
         {
             AllowManagedStackUnderFips = _allowManagedStackUnderFips,
