@@ -705,14 +705,14 @@ public sealed class QuicReadHandoffTests
         var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         session.AddStream(stream);
 
+        byte[] buffer = new byte[16];
+        ValueTask<int> read = stream.ReadAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted);
+
         Span<byte> frame = stackalloc byte[24];
         var reset = new QuicFrame { Kind = QuicFrameKind.ResetStream, StreamId = 0, ErrorCode = 7, Limit = 0 };
         int written = QuicFrameWriter.Write(in reset, default, frame);
         core.InjectApplicationPayload(frame[..written]);
-
-        byte[] buffer = new byte[16];
-        ValueTask<int> read = stream.ReadAsync(buffer, CancellationToken.None);
-        Assert.IsFalse(read.IsCompleted);
 
         byte[]? spare = null;
         Assert.IsTrue(stream.TryPrePull(core, 0, ref spare, out bool consumed, out ManagedQuicStream.ReadOp? woken, out long newOffset, out bool countPositive));
