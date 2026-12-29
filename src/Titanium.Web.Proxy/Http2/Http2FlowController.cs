@@ -370,8 +370,8 @@ internal sealed class Http2FlowController
 
                 try
                 {
-                    await new ValueTask<bool>(waiter, version).AsTask()
-                        .WaitAsync(reservationTimeout, cancellationToken).ConfigureAwait(false);
+                    using var arm = waiter.Arm(reservationTimeout, cancellationToken);
+                    await new ValueTask<bool>(waiter, version).ConfigureAwait(false);
                     // The waker dropped this node from the pending list before signalling it.
                     recyclable = true;
                 }
@@ -443,14 +443,46 @@ internal sealed class Http2FlowController
     private sealed class CreditWaiter : IValueTaskSource<bool>
     {
         private ManualResetValueTaskSourceCore<bool> core;
+        private long currentArm;
+        private int completion;
 
         public CreditWaiter() => core.RunContinuationsAsynchronously = true;
 
         public short Version => core.Version;
 
-        public void Reset() => core.Reset();
+        public void Reset()
+        {
+            Interlocked.Increment(ref currentArm);
+            core.Reset();
+            Volatile.Write(ref completion, 0);
+        }
 
-        public void Signal() => core.SetResult(true);
+        public bool TrySignal()
+        {
+            if (Interlocked.CompareExchange(ref completion, 1, 0) != 0)
+                return false;
+            core.SetResult(true);
+            return true;
+        }
+
+        public IDisposable Arm(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            var arm = new WaitArm(this, Interlocked.Increment(ref currentArm));
+            arm.Arm(timeout, cancellationToken);
+            return arm;
+        }
+
+        public bool TryFail(long armId, Exception exception)
+        {
+            if (Volatile.Read(ref currentArm) != armId)
+                return false;
+            if (Interlocked.CompareExchange(ref completion, 2, 0) != 0)
+                return false;
+            core.SetException(exception);
+            return true;
+        }
+
+        public void Signal() => TrySignal();
 
         public bool GetResult(short token) => core.GetResult(token);
 
@@ -458,5 +490,43 @@ internal sealed class Http2FlowController
 
         public void OnCompleted(Action<object?> continuation, object? state, short token,
             ValueTaskSourceOnCompletedFlags flags) => core.OnCompleted(continuation, state, token, flags);
+
+        private sealed class WaitArm : IDisposable
+        {
+            private readonly CreditWaiter waiter;
+            private readonly long id;
+            private Timer? timer;
+            private CancellationTokenRegistration registration;
+
+            public WaitArm(CreditWaiter waiter, long id)
+            {
+                this.waiter = waiter;
+                this.id = id;
+            }
+
+            public void Arm(TimeSpan timeout, CancellationToken cancellationToken)
+            {
+                timer = new Timer(static state =>
+                {
+                    var arm = (WaitArm)state!;
+                    arm.waiter.TryFail(arm.id, new TimeoutException());
+                }, this, timeout, Timeout.InfiniteTimeSpan);
+                if (cancellationToken.CanBeCanceled)
+                {
+                    registration = cancellationToken.UnsafeRegister(static (state, token) =>
+                    {
+                        var arm = (WaitArm)state!;
+                        arm.waiter.TryFail(arm.id,
+                            new TaskCanceledException("HTTP/2 flow-control wait was canceled.", null, token));
+                    }, this);
+                }
+            }
+
+            public void Dispose()
+            {
+                timer?.Dispose();
+                registration.Dispose();
+            }
+        }
     }
 }

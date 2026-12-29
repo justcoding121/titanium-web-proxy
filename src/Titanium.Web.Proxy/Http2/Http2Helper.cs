@@ -262,7 +262,7 @@ namespace Titanium.Web.Proxy.Http2
             var connectionAdvertisesConnect = ExtendedConnectProtocols.ConnectionAdvertisesConnect(
                 enableRfc8441, advertisesConnectProtocol);
             var connectionState = new Http2ConnectionState(connectionId, cancellationTokenSource,
-                resourceLimits.MaxConcurrentStreamsPerConnection,
+                Math.Min(resourceLimits.MaxConcurrentStreamsPerConnection, 64),
                 resourceLimits.MaxDeferredOutboundBytesPerStream,
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;

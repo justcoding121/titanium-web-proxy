@@ -50,6 +50,9 @@ internal static partial class H2H1SessionlessFastPath
     /// </summary>
     internal const int StreamingBodyThresholdBytes = 1024 * 1024;
 
+    /// <summary>Largest array that still stays in the small-object heap (no LOH rent).</summary>
+    internal const int MaxSohBytes = 65_536;
+
     internal static bool AllowsStaleRetry(string method) =>
         method is "GET" or "HEAD" or "DELETE" or "OPTIONS";
 
@@ -229,7 +232,8 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         var chunked = !endStream && decoded.ContentLength < 0;
-        var streaming = !endStream && (chunked || decoded.ContentLength > StreamingBodyThresholdBytes);
+        var streaming = !endStream && (chunked || decoded.ContentLength > StreamingBodyThresholdBytes
+            || RequestExceedsSoh(decoded));
 
         Http2StreamState state;
         if (endStream)
@@ -336,10 +340,7 @@ internal static partial class H2H1SessionlessFastPath
                     throw new IOException("HTTP/1 origin request was not encoded.");
                 if (wire.Length < wireLen + body.Length)
                 {
-                    var bigger = ArrayPool<byte>.Shared.Rent(wireLen + body.Length);
-                    wire.AsSpan(0, wireLen).CopyTo(bigger);
-                    ArrayPool<byte>.Shared.Return(wire);
-                    wire = bigger;
+                    throw new IOException("HTTP/1 origin request was not encoded within the small-object-heap limit.");
                 }
 
                 body.CopyTo(wire.AsSpan(wireLen));
@@ -1524,6 +1525,18 @@ internal static partial class H2H1SessionlessFastPath
         }
     }
 
+    private static bool RequestExceedsSoh(H2H1DecodedRequest decoded)
+    {
+        if (decoded.ContentLength <= 0)
+            return false;
+        var overhead = decoded.Method.Length + decoded.PathLength + decoded.AuthorityLength
+            + decoded.LineLength + 256;
+        return overhead + decoded.ContentLength > MaxSohBytes;
+    }
+
+    private static int SohRent(int requested) =>
+        Math.Min(Math.Max(requested, 128), MaxSohBytes);
+
     private readonly struct Wired
     {
         public byte[] Buffer { get; init; }
@@ -1538,7 +1551,7 @@ internal static partial class H2H1SessionlessFastPath
         var path = decoded.PathSpan;
         var authority = decoded.AuthoritySpan;
         var cap = method.Length + path.Length + authority.Length + decoded.LineLength + body.Length + reserveTail + 96;
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(cap, 128));
+        var buffer = ArrayPool<byte>.Shared.Rent(SohRent(cap));
         var written = 0;
         written += Encoding.ASCII.GetBytes(method, buffer.AsSpan(written));
         buffer[written++] = (byte)' ';
@@ -1604,7 +1617,8 @@ internal static partial class H2H1SessionlessFastPath
                 clientIp, trusted, decoded.Authority, authority.Length > 0);
             if (!requestPatch.IsEmpty)
             {
-                var dest = ArrayPool<byte>.Shared.Rent(headLength + requestPatch.EstimateExtra() + body.Length + 32);
+                var dest = ArrayPool<byte>.Shared.Rent(
+                    SohRent(headLength + requestPatch.EstimateExtra() + body.Length + 32));
                 var spliced = requestPatch.Write(dest, buffer.AsSpan(0, headLength), headLength, body, body.Length, 0);
                 if (spliced >= 0)
                 {
@@ -1620,7 +1634,14 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (buffer.Length < written + body.Length)
             {
-                var bigger = ArrayPool<byte>.Shared.Rent(written + body.Length);
+                var bigger = ArrayPool<byte>.Shared.Rent(SohRent(written + body.Length));
+                if (bigger.Length < written + body.Length)
+                {
+                    ArrayPool<byte>.Shared.Return(bigger);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    throw new IOException("HTTP/1.1 request exceeds the small-object-heap limit.");
+                }
+
                 buffer.AsSpan(0, written).CopyTo(bigger);
                 ArrayPool<byte>.Shared.Return(buffer);
                 buffer = bigger;

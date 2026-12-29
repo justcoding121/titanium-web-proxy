@@ -433,7 +433,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         var reader = channel.Reader;
         try
         {
-            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
             {
                 await OwnSocketAsync().ConfigureAwait(false);
                 try

@@ -1804,6 +1804,29 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task KnownLengthPost_SixtyFourKiBStreamsWithoutAnOversizedWireRent()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true, ReadContentLengthBody = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        const int total = 64 * 1024;
+        var started = harness.Try(Encode(
+            (":method", "POST"), (":scheme", "https"), (":path", "/up"), (":authority", "localhost"),
+            ("content-length", total.ToString())), 1, false);
+        Assert.IsNotNull(started);
+        var body = await WaitForInboundBody(harness, 1);
+        Assert.IsTrue(body.IsStreaming,
+            "headers + 64 KiB body exceeds one small-object-heap rent, so the request must stream");
+        var payload = new byte[total];
+        Array.Fill(payload, (byte)'p');
+        Assert.IsTrue(body.TryAppend(payload, true));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(total, origin.BodyBytes);
+        Assert.AreEqual(1, origin.Accepted);
+    }
+
+    [TestMethod]
     public async Task KnownLengthPost_StreamsBodyIncrementallyBeforeEndStream()
     {
         await using var origin = new ScriptedOrigin { KeepOpen = true, ReadContentLengthBody = true };

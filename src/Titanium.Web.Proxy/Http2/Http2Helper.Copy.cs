@@ -684,14 +684,39 @@ namespace Titanium.Web.Proxy.Http2
                         // payload at that offset so a full-window send stamps the header in place and
                         // hands this exact buffer to the frame writer (no second payload copy).
                         const int framePrefix = Http2FrameIntake.FrameHeaderPrefix;
-                        var payloadRented = length > 0
-                            ? ArrayPool<byte>.Shared.Rent(framePrefix + length)
-                            : Array.Empty<byte>();
-                        if (length > 0 && !await intake.ReadFramedPayloadAsync(payloadRented, length, cancellationToken))
+                        var alignedFrame = TlsAlignedDataFrame(remoteSettings.MaxFrameSize);
+                        var splitPayload = length > alignedFrame;
+                        byte[] payloadSource;
+                        int payloadOffset;
+                        bool sourceOwned;
+                        if (length == 0)
                         {
-                            ArrayPool<byte>.Shared.Return(payloadRented);
-                            await TrySendGracefulGoAwayAsync();
-                            return;
+                            payloadSource = Array.Empty<byte>();
+                            payloadOffset = 0;
+                            sourceOwned = false;
+                        }
+                        else if (splitPayload)
+                        {
+                            payloadSource = buffer;
+                            payloadOffset = 0;
+                            sourceOwned = false;
+                            if (!await intake.ReadExactAsync(buffer, 0, length, cancellationToken))
+                            {
+                                await TrySendGracefulGoAwayAsync();
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            payloadSource = ArrayPool<byte>.Shared.Rent(framePrefix + length);
+                            payloadOffset = framePrefix;
+                            sourceOwned = true;
+                            if (!await intake.ReadFramedPayloadAsync(payloadSource, length, cancellationToken))
+                            {
+                                ArrayPool<byte>.Shared.Return(payloadSource);
+                                await TrySendGracefulGoAwayAsync();
+                                return;
+                            }
                         }
 
                         // The forwarded wire frame never carries the PADDED flag (EnqueueWireFrame and the
@@ -704,11 +729,11 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             // RFC 9113 §6.1: a padded frame needs the pad-length octet and padding no longer
                             // than the rest of the payload; anything else is a connection error.
-                            if (!Http2DataFrame.TryUnpad(payloadRented, framePrefix, length, out forwardLength,
+                            if (!Http2DataFrame.TryUnpad(payloadSource, payloadOffset, length, out forwardLength,
                                     out var padFrameSizeError))
                             {
-                                if (length > 0)
-                                    ArrayPool<byte>.Shared.Return(payloadRented);
+                                if (sourceOwned)
+                                    ArrayPool<byte>.Shared.Return(payloadSource);
                                 ReportException(logger, new ProxyHttpException(
                                     "HTTP/2 protocol error: DATA frame padding exceeds the frame payload.", null, null));
                                 await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input);
@@ -723,8 +748,8 @@ namespace Titanium.Web.Proxy.Http2
                         // client's own END_STREAM be the single finalize.
                         if (isClient && RequestHalfIsDead(compressedDataState))
                         {
-                            if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                            if (sourceOwned)
+                                ArrayPool<byte>.Shared.Return(payloadSource);
                             if (!dataEndStream && length > 0)
                                 await GrantStreamCreditAsync(creditStreamId, length);
                             if (dataEndStream && CloseOnClientEndStream(compressedDataState))
@@ -738,8 +763,33 @@ namespace Titanium.Web.Proxy.Http2
                             continue;
                         }
 
+                        var totalForward = forwardLength;
+                        if (!dataEndStream && length > totalForward)
+                            await GrantStreamCreditAsync(creditStreamId, length - totalForward);
+                        var chunkForwardLength = 0;
+                        for (var chunkStart = 0; chunkStart < totalForward || (totalForward == 0 && chunkStart == 0);
+                             chunkStart += Math.Max(chunkForwardLength, 1))
+                        {
+                        chunkForwardLength = totalForward == 0 ? 0 : Math.Min(alignedFrame, totalForward - chunkStart);
+                        var chunkEndStream = dataEndStream && chunkStart + chunkForwardLength >= totalForward;
+                        byte[] chunkRented;
+                        if (sourceOwned && totalForward <= alignedFrame)
+                        {
+                            chunkRented = payloadSource;
+                            sourceOwned = false;
+                        }
+                        else
+                        {
+                            chunkRented = chunkForwardLength > 0
+                                ? ArrayPool<byte>.Shared.Rent(framePrefix + chunkForwardLength)
+                                : Array.Empty<byte>();
+                            if (chunkForwardLength > 0)
+                                payloadSource.AsSpan(payloadOffset + chunkStart, chunkForwardLength)
+                                    .CopyTo(chunkRented.AsSpan(framePrefix));
+                        }
+                        var chunkSourceLength = chunkForwardLength;
                         // Padding was stripped above, so the forwarded frame is plain DATA and may be split freely.
-                        var reserveBytes = forwardLength;
+                        var reserveBytes = chunkForwardLength;
 
                         // Never await ReserveAsync on either DATA direction: parking the shared frame
                         // reader HOL-blocks WINDOW_UPDATE (early-response / duplex H2↔H2: client
@@ -753,22 +803,22 @@ namespace Titanium.Web.Proxy.Http2
                         if (sendDeferred.PendingCount(wireStreamId) > 0)
                         {
                             var parked = false;
-                            if (forwardLength == 0 && !dataEndStream)
+                            if (chunkForwardLength == 0 && !chunkEndStream)
                             {
                                 // nothing to forward
                             }
                             else
                             {
-                                var toEnqueue = forwardLength > 0
-                                    ? payloadRented
+                                var toEnqueue = chunkForwardLength > 0
+                                    ? chunkRented
                                     : ArrayPool<byte>.Shared.Rent(1);
-                                var ownedPayload = forwardLength > 0;
+                                var ownedPayload = chunkForwardLength > 0;
                                 if (!sendDeferred.TryEnqueue(wireStreamId, toEnqueue,
-                                        forwardLength > 0 ? framePrefix : 0, forwardLength, dataEndStream))
+                                        chunkForwardLength > 0 ? framePrefix : 0, chunkForwardLength, chunkEndStream))
                                 {
                                     ArrayPool<byte>.Shared.Return(toEnqueue);
                                     if (ownedPayload)
-                                        payloadRented = Array.Empty<byte>(); // already returned
+                                        chunkRented = Array.Empty<byte>(); // already returned
                                     ReportException(logger, new ProxyHttpException(
                                         DeferredDataQueueCapExceededMessage, null, null));
                                     await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
@@ -776,18 +826,18 @@ namespace Titanium.Web.Proxy.Http2
                                 }
                                 else
                                 {
-                                    parked = forwardLength > 0;
+                                    parked = chunkForwardLength > 0;
                                     if (ownedPayload)
-                                        payloadRented = Array.Empty<byte>(); // ownership transferred
+                                        chunkRented = Array.Empty<byte>(); // ownership transferred
                                 }
                             }
 
-                            if (length > 0 && payloadRented.Length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
-                            var immediateCredit = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (chunkRented.Length > 0)
+                                ArrayPool<byte>.Shared.Return(chunkRented);
+                            var immediateCredit = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, 0);
                             if (immediateCredit > 0)
                                 await GrantStreamCreditAsync(creditStreamId, immediateCredit);
-                            var fallbackCredit = CompressedStreamFallbackCredit(dataEndStream, parked, forwardLength, 0,
+                            var fallbackCredit = CompressedStreamFallbackCredit(chunkEndStream, parked, chunkForwardLength, 0,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (fallbackCredit > 0)
                                 await GrantStreamCreditAsync(creditStreamId, fallbackCredit);
@@ -799,32 +849,32 @@ namespace Titanium.Web.Proxy.Http2
                         var reserved = sendFlow.TryReservePartial(wireStreamId, reserveBytes);
                         if (reserved == reserveBytes)
                         {
-                            if (forwardLength == 0)
+                            if (chunkForwardLength == 0)
                             {
-                                EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, dataEndStream, wireStreamId,
+                                EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, chunkEndStream, wireStreamId,
                                     dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             }
                             else
                             {
                                 // Header + payload already share this buffer. Single-frame drains write it
                                 // straight through; a coalesce of several frames is the only later copy.
-                                Http2DataFrame.WriteHeader(payloadRented, forwardLength, dataEndStream, wireStreamId);
-                                var wireLen = framePrefix + forwardLength;
+                                Http2DataFrame.WriteHeader(chunkRented, chunkForwardLength, chunkEndStream, wireStreamId);
+                                var wireLen = framePrefix + chunkForwardLength;
                                 if (dedicatedWriter != null)
-                                    dedicatedWriter.EnqueueRented(payloadRented, wireLen);
+                                    dedicatedWriter.EnqueueRented(chunkRented, wireLen);
                                 else
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
-                                        payloadRented, wireLen);
-                                payloadRented = Array.Empty<byte>();
+                                        chunkRented, wireLen);
+                                chunkRented = Array.Empty<byte>();
                             }
 
-                            if (length > 0 && payloadRented.Length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
-                            MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
-                            var fullImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, forwardLength);
+                            if (chunkRented.Length > 0)
+                                ArrayPool<byte>.Shared.Return(chunkRented);
+                            MarkCompressedClosedIfFullySent(chunkEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
+                            var fullImmediate = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, chunkForwardLength);
                             if (fullImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, fullImmediate);
-                            var fullFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, forwardLength,
+                            var fullFallback = CompressedStreamFallbackCredit(chunkEndStream, false, chunkForwardLength, chunkForwardLength,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (fullFallback > 0)
                                 await GrantStreamCreditAsync(creditStreamId, fullFallback);
@@ -835,15 +885,15 @@ namespace Titanium.Web.Proxy.Http2
                             // the remainder - it would be copied again when it drains anyway - instead of
                             // copying the head, so the head is framed in place in the buffer that already holds
                             // it and the parked remainder drains with its own header stamped in place too.
-                            var rem = forwardLength - reserved;
+                            var rem = chunkForwardLength - reserved;
                             var remainder = ArrayPool<byte>.Shared.Rent(framePrefix + rem);
-                            payloadRented.AsSpan(framePrefix + reserved, rem).CopyTo(remainder.AsSpan(framePrefix));
+                            chunkRented.AsSpan(framePrefix + reserved, rem).CopyTo(remainder.AsSpan(framePrefix));
                             var parked = false;
-                            if (!sendDeferred.TryEnqueue(wireStreamId, remainder, framePrefix, rem, dataEndStream))
+                            if (!sendDeferred.TryEnqueue(wireStreamId, remainder, framePrefix, rem, chunkEndStream))
                             {
                                 ArrayPool<byte>.Shared.Return(remainder);
-                                ArrayPool<byte>.Shared.Return(payloadRented);
-                                payloadRented = Array.Empty<byte>();
+                                ArrayPool<byte>.Shared.Return(chunkRented);
+                                chunkRented = Array.Empty<byte>();
                                 ReportException(logger, new ProxyHttpException(
                                     DeferredDataQueueCapExceededMessage, null, null));
                                 await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
@@ -852,67 +902,67 @@ namespace Titanium.Web.Proxy.Http2
                             else
                             {
                                 parked = true;
-                                Http2DataFrame.WriteHeader(payloadRented, reserved, false, wireStreamId);
+                                Http2DataFrame.WriteHeader(chunkRented, reserved, false, wireStreamId);
                                 var wireLen = framePrefix + reserved;
                                 if (dedicatedWriter != null)
-                                    dedicatedWriter.EnqueueRented(payloadRented, wireLen);
+                                    dedicatedWriter.EnqueueRented(chunkRented, wireLen);
                                 else
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
-                                        payloadRented, wireLen);
-                                payloadRented = Array.Empty<byte>();
+                                        chunkRented, wireLen);
+                                chunkRented = Array.Empty<byte>();
                             }
 
-                            var partialImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, reserved);
+                            var partialImmediate = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, reserved);
                             if (partialImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, partialImmediate);
-                            var partialFallback = CompressedStreamFallbackCredit(dataEndStream, parked, forwardLength, reserved,
+                            var partialFallback = CompressedStreamFallbackCredit(chunkEndStream, parked, chunkForwardLength, reserved,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (partialFallback > 0)
                                 await GrantStreamCreditAsync(creditStreamId, partialFallback);
                         }
-                        else if (forwardLength == 0 && dataEndStream)
+                        else if (chunkForwardLength == 0 && chunkEndStream)
                         {
                             // Empty (or all-padding) END_STREAM DATA — still needs a frame on the wire (no window cost).
                             EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, true, wireStreamId,
                                 dedicatedWriter, isClient, connectionState, outputWriteLock, output);
-                            if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
-                            MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
+                            if (chunkRented.Length > 0)
+                                ArrayPool<byte>.Shared.Return(chunkRented);
+                            MarkCompressedClosedIfFullySent(chunkEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
                         }
-                        else if (forwardLength == 0)
+                        else if (chunkForwardLength == 0)
                         {
                             // Empty (or all-padding) non-END_STREAM DATA — nothing to forward.
-                            if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
-                            var emptyImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (chunkRented.Length > 0)
+                                ArrayPool<byte>.Shared.Return(chunkRented);
+                            var emptyImmediate = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, 0);
                             if (emptyImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, emptyImmediate);
-                            var emptyFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, 0,
+                            var emptyFallback = CompressedStreamFallbackCredit(chunkEndStream, false, chunkForwardLength, 0,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (emptyFallback > 0)
                                 await GrantStreamCreditAsync(creditStreamId, emptyFallback);
                         }
-                        else if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, framePrefix, forwardLength, dataEndStream))
+                        else if (!sendDeferred.TryEnqueue(wireStreamId, chunkRented, framePrefix, chunkForwardLength, chunkEndStream))
                         {
-                            ArrayPool<byte>.Shared.Return(payloadRented);
+                            ArrayPool<byte>.Shared.Return(chunkRented);
                             ReportException(logger, new ProxyHttpException(
                                 DeferredDataQueueCapExceededMessage, null, null));
                             await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                             connectionState.RemoveStream(dataStreamId);
-                            var rejectedImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            var rejectedImmediate = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, 0);
                             if (rejectedImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, rejectedImmediate);
-                            var rejectedFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, 0,
+                            var rejectedFallback = CompressedStreamFallbackCredit(chunkEndStream, false, chunkForwardLength, 0,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (rejectedFallback > 0)
                                 await GrantStreamCreditAsync(creditStreamId, rejectedFallback);
                         }
                         else
                         {
-                            var parkedImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            var parkedImmediate = CompressedStreamImmediateCredit(chunkEndStream, chunkSourceLength, chunkForwardLength, 0);
                             if (parkedImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, parkedImmediate);
-                            var parkedFallback = CompressedStreamFallbackCredit(dataEndStream, true, forwardLength, 0,
+                            var parkedFallback = CompressedStreamFallbackCredit(chunkEndStream, true, chunkForwardLength, 0,
                                 wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
                             if (parkedFallback > 0)
                                 await GrantStreamCreditAsync(creditStreamId, parkedFallback);
@@ -920,6 +970,7 @@ namespace Titanium.Web.Proxy.Http2
 
                         RedrainIfParked(originReceiveLeg, dedicatedWriter, wireStreamId, dataStreamId,
                             sendDeferred, sendFlow, connectionState, isClient, onAfterResponse, logger);
+                        }
                         continue;
                     }
 
@@ -930,7 +981,8 @@ namespace Titanium.Web.Proxy.Http2
                 }
 
                 var unchangedHeaders = originReceiveLeg == null
-                    && Http2UnchangedHeaderFrame.IsEligible(type, flags, length, remoteSettings.MaxFrameSize,
+                    && Http2UnchangedHeaderFrame.IsEligible(type, flags, length,
+                        TlsAlignedDataFrame(remoteSettings.MaxFrameSize),
                         compressedRelaySchemeOverride.Length > 0, pendingHeaderBlock != null);
                 if (unchangedHeaders)
                 {
