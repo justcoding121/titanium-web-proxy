@@ -63,6 +63,10 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
     internal bool HandshakeCompleted => _session.Handshake.IsCompletedSuccessfully;
 
+    internal bool IsClosed => _session.IsClosed;
+
+    internal void TrimIdle() => _session.TrimIdle();
+
     /// <summary>The largest datagram this connection sends now: 1200 until a path-MTU probe is acknowledged.</summary>
     internal int PathMtu => _session.PathMtu;
 

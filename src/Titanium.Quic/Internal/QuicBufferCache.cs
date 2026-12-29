@@ -274,9 +274,17 @@ internal sealed class QuicBufferCache
     /// Returns every slot above the retained floor to the shared pool. Called when a connection closes, so its slab does not
     /// outlive it while the process keeps running.
     /// </summary>
-    internal void Trim()
+    internal void Trim() => TrimSmallTo(RetainedSmallSlots);
+
+    /// <summary>
+    /// Returns every pooled slot to the shared pool, including the small-slot retained floor. Called when a connection is
+    /// closed or goes idle, so a connection that will not send again keeps no slab, stream buffer, or drain buffer alive.
+    /// </summary>
+    internal void TrimAll() => TrimSmallTo(0);
+
+    private void TrimSmallTo(int floor)
     {
-        while (_smallCount > RetainedSmallSlots)
+        while (_smallCount > floor)
         {
             byte[]? buffer = _small[--_smallCount];
             _small[_smallCount] = null;

@@ -338,6 +338,8 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         var remaining = connection.ReleaseStream();
         if (connection.IsClosed && remaining <= 0)
             return connection.DisposeAsync();
+        if (remaining <= 0)
+            connection.TrimIdle();
 
         return default;
     }

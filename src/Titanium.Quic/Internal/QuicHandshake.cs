@@ -157,6 +157,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool _disposed;
 
+    private bool _closedResourcesReleased;
+
     private int _sentInitial;
 
     private int _sentHandshake;
@@ -985,6 +987,62 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int StopsDelivered => _flow.StopsDelivered;
 
+    /// <summary>Releases the connection's send, loss, flow, and buffer resources once a closed connection has drained its last close packet and holds no in-flight flight slices.</summary>
+    internal void ReleaseAfterClose()
+    {
+        if (!IsClosed || _stagedCount > 0 || _flightHolds > 0)
+        {
+            return;
+        }
+
+        ReleaseClosedResources();
+    }
+
+    /// <summary>Releases pooled send buffers and the flight buffer when the connection is idle, so a reused connection can rent them again on its next send.</summary>
+    internal void TrimIdle()
+    {
+        if (IsClosed || _stagedCount > 0 || _flightHolds > 0)
+        {
+            return;
+        }
+
+        if (_flight is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_flight);
+            _flight = null;
+            _flightUsed = 0;
+        }
+
+        _buffers.TrimAll();
+    }
+
+    /// <summary>Test hook. True once <see cref="ReleaseAfterClose"/> or <see cref="Dispose"/> released the closed resources.</summary>
+    internal bool ClosedResourcesReleasedForTest => _closedResourcesReleased;
+
+    /// <summary>Test hook. True while the connection still holds its shared flight buffer.</summary>
+    internal bool FlightBufferRetainedForTest => _flight is not null;
+
+    private void ReleaseClosedResources()
+    {
+        if (_closedResourcesReleased)
+        {
+            return;
+        }
+
+        _closedResourcesReleased = true;
+        ReleaseStaged();
+        _loss.ReleaseRemaining();
+        _flow.Discard();
+        if (_flight is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_flight);
+            _flight = null;
+            _flightUsed = 0;
+        }
+
+        _buffers.TrimAll();
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -1007,15 +1065,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _zeroRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
         CryptographicOperations.ZeroMemory(_openPlain);
-        ReleaseStaged();
-        _loss.ReleaseRemaining();
-        _flow.Discard();
-        if (_flight is not null)
-        {
-            ArrayPool<byte>.Shared.Return(_flight);
-            _flight = null;
-        }
-
+        ReleaseClosedResources();
         if (_stageScratch is not null)
         {
             CryptographicOperations.ZeroMemory(_stageScratch);
@@ -1023,9 +1073,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _stageScratch = null;
         }
 
-        // The slab does not outlive the connection: surplus slots go back to the shared pool and only the retained
-        // floor stays, which is what an immediate reconnect on the same object would need.
-        _buffers.Trim();
+        _buffers.TrimAll();
         for (int i = 0; i < _heldApplication.Count; i++)
         {
             CryptographicOperations.ZeroMemory(_heldApplication[i].Payload);

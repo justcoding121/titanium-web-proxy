@@ -452,6 +452,17 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal void TrimIdle()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.TrimIdle();
+            }
+        }
+    }
+
     internal bool IsClosing => Volatile.Read(ref _faults)?.ForceClosing == true || _disposed || IsClosed || _stop.IsCancellationRequested;
 
     /// <summary>Test hook. Treats this session as closing without disposing it.</summary>
@@ -1023,6 +1034,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
         if (_core.IsClosed)
         {
+            _core.ReleaseAfterClose();
             // Every parked read has to observe the close, and none of them may take the gate to learn it.
             Volatile.Write(ref _alive, 0);
             MarkAllClosedLocked(_directWakes);
@@ -1579,6 +1591,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 ObserveHandshake();
                 if (_core.IsClosed)
                 {
+                    _core.ReleaseAfterClose();
                     // An idle timeout and a stateless reset both land here. The loop's next pass sees the flag and wakes every
                     // parked read through NotifyStreams, which is where a close is published to them without the gate.
                     Volatile.Write(ref _alive, 0);
@@ -1779,6 +1792,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.Close(errorCode < 0 ? 0 : (ulong)errorCode);
+            _core.ReleaseAfterClose();
             Volatile.Write(ref _alive, 0);
             FailPeerWaiter();
             ReleaseStreamCreditWaiters();
@@ -4385,6 +4399,11 @@ internal sealed class QuicConnectionSession : IDisposable
             _core.EndFlightSend();
         }
 
+        if (_core.IsClosed)
+        {
+            _core.ReleaseAfterClose();
+        }
+
         if (_disposed)
         {
             Interlocked.Exchange(ref _actorState, ActorIdle);
@@ -5266,6 +5285,14 @@ internal sealed class QuicConnectionSession : IDisposable
             catch (SocketException)
             {
                 // A socket error during shutdown is the close itself.
+            }
+        }
+
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.ReleaseAfterClose();
             }
         }
     }

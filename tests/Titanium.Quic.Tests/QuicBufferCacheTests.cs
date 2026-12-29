@@ -256,11 +256,70 @@ public sealed class QuicBufferCacheTests
         Assert.IsTrue(core.TryStageTransmit(path, new byte[1180]));
         Assert.AreEqual(0, core.Buffers.CountForTest, "the staged buffer is held, not free");
 
-        // Closing returns every staged buffer to the slab, which then trims to its floor. Neither the staged buffer nor
-        // the release went through the shared pool, which is what took the send path off the allocator.
+        // Closing returns every staged buffer to the slab, which then trims all the way to zero. Neither the staged
+        // buffer nor the release went through the shared pool, which is what took the send path off the allocator.
         core.Dispose();
-        Assert.IsTrue(core.Buffers.CountForTest >= 1, "the closed connection kept the slot it released");
-        Assert.IsTrue(core.Buffers.CountForTest <= 16, "and trimmed the rest");
+        Assert.AreEqual(0, core.Buffers.CountForTest, "a disposed connection returns every slab slot");
+    }
+
+    [TestMethod]
+    public void TrimAllReturnsEverySlotIncludingTheRetainedFloorAndIsIdempotent()
+    {
+        var cache = new QuicBufferCache();
+        byte[][] small = new byte[4][];
+        for (int i = 0; i < small.Length; i++)
+        {
+            small[i] = cache.Rent(QuicBufferCache.SmallBytes);
+        }
+
+        for (int i = 0; i < small.Length; i++)
+        {
+            cache.Return(small[i]);
+        }
+
+        cache.Return(cache.Rent(QuicBufferCache.LargeBytes));
+        byte[][] stream = new byte[2][];
+        for (int i = 0; i < stream.Length; i++)
+        {
+            stream[i] = cache.RentStream(QuicBufferCache.StreamBytes);
+        }
+
+        for (int i = 0; i < stream.Length; i++)
+        {
+            cache.ReturnStream(stream[i]);
+        }
+
+        byte[][] drain = new byte[2][];
+        for (int i = 0; i < drain.Length; i++)
+        {
+            drain[i] = cache.RentDrain();
+        }
+
+        for (int i = 0; i < drain.Length; i++)
+        {
+            cache.ReturnDrain(drain[i]);
+        }
+
+        cache.ReturnSpans(cache.RentSpans());
+        Assert.AreEqual(5, cache.CountForTest);
+        Assert.AreEqual(2, cache.StreamPoolCountForTest);
+        Assert.AreEqual(2, cache.DrainPoolCountForTest);
+        Assert.AreEqual(1, cache.SpanPoolCountForTest);
+
+        cache.TrimAll();
+        Assert.AreEqual(0, cache.CountForTest, "TrimAll drops the small-slot floor and the large slots");
+        Assert.AreEqual(0, cache.StreamPoolCountForTest);
+        Assert.AreEqual(0, cache.DrainPoolCountForTest);
+        Assert.AreEqual(0, cache.SpanPoolCountForTest);
+
+        cache.TrimAll();
+        Assert.AreEqual(0, cache.CountForTest);
+        Assert.AreEqual(0, cache.StreamPoolCountForTest);
+        Assert.AreEqual(0, cache.DrainPoolCountForTest);
+
+        Assert.AreEqual(QuicBufferCache.SmallBytes, cache.Rent(QuicBufferCache.SmallBytes).Length);
+        Assert.AreEqual(QuicBufferCache.StreamBytes, cache.RentStream(QuicBufferCache.StreamBytes).Length);
+        Assert.AreEqual(QuicBufferCache.DrainBytes, cache.RentDrain().Length);
     }
 
     [TestMethod]

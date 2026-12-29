@@ -179,7 +179,9 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     ///     <see langword="true" /> if the connection has been closed by the remote or is otherwise
     ///     unusable. Quick check using the QUIC connection state (not a round-trip).
     /// </summary>
-    internal bool IsClosed => _disposed || _disposalScheduled != 0;
+    internal bool IsClosed => _disposed || _disposalScheduled != 0 || (_managed?.IsClosed ?? false);
+
+    internal void TrimIdle() => _managed?.TrimIdle();
 
     /// <summary>
     ///     Opens a new bidirectional HTTP/3 request stream on this QUIC connection.
