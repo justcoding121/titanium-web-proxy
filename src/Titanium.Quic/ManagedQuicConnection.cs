@@ -153,6 +153,17 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         }
         catch
         {
+            try
+            {
+                session.Close(0);
+                using var closeBudget = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                await session.FlushAsync(closeBudget.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // The peer learns of the abort from the close timeout if the best-effort close cannot be sent.
+            }
+
             await session.StopAsync().ConfigureAwait(false);
             session.Dispose();
             throw;

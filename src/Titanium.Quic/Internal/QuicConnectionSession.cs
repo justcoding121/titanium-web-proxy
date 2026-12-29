@@ -129,6 +129,10 @@ internal sealed class QuicConnectionSession : IDisposable
     // listener uses it to keep an O(1) lower bound on the earliest deadline across its connections.
     private Action<long>? _nextTimeoutObserver;
 
+    // Optional observer run once when the session is disposed. The listener uses it to drop the connection from its
+    // tracking map immediately instead of waiting for a timeout tick that may never come.
+    private Action? _disposedObserver;
+
     // Client receive loop only. A server session is covered by the listener timer.
     private QuicDeadlineWake? _wake;
 
@@ -1757,6 +1761,8 @@ internal sealed class QuicConnectionSession : IDisposable
     // The listener attaches an observer so it can keep an O(1) lower bound on the earliest deadline across its
     // connections. Set once before the session is shared, so the read in PublishNextTimeoutLocked sees it.
     internal void SetNextTimeoutObserver(Action<long>? observer) => Volatile.Write(ref _nextTimeoutObserver, observer);
+
+    internal void SetDisposedObserver(Action observer) => Volatile.Write(ref _disposedObserver, observer);
 
     // Test hook. Sets the published deadline directly so a listener test can drive the cached-minimum logic without a
     // live handshake.
@@ -5018,6 +5024,19 @@ internal sealed class QuicConnectionSession : IDisposable
         if (OwnedLoop is { } loop)
         {
             loop.NotifyDisposed();
+        }
+
+        Action? disposed = Interlocked.Exchange(ref _disposedObserver, null);
+        if (disposed is not null)
+        {
+            try
+            {
+                disposed();
+            }
+            catch (Exception)
+            {
+                // The listener must not keep a disposed connection only because its removal callback failed.
+            }
         }
 
         _stop.Dispose();
