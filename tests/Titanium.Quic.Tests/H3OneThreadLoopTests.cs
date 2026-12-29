@@ -678,7 +678,12 @@ public sealed partial class H3OneThreadLoopTests
             await EchoOnce(pair);
         }
 
-        await Task.Delay(400);
+        DateTime giveUp = DateTime.UtcNow.AddSeconds(20);
+        while (listener.ConnectionCountForTest != 0 && DateTime.UtcNow < giveUp)
+        {
+            await Task.Delay(20);
+        }
+
         Assert.AreEqual(0, listener.ConnectionCountForTest, "closed connections must leave the listener map, left=" + listener.ConnectionCountForTest);
     }
 
