@@ -46,6 +46,8 @@ internal sealed class H2H1InlineShard : IDisposable
     private readonly H2H1InlineOriginPool originPool;
     private readonly List<Slot> slots = new();
     private readonly Dictionary<int, Slot> byDescriptor = new();
+    private readonly Action? onConnectionClosed;
+    private readonly object gate = new();
     private bool disposed;
 
     internal H2H1InlineShard(
@@ -57,7 +59,8 @@ internal sealed class H2H1InlineShard : IDisposable
         int connectTimeoutMilliseconds = 10_000,
         int maxConnections = 1024,
         Func<long>? nowMilliseconds = null,
-        int originPoolCapacity = H2H1InlineOriginPool.DefaultCapacity)
+        int originPoolCapacity = H2H1InlineOriginPool.DefaultCapacity,
+        Action? onConnectionClosed = null)
     {
         this.ops = ops ?? throw new ArgumentNullException(nameof(ops));
         this.originAddress = originAddress ?? throw new ArgumentNullException(nameof(originAddress));
@@ -67,6 +70,7 @@ internal sealed class H2H1InlineShard : IDisposable
         this.connectTimeoutMilliseconds = connectTimeoutMilliseconds;
         this.maxConnections = maxConnections;
         this.nowMilliseconds = nowMilliseconds ?? ReadClock;
+        this.onConnectionClosed = onConnectionClosed;
         originPool = new H2H1InlineOriginPool(originPoolCapacity, descriptor =>
         {
             byDescriptor.Remove(descriptor);
@@ -83,22 +87,34 @@ internal sealed class H2H1InlineShard : IDisposable
     private static long ReadClock() => Environment.TickCount64;
 
     /// <summary>Number of active loops owned by this shard.</summary>
-    internal int Count => slots.Count;
+    internal int Count
+    {
+        get
+        {
+            lock (gate)
+            {
+                return slots.Count;
+            }
+        }
+    }
 
     /// <summary>Loops currently owned by this shard (snapshot for tests and drain sweeps).</summary>
     internal IReadOnlyList<H2H1InlineLoop> Loops
     {
         get
         {
-            var result = new List<H2H1InlineLoop>(slots.Count);
-            for (var i = 0; i < slots.Count; i++)
+            lock (gate)
             {
-                var loop = slots[i].Loop;
-                if (loop is not null)
-                    result.Add(loop);
-            }
+                var result = new List<H2H1InlineLoop>(slots.Count);
+                for (var i = 0; i < slots.Count; i++)
+                {
+                    var loop = slots[i].Loop;
+                    if (loop is not null)
+                        result.Add(loop);
+                }
 
-            return result;
+                return result;
+            }
         }
     }
 
@@ -108,6 +124,14 @@ internal sealed class H2H1InlineShard : IDisposable
     ///     buffer, or epoll registration fails; on false the caller keeps the connection on the session path.
     /// </summary>
     internal bool OfferTls(int clientDescriptor, H1InlineTlsHandoff handoff)
+    {
+        lock (gate)
+        {
+            return OfferTlsCore(clientDescriptor, handoff);
+        }
+    }
+
+    private bool OfferTlsCore(int clientDescriptor, H1InlineTlsHandoff handoff)
     {
         if (disposed || clientDescriptor < 0 || slots.Count >= maxConnections)
             return false;
@@ -164,7 +188,7 @@ internal sealed class H2H1InlineShard : IDisposable
 
             if (!ops.Register(clientDescriptor, LinuxEpollNative.EpollIn))
             {
-                RemoveSlot(slot);
+                RemoveSlot(slot, notify: false);
                 return false;
             }
 
@@ -175,7 +199,7 @@ internal sealed class H2H1InlineShard : IDisposable
         {
             if (slot.Loop is not null)
             {
-                RemoveSlot(slot);
+                RemoveSlot(slot, notify: false);
             }
             else
             {
@@ -190,6 +214,14 @@ internal sealed class H2H1InlineShard : IDisposable
 
     /// <summary>Dispatches one epoll readiness event to the loop owning <paramref name="descriptor" />.</summary>
     internal void Dispatch(int descriptor, bool read, bool write)
+    {
+        lock (gate)
+        {
+            DispatchCore(descriptor, read, write);
+        }
+    }
+
+    private void DispatchCore(int descriptor, bool read, bool write)
     {
         if (disposed || !byDescriptor.TryGetValue(descriptor, out var slot))
             return;
@@ -234,14 +266,27 @@ internal sealed class H2H1InlineShard : IDisposable
     ///     Timeout for the shard's next <c>epoll_wait</c>: the nearest armed origin-dial deadline, capped at the
     ///     1000 ms sweep ceiling, or -1 when no dial is pending.
     /// </summary>
-    internal int NextTimeoutMilliseconds(long now) =>
-        sweep.NextTimeoutMilliseconds(now, tunnelDrainsPending: false);
+    internal int NextTimeoutMilliseconds(long now)
+    {
+        lock (gate)
+        {
+            return sweep.NextTimeoutMilliseconds(now, tunnelDrainsPending: false);
+        }
+    }
 
     /// <summary>
     ///     Reactor timeout tick: expires loops whose origin-dial connect deadline passed. Returns the number of
     ///     expired dials.
     /// </summary>
     internal int SweepDeadlines(long now)
+    {
+        lock (gate)
+        {
+            return SweepDeadlinesCore(now);
+        }
+    }
+
+    private int SweepDeadlinesCore(long now)
     {
         var expired = 0;
         for (var i = slots.Count - 1; i >= 0; i--)
@@ -273,8 +318,13 @@ internal sealed class H2H1InlineShard : IDisposable
     }
 
     /// <summary>Applies the loop's current interest bits to the client and origin epoll registrations.</summary>
-    internal void ApplyInterestForTests(int clientDescriptor) =>
-        ApplyInterest(byDescriptor[clientDescriptor]);
+    internal void ApplyInterestForTests(int clientDescriptor)
+    {
+        lock (gate)
+        {
+            ApplyInterest(byDescriptor[clientDescriptor]);
+        }
+    }
 
     private void ApplyInterest(Slot slot)
     {
@@ -317,9 +367,9 @@ internal sealed class H2H1InlineShard : IDisposable
             sweep.Track(current);
     }
 
-    private void RemoveSlot(Slot slot)
+    private void RemoveSlot(Slot slot, bool notify = true)
     {
-        slots.Remove(slot);
+        var removed = slots.Remove(slot);
         RemoveMapping(slot, slot.Client);
         if (slot.Origin >= 0)
             RemoveMapping(slot, slot.Origin);
@@ -334,6 +384,8 @@ internal sealed class H2H1InlineShard : IDisposable
         var loop = slot.Loop;
         slot.Loop = null;
         loop?.Dispose();
+        if (notify && removed)
+            onConnectionClosed?.Invoke();
     }
 
     private void RemoveMapping(Slot slot, int descriptor)
@@ -347,13 +399,16 @@ internal sealed class H2H1InlineShard : IDisposable
 
     public void Dispose()
     {
-        if (disposed)
-            return;
+        lock (gate)
+        {
+            if (disposed)
+                return;
 
-        disposed = true;
-        for (var i = slots.Count - 1; i >= 0; i--)
-            RemoveSlot(slots[i]);
-        byDescriptor.Clear();
-        originPool.Dispose();
+            disposed = true;
+            for (var i = slots.Count - 1; i >= 0; i--)
+                RemoveSlot(slots[i]);
+            byDescriptor.Clear();
+            originPool.Dispose();
+        }
     }
 }

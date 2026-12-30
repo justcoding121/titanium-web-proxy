@@ -36,12 +36,17 @@ internal interface IH2H1InlineShardOps
 /// </summary>
 internal sealed class H2H1InlineLinuxShardOps : IH2H1InlineShardOps, IDisposable
 {
-    private readonly int epoll;
+    private int epoll;
 
     internal H2H1InlineLinuxShardOps()
     {
         epoll = LinuxEpollNative.EpollCreate(LinuxEpollNative.EpollCloExec);
     }
+
+    internal int EpollDescriptor => epoll;
+
+    internal int Wait(Span<byte> events, int maxEvents, int timeout) =>
+        epoll >= 0 ? H1InlineNative.EpollWait(epoll, events, maxEvents, timeout) : -1;
 
     public int RecvFlags => LinuxEpollNative.MsgDontWait;
 
@@ -74,7 +79,10 @@ internal sealed class H2H1InlineLinuxShardOps : IH2H1InlineShardOps, IDisposable
     public void Dispose()
     {
         if (epoll >= 0)
+        {
             LinuxEpollNative.Close(epoll);
+            epoll = -1;
+        }
     }
 }
 

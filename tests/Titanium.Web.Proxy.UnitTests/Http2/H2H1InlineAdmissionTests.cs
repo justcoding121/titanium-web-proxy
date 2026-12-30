@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Tcp;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+[DoNotParallelize]
+public class H2H1InlineAdmissionTests
+{
+    private static TransparentProxyEndPoint EligibleEndpoint(X509Certificate2? cert = null) =>
+        new(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+
+    private static X509Certificate2 CreateCert()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null,
+            X509KeyStorageFlags.Exportable);
+    }
+
+    [TestMethod]
+    public void FlagOff_Http2AlpnIsStillDeclined()
+    {
+        ProxyServer.SetInlineH2AdmissionForTests(null);
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint();
+
+        Assert.IsFalse(ProxyServer.InlineH2AdmissionEnabled, "the temporary H2 admission flag is off by default");
+        Assert.IsFalse(ProxyServer.InlineAdmitsProtocol(SslApplicationProtocol.Http2),
+            "HTTP/1 admission must keep declining h2 when the flag is off");
+        Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2),
+            "flag off must decline h2 admission");
+    }
+
+    [TestMethod]
+    public void FlagOn_AdmitsOnlyEligibleLinuxH2TlsToH1cLane()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 shard admission is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        try
+        {
+            using var server = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = true,
+            };
+            var endpoint = EligibleEndpoint();
+            Assert.IsTrue(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2),
+                "an eligible Linux h2tls→h1c lane must be admitted when the flag is on");
+            Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http11),
+                "h1.1 keeps the existing HTTP/1 admission path");
+            Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http3),
+                "h3 is not admitted to the H2 shard");
+
+            var reEncrypt = EligibleEndpoint();
+            reEncrypt.ForwardCleartext = false;
+            Assert.IsFalse(server.InlineAdmitsH2(reEncrypt, SslApplicationProtocol.Http2),
+                "a re-encrypting origin is not an h1c lane");
+
+            var noDecrypt = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            };
+            Assert.IsFalse(server.InlineAdmitsH2(noDecrypt, SslApplicationProtocol.Http2),
+                "a cleartext client listener is not an h2tls lane");
+
+            var noHost = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "",
+                ForwardPort = 80,
+                ForwardCleartext = true,
+            };
+            Assert.IsFalse(server.InlineAdmitsH2(noHost, SslApplicationProtocol.Http2),
+                "a listener without an inline lane must decline");
+
+            using var unmanaged = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = false,
+            };
+            Assert.IsFalse(unmanaged.InlineAdmitsH2(EligibleEndpoint(), SslApplicationProtocol.Http2),
+                "the managed TLS stack is required");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public void FlagOn_BlockingFeatureOrBlockedListenerStillDeclines()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 shard admission is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        try
+        {
+            using var server = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = true,
+            };
+            var endpoint = EligibleEndpoint();
+            Assert.IsTrue(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2));
+
+            var blockedEndpoint = EligibleEndpoint();
+            blockedEndpoint.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+            Assert.IsFalse(server.InlineAdmitsH2(blockedEndpoint, SslApplicationProtocol.Http2),
+                "a listener blocked by an authenticate callback must decline");
+
+            server.BeforeRequest += static (_, _) => Task.CompletedTask;
+            Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2),
+                "a blocking server feature must decline");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public void FlagOn_StartsAndStopsTheLinuxH2ShardRegistry()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 shard registry is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        using var cert = CreateCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint(cert);
+        server.AddEndPoint(endpoint);
+        try
+        {
+            server.Start();
+            Assert.IsTrue(server.HasInlineH2ReactorFor(endpoint), "the H2 shard registry starts for an eligible listener");
+            Assert.AreEqual(1, server.InlineH2ReactorCount);
+            server.Stop();
+            Assert.IsFalse(server.HasInlineH2ReactorFor(endpoint), "Stop unregisters the H2 shard registry");
+            Assert.AreEqual(0, server.InlineH2ReactorCount);
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FlagOn_OfferTlsFalse_KeepsExistingDetachedFallback()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 handoff is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        using var cert = CreateCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint(cert);
+        server.AddEndPoint(endpoint);
+        server.Start();
+        Socket? acceptedClient = null;
+        var handedOff = false;
+        try
+        {
+            var field = typeof(ProxyServer).GetField("inlineH2Reactors", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var reactors = (ConcurrentDictionary<ProxyEndPoint, H2H1InlineReactor>)field.GetValue(server)!;
+            Assert.IsTrue(reactors.TryGetValue(endpoint, out var h2Reactor) && h2Reactor is not null,
+                "an eligible listener must start its H2 shard registry");
+            h2Reactor!.Stop();
+
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            var acceptedSocket = pairListener.AcceptSocket();
+            acceptedClient = acceptedSocket;
+            using var connection = new TcpClientConnection(server, acceptedSocket);
+            var transport = connection.GetStream();
+            using var managed = new TlsStream(transport, leaveInnerStreamOpen: false);
+            using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            });
+            var clientAuth = clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            byte[] payload = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8.ToArray();
+            await clientTls.WriteAsync(payload);
+            await clientTls.FlushAsync();
+
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http2;
+            Assert.IsFalse(server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out var fallback),
+                "a stopped H2 shard declines OfferTls");
+            Assert.IsNotNull(fallback, "a declined H2 OfferTls must return the detached fallback stream");
+
+            var got = new byte[payload.Length];
+            var filled = 0;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (filled < got.Length)
+            {
+                var read = await fallback!.ReadAsync(got.AsMemory(filled), cts.Token);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                filled += read;
+            }
+
+            Assert.AreEqual(payload.Length, filled, "the fallback must decrypt the client bytes after a declined offer");
+            CollectionAssert.AreEqual(payload, got);
+            await fallback!.DisposeAsync();
+        }
+        finally
+        {
+            if (acceptedClient is not null && !handedOff)
+            {
+                acceptedClient.Dispose();
+            }
+
+            server.Stop();
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+}

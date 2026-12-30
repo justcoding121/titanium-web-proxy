@@ -24,6 +24,25 @@ public partial class ProxyServer
 
     private readonly ConcurrentDictionary<ProxyEndPoint, Network.H1InlineReactor> inlineReactors = new();
 
+    private readonly ConcurrentDictionary<ProxyEndPoint, Http2.H2H1InlineReactor> inlineH2Reactors = new();
+
+    private static int inlineH2AdmissionOverride = -1;
+
+    private const string InlineH2AdmissionEnvironmentVariable = "TITANIUM_H2_INLINE_ADMISSION";
+
+    /// <summary>
+    ///     Temporary development gate for connection-level H2 admission into the inline H2→H1c loop. Default off;
+    ///     deleted before the shipping change (see the inline H2 design dev-only toggle policy).
+    /// </summary>
+    internal static bool InlineH2AdmissionEnabled =>
+        Volatile.Read(ref inlineH2AdmissionOverride) >= 0
+            ? Volatile.Read(ref inlineH2AdmissionOverride) == 1
+            : string.Equals(Environment.GetEnvironmentVariable(InlineH2AdmissionEnvironmentVariable), "1",
+                StringComparison.Ordinal);
+
+    internal static void SetInlineH2AdmissionForTests(bool? enabled) =>
+        Volatile.Write(ref inlineH2AdmissionOverride, enabled is null ? -1 : enabled.Value ? 1 : 0);
+
     /// <summary>
     ///     The Darwin reactors, keyed by the listener each one serves. Kept separate from the Linux map because the two
     ///     own different kernel objects and only one can ever hold an entry on a given host.
@@ -86,6 +105,31 @@ public partial class ProxyServer
     /// </summary>
     internal static bool InlineAdmitsProtocol(SslApplicationProtocol negotiated) =>
         negotiated == SslApplicationProtocol.Http11 || negotiated == default;
+
+    /// <summary>
+    ///     True only for an eligible Linux <c>h2tls → h1c</c> lane when the temporary H2 admission flag is on:
+    ///     managed TLS, decrypting listener, cleartext forward origin, ALPN <c>h2</c>, no blocking feature or blocked
+    ///     listener, and the listener's inline relay lane is still eligible.
+    /// </summary>
+    internal bool InlineAdmitsH2(TransparentBaseProxyEndPoint endPoint, SslApplicationProtocol negotiated)
+    {
+        if (!InlineH2AdmissionEnabled
+            || !OperatingSystem.IsLinux()
+            || negotiated != SslApplicationProtocol.Http2
+            || !UseManagedTlsStack
+            || !endPoint.DecryptSsl
+            || !endPoint.ForwardCleartext)
+        {
+            return false;
+        }
+
+        if (HasInlineBlockingFeature || InlineListenerBlocked(endPoint))
+        {
+            return false;
+        }
+
+        return Network.H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _);
+    }
 
     /// <summary>
     ///     True when a re-encrypting listener can run an origin-TLS leg inline: the origin handshake runs on the
@@ -195,6 +239,7 @@ public partial class ProxyServer
                 StoreReactor(inlineReactors, endPoint, handoffReactor, static reactor => reactor.Stop());
             }
 
+            TryStartInlineH2Reactor(endPoint, endpoint, host, port);
             return false;
         }
 
@@ -206,6 +251,40 @@ public partial class ProxyServer
         }
 
         return reactor is not null;
+    }
+
+    /// <summary>
+    ///     Starts the H2 shard registry for a Linux TLS listener when the temporary H2 admission flag is on and the
+    ///     lane is an eligible <c>h2tls → h1c</c> relay. Other platforms and the default-off flag keep the session path.
+    /// </summary>
+    private void TryStartInlineH2Reactor(ProxyEndPoint endPoint, Network.H1InlineEndpoint endpoint, string host, int port)
+    {
+        if (!OperatingSystem.IsLinux() || !InlineH2AdmissionEnabled)
+        {
+            return;
+        }
+
+        if (endPoint is not TransparentBaseProxyEndPoint transparent
+            || !transparent.DecryptSsl
+            || !transparent.ForwardCleartext
+            || !UseManagedTlsStack
+            || HasInlineBlockingFeature
+            || InlineListenerBlocked(transparent))
+        {
+            return;
+        }
+
+        if (!System.Net.IPAddress.TryParse(host, out var originAddress))
+        {
+            return;
+        }
+
+        var h2Reactor = Http2.H2H1InlineReactor.TryStart(this, endpoint, originAddress, port,
+            Network.H1InlineReactor.RecommendedShardCount());
+        if (h2Reactor is not null)
+        {
+            StoreReactor(inlineH2Reactors, endPoint, h2Reactor, static reactor => reactor.Stop());
+        }
     }
 
     /// <summary>
@@ -264,6 +343,10 @@ public partial class ProxyServer
     internal bool HasInlineReactorFor(ProxyEndPoint endPoint) =>
         inlineReactors.ContainsKey(endPoint) || macInlineReactors.ContainsKey(endPoint);
 
+    internal bool HasInlineH2ReactorFor(ProxyEndPoint endPoint) => inlineH2Reactors.ContainsKey(endPoint);
+
+    internal int InlineH2ReactorCount => inlineH2Reactors.Count;
+
     internal int InlineReactorCount => inlineReactors.Count + macInlineReactors.Count;
 
     internal void StopInlineReactorFor(ProxyEndPoint endPoint)
@@ -276,6 +359,11 @@ public partial class ProxyServer
         if (macInlineReactors.TryRemove(endPoint, out var macReactor))
         {
             macReactor.Stop();
+        }
+
+        if (inlineH2Reactors.TryRemove(endPoint, out var h2Reactor))
+        {
+            h2Reactor.Stop();
         }
     }
 
@@ -353,6 +441,14 @@ public partial class ProxyServer
             if (macInlineReactors.TryRemove(key, out var macReactor))
             {
                 macReactor.Stop();
+            }
+        }
+
+        foreach (var key in inlineH2Reactors.Keys)
+        {
+            if (inlineH2Reactors.TryRemove(key, out var h2Reactor))
+            {
+                h2Reactor.Stop();
             }
         }
     }

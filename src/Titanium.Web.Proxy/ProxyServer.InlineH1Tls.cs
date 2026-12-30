@@ -46,7 +46,8 @@ public partial class ProxyServer
 
         inlineReactors.TryGetValue(endPoint, out var reactor);
         macInlineReactors.TryGetValue(endPoint, out var macReactor);
-        if (reactor is null && macReactor is null)
+        inlineH2Reactors.TryGetValue(endPoint, out var h2Reactor);
+        if (reactor is null && macReactor is null && h2Reactor is null)
         {
             return false;
         }
@@ -61,9 +62,24 @@ public partial class ProxyServer
             return false;
         }
 
-        // A connection that negotiated h2 (or an unknown protocol) belongs to the HTTP/2 session handler. Decline
-        // before detaching keys or consuming any bytes so the session path receives the stream untouched.
-        if (clientConnection is null || !InlineAdmitsProtocol(clientConnection.NegotiatedApplicationProtocol))
+        if (h2Reactor is not null && !h2Reactor.EndPoint.LaneStillApplies())
+        {
+            return false;
+        }
+
+        if (clientConnection is null)
+        {
+            return false;
+        }
+
+        var negotiated = clientConnection.NegotiatedApplicationProtocol;
+        var admitsH2 = InlineAdmitsH2(endPoint, negotiated) && h2Reactor is not null;
+        var admitsH1 = InlineAdmitsProtocol(negotiated) && (reactor is not null || macReactor is not null);
+
+        // A connection that negotiated an unknown protocol, or h2 while H2 admission is unavailable, belongs to the
+        // HTTP/2 session handler. Decline before detaching keys or consuming any bytes so the session path receives
+        // the stream untouched.
+        if (!admitsH1 && !admitsH2)
         {
             return false;
         }
@@ -125,9 +141,11 @@ public partial class ProxyServer
         if (canOffer)
         {
             var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
-            offered = reactor is not null
-                ? reactor.OfferTls(fd, handoff)
-                : macReactor!.OfferTls(fd, handoff);
+            offered = admitsH2
+                ? h2Reactor!.OfferTls(fd, handoff)
+                : reactor is not null
+                    ? reactor.OfferTls(fd, handoff)
+                    : macReactor!.OfferTls(fd, handoff);
         }
 
         if (!offered)
