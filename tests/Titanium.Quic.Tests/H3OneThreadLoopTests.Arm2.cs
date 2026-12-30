@@ -129,11 +129,7 @@ public sealed partial class H3OneThreadLoopTests
         await using Pair pair = await Connect(listener);
         await EchoOnce(pair);
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
-        DateTime settle = DateTime.UtcNow.AddSeconds(5);
-        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
-        {
-            await Task.Delay(10);
-        }
+        await WaitUntilNoTimeoutsArmed(pair, loop);
 
         using var added = new ManualResetEventSlim(false);
         using var ran = new ManualResetEventSlim(false);
@@ -152,6 +148,36 @@ public sealed partial class H3OneThreadLoopTests
                 + " turns=" + loop.TurnCountForTest);
         await EchoOnce(pair);
         Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "an ACK/send progress turn resumes paused writers");
+    }
+
+    private static async Task WaitUntilNoTimeoutsArmed(Pair pair, ManagedQuicListener.OneThreadLoop loop)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            QuicConnectionSession server = pair.Server.SessionForTest;
+            QuicConnectionSession client = pair.Client.SessionForTest;
+            if (server.NextTimeout() is null
+                && server.NextTimeoutTicksFast() == 0
+                && client.NextTimeout() is null
+                && client.NextTimeoutTicksFast() == 0
+                && loop.PendingSendCountForTest == 0
+                && loop.LastWaitTimeoutMsForTest == -1)
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.Fail(
+            "the paused writer window needs both sessions quiesced with no armed timeout, serverNext="
+            + (pair.Server.SessionForTest.NextTimeout()?.ToString("o") ?? "none")
+            + " serverTicks=" + pair.Server.SessionForTest.NextTimeoutTicksFast()
+            + " clientNext=" + (pair.Client.SessionForTest.NextTimeout()?.ToString("o") ?? "none")
+            + " clientTicks=" + pair.Client.SessionForTest.NextTimeoutTicksFast()
+            + " pending=" + loop.PendingSendCountForTest
+            + " waitMs=" + loop.LastWaitTimeoutMsForTest);
     }
 
     [TestMethod]
