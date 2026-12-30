@@ -147,6 +147,60 @@ public class Http2CopyServerGoingAwayFatGapTests
             "Refused streams must not reach the origin after GOAWAY.");
     }
 
+    /// <summary>
+    ///     Bug class: origin GOAWAY with last-stream-id below an already-forwarded stream leaves the
+    ///     client waiting until timeout because the proxy cancels the stream internally without sending
+    ///     RST_STREAM(REFUSED_STREAM).
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task OriginGoAway_ResetsInFlightStreamAboveLastAcceptedId()
+    {
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            var (_, _, _) = await conn.ReadRequestAsync();
+
+            var goAway = new byte[8];
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(0, 4), 0);
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(4, 4), (int)Http2ErrorCode.NoError);
+            await conn.WriteFrameAsync(Http2FrameType.GoAway, 0, (Http2FrameFlag)0, goAway);
+
+            try
+            {
+                while (true)
+                {
+                    await conn.ReadFrameAsync();
+                }
+            }
+            catch
+            {
+                // Connection closed after GOAWAY / client drop.
+            }
+        });
+
+        using var suite = new TestSuite(sharedServer);
+        var proxy = suite.GetProxy();
+        proxy.EnableHttp2 = true;
+        proxy.EnableHttpInterception = false;
+
+        var uri = new Uri(origin.Url);
+        using var raw = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
+
+        var request = raw.Connection.EncodeHeaders(
+            [(":method", "GET"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/inflight")],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(1, request, endStream: true);
+
+        var (type, code, streamId) = await ReadRstForStreamAsync(raw, 1, TimeSpan.FromSeconds(10));
+        Assert.AreEqual(Http2FrameType.RstStream, type,
+            "An in-flight stream above the origin GOAWAY last-stream-id must be RST locally.");
+        Assert.AreEqual(1, streamId);
+        Assert.AreEqual((int)Http2ErrorCode.RefusedStream, code);
+    }
+
     private static async Task<(Http2FrameType Type, int Error, int StreamId)> ReadRstForStreamAsync(
         Http2RawClient raw, int expectedStreamId, TimeSpan timeout)
     {
