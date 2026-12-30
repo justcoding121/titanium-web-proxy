@@ -86,6 +86,7 @@ public class H2H1InlineLoopTests
     {
         private readonly Queue<byte> readable = new();
         private readonly List<byte> outbound = new();
+        private readonly List<int> writeSpans = new();
 
         internal bool WriteWouldBlock { get; set; }
 
@@ -94,6 +95,8 @@ public class H2H1InlineLoopTests
         internal int ReadCalls { get; private set; }
 
         internal byte[] Outbound => outbound.ToArray();
+
+        internal List<int> WriteSpans => writeSpans;
 
         internal void Queue(byte[] plaintext)
         {
@@ -138,6 +141,7 @@ public class H2H1InlineLoopTests
                 return H2H1InlineIoStatus.WouldBlock;
             }
 
+            writeSpans.Add(source.Length);
             for (var i = 0; i < source.Length; i++)
                 outbound.Add(source[i]);
             written = source.Length;
@@ -551,6 +555,46 @@ public class H2H1InlineLoopTests
         }
 
         Assert.AreEqual(bodyLength, total);
+        Assert.AreEqual(body, Encoding.ASCII.GetString(data.SelectMany(f => f.Payload).ToArray()));
+    }
+
+    [TestMethod]
+    public void LargeDataFrames_AreRecordAlignedAndFlushCoalescedPerDrain()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var origin = new FakeOriginLeg();
+        using var loop = new H2H1InlineLoop(downstream, origin, maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientGet(initialWindowSize: 200_000));
+        downstream.QueueWindowUpdate(0, 200_000);
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(H2H1InlineLoopState.ResponseHead, loop.State, loop.FailureReason);
+
+        const int bodyLength = 50_000;
+        var body = new string('a', bodyLength);
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: " + bodyLength + "\r\n\r\n" + body);
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var frames = ParseFrames(downstream.Outbound);
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1).ToList();
+        Assert.IsTrue(data.Count > 1, "The body must stream across multiple DATA frames.");
+        for (var i = 0; i < data.Count; i++)
+        {
+            Assert.IsTrue(
+                data[i].Payload.Length <= 16384 - Http2WireBufferPool.FrameHeaderBytes,
+                "Inline DATA payloads must leave room for the 9-byte frame header inside one 16384-byte TLS record; got "
+                + data[i].Payload.Length + ".");
+            Assert.IsTrue(
+                Http2WireBufferPool.FrameHeaderBytes + data[i].Payload.Length <= 16384,
+                "A full DATA frame must fit one TLS plaintext record without a split header record.");
+        }
+
+        Assert.IsTrue(
+            downstream.WriteSpans.Any(length => length > Http2WireBufferPool.FullFrameBufferSize),
+            "Consecutive DATA frames in one drain must be flushed together instead of flushing each frame. Spans: "
+            + string.Join(",", downstream.WriteSpans));
+        Assert.AreEqual(bodyLength, data.Sum(f => f.Payload.Length));
         Assert.AreEqual(body, Encoding.ASCII.GetString(data.SelectMany(f => f.Payload).ToArray()));
     }
 

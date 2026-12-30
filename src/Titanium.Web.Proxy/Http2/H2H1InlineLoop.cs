@@ -122,6 +122,9 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private const int PlaintextBytes = 16_384;
     private const int HpackBytes = 16_384;
     private const int DefaultMaxConcurrentStreams = 128;
+    private const int DownstreamHeaderReserveBytes =
+        Http2WireBufferPool.FullFrameBufferSize + Http2WireBufferPool.FrameHeaderBytes;
+    private const int MaxStagedDataBytes = BufferBytes - DownstreamHeaderReserveBytes;
 
     private sealed class NoopOriginSink : IH2H1InlineOriginSink
     {
@@ -235,6 +238,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private readonly byte[] hpack;
     private int downstreamSendStart;
     private int downstreamSendEnd;
+    private bool downstreamWriteBlocked;
     private int roundRobinCursor;
     private int lastStreamId;
     private bool sawStream;
@@ -796,6 +800,24 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         AppendDownstream(payload);
     }
 
+    private bool TryPrepareDownstreamSpace(int needed, int limit)
+    {
+        if (needed > limit)
+            return false;
+
+        if (downstreamSendEnd - downstreamSendStart + needed <= limit)
+            return true;
+
+        FlushDownstream();
+        if (connectionFailed)
+            return false;
+
+        return downstreamSendEnd - downstreamSendStart + needed <= limit;
+    }
+
+    private bool TryPrepareDataFrameSpace(int frameBytes) =>
+        TryPrepareDownstreamSpace(frameBytes, MaxStagedDataBytes);
+
     private void FlushDownstream()
     {
         while (downstreamSendStart < downstreamSendEnd)
@@ -811,15 +833,18 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
             if (status == H2H1InlineIoStatus.Closed)
             {
+                downstreamWriteBlocked = false;
                 Fail("Downstream descriptor closed while writing frames.");
                 return;
             }
 
+            downstreamWriteBlocked = true;
             return;
         }
 
         downstreamSendStart = 0;
         downstreamSendEnd = 0;
+        downstreamWriteBlocked = false;
     }
 
     private void Drive()
@@ -858,6 +883,12 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
             var s = streams[roundRobinCursor];
             PumpStream(s);
+            if (connectionFailed)
+                return;
+
+            FlushDownstream();
+            if (connectionFailed)
+                return;
 
             var index = streams.IndexOf(s);
             if (index < 0)
@@ -926,7 +957,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         while (s.State == H2H1InlineLoopState.ResponseHead)
         {
-            if (DownstreamSendPending)
+            if (downstreamWriteBlocked)
                 return;
 
             var head = H2H1HpackResponseReader.TryParseInline(
@@ -942,7 +973,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                     if (!EmitInterimHead(s, head))
                         return;
 
-                    if (DownstreamSendPending)
+                    if (downstreamWriteBlocked)
                         return;
 
                     continue;
@@ -1065,7 +1096,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         }
 
         s.State = H2H1InlineLoopState.ResponseBody;
-        if (!DownstreamSendPending && s.Origin is not null)
+        if (!downstreamWriteBlocked && s.Origin is not null)
             PumpResponseBody(s, s.Origin);
     }
 
@@ -1099,7 +1130,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         while (s.State == H2H1InlineLoopState.ResponseBody)
         {
-            if (DownstreamSendPending)
+            if (downstreamWriteBlocked)
                 return;
 
             var remainingBody = s.ResponseContentLength - s.ResponseBodyEmitted;
@@ -1132,7 +1163,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
             var want = (int)Math.Min(
                 Math.Min(s.OriginReadFilled, remainingBody),
-                Http2WireBufferPool.MaxDataPayloadBytes);
+                Http2WireBufferPool.MaxRecordAlignedDataPayloadBytes);
+            if (!TryPrepareDataFrameSpace(Http2WireBufferPool.FrameHeaderBytes + want))
+                return;
+
             var reserved = connectionState.Flow.TryReservePartial(s.StreamId, want);
             if (reserved <= 0)
             {
@@ -1148,10 +1182,6 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
             ConsumeOriginBytes(s, reserved);
             s.ResponseBodyEmitted += reserved;
-            FlushDownstream();
-            if (connectionFailed)
-                return;
-
             if (endStream)
             {
                 CompleteStream(s);
@@ -1168,7 +1198,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         while (s.State == H2H1InlineLoopState.ResponseBody)
         {
-            if (DownstreamSendPending)
+            if (downstreamWriteBlocked)
                 return;
 
             switch (s.ChunkPhase)
@@ -1227,7 +1257,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
                     var want = (int)Math.Min(
                         Math.Min(s.OriginReadFilled, s.ChunkRemaining),
-                        Http2WireBufferPool.MaxDataPayloadBytes);
+                        Http2WireBufferPool.MaxRecordAlignedDataPayloadBytes);
+                    if (!TryPrepareDataFrameSpace(Http2WireBufferPool.FrameHeaderBytes + want))
+                        return;
+
                     var reserved = connectionState.Flow.TryReservePartial(s.StreamId, want);
                     if (reserved <= 0)
                     {
@@ -1242,10 +1275,6 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                     ConsumeOriginBytes(s, reserved);
                     s.ChunkRemaining -= reserved;
                     s.ResponseBodyEmitted += reserved;
-                    FlushDownstream();
-                    if (connectionFailed)
-                        return;
-
                     continue;
                 }
 
