@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -1538,6 +1539,54 @@ public class H2H1InlineOriginTlsTests
             originListener.Stop();
             ProxyServer.SetInlineH2AdmissionForTests(null);
         }
+    }
+
+    [TestMethod]
+    public void Leg_Read_FullCipherBufferWithoutCompleteRecordFailsClosed()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeOps();
+        using var leg = new H2H1InlineOriginTlsLeg(29, Handoff(pair), ops);
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var cipherField = typeof(H2H1InlineOriginTlsLeg).GetField("cipher", flags)!;
+        var originalCipher = (byte[])cipherField.GetValue(leg)!;
+        byte[] smallCipher = Http2WireBufferPool.Shared.Rent(16);
+        smallCipher[0] = 23;
+        smallCipher[1] = 3;
+        smallCipher[2] = 3;
+        smallCipher[3] = 0;
+        smallCipher[4] = 255;
+        cipherField.SetValue(leg, smallCipher);
+        typeof(H2H1InlineOriginTlsLeg).GetField("cipherEnd", flags)!.SetValue(leg, smallCipher.Length);
+
+        Assert.AreEqual(H2H1InlineIoStatus.Closed, leg.Read(new byte[16], out var read));
+        Http2WireBufferPool.Shared.Return(originalCipher);
+        Assert.AreEqual(0, read);
+        CollectionAssert.Contains(ops.Closed, 29, "a full cipher buffer with an incomplete record must close the leg");
+    }
+
+    [TestMethod]
+    public void Loop_TlsOrigin_RequestIdWrapSkipsZero()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var requestIds = new List<int>();
+        using var loop = CreateTlsLoop(
+            downstream,
+            null,
+            (requestId, _) =>
+            {
+                requestIds.Add(requestId);
+                return true;
+            },
+            (_, _) => new FakeLoopOriginLeg());
+        typeof(H2H1InlineLoop).GetField("nextOriginTlsRequestId", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(loop, -1);
+
+        downstream.Queue(ClientGet("/wrap"));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(1, requestIds.Count, "the loop must start one origin TLS dial");
+        Assert.AreEqual(1, requestIds[0], "the request id increment must skip zero after wrapping");
     }
 
     private static void ParseCompleteFrames(
