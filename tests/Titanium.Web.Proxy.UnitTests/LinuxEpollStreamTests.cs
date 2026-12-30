@@ -833,6 +833,7 @@ public sealed class LinuxEpollStreamTests
     [TestMethod]
     public void TryRegisterAtShard_RejectsAnOutOfRangeShardIndex()
     {
+        RequireLinux();
         var (client, server) = Pair();
         try
         {
@@ -888,6 +889,42 @@ public sealed class LinuxEpollStreamTests
         finally
         {
             server2.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task TryReadNonBlocking_ReadsAvailableBytesAndWakesOnReadEdge()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        try
+        {
+            await using var stream = new LinuxEpollStream(client, ownsSocket: true);
+            byte[] buffer = new byte[16];
+            Assert.IsTrue(stream.TryReadNonBlocking(buffer, out int count, out bool wouldBlock, out bool eof,
+                out Exception? error));
+            Assert.AreEqual(0, count);
+            Assert.IsTrue(wouldBlock, "an empty socket reports would-block rather than parking");
+            Assert.IsFalse(eof);
+            Assert.IsNull(error);
+
+            var wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            stream.SetReadReadyCallback(() => wake.TrySetResult());
+            await server.SendAsync(new byte[] { 5, 6, 7 }, SocketFlags.None);
+            await wake.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.IsTrue(stream.TryReadNonBlocking(buffer, out count, out wouldBlock, out eof, out error));
+            Assert.IsFalse(wouldBlock);
+            Assert.IsFalse(eof);
+            Assert.IsNull(error);
+            Assert.AreEqual(3, count);
+            CollectionAssert.AreEqual(new byte[] { 5, 6, 7 }, buffer.AsSpan(0, count).ToArray());
+            stream.SetReadReadyCallback(null);
+        }
+        finally
+        {
+            server.Dispose();
         }
     }
 

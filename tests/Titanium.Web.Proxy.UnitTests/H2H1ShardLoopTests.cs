@@ -4,7 +4,9 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -306,6 +308,149 @@ public sealed class H2H1ShardLoopTests
         Assert.IsFalse(loop.TryEnqueueClientFrame(new byte[] { 6 }), "enqueue after dispose is rejected");
     }
 
+    [TestMethod]
+    public async Task Loop_InboundReadIsDeferredToShardTurnAndDrainsReadyList()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        sink.EnqueueRead(new byte[] { 11, 22, 33 });
+        byte[] buffer = new byte[8];
+
+        var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+
+        Assert.IsFalse(read.IsCompleted, "the frame reader must wait for the shard turn");
+        Assert.AreEqual(0, sink.ReadAttempts, "the socket recv must not run on the caller thread");
+        Assert.AreEqual(1, sink.PostedWork.Count);
+        Assert.AreEqual(0, loop.PendingInboundReady);
+
+        sink.RunNextPosted();
+
+        Assert.AreEqual(1, sink.ReadAttempts);
+        Assert.AreEqual(3, await read);
+        CollectionAssert.AreEqual(new byte[] { 11, 22, 33 }, buffer.AsSpan(0, 3).ToArray());
+        Assert.AreEqual(0, loop.PendingInboundReady, "the turn ready list is drained in the ready phase");
+        Assert.AreEqual(0, loop.BufferedInboundBytes);
+    }
+
+    [TestMethod]
+    public async Task Loop_InboundReadServesBufferedRemainderWithoutAnotherTurn()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        sink.EnqueueRead(new byte[] { 1, 2, 3, 4, 5 });
+        byte[] first = new byte[3];
+        byte[] second = new byte[8];
+
+        var read = loop.ReadClientAsync(first, CancellationToken.None);
+        sink.RunNextPosted();
+        Assert.AreEqual(3, await read);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, first);
+        Assert.AreEqual(2, loop.BufferedInboundBytes);
+
+        var remainder = loop.ReadClientAsync(second, CancellationToken.None);
+        Assert.IsTrue(remainder.IsCompletedSuccessfully, "buffered bytes return synchronously");
+        Assert.AreEqual(2, await remainder);
+        CollectionAssert.AreEqual(new byte[] { 4, 5 }, second.AsSpan(0, 2).ToArray());
+        Assert.AreEqual(0, loop.BufferedInboundBytes);
+        Assert.AreEqual(1, sink.ReadAttempts);
+        Assert.AreEqual(0, sink.PostedWork.Count);
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_InboundWouldBlockWaitsForReadEdgeCallback()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        sink.EnqueueWouldBlock();
+        byte[] buffer = new byte[4];
+
+        var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+        sink.RunNextPosted();
+
+        Assert.AreEqual(1, sink.ReadAttempts);
+        Assert.IsFalse(read.IsCompleted, "would-block keeps the read parked for the next read edge");
+        Assert.IsNotNull(sink.ReadReadyCallback);
+        Assert.AreEqual(0, sink.PostedWork.Count);
+
+        sink.EnqueueRead(new byte[] { 7, 8 });
+        sink.ReadReadyCallback!.Invoke();
+        Assert.AreEqual(1, sink.PostedWork.Count);
+        sink.RunNextPosted();
+
+        Assert.AreEqual(2, await read);
+        CollectionAssert.AreEqual(new byte[] { 7, 8 }, buffer.AsSpan(0, 2).ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_InboundEofCompletesZeroAndErrorFaultsTheRead()
+    {
+        var eofSink = new ScriptedSink { CanPost = true };
+        using (var eofLoop = new H2H1ShardLoop(eofSink))
+        {
+            eofSink.EnqueueEof();
+            var eofRead = eofLoop.ReadClientAsync(new byte[4], CancellationToken.None);
+            eofSink.RunNextPosted();
+            Assert.AreEqual(0, await eofRead);
+        }
+
+        var errorSink = new ScriptedSink { CanPost = true };
+        using (var errorLoop = new H2H1ShardLoop(errorSink))
+        {
+            errorSink.EnqueueReadError(new IOException("intake boom"));
+            var errorRead = errorLoop.ReadClientAsync(new byte[4], CancellationToken.None);
+            errorSink.RunNextPosted();
+            await Assert.ThrowsExceptionAsync<IOException>(async () => await errorRead);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_DisposeFaultsAParkedInboundReadAndClearsReadCallback()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        var loop = new H2H1ShardLoop(sink);
+        sink.EnqueueWouldBlock();
+        var read = loop.ReadClientAsync(new byte[4], CancellationToken.None);
+        sink.RunNextPosted();
+        Assert.IsFalse(read.IsCompleted);
+
+        loop.Dispose();
+
+        Assert.IsNull(sink.ReadReadyCallback, "dispose clears the reactor read-edge callback");
+        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await read);
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task ClientStream_ConsumesHttpStreamBufferedBytesBeforeLoopIntake()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        using var http = new HttpStream(new ProxyServer(), new MemoryStream(new byte[] { 1, 2, 3, 4, 5 }),
+            new DefaultBufferPool(), CancellationToken.None, false);
+        byte[] one = new byte[1];
+        Assert.AreEqual(1, await http.ReadAsync(one));
+        Assert.AreEqual(1, one[0]);
+        Assert.IsTrue(http.Available > 0, "the preface read leaves the following frames buffered");
+
+        using var facade = new H2H1LoopClientStream(http, loop);
+        byte[] got = new byte[4];
+        int buffered = await facade.ReadAsync(got);
+        Assert.AreEqual(4, buffered, "buffered HttpStream bytes are delivered before the loop socket read");
+        CollectionAssert.AreEqual(new byte[] { 2, 3, 4, 5 }, got);
+        Assert.AreEqual(0, sink.ReadAttempts, "the loop intake has not been asked for bytes yet");
+        Assert.AreEqual(0, sink.PostedWork.Count);
+
+        sink.EnqueueRead(new byte[] { 9, 8 });
+        var loopRead = facade.ReadAsync(got.AsMemory(0, 2));
+        Assert.IsFalse(loopRead.IsCompleted);
+        sink.RunNextPosted();
+        Assert.AreEqual(2, await loopRead);
+        CollectionAssert.AreEqual(new byte[] { 9, 8 }, got.AsSpan(0, 2).ToArray());
+    }
+
     private static void AssertWindowUpdate(List<byte> written, int offset, int expectedStreamId, int expectedIncrement)
     {
         Assert.AreEqual(4, written[offset + 2], "WINDOW_UPDATE payload is 4 bytes");
@@ -329,15 +474,32 @@ public sealed class H2H1ShardLoopTests
     private sealed class ScriptedSink : IH2H1LoopClientSink
     {
         private readonly List<byte> _written = new();
+        private readonly Queue<ScriptedRead> _reads = new();
         internal List<byte> Written => _written;
         internal int MaxPerWrite { get; init; } = int.MaxValue;
         internal bool CanPost { get; init; } = true;
         internal Action? Posted { get; private set; }
+        internal List<Action> PostedWork { get; } = new();
         internal List<string>? Events { get; init; }
+        internal Action? ReadReadyCallback { get; private set; }
+        internal int ReadAttempts { get; private set; }
+
+        internal void EnqueueRead(byte[] data) => _reads.Enqueue(new ScriptedRead { Data = data });
+        internal void EnqueueWouldBlock() => _reads.Enqueue(new ScriptedRead { WouldBlock = true });
+        internal void EnqueueEof() => _reads.Enqueue(new ScriptedRead { Eof = true });
+        internal void EnqueueReadError(Exception error) => _reads.Enqueue(new ScriptedRead { Error = error });
+
+        internal void RunNextPosted()
+        {
+            var work = PostedWork[0];
+            PostedWork.RemoveAt(0);
+            work();
+        }
 
         public bool TryPost(Action work)
         {
             Posted = work;
+            PostedWork.Add(work);
             return CanPost;
         }
 
@@ -348,6 +510,54 @@ public sealed class H2H1ShardLoopTests
                 _written.Add(buffer.Span[i]);
             Events?.Add("write:" + count);
             return new ValueTask<int>(count);
+        }
+
+        public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+            out Exception? error)
+        {
+            ReadAttempts++;
+            count = 0;
+            wouldBlock = false;
+            eof = false;
+            error = null;
+            if (_reads.Count == 0)
+            {
+                wouldBlock = true;
+                return true;
+            }
+
+            ScriptedRead next = _reads.Dequeue();
+            if (next.Error != null)
+            {
+                error = next.Error;
+                return true;
+            }
+
+            if (next.WouldBlock)
+            {
+                wouldBlock = true;
+                return true;
+            }
+
+            if (next.Eof)
+            {
+                eof = true;
+                return true;
+            }
+
+            count = Math.Min(next.Data!.Length, destination.Length);
+            next.Data.AsSpan(0, count).CopyTo(destination);
+            return true;
+        }
+
+        public void SetReadReadyCallback(Action? callback) => ReadReadyCallback = callback;
+
+        private sealed class ScriptedRead
+        {
+            internal byte[]? Data { get; init; }
+            internal bool WouldBlock { get; init; }
+            internal bool Eof { get; init; }
+            internal Exception? Error { get; init; }
         }
     }
 
