@@ -25,9 +25,11 @@ internal sealed class H2H1InlineShard : IDisposable
 
         internal int Client { get; }
 
-        internal int Origin = -1;
+        internal readonly HashSet<int> Origins = new();
 
-        internal int Dial = -1;
+        internal readonly HashSet<int> Dials = new();
+
+        internal readonly HashSet<int> Registered = new();
 
         internal H2H1InlineLoop? Loop;
 
@@ -44,6 +46,9 @@ internal sealed class H2H1InlineShard : IDisposable
     private readonly Func<long> nowMilliseconds;
     private readonly H2H1InlineDialSweep sweep = new();
     private readonly H2H1InlineOriginPool originPool;
+    private readonly List<H2H1InlineOriginInterest> originInterestScratch = new();
+    private readonly List<int> dialScratch = new();
+    private readonly List<int> staleScratch = new();
     private readonly List<Slot> slots = new();
     private readonly Dictionary<int, Slot> byDescriptor = new();
     private readonly Action? onConnectionClosed;
@@ -78,8 +83,8 @@ internal sealed class H2H1InlineShard : IDisposable
         });
         originPool.DescriptorReturned = descriptor =>
         {
-            if (byDescriptor.TryGetValue(descriptor, out var mapped) && mapped.Origin == descriptor)
-                mapped.Origin = -1;
+            if (byDescriptor.TryGetValue(descriptor, out var mapped))
+                UntrackDescriptor(mapped, descriptor);
             byDescriptor.Remove(descriptor);
         };
     }
@@ -159,15 +164,17 @@ internal sealed class H2H1InlineShard : IDisposable
 
             var dialOps = dialOpsOverride ?? new H2H1InlineLinuxOriginDialOps(fd =>
             {
-                slot.Dial = fd;
+                slot.Dials.Add(fd);
                 byDescriptor[fd] = slot;
-                return ops.Register(fd, LinuxEpollNative.EpollOut);
+                if (ops.Register(fd, LinuxEpollNative.EpollOut))
+                    slot.Registered.Add(fd);
+                return true;
             });
 
             IH2H1InlineOriginLeg CreateOrigin(int descriptor)
             {
-                slot.Dial = -1;
-                slot.Origin = descriptor;
+                slot.Dials.Remove(descriptor);
+                slot.Origins.Add(descriptor);
                 byDescriptor[descriptor] = slot;
                 return originLegFactory is not null
                     ? originLegFactory(descriptor)
@@ -239,14 +246,14 @@ internal sealed class H2H1InlineShard : IDisposable
                 if (write && loop.State != H2H1InlineLoopState.Failed)
                     loop.OnDownstreamWritable();
             }
-            else if (descriptor == slot.Origin)
+            else if (slot.Origins.Contains(descriptor))
             {
                 if (read)
                     loop.OnOriginReadable();
                 if (write && loop.State != H2H1InlineLoopState.Failed)
                     loop.OnOriginWritable();
             }
-            else if (descriptor == slot.Dial && write)
+            else if (slot.Dials.Contains(descriptor) && write)
             {
                 loop.OnOriginWritable();
             }
@@ -335,12 +342,89 @@ internal sealed class H2H1InlineShard : IDisposable
         var bits = loop.Interest;
         ops.Modify(slot.Client, ToEvents(bits, H2H1InlineInterest.DownstreamRead, H2H1InlineInterest.DownstreamWrite));
 
-        if (slot.Origin >= 0 && slot.Origin != slot.Dial)
+        loop.CollectOriginInterests(originInterestScratch);
+        for (var i = 0; i < originInterestScratch.Count; i++)
         {
-            ops.Modify(
-                slot.Origin,
-                ToEvents(bits, H2H1InlineInterest.OriginRead, H2H1InlineInterest.OriginWrite));
+            var interest = originInterestScratch[i];
+            var descriptor = interest.Descriptor;
+            slot.Dials.Remove(descriptor);
+            slot.Origins.Add(descriptor);
+            byDescriptor[descriptor] = slot;
+
+            uint events = 0;
+            if (interest.Read)
+                events |= LinuxEpollNative.EpollIn;
+            if (interest.Write)
+                events |= LinuxEpollNative.EpollOut;
+
+            if (slot.Registered.Contains(descriptor))
+            {
+                ops.Modify(descriptor, events);
+            }
+            else if (ops.Register(descriptor, events))
+            {
+                slot.Registered.Add(descriptor);
+            }
         }
+
+        loop.CollectDialDescriptors(dialScratch);
+        for (var i = 0; i < dialScratch.Count; i++)
+        {
+            var descriptor = dialScratch[i];
+            if (slot.Origins.Contains(descriptor))
+                continue;
+            slot.Dials.Add(descriptor);
+            byDescriptor[descriptor] = slot;
+        }
+
+        RemoveStaleDescriptors(slot, originInterestScratch, dialScratch);
+    }
+
+    private void RemoveStaleDescriptors(
+        Slot slot,
+        List<H2H1InlineOriginInterest> origins,
+        List<int> dials)
+    {
+        staleScratch.Clear();
+        foreach (var descriptor in slot.Origins)
+        {
+            if (!ContainsOrigin(origins, descriptor))
+                staleScratch.Add(descriptor);
+        }
+
+        for (var i = 0; i < staleScratch.Count; i++)
+            UntrackDescriptor(slot, staleScratch[i]);
+
+        staleScratch.Clear();
+        foreach (var descriptor in slot.Dials)
+        {
+            if (!dials.Contains(descriptor))
+                staleScratch.Add(descriptor);
+        }
+
+        for (var i = 0; i < staleScratch.Count; i++)
+            UntrackDescriptor(slot, staleScratch[i]);
+    }
+
+    private static bool ContainsOrigin(List<H2H1InlineOriginInterest> origins, int descriptor)
+    {
+        for (var i = 0; i < origins.Count; i++)
+        {
+            if (origins[i].Descriptor == descriptor)
+                return true;
+        }
+
+        return false;
+    }
+
+    private void UntrackDescriptor(Slot slot, int descriptor)
+    {
+        slot.Origins.Remove(descriptor);
+        slot.Dials.Remove(descriptor);
+        if (slot.Registered.Remove(descriptor))
+            ops.Remove(descriptor);
+        if (byDescriptor.TryGetValue(descriptor, out var mapped) && ReferenceEquals(mapped, slot))
+            byDescriptor.Remove(descriptor);
     }
 
     private static uint ToEvents(H2H1InlineInterest bits, H2H1InlineInterest readBit, H2H1InlineInterest writeBit)
@@ -371,10 +455,13 @@ internal sealed class H2H1InlineShard : IDisposable
     {
         var removed = slots.Remove(slot);
         RemoveMapping(slot, slot.Client);
-        if (slot.Origin >= 0)
-            RemoveMapping(slot, slot.Origin);
-        if (slot.Dial >= 0 && slot.Dial != slot.Origin)
-            RemoveMapping(slot, slot.Dial);
+        staleScratch.Clear();
+        foreach (var descriptor in slot.Origins)
+            staleScratch.Add(descriptor);
+        foreach (var descriptor in slot.Dials)
+            staleScratch.Add(descriptor);
+        for (var i = 0; i < staleScratch.Count; i++)
+            UntrackDescriptor(slot, staleScratch[i]);
         if (slot.TrackedDial is not null)
         {
             sweep.Untrack(slot.TrackedDial);

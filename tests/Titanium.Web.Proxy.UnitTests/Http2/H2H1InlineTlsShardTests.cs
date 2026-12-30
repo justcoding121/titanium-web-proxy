@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http2.Hpack;
@@ -70,6 +71,12 @@ public class H2H1InlineTlsShardTests
 
         internal int ModifyCalls { get; private set; }
 
+        internal Dictionary<int, uint> Events { get; } = new();
+
+        internal HashSet<int> Registered { get; } = new();
+
+        internal List<int> Removed { get; } = new();
+
         internal byte[] SentBytes => Sent.ToArray();
 
         internal void Queue(byte[] data)
@@ -81,17 +88,22 @@ public class H2H1InlineTlsShardTests
         public bool Register(int descriptor, uint events)
         {
             RegisterCalls++;
+            Events[descriptor] = events;
+            Registered.Add(descriptor);
             return true;
         }
 
         public bool Modify(int descriptor, uint events)
         {
             ModifyCalls++;
+            Events[descriptor] = events;
             return true;
         }
 
         public void Remove(int descriptor)
         {
+            Removed.Add(descriptor);
+            Registered.Remove(descriptor);
         }
 
         public void Close(int descriptor)
@@ -203,6 +215,40 @@ public class H2H1InlineTlsShardTests
         public void Close(int descriptor) => Closed.Add(descriptor);
     }
 
+    private sealed class SequentialDialOps : IH2H1InlineOriginDialOps
+    {
+        private readonly Queue<int> descriptors;
+
+        internal SequentialDialOps(params int[] descriptors)
+        {
+            this.descriptors = new Queue<int>(descriptors);
+        }
+
+        public int CreateSocket() => descriptors.Count > 0
+            ? descriptors.Dequeue()
+            : throw new InvalidOperationException("Unexpected origin dial.");
+
+        public bool SetNonBlocking(int descriptor) => true;
+
+        public int Connect(int descriptor, ReadOnlySpan<byte> address, out int error)
+        {
+            error = 0;
+            return 0;
+        }
+
+        public bool ArmWrite(int descriptor) => true;
+
+        public bool TryGetSocketError(int descriptor, out int error)
+        {
+            error = 0;
+            return true;
+        }
+
+        public void Close(int descriptor)
+        {
+        }
+    }
+
     private sealed class RecordingHeaderListener : IHeaderListener
     {
         internal List<(string Name, string Value)> Headers { get; } = new();
@@ -254,6 +300,77 @@ public class H2H1InlineTlsShardTests
             1,
             stream.ToArray()));
         return bytes.ToArray();
+    }
+
+    private static byte[] ClientRequests(params (int StreamId, string Path)[] requests)
+    {
+        var bytes = new List<byte>();
+        bytes.AddRange(H2H1InlineConnectionState.ClientPreface);
+        bytes.AddRange(Frame(Http2FrameType.Settings, (Http2FrameFlag)0, 0, ReadOnlySpan<byte>.Empty));
+
+        var encoder = new HpackEncoder(4096);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        foreach (var request in requests)
+        {
+            foreach (var header in new[]
+                     {
+                         (Name: ":method", Value: "GET"),
+                         (Name: ":scheme", Value: "https"),
+                         (Name: ":path", Value: request.Path),
+                         (Name: ":authority", Value: "origin.test")
+                     })
+            {
+                encoder.EncodeHeader(
+                    writer,
+                    Encoding.ASCII.GetBytes(header.Name),
+                    Encoding.ASCII.GetBytes(header.Value),
+                    false,
+                    HpackUtil.IndexType.None,
+                    true);
+            }
+
+            writer.Flush();
+            bytes.AddRange(Frame(
+                Http2FrameType.Headers,
+                Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
+                request.StreamId,
+                stream.ToArray()));
+            stream.SetLength(0);
+            writer.Seek(0, SeekOrigin.Begin);
+        }
+
+        return bytes.ToArray();
+    }
+
+    private static byte[] ClientRequest(int streamId, string path)
+    {
+        var encoder = new HpackEncoder(4096);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        foreach (var header in new[]
+                 {
+                     (Name: ":method", Value: "GET"),
+                     (Name: ":scheme", Value: "https"),
+                     (Name: ":path", Value: path),
+                     (Name: ":authority", Value: "origin.test")
+                 })
+        {
+            encoder.EncodeHeader(
+                writer,
+                Encoding.ASCII.GetBytes(header.Name),
+                Encoding.ASCII.GetBytes(header.Value),
+                false,
+                HpackUtil.IndexType.None,
+                true);
+        }
+
+        writer.Flush();
+        return Frame(
+            Http2FrameType.Headers,
+            Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
+            streamId,
+            stream.ToArray());
     }
 
     private static byte[] Encrypt(TlsRecordProtector protector, byte[] plaintext)
@@ -365,6 +482,105 @@ public class H2H1InlineTlsShardTests
         Assert.IsTrue((data[0].Flags & Http2FrameFlag.EndStream) != 0);
         var headers = DecodeHeaders(frames.First(f => f.Type == Http2FrameType.Headers && f.StreamId == 1).Payload);
         Assert.IsTrue(headers.Contains((":status", "200")));
+    }
+
+    [TestMethod]
+    public void TwoConcurrentStreams_FirstOriginReadinessIsStillDispatchedAfterSecondConnects()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origins = new Dictionary<int, FakeOriginLeg>();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: descriptor =>
+            {
+                var leg = new FakeOriginLeg();
+                origins[descriptor] = leg;
+                return leg;
+            },
+            dialOps: new SequentialDialOps(60, 61),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientRequests((1, "/one"), (3, "/two"))));
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        shard.Dispatch(9, read: true, write: false);
+
+        Assert.IsTrue(origins.ContainsKey(60), "The first stream must own origin 60.");
+        Assert.IsTrue(origins.ContainsKey(61), "The second stream must own origin 61.");
+
+        origins[60].QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        shard.Dispatch(60, read: true, write: false);
+
+        var frames = ParseFrames(DecryptAll(pair.ClientRead, ops.SentBytes));
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1).ToList();
+        Assert.AreEqual(1, data.Count, "Readiness on the first origin must still be dispatched after the second connects.");
+        Assert.AreEqual("one", Encoding.ASCII.GetString(data[0].Payload));
+    }
+
+    [TestMethod]
+    public void FirstOriginInterest_IsUpdatedWhileLatestAndClearedWhenReleased()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origins = new Dictionary<int, FakeOriginLeg>();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: descriptor =>
+            {
+                var leg = new FakeOriginLeg();
+                origins[descriptor] = leg;
+                return leg;
+            },
+            dialOps: new SequentialDialOps(60, 61),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientRequests((1, "/one"), (3, "/two"))));
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        shard.Dispatch(9, read: true, write: false);
+
+        Assert.IsTrue((ops.Events[60] & LinuxEpollNative.EpollIn) != 0, "The first origin must keep its read interest after the second origin connects.");
+        Assert.IsTrue((ops.Events[61] & LinuxEpollNative.EpollIn) != 0, "The second origin must also arm its read interest.");
+
+        origins[60].QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        shard.Dispatch(60, read: true, write: false);
+
+        CollectionAssert.Contains(ops.Removed, 60, "Releasing the first origin must clear its epoll interest instead of leaving it stale.");
+        Assert.IsTrue((ops.Events[61] & LinuxEpollNative.EpollIn) != 0, "The sibling origin must keep its read interest.");
+    }
+
+    [TestMethod]
+    public void PoolReturn_ClearsEpollInterest_AndReuseReappliesInterest()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new SequentialDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientRequests((1, "/one"))));
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        shard.Dispatch(9, read: true, write: false);
+        Assert.IsTrue((ops.Events[50] & LinuxEpollNative.EpollIn) != 0);
+
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        shard.Dispatch(50, read: true, write: false);
+        Assert.AreEqual(H2H1InlineLoopState.Completed, shard.Loops[0].State, shard.Loops[0].FailureReason);
+        CollectionAssert.Contains(ops.Removed, 50, "Returning the origin to the pool must delete its epoll interest.");
+        Assert.IsFalse(ops.Registered.Contains(50), "A pooled origin must not remain registered in epoll.");
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientRequest(3, "/two")));
+        shard.Dispatch(9, read: true, write: false);
+        Assert.IsTrue(ops.Registered.Contains(50), "Reusing a pooled origin must re-register it in epoll.");
+        Assert.IsTrue((ops.Events[50] & LinuxEpollNative.EpollIn) != 0, "Reusing a pooled origin must re-apply read interest.");
     }
 
     [TestMethod]

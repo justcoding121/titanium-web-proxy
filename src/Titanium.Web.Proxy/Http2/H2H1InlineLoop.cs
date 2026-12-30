@@ -65,6 +65,23 @@ internal enum H2H1InlineInterest
     OriginWrite = 8
 }
 
+/// <summary>Per-descriptor origin interest bits the shard applies to one live origin descriptor.</summary>
+internal readonly struct H2H1InlineOriginInterest
+{
+    internal H2H1InlineOriginInterest(int descriptor, bool read, bool write)
+    {
+        Descriptor = descriptor;
+        Read = read;
+        Write = write;
+    }
+
+    internal int Descriptor { get; }
+
+    internal bool Read { get; }
+
+    internal bool Write { get; }
+}
+
 /// <summary>Lifecycle state of one stream relayed by the inline H2→H1c loop.</summary>
 internal enum H2H1InlineLoopState
 {
@@ -391,6 +408,51 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         FlushDownstream();
         Drive();
+    }
+
+    /// <summary>
+    ///     Fills <paramref name="destination" /> with the epoll interest of every live origin descriptor owned by
+    ///     this connection, so the shard updates or clears each descriptor rather than only the latest one.
+    /// </summary>
+    internal void CollectOriginInterests(List<H2H1InlineOriginInterest> destination)
+    {
+        destination.Clear();
+        for (var i = 0; i < streams.Count; i++)
+        {
+            var s = streams[i];
+            if (s.Origin is null || s.Dial is not null || s.OriginDescriptor < 0)
+                continue;
+
+            var write = s.OriginWriteStart < s.OriginWriteEnd;
+            var read = false;
+            var buffer = s.OriginRead;
+            if (!DownstreamSendPending
+                && s.OriginWriteStart >= s.OriginWriteEnd
+                && s.AwaitingResponse
+                && buffer is not null)
+            {
+                if (s.State == H2H1InlineLoopState.ResponseHead)
+                    read = true;
+                else if (s.State == H2H1InlineLoopState.ResponseBody
+                    && (s.OriginReadFilled == 0 || s.ResponseChunked)
+                    && s.OriginReadFilled < buffer.Length)
+                    read = true;
+            }
+
+            destination.Add(new H2H1InlineOriginInterest(s.OriginDescriptor, read, write));
+        }
+    }
+
+    /// <summary>Fills <paramref name="destination" /> with every live in-flight origin dial descriptor.</summary>
+    internal void CollectDialDescriptors(List<int> destination)
+    {
+        destination.Clear();
+        for (var i = 0; i < streams.Count; i++)
+        {
+            var dial = streams[i].Dial;
+            if (dial is not null && dial.Descriptor >= 0)
+                destination.Add(dial.Descriptor);
+        }
     }
 
     /// <summary>Reactor event: a pinned or dialed origin descriptor is readable (EPOLLIN).</summary>
