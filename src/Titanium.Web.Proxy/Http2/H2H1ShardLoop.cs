@@ -1,4 +1,7 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Http2;
 
@@ -202,5 +205,220 @@ internal sealed class H2H1TurnReadyList<T>
         if (Count > 0)
             Array.Clear(_items, 0, Count);
         Count = 0;
+    }
+}
+
+/// <summary>
+///     Non-blocking client-leg sink owned by the shard loop. The loop thread is the only writer, so
+///     no <c>ClientWriteLock</c> is taken.
+/// </summary>
+internal interface IH2H1LoopClientSink
+{
+    /// <summary>Posts a flush turn onto the owning reactor shard thread.</summary>
+    bool TryPost(Action work);
+
+    /// <summary>
+    ///     Awaits a write of <paramref name="buffer" /> on the reactor thread, returning the bytes accepted.
+    ///     A short return (partial write) leaves the remainder for the next flush phase.
+    /// </summary>
+    ValueTask<int> WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken);
+}
+
+/// <summary>Loop-local TLS record codec used by the flush phase to encrypt queued plaintext.</summary>
+internal interface IH2H1LoopTlsCodec
+{
+    /// <summary>Encrypts <paramref name="plaintext" /> into <paramref name="destination" /> and returns the ciphertext length.</summary>
+    int Encrypt(ReadOnlySpan<byte> plaintext, Span<byte> destination);
+}
+
+/// <summary>
+///     Connection-affine H2-to-H1 turn state machine state for one admitted connection. It owns the loop-local
+///     writer queue and the deferred grant list: frames appended by the async frame reader are flushed on the
+///     shard thread, and grants run only in the grant phase, never inline in the reader. When a managed-TLS
+///     codec is supplied, already-encrypted ciphertext is always drained before another record is encrypted.
+/// </summary>
+internal sealed class H2H1ShardLoop : IDisposable
+{
+    internal const int MaxFlushChunkBytes = 16 * 1024;
+    internal const int MaxCipherBytes = MaxFlushChunkBytes + 512;
+
+    private readonly H2H1LoopWriterQueue _frames;
+    private readonly IH2H1LoopClientSink _sink;
+    private readonly IH2H1LoopTlsCodec? _tls;
+    private readonly H2H1TurnReadyList<Action> _grants = new();
+    private readonly byte[] _scratch = new byte[MaxFlushChunkBytes];
+    private readonly byte[] _cipher = new byte[MaxCipherBytes];
+    private int _cipherSent;
+    private int _cipherLength;
+    private int _flushScheduled;
+    private int _disposed;
+    private long _bytesSent;
+    private long _flushTurns;
+
+    internal H2H1ShardLoop(IH2H1LoopClientSink sink, IH2H1LoopTlsCodec? tls = null,
+        H2H1LoopWriterQueue? frames = null)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        _sink = sink;
+        _tls = tls;
+        _frames = frames ?? new H2H1LoopWriterQueue(Http2WireBufferPool.Shared);
+    }
+
+    internal int PendingFrames => _frames.Count;
+    internal long PendingBytes => _frames.PendingBytes;
+    internal bool RentsBalanced => _frames.IsBalanced;
+    internal long Rents => _frames.Rents;
+    internal long Returns => _frames.Returns;
+    internal long BytesSent => Interlocked.Read(ref _bytesSent);
+    internal long FlushTurns => Interlocked.Read(ref _flushTurns);
+    internal int PendingGrantCount => _grants.Count;
+
+    /// <summary>Queues a client-bound H2 wire frame and schedules a flush turn on the shard thread.</summary>
+    internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+        if (!_frames.TryEnqueue(frame))
+            return false;
+
+        ScheduleFlush();
+        return true;
+    }
+
+    /// <summary>Appends a grant/flow-control action to run after the read phase (never inline).</summary>
+    internal void EnqueueGrant(Action grant)
+    {
+        ArgumentNullException.ThrowIfNull(grant);
+        _grants.Add(grant);
+    }
+
+    /// <summary>Runs the deferred grant list and clears it. Returns the number of grants executed.</summary>
+    internal int RunGrantPhase()
+    {
+        int count = _grants.Count;
+        try
+        {
+            for (int i = 0; i < count; i++)
+                _grants[i]();
+        }
+        finally
+        {
+            _grants.Clear();
+        }
+
+        return count;
+    }
+
+    private void ScheduleFlush()
+    {
+        if (Interlocked.CompareExchange(ref _flushScheduled, 1, 0) != 0)
+            return;
+        if (!_sink.TryPost(RunFlushOnShard))
+            Interlocked.Exchange(ref _flushScheduled, 0);
+    }
+
+    private void RunFlushOnShard()
+    {
+        _ = FlushAsync();
+    }
+
+    /// <summary>
+    ///     Flush phase: drains pending ciphertext first (for TLS), then encrypts the next queued plaintext group,
+    ///     or writes queued plaintext directly for h2c. Partial writes leave the remainder queued for the next
+    ///     turn without re-encrypting already-sealed records.
+    /// </summary>
+    internal async Task FlushAsync()
+    {
+        Interlocked.Exchange(ref _flushScheduled, 0);
+        Interlocked.Increment(ref _flushTurns);
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        try
+        {
+            while (true)
+            {
+                if (_tls != null)
+                {
+                    if (_cipherSent < _cipherLength)
+                    {
+                        int n = await _sink.WriteAsync(
+                            _cipher.AsMemory(_cipherSent, _cipherLength - _cipherSent), CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (n <= 0)
+                            return;
+                        _cipherSent += n;
+                        Interlocked.Add(ref _bytesSent, n);
+                        if (_cipherSent < _cipherLength)
+                            continue;
+                        _cipherSent = 0;
+                        _cipherLength = 0;
+                    }
+
+                    if (_frames.PendingBytes == 0)
+                        return;
+
+                    int plainLength = _frames.CopyTo(_scratch);
+                    if (plainLength == 0)
+                        return;
+
+                    int cipherLength = _tls.Encrypt(_scratch.AsSpan(0, plainLength), _cipher);
+                    _frames.Consume(plainLength);
+                    _cipherSent = 0;
+                    _cipherLength = cipherLength;
+                    continue;
+                }
+
+                if (_frames.PendingBytes == 0)
+                    return;
+
+                int copied = _frames.CopyTo(_scratch);
+                if (copied == 0)
+                    return;
+
+                int sent = await _sink.WriteAsync(_scratch.AsMemory(0, copied), CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (sent <= 0)
+                    return;
+                _frames.Consume(sent);
+                Interlocked.Add(ref _bytesSent, sent);
+            }
+        }
+        catch (Exception)
+        {
+            // The writer fault path tears the connection down; keep the loop quiet.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        _frames.ReturnAll();
+    }
+}
+
+/// <summary>
+///     Adapts a <see cref="LinuxEpollStream" /> to the shard loop: the flush turn is posted onto the stream's
+///     reactor shard and writes park on the epoll registration, resuming on the same shard thread.
+/// </summary>
+internal sealed class H2H1EpollClientSink : IH2H1LoopClientSink
+{
+    private readonly LinuxEpollStream _stream;
+
+    internal H2H1EpollClientSink(LinuxEpollStream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        _stream = stream;
+    }
+
+    internal bool CanPost => _stream.CanPostToShard;
+
+    public bool TryPost(Action work) => _stream.TryPostToShard(work);
+
+    public async ValueTask<int> WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        await _stream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+        return buffer.Length;
     }
 }

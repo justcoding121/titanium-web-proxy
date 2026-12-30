@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
 
@@ -181,5 +184,135 @@ public sealed class H2H1ShardLoopTests
             true, false, true, 1, true, 4));
         Assert.ThrowsException<ArgumentNullException>(() => H2H1ShardAdmission.TryAdmit(state, null!,
             true, false, true, 1, true, 4));
+    }
+
+    [TestMethod]
+    public void Loop_FlushesQueuedFramesOnShardSinkWithPartialWrites()
+    {
+        var sink = new ScriptedSink { MaxPerWrite = 3 };
+        using var loop = new H2H1ShardLoop(sink);
+
+        Assert.IsTrue(loop.TryEnqueueClientFrame(new byte[] { 1, 2, 3, 4 }));
+        Assert.IsTrue(loop.TryEnqueueClientFrame(new byte[] { 5, 6, 7, 8, 9 }));
+        Assert.IsNotNull(sink.Posted, "the first enqueue schedules a flush turn on the shard");
+
+        sink.Posted!.Invoke();
+
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, sink.Written);
+        Assert.AreEqual(0, loop.PendingFrames);
+        Assert.AreEqual(0L, loop.PendingBytes);
+        Assert.AreEqual(9L, loop.BytesSent);
+        Assert.AreEqual(2L, loop.Rents);
+        Assert.AreEqual(2L, loop.Returns);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    [TestMethod]
+    public async Task Loop_TlsFlushDrainsPendingCiphertextBeforeEncryptingNextRecord()
+    {
+        var events = new List<string>();
+        var sink = new ScriptedSink { CanPost = false, MaxPerWrite = 4096, Events = events };
+        var tls = new ScriptedCodec(events);
+        using var loop = new H2H1ShardLoop(sink, tls);
+
+        var firstRecord = new byte[H2H1ShardLoop.MaxFlushChunkBytes];
+        firstRecord[0] = 0x10;
+        Assert.IsTrue(loop.TryEnqueueClientFrame(firstRecord));
+        Assert.IsTrue(loop.TryEnqueueClientFrame(new byte[] { 0x21 }));
+        await loop.FlushAsync();
+
+        AssertEvents(events, new[]
+        {
+            "encrypt:16384",
+            "write:4096", "write:4096", "write:4096", "write:4096",
+            "encrypt:1",
+            "write:1"
+        });
+        Assert.AreEqual(16385L, loop.BytesSent);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    [TestMethod]
+    public void Loop_GrantPhaseDefersActionsUntilDrain()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        using var loop = new H2H1ShardLoop(sink);
+        int ran = 0;
+        loop.EnqueueGrant(() => ran++);
+        loop.EnqueueGrant(() => ran += 10);
+
+        Assert.AreEqual(0, ran, "grants never run inline in the frame reader");
+        Assert.AreEqual(2, loop.PendingGrantCount);
+
+        Assert.AreEqual(2, loop.RunGrantPhase());
+        Assert.AreEqual(11, ran);
+        Assert.AreEqual(0, loop.PendingGrantCount);
+    }
+
+    [TestMethod]
+    public async Task ConnectionState_LoopSinkRoutesClientWritesWithoutClientWriteLock()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        using var loop = new H2H1ShardLoop(sink);
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts) { LoopAffine = true, ShardLoop = loop };
+        var rented = Http2WireBufferPool.Shared.Rent(4);
+        new byte[] { 9, 8, 7, 6 }.CopyTo(rented, 0);
+
+        state.EnqueueWriteRented(towardServer: false, state.ClientWriteLock, Stream.Null, rented, 4);
+
+        Assert.AreEqual(0L, state.ClientWriteLockAcquisitions);
+        Assert.AreEqual(4L, loop.PendingBytes);
+
+        await loop.FlushAsync();
+        CollectionAssert.AreEqual(new byte[] { 9, 8, 7, 6 }, sink.Written);
+        Assert.AreEqual(0L, state.ClientWriteLockAcquisitions);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    private static void AssertEvents(List<string> actual, string[] expected)
+    {
+        Assert.AreEqual(expected.Length, actual.Count);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.AreEqual(expected[i], actual[i], $"event {i}");
+    }
+
+    private sealed class ScriptedSink : IH2H1LoopClientSink
+    {
+        private readonly List<byte> _written = new();
+        internal List<byte> Written => _written;
+        internal int MaxPerWrite { get; init; } = int.MaxValue;
+        internal bool CanPost { get; init; } = true;
+        internal Action? Posted { get; private set; }
+        internal List<string>? Events { get; init; }
+
+        public bool TryPost(Action work)
+        {
+            Posted = work;
+            return CanPost;
+        }
+
+        public ValueTask<int> WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        {
+            int count = Math.Min(buffer.Length, MaxPerWrite);
+            for (int i = 0; i < count; i++)
+                _written.Add(buffer.Span[i]);
+            Events?.Add("write:" + count);
+            return new ValueTask<int>(count);
+        }
+    }
+
+    private sealed class ScriptedCodec : IH2H1LoopTlsCodec
+    {
+        private readonly List<string> _events;
+        internal ScriptedCodec(List<string> events) => _events = events;
+
+        public int Encrypt(ReadOnlySpan<byte> plaintext, Span<byte> destination)
+        {
+            _events.Add("encrypt:" + plaintext.Length);
+            for (int i = 0; i < plaintext.Length; i++)
+                destination[i] = (byte)(plaintext[i] ^ 0xFF);
+            return plaintext.Length;
+        }
     }
 }

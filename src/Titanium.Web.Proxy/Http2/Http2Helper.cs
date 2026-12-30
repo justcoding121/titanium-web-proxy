@@ -271,6 +271,7 @@ namespace Titanium.Web.Proxy.Http2
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;
             connectionState.SessionlessH2H1 = sessionlessH2H1;
+            H2H1ShardLoop? shardLoop = null;
             if (sessionlessH2H1 != null)
             {
                 var clientConnection = clientStream is HttpClientStream httpClientStream
@@ -288,6 +289,18 @@ namespace Titanium.Web.Proxy.Http2
                     clientDescriptor: descriptor,
                     linuxEpollEnabled: LinuxEpollEngine.IsEnabled,
                     shardCount: LinuxEpollEngine.ReactorCount);
+
+                if (connectionState.LoopAffine
+                    && clientConnection?.Http2CleartextClient == true
+                    && clientStream is HttpClientStream { TransportStream: LinuxEpollStream epollClientStream })
+                {
+                    var sink = new H2H1EpollClientSink(epollClientStream);
+                    if (sink.CanPost)
+                    {
+                        shardLoop = new H2H1ShardLoop(sink);
+                        connectionState.ShardLoop = shardLoop;
+                    }
+                }
             }
 
             try
@@ -303,7 +316,10 @@ namespace Titanium.Web.Proxy.Http2
 
             // Dedicated writers (share the direction locks so control-frame paths cannot interleave).
             connectionState.ClientFrameWriter =
-                new Http2FrameWriter(clientStream, connectionState.ClientWriteLock);
+                new Http2FrameWriter(clientStream, connectionState.ClientWriteLock)
+                {
+                    LoopSink = shardLoop
+                };
             connectionState.ServerFrameWriter =
                 new Http2FrameWriter(serverStream, connectionState.ServerWriteLock);
             connectionState.AttachFrameWriterFaultTeardown();
@@ -412,6 +428,9 @@ namespace Titanium.Web.Proxy.Http2
                     try { await originPool.DisposeAsync(); }
                     catch { /* ignore */ }
                 }
+
+                shardLoop?.Dispose();
+                connectionState.ShardLoop = null;
             }
 
             // Both relay directions have stopped (client/server disconnect, cancellation, or an
