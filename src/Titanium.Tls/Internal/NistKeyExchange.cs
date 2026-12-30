@@ -4,8 +4,9 @@ using System.Security.Cryptography;
 namespace Titanium.Tls;
 
 /// <summary>
-/// NIST ECDHE. The platform generates the scalar because <see cref="ECDiffieHellman"/> has no hook for
-/// <see cref="IEntropySource"/>. X25519 is the group that consumes the entropy source.
+/// NIST ECDHE. P-256 runs on the constant-time managed implementation (<see cref="ManagedP256"/>)
+/// unless FIPS-approved-only mode is active, in which case the platform <see cref="ECDiffieHellman"/>
+/// is used. P-384 always uses the platform implementation.
 /// </summary>
 internal sealed class NistKeyExchange : IKeyExchangeGroup
 {
@@ -25,10 +26,14 @@ internal sealed class NistKeyExchange : IKeyExchangeGroup
 
     private int FieldSize => _curve == ECCurveNamed.P256 ? 32 : 48;
 
+    private bool UseManaged => _curve == ECCurveNamed.P256 && !FipsEnvironment.IsEnabled();
+
     public IPrivateKeyShare GenerateKeyShare(IEntropySource entropy)
     {
         ArgumentNullException.ThrowIfNull(entropy);
-        return new NistPrivateShare(Curve(), FieldSize);
+        return UseManaged
+            ? new ManagedP256PrivateShare(entropy)
+            : new NistPrivateShare(Curve(), FieldSize);
     }
 
     public bool TryEncapsulate(ReadOnlySpan<byte> clientShare, IEntropySource entropy, Span<byte> serverShare, Span<byte> secret, out int serverWritten, out int secretWritten)
@@ -44,12 +49,99 @@ internal sealed class NistKeyExchange : IKeyExchangeGroup
 
     internal IPrivateKeyShare Import(ReadOnlySpan<byte> scalar, ReadOnlySpan<byte> uncompressedPublic)
     {
-        return new NistPrivateShare(Curve(), FieldSize, scalar, uncompressedPublic);
+        return UseManaged
+            ? new ManagedP256PrivateShare(scalar, uncompressedPublic)
+            : new NistPrivateShare(Curve(), FieldSize, scalar, uncompressedPublic);
     }
 
     private ECCurve Curve()
     {
         return _curve == ECCurveNamed.P256 ? ECCurve.NamedCurves.nistP256 : ECCurve.NamedCurves.nistP384;
+    }
+
+    private sealed class ManagedP256PrivateShare : IPrivateKeyShare
+    {
+        private readonly SecretBuffer _scalar = new(ManagedP256.FieldSize);
+        private readonly byte[] _public = new byte[ManagedP256.PublicKeySize];
+        private bool _disposed;
+
+        internal ManagedP256PrivateShare(IEntropySource entropy)
+        {
+            GenerateScalar(entropy);
+            ManagedP256.PublicKey(_scalar.Span, _public);
+        }
+
+        internal ManagedP256PrivateShare(ReadOnlySpan<byte> scalar, ReadOnlySpan<byte> uncompressedPublic)
+        {
+            if (scalar.Length != ManagedP256.FieldSize || uncompressedPublic.Length != ManagedP256.PublicKeySize)
+            {
+                throw new ArgumentException("The NIST private key and public point have the wrong length.");
+            }
+
+            scalar.CopyTo(_scalar.Span);
+            uncompressedPublic.CopyTo(_public);
+        }
+
+        public void WritePublicKey(Span<byte> destination)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _public.CopyTo(destination);
+        }
+
+        public bool TryComputeSharedSecret(ReadOnlySpan<byte> peerShare, Span<byte> secret, out int written)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            written = 0;
+            if (peerShare.Length != ManagedP256.PublicKeySize || secret.Length < ManagedP256.FieldSize)
+            {
+                return false;
+            }
+
+            Span<byte> scalar = stackalloc byte[ManagedP256.FieldSize];
+            _scalar.Span.CopyTo(scalar);
+            try
+            {
+                if (!ManagedP256.TryAgree(scalar, peerShare, secret))
+                {
+                    return false;
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(scalar);
+            }
+
+            written = ManagedP256.FieldSize;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _scalar.Dispose();
+            CryptographicOperations.ZeroMemory(_public);
+        }
+
+        private void GenerateScalar(IEntropySource entropy)
+        {
+            // Rejection sampling: draw 32 bytes until the value is in [1, n-1].
+            Span<byte> candidate = stackalloc byte[ManagedP256.FieldSize];
+            while (true)
+            {
+                entropy.Fill(candidate);
+                if (ManagedP256.IsValidScalar(candidate))
+                {
+                    candidate.CopyTo(_scalar.Span);
+                    CryptographicOperations.ZeroMemory(candidate);
+                    return;
+                }
+            }
+        }
     }
 
     private sealed class NistPrivateShare : IPrivateKeyShare
