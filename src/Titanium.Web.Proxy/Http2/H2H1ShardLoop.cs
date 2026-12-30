@@ -81,16 +81,30 @@ internal sealed class H2H1LoopWriterQueue
 {
     internal const int MaxQueuedBuffers = 32;
 
+    // A loop-affine connection can produce client-bound frames on the shard thread itself (origin-read
+    // continuations). Blocking that producer on a full ring would deadlock the single-writer shard turn,
+    // so frames beyond the ring wait in a bounded overflow tail that the same shard flush drains in order.
+    internal const int MaxPendingBuffers = 512;
+
     private readonly System.Threading.Lock _gate = new();
     private readonly Http2WireBufferPool _pool;
     private readonly byte[]?[] _buffers = new byte[]?[MaxQueuedBuffers];
     private readonly int[] _lengths = new int[MaxQueuedBuffers];
     private readonly int[] _offsets = new int[MaxQueuedBuffers];
+    private List<DeferredFrame>? _deferred;
+    private int _deferredStart;
     private int _head;
     private int _count;
     private long _rents;
     private long _returns;
     private long _pendingBytes;
+
+    private struct DeferredFrame
+    {
+        internal byte[] Buffer;
+        internal int Offset;
+        internal int Length;
+    }
 
     internal H2H1LoopWriterQueue(Http2WireBufferPool pool)
     {
@@ -98,30 +112,51 @@ internal sealed class H2H1LoopWriterQueue
         _pool = pool;
     }
 
-    internal int Count { get { lock (_gate) return _count; } }
+    private int DeferredCount => _deferred == null ? 0 : _deferred.Count - _deferredStart;
+
+    internal int Count { get { lock (_gate) return _count + DeferredCount; } }
     internal long Rents { get { lock (_gate) return _rents; } }
     internal long Returns { get { lock (_gate) return _returns; } }
     internal bool IsBalanced { get { lock (_gate) return _rents == _returns; } }
     internal long PendingBytes { get { lock (_gate) return _pendingBytes; } }
 
-    /// <summary>Appends one already-framed write. Returns false without renting when the queue is full.</summary>
-    internal bool TryEnqueue(ReadOnlySpan<byte> frame)
+    /// <summary>Appends one already-framed write. Returns false without renting when the ring is full.</summary>
+    internal bool TryEnqueue(ReadOnlySpan<byte> frame) => TryEnqueueCore(frame, allowDeferred: false);
+
+    /// <summary>
+    ///     Appends one already-framed write, using the bounded overflow tail when the primary ring is full.
+    ///     Returns false without renting only when the total pending cap is reached.
+    /// </summary>
+    internal bool TryEnqueueOrDefer(ReadOnlySpan<byte> frame) => TryEnqueueCore(frame, allowDeferred: true);
+
+    private bool TryEnqueueCore(ReadOnlySpan<byte> frame, bool allowDeferred)
     {
         if (frame.IsEmpty)
             return false;
 
         lock (_gate)
         {
-            if (_count == MaxQueuedBuffers)
+            if (DeferredCount == 0 && _count < MaxQueuedBuffers)
+            {
+                byte[] buffer = _pool.Rent(frame.Length);
+                frame.CopyTo(buffer);
+                int tail = (_head + _count) % MaxQueuedBuffers;
+                _buffers[tail] = buffer;
+                _lengths[tail] = frame.Length;
+                _offsets[tail] = 0;
+                _count++;
+                _rents++;
+                _pendingBytes += frame.Length;
+                return true;
+            }
+
+            if (!allowDeferred || _count + DeferredCount >= MaxPendingBuffers)
                 return false;
 
-            byte[] buffer = _pool.Rent(frame.Length);
-            frame.CopyTo(buffer);
-            int tail = (_head + _count) % MaxQueuedBuffers;
-            _buffers[tail] = buffer;
-            _lengths[tail] = frame.Length;
-            _offsets[tail] = 0;
-            _count++;
+            byte[] deferredBuffer = _pool.Rent(frame.Length);
+            frame.CopyTo(deferredBuffer);
+            _deferred ??= new List<DeferredFrame>();
+            _deferred.Add(new DeferredFrame { Buffer = deferredBuffer, Offset = 0, Length = frame.Length });
             _rents++;
             _pendingBytes += frame.Length;
             return true;
@@ -149,6 +184,18 @@ internal sealed class H2H1LoopWriterQueue
                 slot = (slot + 1) % MaxQueuedBuffers;
             }
 
+            if (written < destination.Length && _deferred != null)
+            {
+                for (int i = _deferredStart; i < _deferred.Count && written < destination.Length; i++)
+                {
+                    DeferredFrame item = _deferred[i];
+                    int available = item.Length - item.Offset;
+                    int copy = Math.Min(available, destination.Length - written);
+                    item.Buffer.AsSpan(item.Offset, copy).CopyTo(destination.Slice(written));
+                    written += copy;
+                }
+            }
+
             return written;
         }
     }
@@ -163,13 +210,51 @@ internal sealed class H2H1LoopWriterQueue
 
             while (bytes > 0)
             {
-                int available = _lengths[_head] - _offsets[_head];
-                int take = Math.Min(available, bytes);
-                _offsets[_head] += take;
-                bytes -= take;
-                _pendingBytes -= take;
-                if (_offsets[_head] == _lengths[_head])
-                    ReturnHead();
+                if (_count > 0)
+                {
+                    int available = _lengths[_head] - _offsets[_head];
+                    int take = Math.Min(available, bytes);
+                    _offsets[_head] += take;
+                    bytes -= take;
+                    _pendingBytes -= take;
+                    if (_offsets[_head] == _lengths[_head])
+                        ReturnHead();
+                    continue;
+                }
+
+                if (_deferred != null && _deferredStart < _deferred.Count)
+                {
+                    DeferredFrame item = _deferred[_deferredStart];
+                    int available = item.Length - item.Offset;
+                    int take = Math.Min(available, bytes);
+                    item.Offset += take;
+                    bytes -= take;
+                    _pendingBytes -= take;
+                    if (item.Offset == item.Length)
+                    {
+                        _deferredStart++;
+                        _pool.Return(item.Buffer);
+                        _returns++;
+                        if (_deferredStart == _deferred.Count)
+                        {
+                            _deferred.Clear();
+                            _deferredStart = 0;
+                        }
+                        else if (_deferredStart >= 64 && _deferredStart * 2 >= _deferred.Count)
+                        {
+                            _deferred.RemoveRange(0, _deferredStart);
+                            _deferredStart = 0;
+                        }
+                    }
+                    else
+                    {
+                        _deferred[_deferredStart] = item;
+                    }
+
+                    continue;
+                }
+
+                break;
             }
         }
     }
@@ -181,6 +266,19 @@ internal sealed class H2H1LoopWriterQueue
         {
             while (_count > 0)
                 ReturnHead();
+            if (_deferred != null && _deferredStart < _deferred.Count)
+            {
+                for (int i = _deferredStart; i < _deferred.Count; i++)
+                {
+                    DeferredFrame item = _deferred[i];
+                    _pendingBytes -= item.Length - item.Offset;
+                    _pool.Return(item.Buffer);
+                    _returns++;
+                }
+
+                _deferred.Clear();
+                _deferredStart = 0;
+            }
         }
     }
 
@@ -799,12 +897,14 @@ internal sealed class H2H1ShardLoop : IDisposable
     {
         if (Volatile.Read(ref _disposed) != 0)
             return false;
-        if (!_frames.TryEnqueue(frame))
+        if (!_frames.TryEnqueueOrDefer(frame))
             return false;
 
         ScheduleFlush();
         return true;
     }
+
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     /// <summary>Appends a grant/flow-control action to run after the read phase (never inline).</summary>
     internal void EnqueueGrant(Action grant)
@@ -843,7 +943,7 @@ internal sealed class H2H1ShardLoop : IDisposable
         Span<byte> frame = stackalloc byte[13];
         Http2FrameHeader.Write(frame, 4, Http2FrameType.WindowUpdate, 0, streamId);
         BinaryPrimitives.WriteInt32BigEndian(frame.Slice(9, 4), increment & 0x7fffffff);
-        _ = _frames.TryEnqueue(frame);
+        _ = _frames.TryEnqueueOrDefer(frame);
     }
 
     /// <summary>Runs the deferred grant list and clears it. Returns the number of grants executed.</summary>
@@ -1493,8 +1593,11 @@ internal sealed class H2H1LoopOriginStream : Stream
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    /// <summary>True when this facade owns a shard-pinned origin socket and must never enter the shared pool.</summary>
-    internal bool IsShardPinnedOrigin => _inner is LinuxEpollStream { IsShardPinned: true };
+    /// <summary>True when this facade owns a shard-pinned origin socket and must stay shard-affine in the pool.</summary>
+    internal bool IsShardPinnedOrigin => PinnedShardIndex >= 0;
+
+    /// <summary>The pinned reactor shard index of the wrapped origin socket, or -1 when unpinned.</summary>
+    internal int PinnedShardIndex => _inner is LinuxEpollStream epoll ? epoll.PinnedShardIndex : -1;
 
     /// <summary>Wraps <paramref name="transport" /> when it is a shard-pinned Linux epoll stream.</summary>
     internal static bool TryWrap(Stream transport, out Stream wrapped, out H2H1OriginLoop? loop)

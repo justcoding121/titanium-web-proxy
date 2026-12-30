@@ -230,6 +230,12 @@ internal class TcpServerConnection : IDisposable
     internal string CacheKey { get; set; }
 
     /// <summary>
+    ///     Reactor shard this origin socket is pinned to for a loop-affine client connection, or -1 when unpinned.
+    ///     Pool rent and release qualify the cache key with this index so pinned origins stay shard-affine.
+    /// </summary>
+    internal int PinnedShardIndex { get; init; } = -1;
+
+    /// <summary>
     ///     Pool bucket this connection was last stored in. Set once it is associated, so a later release
     ///     does not look the key up again. Cleared when that bucket has been removed.
     /// </summary>

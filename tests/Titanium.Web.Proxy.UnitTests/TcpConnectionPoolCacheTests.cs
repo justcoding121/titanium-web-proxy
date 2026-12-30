@@ -125,7 +125,7 @@ public sealed class TcpConnectionPoolCacheTests
     }
 
     [TestMethod]
-    public async Task PinnedOriginSocketIsNeverReturnedToSharedPool()
+    public async Task PinnedOriginSocketIsPooledOnlyForItsShard()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
         proxy.EnableConnectionPool = true;
@@ -141,8 +141,15 @@ public sealed class TcpConnectionPoolCacheTests
 
             await factory.Release(connection);
 
-            Assert.IsNull(connection.PoolBucket);
-            Assert.IsFalse(factory.TryRentPooled(proxy, "pinned-origin", null, out _));
+            Assert.IsNotNull(connection.PoolBucket, "pinned origin stays poolable under its shard bucket");
+            Assert.IsFalse(factory.TryRentPooled(proxy, "pinned-origin", null, out _),
+                "pinned origin is never placed in the shared unpinned bucket");
+            Assert.IsFalse(factory.TryRentPooled(proxy, "pinned-origin", null, 2, out _),
+                "another shard must not rent this origin");
+            Assert.IsFalse(factory.TryRentPooled(proxy, "pinned-origin", null, 0, out _),
+                "another shard must not rent this origin");
+            Assert.IsTrue(factory.TryRentPooled(proxy, "pinned-origin", null, 1, out TcpServerConnection? rented));
+            Assert.AreSame(connection, rented, "only the pinned shard rents the origin back");
             connection.Dispose();
         }
 
@@ -152,7 +159,7 @@ public sealed class TcpConnectionPoolCacheTests
     }
 
     [TestMethod]
-    public async Task PinnedOriginSocketWrappedInLoopFacadeIsNeverReturnedToSharedPool()
+    public async Task PinnedOriginSocketWrappedInLoopFacadeIsPooledOnlyForItsShard()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
         proxy.EnableConnectionPool = true;
@@ -171,9 +178,46 @@ public sealed class TcpConnectionPoolCacheTests
 
             await factory.Release(connection);
 
-            Assert.IsNull(connection.PoolBucket);
+            Assert.IsNotNull(connection.PoolBucket, "wrapped pinned origin stays poolable under its shard bucket");
             Assert.IsFalse(factory.TryRentPooled(proxy, "wrapped-pinned-origin", null, out _));
+            Assert.IsFalse(factory.TryRentPooled(proxy, "wrapped-pinned-origin", null, 2, out _));
+            Assert.IsTrue(factory.TryRentPooled(proxy, "wrapped-pinned-origin", null, 1,
+                out TcpServerConnection? rented));
+            Assert.AreSame(connection, rented);
             connection.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task ShardPinnedOriginsNeverCrossShardBuckets()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        proxy.EnableConnectionPool = true;
+        var factory = proxy.TcpConnectionFactory;
+
+        var (local0, peer0) = Pair();
+        var (local1, peer1) = Pair();
+        using (peer0)
+        using (peer1)
+        {
+            var pinned0 = new LinuxEpollStream(local0, ownsSocket: true, pinnedShardIndex: 0);
+            var pinned1 = new LinuxEpollStream(local1, ownsSocket: true, pinnedShardIndex: 1);
+            var connection0 = new TcpServerConnection(proxy, local0,
+                new HttpServerStream(proxy, pinned0, proxy.BufferPool, CancellationToken.None),
+                "127.0.0.1", 9, false, default, new Version(1, 1), null, null, "shared-shard-key");
+            var connection1 = new TcpServerConnection(proxy, local1,
+                new HttpServerStream(proxy, pinned1, proxy.BufferPool, CancellationToken.None),
+                "127.0.0.1", 9, false, default, new Version(1, 1), null, null, "shared-shard-key");
+
+            await factory.Release(connection0);
+            await factory.Release(connection1);
+
+            Assert.IsTrue(factory.TryRentPooled(proxy, "shared-shard-key", null, 0, out TcpServerConnection? rented0));
+            Assert.IsTrue(factory.TryRentPooled(proxy, "shared-shard-key", null, 1, out TcpServerConnection? rented1));
+            Assert.AreSame(connection0, rented0, "shard 0 rents only the shard-0 origin");
+            Assert.AreSame(connection1, rented1, "shard 1 rents only the shard-1 origin");
+            connection0.Dispose();
+            connection1.Dispose();
         }
     }
 

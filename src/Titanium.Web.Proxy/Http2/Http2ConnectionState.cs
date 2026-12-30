@@ -364,9 +364,19 @@ internal sealed class Http2ConnectionState
     public void EnqueueWriteRented(bool towardServer, SemaphoreSlim writeLock, Stream output, byte[] rented,
         int length)
     {
-        if (!towardServer && ShardLoop is { } loop && loop.TryEnqueueClientFrame(rented.AsSpan(0, length)))
+        if (!towardServer && ShardLoop is { } loop)
         {
+            if (loop.TryEnqueueClientFrame(rented.AsSpan(0, length)))
+            {
+                Http2WireBufferPool.Shared.Return(rented);
+                return;
+            }
+
+            // The shard loop is the sole client-leg writer for an admitted connection. If it rejects the
+            // frame (disposed or queue cap reached), never fall through to a second writer on the socket.
             Http2WireBufferPool.Shared.Return(rented);
+            if (!loop.IsDisposed)
+                AbortForWriterFault(new IOException("HTTP/2 loop writer queue limit exceeded (stalled peer)."));
             return;
         }
 

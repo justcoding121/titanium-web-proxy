@@ -157,10 +157,20 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             return;
         }
 
-        if (LoopSink is { } loop && loop.TryEnqueueClientFrame(rented.AsSpan(offset, length)))
+        if (LoopSink is { } loop)
         {
-            Http2WireBufferPool.Shared.Return(rented);
-            completion?.OnBatchWritten();
+            if (loop.TryEnqueueClientFrame(rented.AsSpan(offset, length)))
+            {
+                Http2WireBufferPool.Shared.Return(rented);
+                completion?.OnBatchWritten();
+                return;
+            }
+
+            // The shard loop is the sole client-leg writer. On a hard rejection (disposed or queue cap)
+            // abandon the frame and fault this writer; never start a second concurrent writer on the socket.
+            if (!loop.IsDisposed)
+                Fault(new IOException("HTTP/2 loop writer queue limit exceeded (stalled peer)."));
+            AbandonBatch(rented, completion);
             return;
         }
 
@@ -329,6 +339,18 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     {
         if (framed.Length == 0)
             return;
+
+        if (LoopSink is { } loop)
+        {
+            if (!loop.TryEnqueueClientFrame(framed.Span))
+            {
+                if (loop.IsDisposed)
+                    throw new ObjectDisposedException(nameof(H2H1ShardLoop));
+                throw new IOException("HTTP/2 loop writer queue limit exceeded (stalled peer).");
+            }
+
+            return;
+        }
 
         if (TryOwnSocket())
         {
