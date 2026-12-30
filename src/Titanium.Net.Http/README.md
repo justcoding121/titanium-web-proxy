@@ -22,7 +22,7 @@ While FIPS mode is on, `SendAsync` throws unless `AllowManagedStackUnderFips` is
 ## Limits
 
 - TLS 1.0 and TLS 1.1 are rejected.
-- HTTP/2 is sent with `:scheme http`. A replay-safe 400 or 421 is retried once as HTTP/1.1 when a lower version is allowed.
+- HTTPS HTTP/2 is sent with `:scheme https` over the managed TLS stream. A replay-safe 400 or 421 is retried once as HTTP/1.1 when a lower version is allowed.
 - Exact HTTP/3 through an HTTP proxy fails. Any other version policy uses the proxied TCP path.
 - `AutomaticDecompression` decodes gzip, deflate, and brotli on HTTP/1.1, HTTP/2, and HTTP/3.
 - HTTP/3 has no server push, no 0-RTT, and no extended CONNECT.
