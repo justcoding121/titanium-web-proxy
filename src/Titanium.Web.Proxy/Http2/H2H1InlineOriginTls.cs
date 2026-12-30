@@ -78,11 +78,13 @@ internal sealed class ProxyServerOriginTlsDialer : IH2H1InlineOriginTlsDialer
             {
                 var dialled = await server.DialOriginTlsDetachedAsync(host, port, endPoint, CancellationToken.None)
                     .ConfigureAwait(false);
-                result = new H2H1InlineOriginTlsDialResult(dialled.Descriptor, dialled.Handoff);
+                result = dialled.Handoff is null || dialled.Descriptor < 0
+                    ? new H2H1InlineOriginTlsDialResult(-1, null)
+                    : new H2H1InlineOriginTlsDialResult(dialled.Descriptor, dialled.Handoff);
             }
             catch (Exception)
             {
-                result = default;
+                result = new H2H1InlineOriginTlsDialResult(-1, null);
             }
 
             completed(result);
