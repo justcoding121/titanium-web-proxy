@@ -226,7 +226,9 @@ public partial class ProxyServer
                 0,
                 handoff.Plaintext.Length,
                 handoff.Protocol,
-                handoff.CipherSuite);
+                handoff.CipherSuite,
+                ownsCiphertextBuffer: false,
+                ownsPlaintextBuffer: false);
             keysTransferred = true;
             var recordStream = new TlsRecordLayerStream(detach);
             clientStream = new HttpClientStream(this, clientConnection, recordStream, BufferPool, cancellationToken);

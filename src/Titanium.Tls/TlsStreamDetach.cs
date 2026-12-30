@@ -16,6 +16,8 @@ internal sealed class TlsStreamDetach : IDisposable
 {
     private byte[]? _ciphertextBuffer;
     private byte[]? _plaintextBuffer;
+    private bool _ownsCiphertextBuffer;
+    private readonly bool _ownsPlaintextBuffer;
     private int _disposed;
     private int _keysTaken;
     private int _transportReleased;
@@ -31,7 +33,9 @@ internal sealed class TlsStreamDetach : IDisposable
         int plaintextOffset,
         int plaintextLength,
         SslProtocols protocol,
-        TlsCipherSuite cipherSuite)
+        TlsCipherSuite cipherSuite,
+        bool ownsCiphertextBuffer = true,
+        bool ownsPlaintextBuffer = true)
     {
         Keys = keys;
         Transport = transport;
@@ -40,6 +44,8 @@ internal sealed class TlsStreamDetach : IDisposable
         CipherSuite = cipherSuite;
         _ciphertextBuffer = ciphertextBuffer;
         _plaintextBuffer = plaintextBuffer;
+        _ownsCiphertextBuffer = ownsCiphertextBuffer;
+        _ownsPlaintextBuffer = ownsPlaintextBuffer;
         CiphertextTail = ciphertextBuffer is null || ciphertextLength == 0
             ? ReadOnlyMemory<byte>.Empty
             : ciphertextBuffer.AsMemory(ciphertextOffset, ciphertextLength);
@@ -83,12 +89,13 @@ internal sealed class TlsStreamDetach : IDisposable
         var combined = new byte[tail.Length + bytes.Length];
         tail.CopyTo(combined);
         bytes.CopyTo(combined.AsSpan(tail.Length));
-        if (_ciphertextBuffer is not null)
+        if (_ciphertextBuffer is not null && _ownsCiphertextBuffer)
         {
             InboundBufferPool.Return(_ciphertextBuffer);
         }
 
         _ciphertextBuffer = combined;
+        _ownsCiphertextBuffer = true;
         CiphertextTail = combined.AsMemory(0, combined.Length);
     }
 
@@ -133,13 +140,21 @@ internal sealed class TlsStreamDetach : IDisposable
 
         if (_ciphertextBuffer is not null)
         {
-            InboundBufferPool.Return(_ciphertextBuffer);
+            if (_ownsCiphertextBuffer)
+            {
+                InboundBufferPool.Return(_ciphertextBuffer);
+            }
+
             _ciphertextBuffer = null;
         }
 
         if (_plaintextBuffer is not null)
         {
-            ArrayPool<byte>.Shared.Return(_plaintextBuffer, clearArray: true);
+            if (_ownsPlaintextBuffer)
+            {
+                ArrayPool<byte>.Shared.Return(_plaintextBuffer, clearArray: true);
+            }
+
             _plaintextBuffer = null;
         }
 
