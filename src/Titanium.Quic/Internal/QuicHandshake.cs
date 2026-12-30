@@ -987,10 +987,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int StopsDelivered => _flow.StopsDelivered;
 
-    /// <summary>Releases the connection's send, loss, flow, and buffer resources once a closed connection has drained its last close packet and holds no in-flight flight slices.</summary>
+    /// <summary>Releases the connection's send, loss, flow, and buffer resources once a closed connection has drained its last close packet and holds no in-flight flight slices or aliased drain buffers.</summary>
     internal void ReleaseAfterClose()
     {
-        if (!IsClosed || _stagedCount > 0 || _flightHolds > 0)
+        if (!IsClosed || _stagedCount > 0 || _flightHolds > 0 || _drainedOwned.Count > 0)
         {
             return;
         }
@@ -1032,12 +1032,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _closedResourcesReleased = true;
         ReleaseStaged();
         _loss.ReleaseRemaining();
-        _flow.Discard();
+        _flow.DiscardAfterClose();
         if (_flight is not null)
         {
             ArrayPool<byte>.Shared.Return(_flight);
             _flight = null;
             _flightUsed = 0;
+        }
+
+        if (_stageScratch is not null && Volatile.Read(ref _stageScratchBusy) == 0)
+        {
+            CryptographicOperations.ZeroMemory(_stageScratch);
+            _buffers.Return(_stageScratch);
+            _stageScratch = null;
         }
 
         _buffers.TrimAll();
@@ -1066,6 +1073,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         CryptographicOperations.ZeroMemory(_secretScratch);
         CryptographicOperations.ZeroMemory(_openPlain);
         ReleaseClosedResources();
+        _flow.Discard();
         if (_stageScratch is not null)
         {
             CryptographicOperations.ZeroMemory(_stageScratch);

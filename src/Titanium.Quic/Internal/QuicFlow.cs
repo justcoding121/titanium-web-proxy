@@ -332,6 +332,57 @@ internal sealed class QuicFlow
         _shellCount = 0;
     }
 
+    /// <summary>
+    /// Releases the connection's send, crypto, and pooled resources once it has closed, while keeping any stream that still
+    /// holds unread received bytes so a reader can drain what arrived before the close. A stream with no unread bytes retires
+    /// here; a kept stream keeps its receive ring and its FIN/reset state until it is drained or the connection is disposed.
+    /// The out-of-order reassembly buffer of a kept stream is dropped, because no frame can complete it after the close.
+    /// </summary>
+    internal void DiscardAfterClose()
+    {
+        _initialCrypto.Discard();
+        _handshakeCrypto.Discard();
+        for (int i = 0; i < _shellCount; i++)
+        {
+            _shells[i]?.Retire();
+            _shells[i] = null;
+        }
+
+        _shellCount = 0;
+        _sending.Clear();
+
+        List<ulong>? retired = null;
+        foreach (KeyValuePair<ulong, StreamFlow> entry in _streams)
+        {
+            StreamFlow stream = entry.Value;
+            stream.Send.Discard();
+            stream.InSending = false;
+            stream.Incoming?.Discard();
+            stream.Incoming = null;
+            if (!stream.Reset && stream.Receive.End > (long)stream.AppConsumed)
+            {
+                continue;
+            }
+
+            (retired ??= new List<ulong>(_streams.Count)).Add(entry.Key);
+        }
+
+        if (retired is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < retired.Count; i++)
+        {
+            ulong streamId = retired[i];
+            if (_streams.Remove(streamId, out StreamFlow? stream))
+            {
+                Record(streamId, stream);
+                stream.Retire();
+            }
+        }
+    }
+
     /// <param name="streamId">The stream the bytes belong to.</param>
     /// <param name="data">The bytes to append to the stream's send buffer.</param>
     /// <param name="blocked">Whether the peer's credit did not cover every byte that was queued.</param>
