@@ -958,6 +958,440 @@ internal sealed class H2H1LoopClientStream : Stream
 }
 
 /// <summary>
+///     Non-blocking origin-leg sink owned by the shard loop. Like the client sink, work is posted onto the
+///     shard turn; reads and writes perform one non-blocking syscall and park on the epoll edge callbacks.
+/// </summary>
+internal interface IH2H1LoopOriginSink
+{
+    bool TryPost(Action work);
+
+    bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+        out Exception? error);
+
+    bool TryWriteNonBlocking(ReadOnlySpan<byte> buffer, out int count, out bool wouldBlock, out Exception? error);
+
+    void SetReadReadyCallback(Action? callback);
+
+    void SetWriteReadyCallback(Action? callback);
+}
+
+/// <summary>
+///     Runs origin H1 request-write and response-read continuations on the owning connection's shard turn.
+///     Completions resume inline on the shard thread, so the response encode and client-frame enqueue that
+///     follow an origin read stay on the same turn instead of hopping through the thread pool.
+/// </summary>
+internal sealed class H2H1OriginLoop : IDisposable
+{
+    private readonly IH2H1LoopOriginSink _sink;
+    private readonly OriginReadSource _readSource = new();
+    private readonly OriginWriteSource _writeSource = new();
+    private Memory<byte> _readBuffer;
+    private CancellationToken _readToken;
+    private CancellationTokenRegistration _readCancellation;
+    private ReadOnlyMemory<byte> _writeBuffer;
+    private int _writeOffset;
+    private CancellationToken _writeToken;
+    private CancellationTokenRegistration _writeCancellation;
+    private int _readBusy;
+    private int _writeBusy;
+    private int _readScheduled;
+    private int _writeScheduled;
+    private int _disposed;
+    private long _writeTurns;
+    private long _readTurns;
+
+    internal H2H1OriginLoop(IH2H1LoopOriginSink sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        _sink = sink;
+        _sink.SetReadReadyCallback(OnReadReady);
+        _sink.SetWriteReadyCallback(OnWriteReady);
+    }
+
+    internal long WriteTurns => Interlocked.Read(ref _writeTurns);
+    internal long ReadTurns => Interlocked.Read(ref _readTurns);
+
+    internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (buffer.IsEmpty)
+            return default;
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+        if (Volatile.Read(ref _disposed) != 0)
+            return ValueTask.FromException(new ObjectDisposedException(nameof(H2H1OriginLoop)));
+        if (Interlocked.CompareExchange(ref _writeBusy, 1, 0) != 0)
+            return ValueTask.FromException(new InvalidOperationException("Overlapping origin loop writes are not supported."));
+
+        _writeBuffer = buffer;
+        _writeOffset = 0;
+        _writeToken = cancellationToken;
+        _writeSource.Reset();
+        short version = _writeSource.Version;
+        if (cancellationToken.CanBeCanceled)
+        {
+            _writeCancellation = cancellationToken.UnsafeRegister(static state =>
+            {
+                var loop = (H2H1OriginLoop)state!;
+                loop.CompleteWrite(new OperationCanceledException(loop._writeToken), fromCancellation: true);
+            }, this);
+        }
+
+        ScheduleWrite();
+        return new ValueTask(_writeSource, version);
+    }
+
+    internal ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (buffer.Length == 0)
+            return new ValueTask<int>(0);
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        if (Volatile.Read(ref _disposed) != 0)
+            return ValueTask.FromException<int>(new ObjectDisposedException(nameof(H2H1OriginLoop)));
+        if (Interlocked.CompareExchange(ref _readBusy, 1, 0) != 0)
+            return ValueTask.FromException<int>(new InvalidOperationException("Overlapping origin loop reads are not supported."));
+
+        _readBuffer = buffer;
+        _readToken = cancellationToken;
+        _readSource.Reset();
+        short version = _readSource.Version;
+        if (cancellationToken.CanBeCanceled)
+        {
+            _readCancellation = cancellationToken.UnsafeRegister(static state =>
+            {
+                var loop = (H2H1OriginLoop)state!;
+                loop.CompleteRead(0, new OperationCanceledException(loop._readToken), fromCancellation: true);
+            }, this);
+        }
+
+        ScheduleRead();
+        return new ValueTask<int>(_readSource, version);
+    }
+
+    private void OnReadReady() => ScheduleRead();
+
+    private void OnWriteReady() => ScheduleWrite();
+
+    private void ScheduleRead()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+        if (Volatile.Read(ref _readBusy) == 0)
+            return;
+        if (Interlocked.CompareExchange(ref _readScheduled, 1, 0) != 0)
+            return;
+        if (!_sink.TryPost(RunReadTurn))
+            Interlocked.Exchange(ref _readScheduled, 0);
+    }
+
+    private void ScheduleWrite()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+        if (Volatile.Read(ref _writeBusy) == 0)
+            return;
+        if (Interlocked.CompareExchange(ref _writeScheduled, 1, 0) != 0)
+            return;
+        if (!_sink.TryPost(RunWriteTurn))
+            Interlocked.Exchange(ref _writeScheduled, 0);
+    }
+
+    private void RunReadTurn()
+    {
+        Interlocked.Exchange(ref _readScheduled, 0);
+        Interlocked.Increment(ref _readTurns);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            CompleteRead(0, new ObjectDisposedException(nameof(H2H1OriginLoop)));
+            return;
+        }
+
+        if (Volatile.Read(ref _readBusy) == 0)
+            return;
+
+        if (!_sink.TryReadNonBlocking(_readBuffer.Span, out int count, out bool wouldBlock, out bool eof,
+                out Exception? error))
+        {
+            CompleteRead(0, new IOException("The origin leg does not support loop-affine intake."));
+            return;
+        }
+
+        if (error != null)
+        {
+            CompleteRead(0, error);
+            return;
+        }
+
+        if (count > 0)
+        {
+            CompleteRead(count, null);
+            return;
+        }
+
+        if (eof)
+        {
+            CompleteRead(0, null);
+            return;
+        }
+
+        // wouldBlock: the epoll read-edge callback re-schedules this turn when bytes arrive.
+        if (!wouldBlock)
+            CompleteRead(0, null);
+    }
+
+    private void RunWriteTurn()
+    {
+        Interlocked.Exchange(ref _writeScheduled, 0);
+        Interlocked.Increment(ref _writeTurns);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            CompleteWrite(new ObjectDisposedException(nameof(H2H1OriginLoop)));
+            return;
+        }
+
+        if (Volatile.Read(ref _writeBusy) == 0)
+            return;
+
+        int emptyRetries = 0;
+        while (_writeOffset < _writeBuffer.Length)
+        {
+            ReadOnlySpan<byte> remaining = _writeBuffer.Span.Slice(_writeOffset);
+            if (!_sink.TryWriteNonBlocking(remaining, out int count, out bool wouldBlock, out Exception? error))
+            {
+                CompleteWrite(new IOException("The origin leg does not support loop-affine output."));
+                return;
+            }
+
+            if (error != null)
+            {
+                CompleteWrite(error);
+                return;
+            }
+
+            if (count > 0)
+            {
+                _writeOffset += count;
+                emptyRetries = 0;
+                continue;
+            }
+
+            // wouldBlock parks: the epoll write-ready callback re-posts this turn. A zero count without
+            // wouldBlock is a retryable EINTR, so spin a bounded number of times like ReadNonBlocking.
+            if (wouldBlock)
+                return;
+
+            if (++emptyRetries < 8)
+                continue;
+
+            CompleteWrite(new IOException("Origin loop write made no progress."));
+            return;
+        }
+
+        CompleteWrite(null);
+    }
+
+    private void CompleteRead(int count, Exception? error, bool fromCancellation = false)
+    {
+        if (Interlocked.Exchange(ref _readBusy, 0) != 1)
+            return;
+
+        if (!fromCancellation)
+        {
+            CancellationTokenRegistration registration = _readCancellation;
+            _readCancellation = default;
+            try { registration.Dispose(); }
+            catch (ObjectDisposedException) { }
+        }
+        else
+        {
+            _readCancellation = default;
+        }
+
+        if (error == null)
+            _readSource.Complete(count);
+        else
+            _readSource.Fail(error);
+    }
+
+    private void CompleteWrite(Exception? error, bool fromCancellation = false)
+    {
+        if (Interlocked.Exchange(ref _writeBusy, 0) != 1)
+            return;
+
+        if (!fromCancellation)
+        {
+            CancellationTokenRegistration registration = _writeCancellation;
+            _writeCancellation = default;
+            try { registration.Dispose(); }
+            catch (ObjectDisposedException) { }
+        }
+        else
+        {
+            _writeCancellation = default;
+        }
+
+        if (error == null)
+            _writeSource.Complete();
+        else
+            _writeSource.Fail(error);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        _sink.SetReadReadyCallback(null);
+        _sink.SetWriteReadyCallback(null);
+        CompleteRead(0, new ObjectDisposedException(nameof(H2H1OriginLoop)));
+        CompleteWrite(new ObjectDisposedException(nameof(H2H1OriginLoop)));
+    }
+
+    private sealed class OriginReadSource : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core = new() { RunContinuationsAsynchronously = false };
+
+        internal short Version => _core.Version;
+        internal void Reset() => _core.Reset();
+        internal void Complete(int count) => _core.SetResult(count);
+        internal void Fail(Exception error) => _core.SetException(error);
+
+        public int GetResult(short token) => _core.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+
+    private sealed class OriginWriteSource : IValueTaskSource
+    {
+        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = false };
+
+        internal short Version => _core.Version;
+        internal void Reset() => _core.Reset();
+        internal void Complete() => _core.SetResult(true);
+        internal void Fail(Exception error) => _core.SetException(error);
+
+        public void GetResult(short token) => _core.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+}
+
+/// <summary>
+///     Stream facade that adopts a shard-pinned origin transport and routes its reads and writes through
+///     <see cref="H2H1OriginLoop" />, so the origin H1 request-write and response-read continuations run on
+///     the owning connection's shard turn instead of the thread pool.
+/// </summary>
+internal sealed class H2H1LoopOriginStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly H2H1OriginLoop _loop;
+
+    internal H2H1LoopOriginStream(Stream inner, H2H1OriginLoop loop)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        ArgumentNullException.ThrowIfNull(loop);
+        _inner = inner;
+        _loop = loop;
+    }
+
+    public override bool CanRead => _inner.CanRead;
+    public override bool CanSeek => false;
+    public override bool CanWrite => _inner.CanWrite;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() { }
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => _loop.ReadAsync(buffer, cancellationToken);
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        => _loop.WriteAsync(buffer, cancellationToken);
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    /// <summary>True when this facade owns a shard-pinned origin socket and must never enter the shared pool.</summary>
+    internal bool IsShardPinnedOrigin => _inner is LinuxEpollStream { IsShardPinned: true };
+
+    /// <summary>Wraps <paramref name="transport" /> when it is a shard-pinned Linux epoll stream.</summary>
+    internal static bool TryWrap(Stream transport, out Stream wrapped, out H2H1OriginLoop? loop)
+    {
+        wrapped = null!;
+        loop = null;
+        if (transport is not LinuxEpollStream { IsShardPinned: true } epoll)
+            return false;
+        var sink = new H2H1EpollOriginSink(epoll);
+        if (!sink.CanPost)
+            return false;
+        loop = new H2H1OriginLoop(sink);
+        wrapped = new H2H1LoopOriginStream(epoll, loop);
+        return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _loop.Dispose();
+            _inner.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>Adapts a pinned <see cref="LinuxEpollStream" /> to the origin loop's shard-turn sink.</summary>
+internal sealed class H2H1EpollOriginSink : IH2H1LoopOriginSink
+{
+    private readonly LinuxEpollStream _stream;
+
+    internal H2H1EpollOriginSink(LinuxEpollStream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        _stream = stream;
+    }
+
+    internal bool CanPost => _stream.CanPostToShard;
+
+    public bool TryPost(Action work) => _stream.TryPostToShard(work);
+
+    public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+        out Exception? error)
+        => _stream.TryReadNonBlocking(destination, out count, out wouldBlock, out eof, out error);
+
+    public bool TryWriteNonBlocking(ReadOnlySpan<byte> buffer, out int count, out bool wouldBlock, out Exception? error)
+        => _stream.TryWriteNonBlocking(buffer, out count, out wouldBlock, out error);
+
+    public void SetReadReadyCallback(Action? callback) => _stream.SetReadReadyCallback(callback);
+
+    public void SetWriteReadyCallback(Action? callback) => _stream.SetWriteReadyCallback(callback);
+}
+
+/// <summary>
 ///     Adapts a <see cref="LinuxEpollStream" /> to the shard loop: the flush turn is posted onto the stream's
 ///     reactor shard and writes park on the epoll registration, resuming on the same shard thread.
 /// </summary>

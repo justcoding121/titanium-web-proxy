@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Tcp;
 
@@ -148,6 +149,60 @@ public sealed class TcpConnectionPoolCacheTests
         var unpinnedLocal = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         using var unpinned = new LinuxEpollStream(unpinnedLocal, ownsSocket: true);
         Assert.IsFalse(unpinned.IsShardPinned);
+    }
+
+    [TestMethod]
+    public async Task PinnedOriginSocketWrappedInLoopFacadeIsNeverReturnedToSharedPool()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        proxy.EnableConnectionPool = true;
+        var factory = proxy.TcpConnectionFactory;
+        var (local, peer) = Pair();
+        using (peer)
+        {
+            var pinned = new LinuxEpollStream(local, ownsSocket: true, pinnedShardIndex: 1);
+            var stream = new HttpServerStream(proxy, pinned, proxy.BufferPool, CancellationToken.None);
+            using var loop = new H2H1OriginLoop(new StubOriginSink());
+            var wrapped = new H2H1LoopOriginStream(pinned, loop);
+            Assert.IsTrue(wrapped.IsShardPinnedOrigin);
+            stream.AdoptTransport(wrapped);
+            var connection = new TcpServerConnection(proxy, local, stream, "127.0.0.1", 9, false, default,
+                new Version(1, 1), null, null, "wrapped-pinned-origin");
+
+            await factory.Release(connection);
+
+            Assert.IsNull(connection.PoolBucket);
+            Assert.IsFalse(factory.TryRentPooled(proxy, "wrapped-pinned-origin", null, out _));
+            connection.Dispose();
+        }
+    }
+
+    private sealed class StubOriginSink : IH2H1LoopOriginSink
+    {
+        public bool TryPost(Action work) => false;
+
+        public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+            out Exception? error)
+        {
+            count = 0;
+            wouldBlock = true;
+            eof = false;
+            error = null;
+            return true;
+        }
+
+        public bool TryWriteNonBlocking(ReadOnlySpan<byte> buffer, out int count, out bool wouldBlock,
+            out Exception? error)
+        {
+            count = 0;
+            wouldBlock = true;
+            error = null;
+            return true;
+        }
+
+        public void SetReadReadyCallback(Action? callback) { }
+
+        public void SetWriteReadyCallback(Action? callback) { }
     }
 
     [TestMethod]

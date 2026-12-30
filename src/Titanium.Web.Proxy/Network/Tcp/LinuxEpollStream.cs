@@ -96,6 +96,28 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         return true;
     }
 
+    /// <summary>
+    ///     Attempts one non-blocking send on the reactor-owned socket. Returns <see langword="false" /> when the
+    ///     stream fell back to <see cref="NetworkStream" />, where the caller must use the async path.
+    /// </summary>
+    internal bool TryWriteNonBlocking(ReadOnlySpan<byte> buffer, out int count, out bool wouldBlock, out Exception? error)
+    {
+        count = 0;
+        wouldBlock = false;
+        error = null;
+        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        {
+            error = new ObjectDisposedException(nameof(LinuxEpollStream));
+            return true;
+        }
+
+        if (fallback != null || registration == null)
+            return false;
+
+        count = registration.WriteNonBlocking(buffer, out wouldBlock, out error);
+        return true;
+    }
+
     /// <summary>Installs or clears the reactor shard's read-edge callback for the shard-loop intake.</summary>
     internal bool SetReadReadyCallback(Action? callback)
     {
@@ -104,6 +126,17 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         if (fallback != null || registration == null)
             return false;
         registration.SetReadReadyCallback(callback);
+        return true;
+    }
+
+    /// <summary>Installs or clears the reactor shard's write-edge callback for the origin-loop writer.</summary>
+    internal bool SetWriteReadyCallback(Action? callback)
+    {
+        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+            return false;
+        if (fallback != null || registration == null)
+            return false;
+        registration.SetWriteReadyCallback(callback);
         return true;
     }
 

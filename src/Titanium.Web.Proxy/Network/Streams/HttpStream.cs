@@ -96,6 +96,16 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     }
 
     /// <summary>
+    ///     Adopts a loop-affine transport wrapper without disposing the previous stream, which the wrapper now
+    ///     owns. Used when a shard-pinned origin socket is moved onto the owning connection's shard turn.
+    /// </summary>
+    internal void AdoptTransport(Stream transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        BaseStream = transport;
+    }
+
+    /// <summary>
     ///     Detaches the raw transport and any unread buffered bytes from a wrapper created for ClientHello
     ///     peeking, so an inline TLS handoff continues from the exact byte boundary the TLS stream read.
     ///     The wrapper is marked disposed and returns its pooled read buffer without closing the transport.
