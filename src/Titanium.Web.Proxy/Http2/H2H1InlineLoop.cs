@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Titanium.Web.Proxy.Http2;
 
@@ -64,7 +65,7 @@ internal enum H2H1InlineInterest
     OriginWrite = 8
 }
 
-/// <summary>Lifecycle state of the single-response inline H2→H1c loop skeleton.</summary>
+/// <summary>Lifecycle state of one stream relayed by the inline H2→H1c loop.</summary>
 internal enum H2H1InlineLoopState
 {
     /// <summary>Reading the downstream H2 request frames and writing the request to the origin.</summary>
@@ -87,18 +88,16 @@ internal enum H2H1InlineLoopState
 }
 
 /// <summary>
-///     Loop-affine non-blocking state machine for one admitted H2→H1c connection skeleton. It owns a detached
-///     downstream TLS/H2 leg and one pinned h1c origin leg, feeds decrypted client plaintext through
-///     <see cref="H2H1InlineConnectionState" />, stages origin request bytes through the Slice 3 request-body
-///     machine's origin sink, parses one coalesced Content-Length origin response head with
-///     <see cref="H2H1HpackResponseReader.TryParseInline" />, and frames HEADERS plus DATA inline. There is no
-///     await, no <see cref="System.Threading.Tasks.Task" />, no <c>System.IO.Pipelines</c>, and no lock: every
-///     wait is an <see cref="H2H1InlineInterest" /> bit and every resume is a re-entry from an event. All
+///     Loop-affine non-blocking state machine for one admitted H2→H1c connection. It owns a detached downstream
+///     TLS/H2 leg and one pinned or dialed h1c origin leg per concurrent stream, feeds decrypted client plaintext
+///     through <see cref="H2H1InlineConnectionState" />, stages each stream's origin request bytes through the
+///     Slice 3 request-body machine's origin sink, parses each stream's coalesced Content-Length origin response
+///     head with <see cref="H2H1HpackResponseReader.TryParseInline" />, and frames HEADERS plus DATA inline. There
+///     is no await, no <see cref="System.Threading.Tasks.Task" />, no <c>System.IO.Pipelines</c>, and no lock:
+///     every wait is an <see cref="H2H1InlineInterest" /> bit and every resume is a re-entry from an event. All
 ///     buffers are rented from <see cref="Http2WireBufferPool" /> at no more than 65,536 bytes (small object
-///     heap, zero large object heap). When configured with a dial instead of a pre-pinned origin, the first request
-///     starts one non-blocking origin dial and holds the staged request bytes until <c>EPOLLOUT</c> completes it.
-///     This skeleton intentionally handles one stream and one response shape; chunked bodies and connection
-///     admission are later slices.
+///     heap, zero large object heap). Concurrent streams each own an independent origin dial or pinned origin and
+///     are drained round-robin so one flow-blocked stream never starves a sibling.
 /// </summary>
 internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 {
@@ -119,15 +118,85 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private sealed class StreamOriginSink : IH2H1InlineOriginSink
     {
         private readonly H2H1InlineLoop owner;
-        private readonly int streamId;
+        private readonly StreamState stream;
 
-        internal StreamOriginSink(H2H1InlineLoop owner, int streamId)
+        internal StreamOriginSink(H2H1InlineLoop owner, StreamState stream)
         {
             this.owner = owner;
-            this.streamId = streamId;
+            this.stream = stream;
         }
 
-        public void Write(ReadOnlySpan<byte> data) => owner.AppendOriginWrite(streamId, data);
+        public void Write(ReadOnlySpan<byte> data) => owner.AppendOriginWrite(stream, data);
+    }
+
+    private sealed class StreamState
+    {
+        internal StreamState(H2H1InlineLoop owner, int streamId)
+        {
+            StreamId = streamId;
+            Sink = new StreamOriginSink(owner, this);
+            OriginWrite = Http2WireBufferPool.Shared.Rent(BufferBytes);
+            OriginRead = Http2WireBufferPool.Shared.Rent(BufferBytes);
+        }
+
+        internal int StreamId { get; }
+
+        internal StreamOriginSink Sink { get; }
+
+        internal IH2H1InlineOriginLeg? Origin;
+
+        internal H2H1InlineOriginDial? Dial;
+
+        internal byte[]? OriginWrite;
+
+        internal byte[]? OriginRead;
+
+        internal int OriginWriteStart;
+
+        internal int OriginWriteEnd;
+
+        internal int OriginReadFilled;
+
+        internal H2H1InlineLoopState State = H2H1InlineLoopState.Open;
+
+        internal long ResponseContentLength;
+
+        internal long ResponseBodyEmitted;
+
+        internal bool ResponseChunked;
+
+        internal H2H1InlineChunkPhase ChunkPhase;
+
+        internal long ChunkRemaining;
+
+        internal bool AwaitingResponse;
+
+        internal bool CloseOriginAfterResponse;
+
+        internal bool FromPinnedOrigin;
+
+        internal bool OriginReleased;
+
+        internal void ReleaseBuffers()
+        {
+            var write = OriginWrite;
+            OriginWrite = null;
+            if (write is not null)
+                Http2WireBufferPool.Shared.Return(write);
+
+            var read = OriginRead;
+            OriginRead = null;
+            if (read is not null)
+                Http2WireBufferPool.Shared.Return(read);
+        }
+    }
+
+    private enum H2H1InlineChunkPhase
+    {
+        SizeLine = 0,
+        Data = 1,
+        DataCrlf = 2,
+        Trailers = 3
     }
 
     private readonly IH2H1InlineDownstreamLeg downstream;
@@ -137,35 +206,22 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private readonly int connectTimeoutMilliseconds;
     private readonly Func<long> nowMilliseconds;
     private readonly H2H1InlineConnectionState connectionState;
-    private IH2H1InlineOriginLeg? origin;
-    private H2H1InlineOriginDial? dial;
+    private readonly bool pinnedMode;
+    private IH2H1InlineOriginLeg? pinnedOrigin;
+    private readonly List<StreamState> streams = new();
     private readonly byte[] downstreamPlaintext;
     private readonly byte[] downstreamSend;
-    private readonly byte[] originWrite;
-    private readonly byte[] originRead;
     private readonly byte[] hpack;
     private int downstreamSendStart;
     private int downstreamSendEnd;
-    private int originWriteStart;
-    private int originWriteEnd;
-    private int originReadFilled;
-    private int activeStreamId;
-    private long responseContentLength;
-    private long responseBodyEmitted;
-    private bool responseChunked;
-    private H2H1InlineChunkPhase chunkPhase;
-    private long chunkRemaining;
-    private bool awaitingResponse;
-    private bool closeOriginAfterResponse;
+    private int roundRobinCursor;
+    private int lastStreamId;
+    private bool sawStream;
+    private bool connectionFailed;
+    private string? connectionFailureReason;
+    private H2H1InlineLoopState lastTerminalState = H2H1InlineLoopState.Open;
+    private string? lastStreamFailureReason;
     private bool disposed;
-
-    private enum H2H1InlineChunkPhase
-    {
-        SizeLine = 0,
-        Data = 1,
-        DataCrlf = 2,
-        Trailers = 3
-    }
 
     internal H2H1InlineLoop(
         IH2H1InlineDownstreamLeg downstream,
@@ -214,7 +270,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         int maxConcurrentStreams)
     {
         this.downstream = downstream ?? throw new ArgumentNullException(nameof(downstream));
-        origin = pinnedOrigin;
+        this.pinnedOrigin = pinnedOrigin;
+        pinnedMode = pinnedOrigin is not null;
         this.dialOps = dialOps;
         this.originLegFactory = originLegFactory;
         this.originAddress = originAddress;
@@ -224,11 +281,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             this,
             maxConcurrentStreams,
             BufferBytes,
-            CreateOriginSink);
+            CreateOriginSink,
+            OnConnectionStreamTeardown);
         downstreamPlaintext = Http2WireBufferPool.Shared.Rent(PlaintextBytes);
         downstreamSend = Http2WireBufferPool.Shared.Rent(BufferBytes);
-        originWrite = Http2WireBufferPool.Shared.Rent(BufferBytes);
-        originRead = Http2WireBufferPool.Shared.Rent(BufferBytes);
         hpack = Http2WireBufferPool.Shared.Rent(HpackBytes);
         UpdateInterest();
     }
@@ -238,25 +294,53 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     /// <summary>Descriptor interest bits the owning reactor must register right now.</summary>
     internal H2H1InlineInterest Interest { get; private set; }
 
-    /// <summary>Current lifecycle state of the loop skeleton.</summary>
-    internal H2H1InlineLoopState State { get; private set; } = H2H1InlineLoopState.Open;
+    /// <summary>Current lifecycle state of the connection loop; the first active stream's state while streams remain.</summary>
+    internal H2H1InlineLoopState State
+    {
+        get
+        {
+            if (connectionFailed)
+                return H2H1InlineLoopState.Failed;
+            if (streams.Count > 0)
+                return streams[0].State;
+            if (!sawStream)
+                return H2H1InlineLoopState.Open;
+            return lastTerminalState;
+        }
+    }
 
     /// <summary>Human-readable cause when <see cref="State" /> is <see cref="H2H1InlineLoopState.Failed" />.</summary>
-    internal string? FailureReason { get; private set; }
+    internal string? FailureReason => connectionFailureReason ?? lastStreamFailureReason;
 
-    /// <summary>Stream id of the single pinned origin exchange, or 0 before the first request HEADERS.</summary>
-    internal int ActiveStreamId => activeStreamId;
+    /// <summary>Stream id of the first active exchange, or the last seen stream id before any request HEADERS.</summary>
+    internal int ActiveStreamId => streams.Count > 0 ? streams[0].StreamId : lastStreamId;
 
     /// <summary>Non-blocking downstream send-credit ledger owned by the connection state.</summary>
     internal H2H1InlineFlow Flow => connectionState.Flow;
 
     /// <summary>In-flight origin dial owned by the loop, or null when no dial is connecting.</summary>
-    internal H2H1InlineOriginDial? OriginDial => dial;
+    internal H2H1InlineOriginDial? OriginDial
+    {
+        get
+        {
+            for (var i = 0; i < streams.Count; i++)
+            {
+                var candidate = streams[i].Dial;
+                if (candidate is not null)
+                    return candidate;
+            }
+
+            return null;
+        }
+    }
+
+    private bool IsDead =>
+        disposed || connectionFailed || (streams.Count == 0 && sawStream && lastTerminalState == H2H1InlineLoopState.Failed);
 
     /// <summary>Reactor event: the downstream descriptor is readable (EPOLLIN).</summary>
     internal void OnDownstreamReadable()
     {
-        if (disposed || State == H2H1InlineLoopState.Failed)
+        if (IsDead)
             return;
 
         while (true)
@@ -270,6 +354,9 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                     Fail("HTTP/2 connection failed with " + connectionState.FailureErrorCode + ".");
                     return;
                 }
+
+                if (IsDead)
+                    return;
 
                 continue;
             }
@@ -289,73 +376,94 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     /// <summary>Reactor event: the downstream descriptor is writable (EPOLLOUT).</summary>
     internal void OnDownstreamWritable()
     {
-        if (disposed || State == H2H1InlineLoopState.Failed)
+        if (IsDead)
             return;
 
         FlushDownstream();
         Drive();
     }
 
-    /// <summary>Reactor event: the pinned origin descriptor is readable (EPOLLIN).</summary>
+    /// <summary>Reactor event: a pinned or dialed origin descriptor is readable (EPOLLIN).</summary>
     internal void OnOriginReadable()
     {
-        if (disposed || State == H2H1InlineLoopState.Failed)
+        if (IsDead)
             return;
 
         Drive();
     }
 
     /// <summary>
-    ///     Reactor event: the pinned origin descriptor is writable (EPOLLOUT). While an origin dial is in flight
-    ///     this completes the non-blocking connect first, then drains staged request bytes through the new leg.
+    ///     Reactor event: an origin descriptor is writable (EPOLLOUT). Completes every in-flight origin dial first,
+    ///     then drains staged request bytes through the connected legs.
     /// </summary>
     internal void OnOriginWritable()
     {
-        if (disposed || State == H2H1InlineLoopState.Failed)
+        if (IsDead)
             return;
 
-        if (dial is not null)
+        var turns = streams.Count;
+        for (var n = 0; n < turns && n < streams.Count; n++)
         {
-            var status = dial.Status == H2H1InlineDialStatus.Dialing
-                ? dial.OnWritable()
-                : dial.Status;
+            var s = streams[n];
+            if (s.Dial is null)
+                continue;
+
+            var status = s.Dial.Status == H2H1InlineDialStatus.Dialing
+                ? s.Dial.OnWritable()
+                : s.Dial.Status;
             if (status == H2H1InlineDialStatus.Failed)
             {
-                FailOriginDial();
-                return;
+                FailOriginDial(s);
+                continue;
             }
 
             if (status == H2H1InlineDialStatus.Connected)
-            {
-                AdoptConnectedOriginDial();
-                if (State == H2H1InlineLoopState.Failed)
-                    return;
-            }
+                AdoptConnectedOriginDial(s);
         }
 
-        FlushOriginWrite();
+        if (IsDead)
+            return;
+
+        FlushAllOriginWrites();
         Drive();
     }
 
     /// <summary>
-    ///     Reactor timeout tick: fails this loop when its in-flight origin dial connect deadline has expired.
-    ///     Returns true only when this call expired the dial.
+    ///     Reactor timeout tick: fails any stream whose in-flight origin dial connect deadline has expired.
+    ///     Returns true only when this call expired at least one dial.
     /// </summary>
     internal bool CheckOriginDialDeadline(long nowMilliseconds)
     {
-        if (disposed || State == H2H1InlineLoopState.Failed || dial is null)
+        if (IsDead)
             return false;
 
-        if (!dial.CheckDeadline(nowMilliseconds))
-            return false;
+        var expired = false;
+        var turns = streams.Count;
+        for (var i = 0; i < turns && i < streams.Count;)
+        {
+            var s = streams[i];
+            if (s.Dial is null)
+            {
+                i++;
+                continue;
+            }
 
-        FailOriginDial();
-        return true;
+            if (!s.Dial.CheckDeadline(nowMilliseconds))
+            {
+                i++;
+                continue;
+            }
+
+            FailOriginDial(s);
+            expired = true;
+        }
+
+        return expired;
     }
 
     public void WriteControlFrame(ReadOnlySpan<byte> frame)
     {
-        if (disposed || State == H2H1InlineLoopState.Failed || frame.IsEmpty)
+        if (IsDead || frame.IsEmpty)
             return;
 
         AppendDownstream(frame);
@@ -364,30 +472,46 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
     private IH2H1InlineOriginSink CreateOriginSink(int streamId)
     {
-        if (State == H2H1InlineLoopState.Failed)
+        if (IsDead)
             return NoopOriginSink.Instance;
 
-        if (activeStreamId == 0)
-            activeStreamId = streamId;
-        else if (activeStreamId != streamId)
-        {
-            Fail("The inline loop skeleton relays a single pinned origin stream.");
-            return NoopOriginSink.Instance;
-        }
+        var existing = FindStream(streamId);
+        if (existing is not null)
+            return existing.Sink;
 
-        if (!EnsureOriginReady())
+        var s = new StreamState(this, streamId);
+        streams.Add(s);
+        lastStreamId = streamId;
+        sawStream = true;
+        lastTerminalState = H2H1InlineLoopState.Open;
+
+        if (!EnsureOriginReady(s))
             return NoopOriginSink.Instance;
 
-        awaitingResponse = true;
-        return new StreamOriginSink(this, streamId);
+        s.AwaitingResponse = true;
+        return s.Sink;
     }
 
-    private bool EnsureOriginReady()
+    private bool EnsureOriginReady(StreamState s)
     {
-        if (origin is not null)
+        if (pinnedMode)
+        {
+            if (pinnedOrigin is not null)
+            {
+                s.Origin = pinnedOrigin;
+                pinnedOrigin = null;
+                s.FromPinnedOrigin = true;
+                return true;
+            }
+
+            FailStream(s, "The inline loop skeleton relays a single pinned origin stream.");
+            return false;
+        }
+
+        if (s.Origin is not null)
             return true;
 
-        if (dial is null)
+        if (s.Dial is null)
         {
             if (dialOps is null || originLegFactory is null)
             {
@@ -395,124 +519,145 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 return false;
             }
 
-            dial = new H2H1InlineOriginDial(dialOps, connectTimeoutMilliseconds);
+            s.Dial = new H2H1InlineOriginDial(dialOps, connectTimeoutMilliseconds);
         }
 
-        if (dial.Status == H2H1InlineDialStatus.NotStarted)
+        if (s.Dial.Status == H2H1InlineDialStatus.NotStarted)
         {
-            var status = dial.Start(originAddress, nowMilliseconds());
+            var status = s.Dial.Start(originAddress, nowMilliseconds());
             if (status == H2H1InlineDialStatus.Failed)
             {
-                FailOriginDial();
+                FailOriginDial(s);
                 return false;
             }
 
             if (status == H2H1InlineDialStatus.Connected)
             {
-                AdoptConnectedOriginDial();
-                return origin is not null && State != H2H1InlineLoopState.Failed;
+                AdoptConnectedOriginDial(s);
+                return s.Origin is not null && !connectionFailed && FindStream(s.StreamId) is not null;
             }
         }
-        else if (dial.Status == H2H1InlineDialStatus.Failed)
+        else if (s.Dial.Status == H2H1InlineDialStatus.Failed)
         {
-            FailOriginDial();
+            FailOriginDial(s);
             return false;
         }
-        else if (dial.Status == H2H1InlineDialStatus.Connected)
+        else if (s.Dial.Status == H2H1InlineDialStatus.Connected)
         {
-            AdoptConnectedOriginDial();
-            return origin is not null && State != H2H1InlineLoopState.Failed;
+            AdoptConnectedOriginDial(s);
+            return s.Origin is not null && !connectionFailed && FindStream(s.StreamId) is not null;
         }
 
         UpdateInterest();
         return true;
     }
 
-    private void AdoptConnectedOriginDial()
+    private void AdoptConnectedOriginDial(StreamState s)
     {
-        var current = dial;
+        var current = s.Dial;
         if (current is null)
             return;
 
         var descriptor = current.TakeDescriptor();
         if (descriptor < 0)
         {
-            dial = null;
+            s.Dial = null;
             current.Dispose();
-            Fail("HTTP/1 origin dial completed without a descriptor.");
+            FailStream(s, "HTTP/1 origin dial completed without a descriptor.");
             return;
         }
 
         var leg = originLegFactory!(descriptor);
-        dial = null;
+        s.Dial = null;
         current.Dispose();
-        origin = leg;
-        UpdateInterest();
+        s.Origin = leg;
     }
 
-    private void FailOriginDial()
+    private void FailOriginDial(StreamState s)
     {
-        var current = dial;
+        var current = s.Dial;
         if (current is null)
             return;
 
         var failure = current.Failure;
-        dial = null;
+        s.Dial = null;
         current.Dispose();
-        Fail("HTTP/1 origin dial failed: " + failure + ".");
+        FailStream(s, "HTTP/1 origin dial failed: " + failure + ".");
     }
 
-    private void AppendOriginWrite(int streamId, ReadOnlySpan<byte> data)
+    private void OnConnectionStreamTeardown(int streamId)
     {
-        if (disposed || State == H2H1InlineLoopState.Failed || data.IsEmpty)
+        if (disposed)
             return;
 
-        if (streamId != activeStreamId)
-        {
-            Fail("The inline loop skeleton relays a single pinned origin stream.");
+        var s = FindStream(streamId);
+        if (s is null)
             return;
+
+        TeardownStream(s);
+    }
+
+    private void AppendOriginWrite(StreamState s, ReadOnlySpan<byte> data)
+    {
+        if (IsDead || data.IsEmpty)
+            return;
+
+        var buffer = s.OriginWrite;
+        if (buffer is null)
+            return;
+
+        if (s.OriginWriteStart == s.OriginWriteEnd)
+        {
+            s.OriginWriteStart = 0;
+            s.OriginWriteEnd = 0;
         }
 
-        if (originWriteStart == originWriteEnd)
+        if (s.OriginWriteEnd + data.Length > buffer.Length)
         {
-            originWriteStart = 0;
-            originWriteEnd = 0;
-        }
-
-        if (originWriteEnd + data.Length > originWrite.Length)
-        {
-            var pending = originWriteEnd - originWriteStart;
+            var pending = s.OriginWriteEnd - s.OriginWriteStart;
             if (pending > 0)
-                Buffer.BlockCopy(originWrite, originWriteStart, originWrite, 0, pending);
-            originWriteStart = 0;
-            originWriteEnd = pending;
+                Buffer.BlockCopy(buffer, s.OriginWriteStart, buffer, 0, pending);
+            s.OriginWriteStart = 0;
+            s.OriginWriteEnd = pending;
         }
 
-        if (originWriteEnd + data.Length > originWrite.Length)
+        if (s.OriginWriteEnd + data.Length > buffer.Length)
         {
             Fail("HTTP/1 origin request bytes exceed the 64 KiB inline write buffer.");
             return;
         }
 
-        data.CopyTo(originWrite.AsSpan(originWriteEnd));
-        originWriteEnd += data.Length;
-        FlushOriginWrite();
+        data.CopyTo(buffer.AsSpan(s.OriginWriteEnd));
+        s.OriginWriteEnd += data.Length;
+        FlushOriginWrite(s);
     }
 
-    private void FlushOriginWrite()
+    private void FlushAllOriginWrites()
     {
-        var leg = origin;
-        if (leg is null)
+        var turns = streams.Count;
+        for (var n = 0; n < turns && n < streams.Count; n++)
+        {
+            FlushOriginWrite(streams[n]);
+            if (IsDead)
+                return;
+        }
+    }
+
+    private void FlushOriginWrite(StreamState s)
+    {
+        var leg = s.Origin;
+        var buffer = s.OriginWrite;
+        if (leg is null || buffer is null)
             return;
 
-        while (originWriteStart < originWriteEnd)
+        while (s.OriginWriteStart < s.OriginWriteEnd)
         {
             var status = leg.Write(
-                originWrite.AsSpan(originWriteStart, originWriteEnd - originWriteStart),
+                buffer.AsSpan(s.OriginWriteStart, s.OriginWriteEnd - s.OriginWriteStart),
                 out var written);
             if (status == H2H1InlineIoStatus.Progress && written > 0)
             {
-                originWriteStart += written;
+                s.OriginWriteStart += written;
                 continue;
             }
 
@@ -525,13 +670,13 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             return;
         }
 
-        originWriteStart = 0;
-        originWriteEnd = 0;
+        s.OriginWriteStart = 0;
+        s.OriginWriteEnd = 0;
     }
 
     private void AppendDownstream(ReadOnlySpan<byte> data)
     {
-        if (State == H2H1InlineLoopState.Failed || data.IsEmpty)
+        if (connectionFailed || data.IsEmpty)
             return;
 
         if (downstreamSendStart == downstreamSendEnd)
@@ -599,72 +744,113 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
     private void Drive()
     {
-        if (State == H2H1InlineLoopState.Failed)
+        if (connectionFailed)
         {
             UpdateInterest();
             return;
         }
 
         FlushDownstream();
-        if (State == H2H1InlineLoopState.Failed)
+        if (connectionFailed)
         {
             UpdateInterest();
             return;
         }
 
-        FlushOriginWrite();
-        if (State == H2H1InlineLoopState.Failed)
+        FlushAllOriginWrites();
+        if (connectionFailed)
         {
             UpdateInterest();
             return;
         }
 
-        if (OriginWritePending || OriginDialInFlight || origin is null || !awaitingResponse)
+        PumpAllStreams();
+        UpdateInterest();
+    }
+
+    private void PumpAllStreams()
+    {
+        var turns = streams.Count;
+        for (var n = 0; n < turns && streams.Count > 0; n++)
         {
-            UpdateInterest();
-            return;
+            if (roundRobinCursor >= streams.Count)
+                roundRobinCursor = 0;
+
+            var s = streams[roundRobinCursor];
+            PumpStream(s);
+
+            var index = streams.IndexOf(s);
+            if (index < 0)
+            {
+                if (roundRobinCursor >= streams.Count)
+                    roundRobinCursor = 0;
+            }
+            else
+            {
+                roundRobinCursor = (index + 1) % streams.Count;
+            }
+
+            if (connectionFailed)
+                return;
+        }
+    }
+
+    private void PumpStream(StreamState s)
+    {
+        if (s.Dial is not null)
+        {
+            if (s.Dial.Status != H2H1InlineDialStatus.Connected)
+                return;
+            AdoptConnectedOriginDial(s);
+            if (connectionFailed || FindStream(s.StreamId) is null)
+                return;
         }
 
-        if (State == H2H1InlineLoopState.Open)
-            State = H2H1InlineLoopState.ResponseHead;
+        var leg = s.Origin;
+        if (leg is null)
+            return;
 
-        switch (State)
+        if (s.OriginWriteStart < s.OriginWriteEnd)
+            return;
+
+        if (!s.AwaitingResponse)
+            return;
+
+        if (s.State == H2H1InlineLoopState.Open)
+            s.State = H2H1InlineLoopState.ResponseHead;
+
+        switch (s.State)
         {
             case H2H1InlineLoopState.ResponseHead:
-                PumpResponseHead();
+                PumpResponseHead(s, leg);
                 break;
             case H2H1InlineLoopState.ResponseBody:
-                PumpResponseBody();
+                PumpResponseBody(s, leg);
                 break;
             case H2H1InlineLoopState.FlowBlocked:
-                if (HasSendCredit(activeStreamId))
+                if (HasSendCredit(s.StreamId))
                 {
-                    State = H2H1InlineLoopState.ResponseBody;
-                    PumpResponseBody();
+                    s.State = H2H1InlineLoopState.ResponseBody;
+                    PumpResponseBody(s, leg);
                 }
 
                 break;
         }
-
-        UpdateInterest();
     }
 
-    private void PumpResponseHead()
+    private void PumpResponseHead(StreamState s, IH2H1InlineOriginLeg leg)
     {
-        while (State == H2H1InlineLoopState.ResponseHead)
+        var buffer = s.OriginRead;
+        if (buffer is null)
+            return;
+
+        while (s.State == H2H1InlineLoopState.ResponseHead)
         {
             if (DownstreamSendPending)
                 return;
 
-            var leg = origin;
-            if (leg is null)
-            {
-                Fail("HTTP/1 origin leg is not pinned for the response head.");
-                return;
-            }
-
             var head = H2H1HpackResponseReader.TryParseInline(
-                originRead.AsSpan(0, originReadFilled),
+                buffer.AsSpan(0, s.OriginReadFilled),
                 default,
                 hpack,
                 0,
@@ -673,7 +859,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             {
                 if (head.IsInterim)
                 {
-                    if (!EmitInterimHead(head))
+                    if (!EmitInterimHead(s, head))
                         return;
 
                     if (DownstreamSendPending)
@@ -682,7 +868,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                     continue;
                 }
 
-                HandleResponseHead(head);
+                HandleResponseHead(s, head);
                 return;
             }
 
@@ -694,13 +880,13 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 return;
             }
 
-            if (originReadFilled >= originRead.Length)
+            if (s.OriginReadFilled >= buffer.Length)
             {
                 Fail("HTTP/1 origin response header block exceeds the 64 KiB inline buffer.");
                 return;
             }
 
-            var status = leg.Read(originRead.AsSpan(originReadFilled), out var read);
+            var status = leg.Read(buffer.AsSpan(s.OriginReadFilled), out var read);
             if (status == H2H1InlineIoStatus.Closed)
             {
                 Fail("HTTP/1 origin closed before the response header block ended.");
@@ -710,11 +896,11 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             if (status == H2H1InlineIoStatus.WouldBlock || read <= 0)
                 return;
 
-            originReadFilled += read;
+            s.OriginReadFilled += read;
         }
     }
 
-    private bool EmitInterimHead(H2H1HpackResponseReader.InlineHead head)
+    private bool EmitInterimHead(StreamState s, H2H1HpackResponseReader.InlineHead head)
     {
         if (head.HpackLength + Http2WireBufferPool.FrameHeaderBytes > downstreamSend.Length)
         {
@@ -722,17 +908,17 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             return false;
         }
 
-        ConsumeOriginBytes(head.Consumed);
+        ConsumeOriginBytes(s, head.Consumed);
         AppendFrame(
             Http2FrameType.Headers,
             Http2FrameFlag.EndHeaders,
-            activeStreamId,
+            s.StreamId,
             hpack.AsSpan(0, head.HpackLength));
         FlushDownstream();
-        return State != H2H1InlineLoopState.Failed;
+        return !connectionFailed;
     }
 
-    private void HandleResponseHead(H2H1HpackResponseReader.InlineHead head)
+    private void HandleResponseHead(StreamState s, H2H1HpackResponseReader.InlineHead head)
     {
         if (head.IsInterim)
         {
@@ -740,8 +926,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             return;
         }
 
-        closeOriginAfterResponse = head.ConnectionClose;
-        var noBody = connectionState.IsHeadRequest(activeStreamId)
+        s.CloseOriginAfterResponse = head.ConnectionClose;
+        var noBody = connectionState.IsHeadRequest(s.StreamId)
             || head.StatusCode == 204
             || head.StatusCode == 304;
         if (noBody)
@@ -752,15 +938,15 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 return;
             }
 
-            ConsumeOriginBytes(head.Consumed);
+            ConsumeOriginBytes(s, head.Consumed);
             AppendFrame(
                 Http2FrameType.Headers,
                 Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
-                activeStreamId,
+                s.StreamId,
                 hpack.AsSpan(0, head.HpackLength));
             FlushDownstream();
-            if (State != H2H1InlineLoopState.Failed)
-                CompleteStream();
+            if (!connectionFailed)
+                CompleteStream(s);
             return;
         }
 
@@ -776,84 +962,82 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             return;
         }
 
-        responseContentLength = head.IsChunked ? 0 : head.ContentLength;
-        responseBodyEmitted = 0;
-        responseChunked = head.IsChunked;
-        chunkPhase = H2H1InlineChunkPhase.SizeLine;
-        chunkRemaining = 0;
-        ConsumeOriginBytes(head.Consumed);
+        s.ResponseContentLength = head.IsChunked ? 0 : head.ContentLength;
+        s.ResponseBodyEmitted = 0;
+        s.ResponseChunked = head.IsChunked;
+        s.ChunkPhase = H2H1InlineChunkPhase.SizeLine;
+        s.ChunkRemaining = 0;
+        ConsumeOriginBytes(s, head.Consumed);
 
-        var endStream = !responseChunked && responseContentLength == 0;
+        var endStream = !s.ResponseChunked && s.ResponseContentLength == 0;
         var flags = endStream
             ? Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream
             : Http2FrameFlag.EndHeaders;
-        AppendFrame(Http2FrameType.Headers, flags, activeStreamId, hpack.AsSpan(0, head.HpackLength));
+        AppendFrame(Http2FrameType.Headers, flags, s.StreamId, hpack.AsSpan(0, head.HpackLength));
         FlushDownstream();
-        if (State == H2H1InlineLoopState.Failed)
+        if (connectionFailed)
             return;
 
         if (endStream)
         {
-            CompleteStream();
+            CompleteStream(s);
             return;
         }
 
-        State = H2H1InlineLoopState.ResponseBody;
-        if (!DownstreamSendPending)
-            PumpResponseBody();
+        s.State = H2H1InlineLoopState.ResponseBody;
+        if (!DownstreamSendPending && s.Origin is not null)
+            PumpResponseBody(s, s.Origin);
     }
 
-    private void ConsumeOriginBytes(int count)
+    private void ConsumeOriginBytes(StreamState s, int count)
     {
-        if (count <= 0)
+        var buffer = s.OriginRead;
+        if (count <= 0 || buffer is null)
             return;
 
-        if (count > originReadFilled)
-            count = originReadFilled;
-        var remaining = originReadFilled - count;
+        if (count > s.OriginReadFilled)
+            count = s.OriginReadFilled;
+        var remaining = s.OriginReadFilled - count;
         if (remaining > 0)
-            Buffer.BlockCopy(originRead, count, originRead, 0, remaining);
-        originReadFilled = remaining;
+            Buffer.BlockCopy(buffer, count, buffer, 0, remaining);
+        s.OriginReadFilled = remaining;
     }
 
-    private void PumpResponseBody()
+    private void PumpResponseBody(StreamState s, IH2H1InlineOriginLeg leg)
     {
-        if (responseChunked)
-            PumpChunkedResponseBody();
+        if (s.ResponseChunked)
+            PumpChunkedResponseBody(s, leg);
         else
-            PumpContentLengthResponseBody();
+            PumpContentLengthResponseBody(s, leg);
     }
 
-    private void PumpContentLengthResponseBody()
+    private void PumpContentLengthResponseBody(StreamState s, IH2H1InlineOriginLeg leg)
     {
-        while (State == H2H1InlineLoopState.ResponseBody)
+        var buffer = s.OriginRead;
+        if (buffer is null)
+            return;
+
+        while (s.State == H2H1InlineLoopState.ResponseBody)
         {
             if (DownstreamSendPending)
                 return;
 
-            var remainingBody = responseContentLength - responseBodyEmitted;
+            var remainingBody = s.ResponseContentLength - s.ResponseBodyEmitted;
             if (remainingBody <= 0)
             {
-                CompleteStream();
+                CompleteStream(s);
                 return;
             }
 
-            if (originReadFilled == 0)
+            if (s.OriginReadFilled == 0)
             {
-                if (!HasSendCredit(activeStreamId))
+                if (!HasSendCredit(s.StreamId))
                 {
-                    State = H2H1InlineLoopState.FlowBlocked;
+                    s.State = H2H1InlineLoopState.FlowBlocked;
                     return;
                 }
 
-                var leg = origin;
-                if (leg is null)
-                {
-                    Fail("HTTP/1 origin leg is not pinned for the response body.");
-                    return;
-                }
-
-                var status = leg.Read(originRead, out var read);
+                var status = leg.Read(buffer, out var read);
                 if (status == H2H1InlineIoStatus.Closed)
                 {
                     Fail("HTTP/1 origin closed before the response body completed.");
@@ -863,62 +1047,59 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 if (status == H2H1InlineIoStatus.WouldBlock || read <= 0)
                     return;
 
-                originReadFilled = read;
+                s.OriginReadFilled = read;
             }
 
             var want = (int)Math.Min(
-                Math.Min(originReadFilled, remainingBody),
+                Math.Min(s.OriginReadFilled, remainingBody),
                 Http2WireBufferPool.MaxDataPayloadBytes);
-            var reserved = connectionState.Flow.TryReservePartial(activeStreamId, want);
+            var reserved = connectionState.Flow.TryReservePartial(s.StreamId, want);
             if (reserved <= 0)
             {
-                State = H2H1InlineLoopState.FlowBlocked;
+                s.State = H2H1InlineLoopState.FlowBlocked;
                 return;
             }
 
             var endStream = reserved == remainingBody;
             var flags = endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
-            AppendFrame(Http2FrameType.Data, flags, activeStreamId, originRead.AsSpan(0, reserved));
-            if (State == H2H1InlineLoopState.Failed)
+            AppendFrame(Http2FrameType.Data, flags, s.StreamId, buffer.AsSpan(0, reserved));
+            if (connectionFailed)
                 return;
 
-            ConsumeOriginBytes(reserved);
-            responseBodyEmitted += reserved;
+            ConsumeOriginBytes(s, reserved);
+            s.ResponseBodyEmitted += reserved;
             FlushDownstream();
-            if (State == H2H1InlineLoopState.Failed)
+            if (connectionFailed)
                 return;
 
             if (endStream)
             {
-                CompleteStream();
+                CompleteStream(s);
                 return;
             }
         }
     }
 
-    private void PumpChunkedResponseBody()
+    private void PumpChunkedResponseBody(StreamState s, IH2H1InlineOriginLeg leg)
     {
-        var leg = origin;
-        if (leg is null)
-        {
-            Fail("HTTP/1 origin leg is not pinned for the response body.");
+        var buffer = s.OriginRead;
+        if (buffer is null)
             return;
-        }
 
-        while (State == H2H1InlineLoopState.ResponseBody)
+        while (s.State == H2H1InlineLoopState.ResponseBody)
         {
             if (DownstreamSendPending)
                 return;
 
-            switch (chunkPhase)
+            switch (s.ChunkPhase)
             {
                 case H2H1InlineChunkPhase.SizeLine:
                 {
-                    var window = originRead.AsSpan(0, originReadFilled);
+                    var window = buffer.AsSpan(0, s.OriginReadFilled);
                     var lineEnd = window.IndexOf((byte)'\n');
                     if (lineEnd < 0)
                     {
-                        if (!EnsureChunkedRead(leg))
+                        if (!EnsureChunkedRead(s, leg))
                             return;
 
                         continue;
@@ -936,53 +1117,53 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                         return;
                     }
 
-                    ConsumeOriginBytes(lineEnd + 1);
+                    ConsumeOriginBytes(s, lineEnd + 1);
                     if (size == 0)
                     {
-                        chunkPhase = H2H1InlineChunkPhase.Trailers;
+                        s.ChunkPhase = H2H1InlineChunkPhase.Trailers;
                         continue;
                     }
 
-                    chunkRemaining = size;
-                    chunkPhase = H2H1InlineChunkPhase.Data;
+                    s.ChunkRemaining = size;
+                    s.ChunkPhase = H2H1InlineChunkPhase.Data;
                     continue;
                 }
 
                 case H2H1InlineChunkPhase.Data:
                 {
-                    if (chunkRemaining <= 0)
+                    if (s.ChunkRemaining <= 0)
                     {
-                        chunkPhase = H2H1InlineChunkPhase.DataCrlf;
+                        s.ChunkPhase = H2H1InlineChunkPhase.DataCrlf;
                         continue;
                     }
 
-                    if (originReadFilled == 0)
+                    if (s.OriginReadFilled == 0)
                     {
-                        if (!EnsureChunkedRead(leg))
+                        if (!EnsureChunkedRead(s, leg))
                             return;
 
                         continue;
                     }
 
                     var want = (int)Math.Min(
-                        Math.Min(originReadFilled, chunkRemaining),
+                        Math.Min(s.OriginReadFilled, s.ChunkRemaining),
                         Http2WireBufferPool.MaxDataPayloadBytes);
-                    var reserved = connectionState.Flow.TryReservePartial(activeStreamId, want);
+                    var reserved = connectionState.Flow.TryReservePartial(s.StreamId, want);
                     if (reserved <= 0)
                     {
-                        State = H2H1InlineLoopState.FlowBlocked;
+                        s.State = H2H1InlineLoopState.FlowBlocked;
                         return;
                     }
 
-                    AppendFrame(Http2FrameType.Data, (Http2FrameFlag)0, activeStreamId, originRead.AsSpan(0, reserved));
-                    if (State == H2H1InlineLoopState.Failed)
+                    AppendFrame(Http2FrameType.Data, (Http2FrameFlag)0, s.StreamId, buffer.AsSpan(0, reserved));
+                    if (connectionFailed)
                         return;
 
-                    ConsumeOriginBytes(reserved);
-                    chunkRemaining -= reserved;
-                    responseBodyEmitted += reserved;
+                    ConsumeOriginBytes(s, reserved);
+                    s.ChunkRemaining -= reserved;
+                    s.ResponseBodyEmitted += reserved;
                     FlushDownstream();
-                    if (State == H2H1InlineLoopState.Failed)
+                    if (connectionFailed)
                         return;
 
                     continue;
@@ -990,63 +1171,67 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
                 case H2H1InlineChunkPhase.DataCrlf:
                 {
-                    if (originReadFilled < 2)
+                    if (s.OriginReadFilled < 2)
                     {
-                        if (!EnsureChunkedRead(leg))
+                        if (!EnsureChunkedRead(s, leg))
                             return;
 
                         continue;
                     }
 
-                    if (originRead[0] != (byte)'\r' || originRead[1] != (byte)'\n')
+                    if (buffer[0] != (byte)'\r' || buffer[1] != (byte)'\n')
                     {
                         Fail("HTTP/1 origin chunk data was not CRLF terminated.");
                         return;
                     }
 
-                    ConsumeOriginBytes(2);
-                    chunkPhase = H2H1InlineChunkPhase.SizeLine;
+                    ConsumeOriginBytes(s, 2);
+                    s.ChunkPhase = H2H1InlineChunkPhase.SizeLine;
                     continue;
                 }
 
                 case H2H1InlineChunkPhase.Trailers:
                 {
-                    var trailerLength = FindTrailerTerminator(originRead.AsSpan(0, originReadFilled));
+                    var trailerLength = FindTrailerTerminator(buffer.AsSpan(0, s.OriginReadFilled));
                     if (trailerLength < 0)
                     {
-                        if (!EnsureChunkedRead(leg))
+                        if (!EnsureChunkedRead(s, leg))
                             return;
 
                         continue;
                     }
 
-                    if (!EmitResponseTrailers(originRead.AsSpan(0, trailerLength)))
+                    if (!EmitResponseTrailers(s, buffer.AsSpan(0, trailerLength)))
                         return;
 
-                    ConsumeOriginBytes(trailerLength);
-                    CompleteStream();
+                    ConsumeOriginBytes(s, trailerLength);
+                    CompleteStream(s);
                     return;
                 }
             }
         }
     }
 
-    private bool EnsureChunkedRead(IH2H1InlineOriginLeg leg)
+    private bool EnsureChunkedRead(StreamState s, IH2H1InlineOriginLeg leg)
     {
-        if (!HasSendCredit(activeStreamId))
+        var buffer = s.OriginRead;
+        if (buffer is null)
+            return false;
+
+        if (!HasSendCredit(s.StreamId))
         {
-            State = H2H1InlineLoopState.FlowBlocked;
+            s.State = H2H1InlineLoopState.FlowBlocked;
             return false;
         }
 
-        if (originReadFilled >= originRead.Length)
+        if (s.OriginReadFilled >= buffer.Length)
         {
             Fail("HTTP/1 origin chunked response framing exceeds the 64 KiB inline buffer.");
             return false;
         }
 
         var status = leg.Read(
-            originRead.AsSpan(originReadFilled, originRead.Length - originReadFilled),
+            buffer.AsSpan(s.OriginReadFilled, buffer.Length - s.OriginReadFilled),
             out var read);
         if (status == H2H1InlineIoStatus.Closed)
         {
@@ -1057,7 +1242,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (status == H2H1InlineIoStatus.WouldBlock || read <= 0)
             return false;
 
-        originReadFilled += read;
+        s.OriginReadFilled += read;
         return true;
     }
 
@@ -1128,7 +1313,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         return -1;
     }
 
-    private bool EmitResponseTrailers(ReadOnlySpan<byte> trailerBlock)
+    private bool EmitResponseTrailers(StreamState s, ReadOnlySpan<byte> trailerBlock)
     {
         var position = 0;
         var hpackLength = 0;
@@ -1182,12 +1367,12 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         if (!hasTrailer)
         {
-            AppendFrame(Http2FrameType.Data, Http2FrameFlag.EndStream, activeStreamId, ReadOnlySpan<byte>.Empty);
-            if (State == H2H1InlineLoopState.Failed)
+            AppendFrame(Http2FrameType.Data, Http2FrameFlag.EndStream, s.StreamId, ReadOnlySpan<byte>.Empty);
+            if (connectionFailed)
                 return false;
 
             FlushDownstream();
-            return State != H2H1InlineLoopState.Failed;
+            return !connectionFailed;
         }
 
         if (hpackLength + Http2WireBufferPool.FrameHeaderBytes > downstreamSend.Length)
@@ -1202,14 +1387,14 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             hpackLength,
             Http2FrameType.Headers,
             Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
-            activeStreamId);
+            s.StreamId);
         AppendDownstream(header);
         AppendDownstream(hpack.AsSpan(0, hpackLength));
-        if (State == H2H1InlineLoopState.Failed)
+        if (connectionFailed)
             return false;
 
         FlushDownstream();
-        return State != H2H1InlineLoopState.Failed;
+        return !connectionFailed;
     }
 
     private bool TryAppendHpackLiteral(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value, ref int hpackLength)
@@ -1308,33 +1493,103 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private bool HasSendCredit(int streamId) =>
         connectionState.Flow.StreamWindow(streamId) > 0 && connectionState.Flow.ConnectionWindow > 0;
 
-    private void CompleteStream()
+    private StreamState? FindStream(int streamId)
     {
-        if (closeOriginAfterResponse)
+        for (var i = 0; i < streams.Count; i++)
         {
-            var leg = origin;
-            origin = null;
-            leg?.Close();
+            if (streams[i].StreamId == streamId)
+                return streams[i];
         }
 
-        if (activeStreamId != 0)
-            connectionState.ReleaseStream(activeStreamId);
-        State = H2H1InlineLoopState.Completed;
+        return null;
+    }
+
+    private void CompleteStream(StreamState s)
+    {
+        s.State = H2H1InlineLoopState.Completed;
+        ReleaseOrigin(s, closeAlways: false);
+        if (s.Dial is not null)
+        {
+            s.Dial.Dispose();
+            s.Dial = null;
+        }
+
+        connectionState.ReleaseStream(s.StreamId);
+        RemoveStream(s, H2H1InlineLoopState.Completed);
+    }
+
+    private void TeardownStream(StreamState s)
+    {
+        s.State = H2H1InlineLoopState.Completed;
+        if (s.Dial is not null)
+        {
+            s.Dial.Dispose();
+            s.Dial = null;
+        }
+
+        ReleaseOrigin(s, closeAlways: true);
+        RemoveStream(s, H2H1InlineLoopState.Completed);
+    }
+
+    private void ReleaseOrigin(StreamState s, bool closeAlways)
+    {
+        if (s.OriginReleased)
+            return;
+
+        s.OriginReleased = true;
+        var leg = s.Origin;
+        s.Origin = null;
+        if (leg is null)
+            return;
+
+        if (s.CloseOriginAfterResponse || closeAlways || !s.FromPinnedOrigin)
+        {
+            leg.Close();
+            return;
+        }
+
+        pinnedOrigin = leg;
+    }
+
+    private void RemoveStream(StreamState s, H2H1InlineLoopState terminalState)
+    {
+        streams.Remove(s);
+        s.ReleaseBuffers();
+        lastTerminalState = terminalState;
+        if (streams.Count == 0 && roundRobinCursor >= 0)
+            roundRobinCursor = 0;
+    }
+
+    private void FailStream(StreamState s, string reason)
+    {
+        s.State = H2H1InlineLoopState.Failed;
+        lastStreamFailureReason = reason;
+        if (s.Dial is not null)
+        {
+            s.Dial.Dispose();
+            s.Dial = null;
+        }
+
+        ReleaseOrigin(s, closeAlways: true);
+        connectionState.ReleaseStream(s.StreamId);
+        RemoveStream(s, H2H1InlineLoopState.Failed);
+        UpdateInterest();
     }
 
     private void Fail(string reason)
     {
-        if (State == H2H1InlineLoopState.Failed)
+        if (connectionFailed)
             return;
 
-        State = H2H1InlineLoopState.Failed;
-        FailureReason = reason;
+        connectionFailed = true;
+        connectionFailureReason = reason;
         UpdateInterest();
     }
 
     private void UpdateInterest()
     {
-        if (disposed || State == H2H1InlineLoopState.Failed)
+        if (disposed || connectionFailed
+            || (streams.Count == 0 && sawStream && lastTerminalState == H2H1InlineLoopState.Failed))
         {
             Interest = H2H1InlineInterest.None;
             return;
@@ -1343,28 +1598,44 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         var bits = H2H1InlineInterest.DownstreamRead;
         if (DownstreamSendPending)
             bits |= H2H1InlineInterest.DownstreamWrite;
-        if (OriginWritePending || OriginDialInFlight)
-            bits |= H2H1InlineInterest.OriginWrite;
 
-        if (!OriginWritePending && !OriginDialInFlight && !DownstreamSendPending && origin is not null)
+        var originWrite = false;
+        var originRead = false;
+        for (var i = 0; i < streams.Count; i++)
         {
-            if (State == H2H1InlineLoopState.ResponseHead)
-                bits |= H2H1InlineInterest.OriginRead;
-            else if (State == H2H1InlineLoopState.ResponseBody
-                && (originReadFilled == 0 || responseChunked)
-                && originReadFilled < originRead.Length)
-                bits |= H2H1InlineInterest.OriginRead;
+            var s = streams[i];
+            if (s.Dial is not null && s.Dial.Status == H2H1InlineDialStatus.Dialing)
+                originWrite = true;
+            if (s.OriginWriteStart < s.OriginWriteEnd)
+                originWrite = true;
+
+            if (DownstreamSendPending || s.Origin is null || s.Dial is not null)
+                continue;
+
+            if (s.OriginWriteStart < s.OriginWriteEnd || !s.AwaitingResponse)
+                continue;
+
+            var read = s.OriginRead;
+            if (read is null)
+                continue;
+
+            if (s.State == H2H1InlineLoopState.ResponseHead)
+                originRead = true;
+            else if (s.State == H2H1InlineLoopState.ResponseBody
+                && (s.OriginReadFilled == 0 || s.ResponseChunked)
+                && s.OriginReadFilled < read.Length)
+                originRead = true;
         }
+
+        if (originWrite)
+            bits |= H2H1InlineInterest.OriginWrite;
+        if (originRead)
+            bits |= H2H1InlineInterest.OriginRead;
 
         Interest = bits;
     }
 
     private bool DownstreamSendPending => downstreamSendStart < downstreamSendEnd;
-
-    private bool OriginWritePending => originWriteStart < originWriteEnd;
-
-    private bool OriginDialInFlight =>
-        dial is not null && dial.Status == H2H1InlineDialStatus.Dialing;
 
     public void Dispose()
     {
@@ -1373,18 +1644,26 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         disposed = true;
         Interest = H2H1InlineInterest.None;
-        var pendingDial = dial;
-        dial = null;
-        pendingDial?.Dispose();
-        var leg = origin;
-        origin = null;
-        leg?.Close();
+        for (var i = 0; i < streams.Count; i++)
+        {
+            var s = streams[i];
+            var dial = s.Dial;
+            s.Dial = null;
+            dial?.Dispose();
+            var leg = s.Origin;
+            s.Origin = null;
+            leg?.Close();
+            s.ReleaseBuffers();
+        }
+
+        streams.Clear();
+        var pin = pinnedOrigin;
+        pinnedOrigin = null;
+        pin?.Close();
         downstream.Close();
         connectionState.Dispose();
         Http2WireBufferPool.Shared.Return(downstreamPlaintext);
         Http2WireBufferPool.Shared.Return(downstreamSend);
-        Http2WireBufferPool.Shared.Return(originWrite);
-        Http2WireBufferPool.Shared.Return(originRead);
         Http2WireBufferPool.Shared.Return(hpack);
     }
 }

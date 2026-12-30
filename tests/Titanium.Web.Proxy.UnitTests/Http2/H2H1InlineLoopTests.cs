@@ -33,6 +33,8 @@ public class H2H1InlineLoopTests
 
         internal int NextSocket { get; set; } = 7;
 
+        internal bool IncrementNextSocket { get; set; }
+
         internal int ConnectResult { get; set; } = -1;
 
         internal int ConnectError { get; set; } = H1InlineNative.EinProgress;
@@ -42,6 +44,8 @@ public class H2H1InlineLoopTests
         public int CreateSocket()
         {
             Calls.Add("createSocket");
+            if (IncrementNextSocket)
+                return NextSocket++;
             return NextSocket;
         }
 
@@ -271,6 +275,40 @@ public class H2H1InlineLoopTests
             Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
             1,
             headers));
+        return bytes.ToArray();
+    }
+
+    private static byte[] ClientFrames(int? initialWindowSize, params (int StreamId, string Path)[] requests)
+    {
+        var bytes = new List<byte>();
+        bytes.AddRange(H2H1InlineConnectionState.ClientPreface);
+
+        if (initialWindowSize.HasValue)
+        {
+            var settings = new byte[6];
+            BinaryPrimitives.WriteUInt16BigEndian(settings, (ushort)Http2SettingsId.InitialWindowSize);
+            BinaryPrimitives.WriteUInt32BigEndian(settings.AsSpan(2), (uint)initialWindowSize.Value);
+            bytes.AddRange(Frame(Http2FrameType.Settings, (Http2FrameFlag)0, 0, settings));
+        }
+        else
+        {
+            bytes.AddRange(Frame(Http2FrameType.Settings, (Http2FrameFlag)0, 0, ReadOnlySpan<byte>.Empty));
+        }
+
+        foreach (var request in requests)
+        {
+            var headers = Encode(
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", request.Path),
+                (":authority", "origin.test"));
+            bytes.AddRange(Frame(
+                Http2FrameType.Headers,
+                Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
+                request.StreamId,
+                headers));
+        }
+
         return bytes.ToArray();
     }
 
@@ -893,5 +931,215 @@ public class H2H1InlineLoopTests
             0,
             frames.Count(f => f.StreamId == 1
                 && (f.Type == Http2FrameType.Headers || f.Type == Http2FrameType.Data)));
+    }
+
+    private sealed class MultiOriginFactory
+    {
+        internal List<(int Descriptor, FakeOriginLeg Leg)> Origins { get; } = new();
+
+        internal FakeOriginLeg Create(int descriptor)
+        {
+            var leg = new FakeOriginLeg();
+            Origins.Add((descriptor, leg));
+            return leg;
+        }
+    }
+
+    [TestMethod]
+    public void TwoConcurrentGetsOnOneConnection_BothComplete()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 60, IncrementNextSocket = true, ConnectResult = 0 };
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientFrames(null, (1, "/one"), (3, "/two")));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(2, factory.Origins.Count, "Each concurrent stream must dial its own origin.");
+        Assert.AreNotEqual(factory.Origins[0].Descriptor, factory.Origins[1].Descriptor);
+        var originOne = factory.Origins[0].Leg;
+        var originTwo = factory.Origins[1].Leg;
+        StringAssert.Contains(originOne.WrittenText, "GET /one HTTP/1.1\r\n");
+        StringAssert.Contains(originTwo.WrittenText, "GET /two HTTP/1.1\r\n");
+
+        originOne.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        originTwo.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var frames = ParseFrames(downstream.Outbound);
+        foreach (var (streamId, expectedLabel, expectedBody) in new[] { (1, ":status", "one"), (3, ":status", "two") })
+        {
+            var headers = frames.Where(f => f.Type == Http2FrameType.Headers && f.StreamId == streamId).ToList();
+            Assert.AreEqual(1, headers.Count, "Stream " + streamId + " must receive one response HEADERS frame.");
+            var decoded = DecodeHeaders(headers[0].Payload);
+            Assert.IsTrue(decoded.Contains((expectedLabel, "200")));
+            var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == streamId).ToList();
+            Assert.AreEqual(1, data.Count, "Stream " + streamId + " must receive one DATA frame.");
+            Assert.AreEqual(expectedBody, Encoding.ASCII.GetString(data[0].Payload));
+            Assert.IsTrue((data[0].Flags & Http2FrameFlag.EndStream) != 0);
+        }
+    }
+
+    [TestMethod]
+    public void FlowBlockedStream_DoesNotStarveSiblingOriginRead()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 70, IncrementNextSocket = true, ConnectResult = 0 };
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientFrames(initialWindowSize: 10, (1, "/blocked"), (3, "/sibling")));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(2, factory.Origins.Count);
+
+        factory.Origins[0].Leg.QueueResponse(
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" + new string('a', 20));
+        factory.Origins[1].Leg.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        loop.OnOriginReadable();
+
+        var blockedFrames = ParseFrames(downstream.Outbound);
+        var siblingHeaders = blockedFrames
+            .Where(f => f.Type == Http2FrameType.Headers && f.StreamId == 3)
+            .ToList();
+        Assert.AreEqual(1, siblingHeaders.Count, "The unblocked sibling must frame its response head.");
+        var siblingData = blockedFrames
+            .Where(f => f.Type == Http2FrameType.Data && f.StreamId == 3)
+            .ToList();
+        Assert.AreEqual(1, siblingData.Count, "The unblocked sibling must complete while the sibling is flow-blocked.");
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(siblingData[0].Payload));
+        Assert.IsTrue((siblingData[0].Flags & Http2FrameFlag.EndStream) != 0);
+
+        var blockedData = blockedFrames
+            .Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1)
+            .SelectMany(f => f.Payload)
+            .ToArray();
+        Assert.AreEqual(10, blockedData.Length, "The flow-blocked stream must emit only its granted credit.");
+        Assert.IsTrue((loop.Interest & H2H1InlineInterest.OriginRead) == 0,
+            "A flow-blocked stream must not keep origin read interest armed.");
+
+        downstream.QueueWindowUpdate(1, 10);
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var finalStreamOne = ParseFrames(downstream.Outbound)
+            .Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1)
+            .ToList();
+        Assert.AreEqual(new string('a', 20), Encoding.ASCII.GetString(finalStreamOne.SelectMany(f => f.Payload).ToArray()));
+        Assert.IsTrue((finalStreamOne[^1].Flags & Http2FrameFlag.EndStream) != 0);
+    }
+
+    [TestMethod]
+    public void RstStreamOnOneStream_LeavesSiblingExchangeIntact()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 80, IncrementNextSocket = true, ConnectResult = 0 };
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientFrames(null, (1, "/reset"), (3, "/keep")));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(2, factory.Origins.Count);
+
+        var resetPayload = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(resetPayload, (uint)Http2ErrorCode.Cancel);
+        downstream.Queue(Frame(Http2FrameType.RstStream, (Http2FrameFlag)0, 1, resetPayload));
+        loop.OnDownstreamReadable();
+
+        Assert.IsTrue(factory.Origins[0].Leg.WasClosed, "RST_STREAM must close that stream's origin.");
+        Assert.IsFalse(factory.Origins[1].Leg.WasClosed, "RST_STREAM must not close the sibling's origin.");
+
+        factory.Origins[1].Leg.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nkeep");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var frames = ParseFrames(downstream.Outbound);
+        Assert.AreEqual(0, frames.Count(f => f.StreamId == 1
+            && (f.Type == Http2FrameType.Headers || f.Type == Http2FrameType.Data)),
+            "The reset stream must not receive response frames.");
+        var headers = frames.Where(f => f.Type == Http2FrameType.Headers && f.StreamId == 3).ToList();
+        Assert.AreEqual(1, headers.Count);
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 3).ToList();
+        Assert.AreEqual(1, data.Count);
+        Assert.AreEqual("keep", Encoding.ASCII.GetString(data[0].Payload));
+        Assert.IsTrue((data[0].Flags & Http2FrameFlag.EndStream) != 0);
+    }
+
+    [TestMethod]
+    public void ThirdStreamOverConcurrentCap_IsRefusedWithRefusedStream()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 90, IncrementNextSocket = true, ConnectResult = 0 };
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 2);
+
+        downstream.Queue(ClientFrames(null, (1, "/a"), (3, "/b"), (5, "/c")));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(2, factory.Origins.Count, "Only the streams within the cap may open origins.");
+        var frames = ParseFrames(downstream.Outbound);
+        var rst = frames.Where(f => f.Type == Http2FrameType.RstStream && f.StreamId == 5).ToList();
+        Assert.AreEqual(1, rst.Count, "The over-cap stream must be refused with RST_STREAM.");
+        Assert.AreEqual((uint)Http2ErrorCode.RefusedStream, BinaryPrimitives.ReadUInt32BigEndian(rst[0].Payload));
+        Assert.AreEqual(0, frames.Count(f => f.StreamId == 5
+            && (f.Type == Http2FrameType.Headers || f.Type == Http2FrameType.Data)));
+
+        factory.Origins[0].Leg.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na");
+        factory.Origins[1].Leg.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb");
+        loop.OnOriginReadable();
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+    }
+
+    [TestMethod]
+    public void ConnectStream_IsRefusedWithRefusedStream()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 100, IncrementNextSocket = true, ConnectResult = 0 };
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientGet(method: "CONNECT"));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(0, factory.Origins.Count, "CONNECT must not open an origin.");
+        var frames = ParseFrames(downstream.Outbound);
+        var rst = frames.Where(f => f.Type == Http2FrameType.RstStream && f.StreamId == 1).ToList();
+        Assert.AreEqual(1, rst.Count, "CONNECT must produce RST_STREAM(REFUSED_STREAM).");
+        Assert.AreEqual((uint)Http2ErrorCode.RefusedStream, BinaryPrimitives.ReadUInt32BigEndian(rst[0].Payload));
     }
 }

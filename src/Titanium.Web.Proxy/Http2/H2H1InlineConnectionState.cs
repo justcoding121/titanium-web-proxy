@@ -55,7 +55,9 @@ internal sealed class H2H1InlineConnectionState : IDisposable
     private readonly H2H1InlineFlow flow;
     private readonly Decoder decoder;
     private readonly Func<int, IH2H1InlineOriginSink?>? originSinkFactory;
+    private readonly Action<int>? streamTeardown;
     private readonly Dictionary<int, H2H1InlineRequestBody> inboundBodies = new();
+    private readonly HashSet<int> headRequests = new();
     private byte[]? receive = Http2WireBufferPool.Shared.Rent(BufferBytes);
     private byte[]? headerBlock;
     private int headerBlockLength;
@@ -63,7 +65,6 @@ internal sealed class H2H1InlineConnectionState : IDisposable
     private Http2FrameFlag headerBlockFlags;
     private bool collectingHeaders;
     private int lastClientStreamId;
-    private int headRequestStreamId;
     private int filled;
     private int prefaceOffset;
     private bool prefaceAccepted;
@@ -78,10 +79,12 @@ internal sealed class H2H1InlineConnectionState : IDisposable
         IH2H1InlineControlSink sink,
         int maxConcurrentStreams,
         int maxDecodedHeaderListBytes = BufferBytes,
-        Func<int, IH2H1InlineOriginSink?>? originSinkFactory = null)
+        Func<int, IH2H1InlineOriginSink?>? originSinkFactory = null,
+        Action<int>? streamTeardown = null)
     {
         this.sink = sink;
         this.originSinkFactory = originSinkFactory;
+        this.streamTeardown = streamTeardown;
         admission = new H2H1InlineStreamAdmission(maxConcurrentStreams);
         flow = new H2H1InlineFlow();
         decoder = new Decoder(maxDecodedHeaderListBytes, 4096);
@@ -134,6 +137,7 @@ internal sealed class H2H1InlineConnectionState : IDisposable
         admission.Release(streamId);
         flow.RemoveStream(streamId);
         inboundBodies.Remove(streamId);
+        headRequests.Remove(streamId);
     }
 
     /// <summary>Gets the inbound request body state for <paramref name="streamId" />, if any.</summary>
@@ -142,7 +146,7 @@ internal sealed class H2H1InlineConnectionState : IDisposable
 
     /// <summary>Whether the initial request on <paramref name="streamId" /> used the HEAD method.</summary>
     internal bool IsHeadRequest(int streamId) =>
-        streamId != 0 && streamId == headRequestStreamId;
+        streamId != 0 && headRequests.Contains(streamId);
 
     /// <summary>
     ///     Decodes one complete header block with this connection's decoder. Returns <see langword="false" />
@@ -452,9 +456,8 @@ internal sealed class H2H1InlineConnectionState : IDisposable
         }
 
         lastClientStreamId = streamId;
-        headRequestStreamId = string.Equals(headers.Method, "HEAD", StringComparison.OrdinalIgnoreCase)
-            ? streamId
-            : 0;
+        if (string.Equals(headers.Method, "HEAD", StringComparison.OrdinalIgnoreCase))
+            headRequests.Add(streamId);
 
         if (!IsValidRequestPseudo(headers))
         {
@@ -687,6 +690,7 @@ internal sealed class H2H1InlineConnectionState : IDisposable
             return;
         }
 
+        streamTeardown?.Invoke(streamId);
         ReleaseStream(streamId);
     }
 
@@ -709,6 +713,7 @@ internal sealed class H2H1InlineConnectionState : IDisposable
 
     private void ResetStream(int streamId, Http2ErrorCode errorCode)
     {
+        streamTeardown?.Invoke(streamId);
         ReleaseStream(streamId);
         Span<byte> frame = stackalloc byte[FrameHeaderBytes + RstStreamPayloadBytes];
         Http2FrameHeader.Write(frame, RstStreamPayloadBytes, Http2FrameType.RstStream, (Http2FrameFlag)0, streamId);
