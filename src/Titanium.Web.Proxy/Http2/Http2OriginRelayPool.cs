@@ -18,6 +18,7 @@ namespace Titanium.Web.Proxy.Http2;
 internal sealed class Http2OriginRelayPool : IAsyncDisposable
 {
     private readonly List<OriginLeg> legs = new();
+    private readonly OriginLeg primaryLeg;
     private readonly object gate = new();
     private readonly FastStreamTable<StreamAssignment> clientToOrigin = new();
     private readonly Func<CancellationToken, Task<TcpServerConnection>> openOriginAsync;
@@ -74,7 +75,8 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         this.maxDecodedHeaderListBytes = maxDecodedHeaderListBytes > 0 ? maxDecodedHeaderListBytes : 64 * 1024;
         this.logger = logger;
         this.onWriterFault = onWriterFault;
-        legs.Add(CreateLeg(primary, primaryWriteLock, ownsWriteLock: false));
+        primaryLeg = CreateLeg(primary, primaryWriteLock, ownsWriteLock: false, isPrimary: true);
+        legs.Add(primaryLeg);
     }
 
     public int LegCount
@@ -82,10 +84,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         get { lock (gate) return legs.Count; }
     }
 
-    public OriginLeg PrimaryLeg
-    {
-        get { lock (gate) return legs[0]; }
-    }
+    public OriginLeg PrimaryLeg => primaryLeg;
 
     public IReadOnlyList<OriginLeg> SnapshotLegs()
     {
@@ -206,6 +205,48 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
             if (assignment.Leg.ActiveStreams > 0)
                 assignment.Leg.ActiveStreams--;
         }
+
+        RetireIfDrained(assignment.Leg);
+    }
+
+    /// <summary>Marks a draining/dead origin leg retired and drops it once no stream still maps to it.</summary>
+    public void RetireLeg(OriginLeg leg)
+    {
+        leg.MarkDead();
+        if (leg.IsPrimary)
+            return;
+
+        var removed = false;
+        lock (gate)
+        {
+            if (Volatile.Read(ref leg.ActiveStreams) == 0 && legs.Remove(leg))
+                removed = true;
+        }
+
+        if (!removed)
+            return;
+
+        _ = DisposeLegAsync(leg);
+        SignalLegAdded();
+    }
+
+    private void RetireIfDrained(OriginLeg leg)
+    {
+        if (!leg.IsDead || leg.IsPrimary)
+            return;
+
+        var removed = false;
+        lock (gate)
+        {
+            if (Volatile.Read(ref leg.ActiveStreams) == 0 && legs.Remove(leg))
+                removed = true;
+        }
+
+        if (!removed)
+            return;
+
+        _ = DisposeLegAsync(leg);
+        SignalLegAdded();
     }
 
     private int SoftCapPerLeg()
@@ -223,7 +264,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         var softCap = SoftCapPerLeg();
         lock (gate)
         {
-            if (legs.Count >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
+            if (CountAssignableLegsUnderLock() >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
                 return false;
         }
 
@@ -239,7 +280,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         for (var i = 0; i < legs.Count; i++)
         {
             var leg = legs[(start + i) % legs.Count];
-            if (leg.ActiveStreams < softCap)
+            if (!leg.IsDraining && !leg.IsDead && leg.ActiveStreams < softCap)
                 return leg;
         }
 
@@ -248,21 +289,33 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
 
     private OriginLeg PickLeastLoadedUnderLock()
     {
-        OriginLeg best = legs[0];
-        for (var i = 1; i < legs.Count; i++)
+        OriginLeg? best = null;
+        for (var i = 0; i < legs.Count; i++)
         {
-            if (legs[i].ActiveStreams < best.ActiveStreams)
-                best = legs[i];
+            var leg = legs[i];
+            if (leg.IsDraining || leg.IsDead)
+                continue;
+            if (best == null || leg.ActiveStreams < best.ActiveStreams)
+                best = leg;
         }
 
-        return best;
+        return best ?? legs[0];
+    }
+
+    private int CountAssignableLegsUnderLock()
+    {
+        var count = 0;
+        for (var i = 0; i < legs.Count; i++)
+            if (!legs[i].IsDraining && !legs[i].IsDead)
+                count++;
+        return count;
     }
 
     private async Task<OriginLeg?> TryOpenLegAsync(CancellationToken cancellationToken)
     {
         lock (gate)
         {
-            if (legs.Count >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
+            if (CountAssignableLegsUnderLock() >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
                 return null;
         }
 
@@ -277,10 +330,10 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
                     maxDecodedHeaderListBytes).ConfigureAwait(false);
 
             var writeLock = new SemaphoreSlim(1, 1);
-            var leg = CreateLeg(connection, writeLock, ownsWriteLock: true);
+            var leg = CreateLeg(connection, writeLock, ownsWriteLock: true, isPrimary: false);
             lock (gate)
             {
-                if (legs.Count >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
+                if (CountAssignableLegsUnderLock() >= resourceLimits.MaxOriginHttp2ConnectionsPerAuthority)
                 {
                     _ = DisposeLegAsync(leg);
                     return PickLeastLoadedUnderLock();
@@ -306,13 +359,15 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         }
     }
 
-    private OriginLeg CreateLeg(TcpServerConnection connection, SemaphoreSlim writeLock, bool ownsWriteLock)
+    private OriginLeg CreateLeg(TcpServerConnection connection, SemaphoreSlim writeLock, bool ownsWriteLock,
+        bool isPrimary)
     {
         var writer = new Http2FrameWriter(connection.Stream, writeLock);
         if (onWriterFault != null)
             writer.AttachFaultHandler(onWriterFault);
         return new OriginLeg(connection, writer, writeLock, ownsWriteLock,
-            resourceLimits.MaxDeferredOutboundBytesPerStream, resourceLimits.Http2WindowUpdateTimeoutSeconds);
+            resourceLimits.MaxDeferredOutboundBytesPerStream, resourceLimits.Http2WindowUpdateTimeoutSeconds,
+            isPrimary);
     }
 
     private static async Task DisposeLegAsync(OriginLeg leg)
@@ -348,9 +403,15 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
 
     internal sealed class OriginLeg
     {
+        private int draining;
+        private int dead;
+        private int goAwayLastStreamId = int.MaxValue;
+
         public OriginLeg(TcpServerConnection connection, Http2FrameWriter writer, SemaphoreSlim writeLock,
-            bool ownsWriteLock, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0)
+            bool ownsWriteLock, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0,
+            bool isPrimary = false)
         {
+            IsPrimary = isPrimary;
             Connection = connection;
             Writer = writer;
             Stream = connection.Stream;
@@ -370,6 +431,29 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         public Http2FrameWriter Writer { get; }
         public SemaphoreSlim WriteLock { get; }
         public bool OwnsWriteLock { get; }
+        public bool IsPrimary { get; }
+        public bool IsDraining => Volatile.Read(ref draining) != 0;
+        public bool IsDead => Volatile.Read(ref dead) != 0;
+        public int GoAwayLastStreamId => Volatile.Read(ref goAwayLastStreamId);
+
+        public void MarkGoingAway(int lastStreamId)
+        {
+            int current;
+            while (lastStreamId < (current = Volatile.Read(ref goAwayLastStreamId)))
+            {
+                if (Interlocked.CompareExchange(ref goAwayLastStreamId, lastStreamId, current) == current)
+                    break;
+            }
+
+            Volatile.Write(ref draining, 1);
+        }
+
+        public void MarkDead()
+        {
+            Volatile.Write(ref draining, 1);
+            Volatile.Write(ref dead, 1);
+        }
+
         public object IdLock { get; } = new();
         public int NextStreamId;
         public int ActiveStreams;

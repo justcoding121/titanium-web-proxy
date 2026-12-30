@@ -466,6 +466,14 @@ namespace Titanium.Web.Proxy.Http2
             // time), and a failed shutdown notice must never turn a clean teardown into a fault.
             async Task TrySendGracefulGoAwayAsync()
             {
+                if (originReceiveLeg != null)
+                {
+                    // An internal origin leg ending must never send GOAWAY to the client connection;
+                    // only the streams that were mapped to this leg are affected.
+                    RetireOriginLeg(originReceiveLeg, connectionState, removeAndFinalizeStream);
+                    return;
+                }
+
                 try
                 {
                     await LockedGoAwayAsync(outputWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.NoError, output);
@@ -2212,6 +2220,23 @@ namespace Titanium.Web.Proxy.Http2
                 }
                 else if (type == Http2FrameType.GoAway)
                 {
+                    if (originReceiveLeg != null)
+                    {
+                        // Origin legs are internal connections in the relay pool. Forwarding their
+                        // GOAWAY (or retiring the client connection because one ended) tears down the
+                        // whole client session; instead drain this leg and refuse only the streams the
+                        // origin promised it did not process (RFC 9113 ?6.8: streamId > lastStreamId).
+                        sendPacket = false;
+                        if (length >= 8)
+                        {
+                            int lastStreamId = ReadHttp2UInt31(buffer);
+                            originReceiveLeg.MarkGoingAway(lastStreamId);
+                            RefuseUnprocessedOriginLegStreams(originReceiveLeg, connectionState,
+                                removeAndFinalizeStream, lastStreamId);
+                        }
+                    }
+                    else
+                    {
                     // Overflow origin GOAWAY must not tear down the client session.
                     sendPacket = !suppressConnectionFrameRelay;
 
@@ -2252,6 +2277,7 @@ namespace Titanium.Web.Proxy.Http2
                             }
                         }
                         }
+                    }
                     }
                 }
                 else if (type == Http2FrameType.Settings)
@@ -2662,6 +2688,13 @@ namespace Titanium.Web.Proxy.Http2
 
                     if (suppressConnectionFrameRelay)
                         sendPacket = false;
+
+                    if (originReceiveLeg != null && !originReceiveLeg.IsPrimary && (flags & Http2FrameFlag.Ack) == 0)
+                    {
+                        // Non-primary origin legs are proxy-owned connections: nobody else will ACK
+                        // their SETTINGS. RFC 9113 ?6.5.3 requires a prompt SETTINGS acknowledgement.
+                        EnqueueSettingsAck(originReceiveLeg.Writer);
+                    }
                 }
 
                 if (type == Http2FrameType.RstStream)
@@ -3371,6 +3404,11 @@ namespace Titanium.Web.Proxy.Http2
 
             }
             }
+            catch (Exception ex) when (originReceiveLeg != null && !cancellationToken.IsCancellationRequested)
+            {
+                logger.LogDebug(ex, "Origin HTTP/2 relay leg ended with an error");
+                RetireOriginLeg(originReceiveLeg, connectionState, removeAndFinalizeStream);
+            }
             finally
             {
                 // Flush any batched receive credit before tearing down so the peer is not left
@@ -3391,11 +3429,14 @@ namespace Titanium.Web.Proxy.Http2
                 // synthetic task on this direction that is still waiting on a signal only the other,
                 // still-running relay task can deliver would never observe cancellation, and this method
                 // would never complete for SendHttp2 to observe in the first place - a deadlock.
-                await cancellationTokenSource.CancelAsync();
-
-                if (!pendingSynthetics.IsEmpty)
+                if (originReceiveLeg == null)
                 {
-                    await pendingSynthetics.WhenAllAsync();
+                    await cancellationTokenSource.CancelAsync();
+
+                    if (!pendingSynthetics.IsEmpty)
+                    {
+                        await pendingSynthetics.WhenAllAsync();
+                    }
                 }
             }
         }
