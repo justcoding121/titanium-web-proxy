@@ -113,28 +113,53 @@ public partial class ProxyServer
         negotiated == SslApplicationProtocol.Http11 || negotiated == default;
 
     /// <summary>
-    ///     True only for an eligible Linux <c>h2tls → h1c</c> lane when the temporary H2 admission flag is on:
-    ///     managed TLS, decrypting listener, cleartext forward origin, ALPN <c>h2</c>, no blocking feature or blocked
-    ///     listener, and the listener's inline relay lane is still eligible.
+    ///     True only for an eligible Linux H2 lane when the temporary H2 admission flag is on: managed TLS,
+    ///     decrypting listener, ALPN <c>h2</c>, and either the cleartext-origin <c>h2tls → h1c</c> lane or the
+    ///     re-encrypting <c>h2tls → h1tls</c> lane whose resolved upstream policy is HTTP/1.1 with protocol
+    ///     translation allowed. The latter may carry a <c>BeforeSslAuthenticate</c> callback that resolves that
+    ///     policy, but still rejects <see cref="UpstreamHttpProtocol.Auto" /> and <see cref="UpstreamHttpProtocol.Http2" />
+    ///     so a native <c>h2tls → h2tls</c> connection never enters the inline H2 reactor.
     /// </summary>
-    internal bool InlineAdmitsH2(TransparentBaseProxyEndPoint endPoint, SslApplicationProtocol negotiated)
+    internal bool InlineAdmitsH2(TransparentBaseProxyEndPoint endPoint, SslApplicationProtocol negotiated,
+        UpstreamHttpProtocol upstreamProtocol = UpstreamHttpProtocol.Auto,
+        bool allowHttpProtocolTranslation = false)
     {
         if (!InlineH2AdmissionEnabled
             || !OperatingSystem.IsLinux()
             || negotiated != SslApplicationProtocol.Http2
             || !UseManagedTlsStack
-            || !endPoint.DecryptSsl
-            || !endPoint.ForwardCleartext)
+            || !endPoint.DecryptSsl)
         {
             return false;
         }
 
-        if (HasInlineBlockingFeature || InlineListenerBlocked(endPoint))
+        if (HasInlineBlockingFeature)
         {
             return false;
         }
 
-        return Network.H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _);
+        if (endPoint.ForwardCleartext)
+        {
+            if (InlineListenerBlocked(endPoint))
+            {
+                return false;
+            }
+
+            return Network.H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _);
+        }
+
+        if (!allowHttpProtocolTranslation || upstreamProtocol != UpstreamHttpProtocol.Http11)
+        {
+            return false;
+        }
+
+        if (InlineListenerBlockedForH2OriginTls(endPoint))
+        {
+            return false;
+        }
+
+        return Network.H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _,
+            allowH2OriginTlsAuthenticate: true);
     }
 
     /// <summary>
@@ -148,6 +173,22 @@ public partial class ProxyServer
         && UseManagedTlsStack
         && !endPoint.HasBeforeSslAuthenticateHandlers
         && !endPoint.HasBeforeHttpAuthenticateHandlers;
+
+    /// <summary>
+    ///     Re-encrypting listener eligibility for the HTTP/2 origin-TLS lane: a <c>BeforeSslAuthenticate</c> callback
+    ///     is allowed because it resolves the per-connection upstream protocol and translation policy that
+    ///     <see cref="InlineAdmitsH2" /> checks.
+    /// </summary>
+    internal bool IsOriginTlsInlineEligibleForH2(TransparentBaseProxyEndPoint endPoint) =>
+        !endPoint.ForwardCleartext
+        && UseManagedTlsStack
+        && !endPoint.HasBeforeHttpAuthenticateHandlers;
+
+    /// <summary>Listener-level block check for the HTTP/2 origin-TLS lane, allowing a protocol-resolving callback.</summary>
+    internal bool InlineListenerBlockedForH2OriginTls(TransparentBaseProxyEndPoint endPoint) =>
+        endPoint.ForwardCleartext
+            ? InlineListenerBlocked(endPoint)
+            : !IsOriginTlsInlineEligibleForH2(endPoint);
 
     /// <summary>Header-count gate shared with the async relay, so the inline path enforces the same limit.</summary>
     internal bool InlineHeaderCountExceeded(int headerCount)
@@ -232,14 +273,24 @@ public partial class ProxyServer
             return TryStartMacInlineReactor(endPoint);
         }
 
+        var h2TlsOrigin = IsH2OriginTlsListenerCandidate(endPoint);
         if (!Network.H1InlineEndpoint.IsEligible(this, endPoint, out var host, out var port, out var lane,
-                out _))
+                out _, allowH2OriginTlsAuthenticate: h2TlsOrigin))
         {
             return false;
         }
 
         var endpoint = new Network.H1InlineEndpoint(
-            this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane);
+            this, (TransparentBaseProxyEndPoint)endPoint, System.Net.IPAddress.Parse(host), port, lane,
+            h2TlsOrigin);
+        if (h2TlsOrigin)
+        {
+            // The origin-TLS HTTP/2 lane keeps HTTP/1 connections on the session path because its
+            // BeforeSslAuthenticate callback owns the resolved upstream policy; only the H2 shard starts.
+            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: true);
+            return false;
+        }
+
         if (endpoint.IsTls)
         {
             // The session path owns the listener and the TLS handshake; the reactor only receives
@@ -251,7 +302,7 @@ public partial class ProxyServer
                 StoreReactor(inlineReactors, endPoint, handoffReactor, static reactor => reactor.Stop());
             }
 
-            TryStartInlineH2Reactor(endPoint, endpoint, host, port);
+            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: false);
             return false;
         }
 
@@ -266,10 +317,41 @@ public partial class ProxyServer
     }
 
     /// <summary>
-    ///     Starts the H2 shard registry for a Linux TLS listener when the temporary H2 admission flag is on and the
-    ///     lane is an eligible <c>h2tls → h1c</c> relay. Other platforms and the default-off flag keep the session path.
+    ///     True when a Linux re-encrypting listener can start the inline H2 origin-TLS shard registry. The resolved
+    ///     upstream protocol and translation policy are still checked per connection in <see cref="InlineAdmitsH2" />;
+    ///     a listener with only <see cref="UpstreamHttpProtocol.Auto" /> and no authenticate callback is not started.
     /// </summary>
-    private void TryStartInlineH2Reactor(ProxyEndPoint endPoint, Network.H1InlineEndpoint endpoint, string host, int port)
+    private bool IsH2OriginTlsListenerCandidate(ProxyEndPoint endPoint)
+    {
+        if (!OperatingSystem.IsLinux() || !InlineH2AdmissionEnabled)
+        {
+            return false;
+        }
+
+        if (endPoint is not TransparentBaseProxyEndPoint transparent
+            || !transparent.DecryptSsl
+            || transparent.ForwardCleartext
+            || !UseManagedTlsStack
+            || HasInlineBlockingFeature
+            || InlineListenerBlockedForH2OriginTls(transparent))
+        {
+            return false;
+        }
+
+        var transparentProxy = transparent as TransparentProxyEndPoint;
+        return transparent.HasBeforeSslAuthenticateHandlers
+            || (transparentProxy is not null
+                && transparentProxy.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
+                && transparentProxy.AllowHttpProtocolTranslation);
+    }
+
+    /// <summary>
+    ///     Starts the H2 shard registry for a Linux TLS listener when the temporary H2 admission flag is on and the
+    ///     lane is an eligible <c>h2tls → h1c</c> or <c>h2tls → h1tls</c> relay. Other platforms and the default-off
+    ///     flag keep the session path.
+    /// </summary>
+    private void TryStartInlineH2Reactor(ProxyEndPoint endPoint, Network.H1InlineEndpoint endpoint, string host,
+        int port, bool originTls)
     {
         if (!OperatingSystem.IsLinux() || !InlineH2AdmissionEnabled)
         {
@@ -278,10 +360,20 @@ public partial class ProxyServer
 
         if (endPoint is not TransparentBaseProxyEndPoint transparent
             || !transparent.DecryptSsl
-            || !transparent.ForwardCleartext
             || !UseManagedTlsStack
-            || HasInlineBlockingFeature
-            || InlineListenerBlocked(transparent))
+            || HasInlineBlockingFeature)
+        {
+            return;
+        }
+
+        if (originTls)
+        {
+            if (transparent.ForwardCleartext || InlineListenerBlockedForH2OriginTls(transparent))
+            {
+                return;
+            }
+        }
+        else if (!transparent.ForwardCleartext || InlineListenerBlocked(transparent))
         {
             return;
         }
@@ -292,7 +384,7 @@ public partial class ProxyServer
         }
 
         var h2Reactor = Http2.H2H1InlineReactor.TryStart(this, endpoint, originAddress, port,
-            Network.H1InlineReactor.RecommendedShardCount());
+            Network.H1InlineReactor.RecommendedShardCount(), originHost: host, originTls: originTls);
         if (h2Reactor is not null)
         {
             StoreReactor(inlineH2Reactors, endPoint, h2Reactor, static reactor => reactor.Stop());

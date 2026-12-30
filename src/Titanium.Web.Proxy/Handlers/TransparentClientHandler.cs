@@ -57,6 +57,7 @@ public partial class ProxyServer
 
         HttpClientStream? clientStream = null;
         UpstreamHttpProtocol? transparentUpstreamProtocol = null;
+        var transparentAllowHttpProtocolTranslation = false;
 
         try
         {
@@ -317,6 +318,7 @@ public partial class ProxyServer
 
                 await endPoint.InvokeBeforeSslAuthenticate(this, args, logger);
                 transparentUpstreamProtocol = args.UpstreamHttpProtocol;
+                transparentAllowHttpProtocolTranslation = args.AllowHttpProtocolTranslation;
 
                 if (cancellationTokenSource.IsCancellationRequested)
                     return;
@@ -482,7 +484,9 @@ public partial class ProxyServer
                                 clientStream.Connection.SslProtocol = managed.SslProtocol;
                                 var managedConnection = clientStream.Connection;
                                 if (TryHandOffManagedTlsToInline(endPoint, managedConnection, managed,
-                                        out var peekInlineFallback))
+                                        out var peekInlineFallback,
+                                        transparentUpstreamProtocol ?? UpstreamHttpProtocol.Auto,
+                                        transparentAllowHttpProtocolTranslation))
                                 {
                                     await managed.DisposeAsync();
                                     return;

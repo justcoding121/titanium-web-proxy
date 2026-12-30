@@ -52,9 +52,23 @@ internal sealed class H2H1InlineOriginPool : IDisposable
     /// <summary>Default per-shard cap on idle origin descriptors.</summary>
     internal const int DefaultCapacity = 8;
 
+    private sealed class TlsEntry
+    {
+        internal TlsEntry(int descriptor, IH2H1InlineOriginLeg leg)
+        {
+            Descriptor = descriptor;
+            Leg = leg;
+        }
+
+        internal int Descriptor { get; }
+
+        internal IH2H1InlineOriginLeg Leg { get; }
+    }
+
     private readonly int capacity;
     private readonly Action<int>? closeDescriptor;
     private readonly Dictionary<H2H1InlineOriginKey, List<int>> idle = new();
+    private readonly Dictionary<H2H1InlineOriginKey, List<TlsEntry>> idleTls = new();
     private int count;
     private bool disposed;
 
@@ -118,6 +132,59 @@ internal sealed class H2H1InlineOriginPool : IDisposable
         return true;
     }
 
+    /// <summary>
+    ///     Takes an idle TLS origin leg for <paramref name="key" />, if one is pooled. The leg keeps its descriptor
+    ///     and traffic keys; it re-rents its working buffers lazily on the next operation.
+    /// </summary>
+    internal bool TryTakeTls(H2H1InlineOriginKey key, out int descriptor, out IH2H1InlineOriginLeg? leg)
+    {
+        descriptor = -1;
+        leg = null;
+        if (disposed || count <= 0)
+            return false;
+
+        if (!idleTls.TryGetValue(key, out var bucket) || bucket.Count == 0)
+            return false;
+
+        var entry = bucket[bucket.Count - 1];
+        bucket.RemoveAt(bucket.Count - 1);
+        count--;
+        if (bucket.Count == 0)
+            idleTls.Remove(key);
+        descriptor = entry.Descriptor;
+        leg = entry.Leg;
+        return true;
+    }
+
+    /// <summary>
+    ///     Returns a completed keep-alive TLS origin leg to the pool, parking its rented buffers. Returns false when
+    ///     the pool is disposed, the leg cannot be pooled, or the pool is already at cap; the caller closes the leg on
+    ///     false.
+    /// </summary>
+    internal bool TryReturnTls(H2H1InlineOriginKey key, int descriptor, IH2H1InlineOriginLeg leg)
+    {
+        if (disposed || descriptor < 0 || leg is null || count >= capacity)
+            return false;
+
+        if (leg is IH2H1InlineOriginLegPooling pooling)
+        {
+            if (!pooling.CanPool())
+                return false;
+            pooling.ParkForPool();
+        }
+
+        if (!idleTls.TryGetValue(key, out var bucket))
+        {
+            bucket = new List<TlsEntry>(4);
+            idleTls.Add(key, bucket);
+        }
+
+        bucket.Add(new TlsEntry(descriptor, leg));
+        count++;
+        DescriptorReturned?.Invoke(descriptor);
+        return true;
+    }
+
     public void Dispose()
     {
         if (disposed)
@@ -130,7 +197,14 @@ internal sealed class H2H1InlineOriginPool : IDisposable
                 closeDescriptor?.Invoke(bucket[i]);
         }
 
+        foreach (var bucket in idleTls.Values)
+        {
+            for (var i = 0; i < bucket.Count; i++)
+                bucket[i].Leg.Close();
+        }
+
         idle.Clear();
+        idleTls.Clear();
         count = 0;
     }
 }

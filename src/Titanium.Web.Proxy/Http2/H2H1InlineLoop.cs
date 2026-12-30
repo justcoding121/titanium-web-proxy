@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.Http2;
 
@@ -199,6 +200,14 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         internal bool OriginReleased;
 
+        internal bool FromPooledTls;
+
+        internal bool RetriedOriginTls;
+
+        internal bool PooledTlsPristine;
+
+        internal int PendingOriginTlsDial;
+
         internal void ReleaseBuffers()
         {
             var write = OriginWrite;
@@ -227,6 +236,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private readonly byte[] originAddress;
     private readonly H2H1InlineOriginPool? originPool;
     private readonly H2H1InlineOriginKey originKey;
+    private readonly bool originTls;
+    private readonly Func<int, Action<H2H1InlineOriginTlsDialResult>, bool>? startOriginTlsDial;
+    private readonly Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? originTlsLegFactory;
+    private readonly Action<int>? closeDescriptor;
     private readonly int connectTimeoutMilliseconds;
     private readonly Func<long> nowMilliseconds;
     private readonly H2H1InlineConnectionState connectionState;
@@ -241,6 +254,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private bool downstreamWriteBlocked;
     private int roundRobinCursor;
     private int lastStreamId;
+    private int nextOriginTlsRequestId;
     private bool sawStream;
     private bool connectionFailed;
     private string? connectionFailureReason;
@@ -261,6 +275,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             -1,
             ReadClock,
             maxConcurrentStreams,
+            null,
+            false,
+            null,
+            null,
             null)
     {
     }
@@ -273,7 +291,11 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         int connectTimeoutMilliseconds,
         Func<long>? nowMilliseconds = null,
         int maxConcurrentStreams = DefaultMaxConcurrentStreams,
-        H2H1InlineOriginPool? originPool = null)
+        H2H1InlineOriginPool? originPool = null,
+        bool originTls = false,
+        Func<int, Action<H2H1InlineOriginTlsDialResult>, bool>? startOriginTlsDial = null,
+        Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? originTlsLegFactory = null,
+        Action<int>? closeDescriptor = null)
         : this(
             downstream,
             null,
@@ -283,7 +305,11 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             connectTimeoutMilliseconds,
             nowMilliseconds ?? ReadClock,
             maxConcurrentStreams,
-            originPool)
+            originPool,
+            originTls,
+            startOriginTlsDial,
+            originTlsLegFactory,
+            closeDescriptor)
     {
     }
 
@@ -296,7 +322,11 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         int connectTimeoutMilliseconds,
         Func<long> nowMilliseconds,
         int maxConcurrentStreams,
-        H2H1InlineOriginPool? originPool)
+        H2H1InlineOriginPool? originPool,
+        bool originTls,
+        Func<int, Action<H2H1InlineOriginTlsDialResult>, bool>? startOriginTlsDial,
+        Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? originTlsLegFactory,
+        Action<int>? closeDescriptor)
     {
         this.downstream = downstream ?? throw new ArgumentNullException(nameof(downstream));
         this.pinnedOrigin = pinnedOrigin;
@@ -305,6 +335,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         this.originLegFactory = originLegFactory;
         this.originAddress = originAddress;
         this.originPool = originPool;
+        this.originTls = originTls;
+        this.startOriginTlsDial = startOriginTlsDial;
+        this.originTlsLegFactory = originTlsLegFactory;
+        this.closeDescriptor = closeDescriptor;
         originKey = originPool is null ? default : H2H1InlineOriginKey.FromSockAddrIn(originAddress);
         this.connectTimeoutMilliseconds = connectTimeoutMilliseconds;
         this.nowMilliseconds = nowMilliseconds;
@@ -587,6 +621,9 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (s.Origin is not null)
             return true;
 
+        if (originTls)
+            return EnsureTlsOriginReady(s);
+
         if (s.Dial is null)
         {
             if (dialOps is null || originLegFactory is null)
@@ -633,6 +670,129 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         UpdateInterest();
         return true;
+    }
+
+    private bool EnsureTlsOriginReady(StreamState s)
+    {
+        if (s.Origin is not null)
+            return true;
+
+        if (s.PendingOriginTlsDial != 0)
+            return true;
+
+        if (originPool is not null
+            && originPool.TryTakeTls(originKey, out var pooled, out var pooledLeg)
+            && pooledLeg is not null)
+        {
+            s.Origin = pooledLeg;
+            s.OriginDescriptor = pooled;
+            s.FromPooledTls = true;
+            s.PooledTlsPristine = true;
+            return true;
+        }
+
+        if (startOriginTlsDial is null)
+        {
+            Fail("No origin TLS dialer is configured for this inline loop.");
+            return false;
+        }
+
+        var requestId = ++nextOriginTlsRequestId;
+        if (requestId <= 0)
+            requestId = ++nextOriginTlsRequestId;
+        s.PendingOriginTlsDial = requestId;
+        if (!startOriginTlsDial(requestId, result => OnOriginTlsDialCompleted(requestId, result)))
+        {
+            s.PendingOriginTlsDial = 0;
+            FailStream(s, "HTTP/1 TLS origin dial could not be started.");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Attaches an off-shard origin-TLS handoff to the stream that requested it. A late completion (the stream or
+    ///     loop is gone) releases the traffic keys and closes the descriptor here.
+    /// </summary>
+    internal void OnOriginTlsDialCompleted(int requestId, H2H1InlineOriginTlsDialResult result)
+    {
+        if (disposed)
+        {
+            result.DisposeLate(closeDescriptor);
+            return;
+        }
+
+        StreamState? s = null;
+        for (var i = 0; i < streams.Count; i++)
+        {
+            if (streams[i].PendingOriginTlsDial == requestId)
+            {
+                s = streams[i];
+                break;
+            }
+        }
+
+        if (s is null)
+        {
+            result.DisposeLate(closeDescriptor);
+            return;
+        }
+
+        s.PendingOriginTlsDial = 0;
+        if (result.Handoff is null || result.Descriptor < 0)
+        {
+            result.DisposeLate(closeDescriptor);
+            FailStream(s, "HTTP/1 TLS origin dial failed.");
+            return;
+        }
+
+        if (!H1InlineConnection.IsSupportedOriginTlsHandoff(result.Handoff, out _))
+        {
+            result.DisposeLate(closeDescriptor);
+            FailStream(s, "HTTP/1 TLS origin handoff is not a TLS 1.3 AES-GCM session.");
+            return;
+        }
+
+        if (originTlsLegFactory is null)
+        {
+            result.DisposeLate(closeDescriptor);
+            FailStream(s, "No origin TLS leg factory is configured for this inline loop.");
+            return;
+        }
+
+        IH2H1InlineOriginLeg leg;
+        try
+        {
+            leg = originTlsLegFactory(result.Descriptor, result.Handoff);
+        }
+        catch (Exception)
+        {
+            result.DisposeLate(closeDescriptor);
+            FailStream(s, "HTTP/1 TLS origin leg could not be created.");
+            return;
+        }
+
+        s.Origin = leg;
+        s.OriginDescriptor = result.Descriptor;
+        s.FromPooledTls = false;
+        s.PooledTlsPristine = false;
+        Drive();
+    }
+
+    private bool TryRetryStalePooledTls(StreamState s)
+    {
+        if (!originTls || !s.FromPooledTls || !s.PooledTlsPristine || s.RetriedOriginTls)
+            return false;
+
+        var leg = s.Origin;
+        s.Origin = null;
+        s.OriginDescriptor = -1;
+        s.FromPooledTls = false;
+        s.PooledTlsPristine = false;
+        s.RetriedOriginTls = true;
+        leg?.Close();
+        return EnsureTlsOriginReady(s);
     }
 
     private void AdoptConnectedOriginDial(StreamState s)
@@ -742,11 +902,21 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             if (status == H2H1InlineIoStatus.Progress && written > 0)
             {
                 s.OriginWriteStart += written;
+                if (originTls)
+                    s.PooledTlsPristine = false;
                 continue;
             }
 
             if (status == H2H1InlineIoStatus.Closed)
             {
+                if (TryRetryStalePooledTls(s))
+                {
+                    leg = s.Origin;
+                    if (leg is null)
+                        return;
+                    continue;
+                }
+
                 Fail("HTTP/1 origin closed while the request was being written.");
                 return;
             }
@@ -1667,10 +1837,17 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             && !connectionFailed
             && !connectionState.IsDraining
             && originPool is not null
-            && descriptor >= 0
-            && originPool.TryReturn(originKey, descriptor))
+            && descriptor >= 0)
         {
-            return;
+            if (originTls)
+            {
+                if (originPool.TryReturnTls(originKey, descriptor, leg))
+                    return;
+            }
+            else if (originPool.TryReturn(originKey, descriptor))
+            {
+                return;
+            }
         }
 
         leg.Close();

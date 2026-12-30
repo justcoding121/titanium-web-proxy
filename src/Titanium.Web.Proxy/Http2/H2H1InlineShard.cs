@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Network;
@@ -36,11 +37,32 @@ internal sealed class H2H1InlineShard : IDisposable
         internal H2H1InlineOriginDial? TrackedDial;
     }
 
+    private readonly struct OriginTlsCompletion
+    {
+        internal OriginTlsCompletion(Slot slot, int requestId, H2H1InlineOriginTlsDialResult result)
+        {
+            Slot = slot;
+            RequestId = requestId;
+            Result = result;
+        }
+
+        internal Slot Slot { get; }
+
+        internal int RequestId { get; }
+
+        internal H2H1InlineOriginTlsDialResult Result { get; }
+    }
+
     private readonly IH2H1InlineShardOps ops;
     private readonly byte[] originAddress;
     private readonly Func<int, H1InlineTlsHandoff, IH2H1InlineDownstreamLeg>? downstreamLegFactory;
     private readonly Func<int, IH2H1InlineOriginLeg>? originLegFactory;
+    private readonly Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? originTlsLegFactory;
     private readonly IH2H1InlineOriginDialOps? dialOpsOverride;
+    private readonly bool originTls;
+    private readonly IH2H1InlineOriginTlsDialer? originTlsDialer;
+    private readonly ConcurrentQueue<OriginTlsCompletion> originTlsCompletions = new();
+    private readonly int wakeDescriptor;
     private readonly int connectTimeoutMilliseconds;
     private readonly int maxConnections;
     private readonly Func<long> nowMilliseconds;
@@ -65,17 +87,24 @@ internal sealed class H2H1InlineShard : IDisposable
         int maxConnections = 1024,
         Func<long>? nowMilliseconds = null,
         int originPoolCapacity = H2H1InlineOriginPool.DefaultCapacity,
-        Action? onConnectionClosed = null)
+        Action? onConnectionClosed = null,
+        bool originTls = false,
+        IH2H1InlineOriginTlsDialer? originTlsDialer = null,
+        Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? originTlsLegFactory = null)
     {
         this.ops = ops ?? throw new ArgumentNullException(nameof(ops));
         this.originAddress = originAddress ?? throw new ArgumentNullException(nameof(originAddress));
         this.downstreamLegFactory = downstreamLegFactory;
         this.originLegFactory = originLegFactory;
+        this.originTlsLegFactory = originTlsLegFactory;
         dialOpsOverride = dialOps;
+        this.originTls = originTls;
+        this.originTlsDialer = originTlsDialer;
         this.connectTimeoutMilliseconds = connectTimeoutMilliseconds;
         this.maxConnections = maxConnections;
         this.nowMilliseconds = nowMilliseconds ?? ReadClock;
         this.onConnectionClosed = onConnectionClosed;
+        wakeDescriptor = ops.CreateWake();
         originPool = new H2H1InlineOriginPool(originPoolCapacity, descriptor =>
         {
             byDescriptor.Remove(descriptor);
@@ -90,6 +119,13 @@ internal sealed class H2H1InlineShard : IDisposable
     }
 
     private static long ReadClock() => Environment.TickCount64;
+
+    /// <summary>Signals the shard wake event so the epoll wait returns immediately.</summary>
+    internal void Wake()
+    {
+        if (wakeDescriptor >= 0)
+            ops.Wake(wakeDescriptor);
+    }
 
     /// <summary>Number of active loops owned by this shard.</summary>
     internal int Count
@@ -181,6 +217,26 @@ internal sealed class H2H1InlineShard : IDisposable
                     : new H2H1InlineSocketOriginLeg(descriptor, ops);
             }
 
+            Func<int, H1InlineOriginTlsHandoff, IH2H1InlineOriginLeg>? tlsLegFactory = originTls
+                ? originTlsLegFactory ?? ((descriptor, handoff) =>
+                {
+                    if (OperatingSystem.IsLinux())
+                        H1InlineNative.PrepareDescriptor(descriptor);
+                    slot.Origins.Add(descriptor);
+                    byDescriptor[descriptor] = slot;
+                    return new H2H1InlineOriginTlsLeg(descriptor, handoff, ops);
+                })
+                : originTlsLegFactory;
+
+            Func<int, Action<H2H1InlineOriginTlsDialResult>, bool>? startTlsDial =
+                originTls && originTlsDialer is not null
+                    ? (requestId, _) =>
+                    {
+                        originTlsDialer.Start(requestId, result => EnqueueOriginTlsCompletion(slot, requestId, result));
+                        return true;
+                    }
+                    : null;
+
             loop = new H2H1InlineLoop(
                 downstream,
                 dialOps,
@@ -188,7 +244,11 @@ internal sealed class H2H1InlineShard : IDisposable
                 CreateOrigin,
                 connectTimeoutMilliseconds,
                 nowMilliseconds,
-                originPool: originPool);
+                originPool: originPool,
+                originTls: originTls,
+                startOriginTlsDial: startTlsDial,
+                originTlsLegFactory: tlsLegFactory,
+                closeDescriptor: descriptor => ops.Close(descriptor));
             slot.Loop = loop;
             slots.Add(slot);
             byDescriptor[clientDescriptor] = slot;
@@ -248,10 +308,63 @@ internal sealed class H2H1InlineShard : IDisposable
         }
     }
 
+    private void EnqueueOriginTlsCompletion(Slot slot, int requestId, H2H1InlineOriginTlsDialResult result)
+    {
+        lock (gate)
+        {
+            if (disposed)
+            {
+                result.DisposeLate(descriptor => ops.Close(descriptor));
+                return;
+            }
+
+            originTlsCompletions.Enqueue(new OriginTlsCompletion(slot, requestId, result));
+            if (wakeDescriptor >= 0)
+                ops.Wake(wakeDescriptor);
+        }
+    }
+
+    /// <summary>
+    ///     Drains off-shard origin-TLS dial completions on the shard thread. Late completions release traffic keys
+    ///     and close the descriptor instead of attaching to a gone stream.
+    /// </summary>
+    internal void ProcessOriginTlsCompletions()
+    {
+        lock (gate)
+        {
+            ProcessOriginTlsCompletionsCore();
+        }
+    }
+
+    private void ProcessOriginTlsCompletionsCore()
+    {
+        while (originTlsCompletions.TryDequeue(out var completion))
+        {
+            if (disposed || !slots.Contains(completion.Slot) || completion.Slot.Loop is null)
+            {
+                completion.Result.DisposeLate(descriptor => ops.Close(descriptor));
+                continue;
+            }
+
+            var loop = completion.Slot.Loop;
+            loop.OnOriginTlsDialCompleted(completion.RequestId, completion.Result);
+            ApplyInterest(completion.Slot);
+            if (loop.State == H2H1InlineLoopState.Failed)
+                RemoveSlot(completion.Slot);
+        }
+    }
+
     private void DispatchCore(int descriptor, bool read, bool write)
     {
         if (disposed)
             return;
+
+        if (wakeDescriptor >= 0 && descriptor == wakeDescriptor)
+        {
+            ops.DrainWake(wakeDescriptor);
+            ProcessOriginTlsCompletionsCore();
+            return;
+        }
 
         if (!byDescriptor.TryGetValue(descriptor, out var slot))
         {
@@ -519,6 +632,8 @@ internal sealed class H2H1InlineShard : IDisposable
                 return;
 
             disposed = true;
+            while (originTlsCompletions.TryDequeue(out var late))
+                late.Result.DisposeLate(descriptor => ops.Close(descriptor));
             for (var i = slots.Count - 1; i >= 0; i--)
                 RemoveSlot(slots[i]);
             byDescriptor.Clear();

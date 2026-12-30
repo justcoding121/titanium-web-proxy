@@ -19,7 +19,7 @@ internal sealed class H2H1InlineReactor
     private int stop;
 
     private H2H1InlineReactor(ProxyServer server, H1InlineEndpoint endpoint, IPAddress originAddress, int originPort,
-        int shardCount)
+        int shardCount, string? originHost, bool originTls)
     {
         this.endpoint = endpoint;
         var address = new byte[H1InlineNative.SockAddrInBytes];
@@ -27,7 +27,7 @@ internal sealed class H2H1InlineReactor
         shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
         {
-            shards[i] = new Shard(this, server, endpoint, address, i);
+            shards[i] = new Shard(this, server, endpoint, address, i, originHost, originPort, originTls);
         }
     }
 
@@ -36,14 +36,15 @@ internal sealed class H2H1InlineReactor
     internal int ShardCount => shards.Length;
 
     internal static H2H1InlineReactor? TryStart(ProxyServer server, H1InlineEndpoint endpoint,
-        IPAddress originAddress, int originPort, int shardCount)
+        IPAddress originAddress, int originPort, int shardCount, string? originHost = null, bool originTls = false)
     {
         if (!OperatingSystem.IsLinux() || shardCount <= 0)
         {
             return null;
         }
 
-        var reactor = new H2H1InlineReactor(server, endpoint, originAddress, originPort, shardCount);
+        var reactor = new H2H1InlineReactor(server, endpoint, originAddress, originPort, shardCount, originHost,
+            originTls);
         for (var i = 0; i < reactor.shards.Length; i++)
         {
             if (!reactor.shards[i].TryCreate())
@@ -91,6 +92,10 @@ internal sealed class H2H1InlineReactor
 
     internal void BeginDrain()
     {
+        foreach (var shard in shards)
+        {
+            shard.Wake();
+        }
     }
 
     internal void Stop()
@@ -98,6 +103,11 @@ internal sealed class H2H1InlineReactor
         if (Interlocked.Exchange(ref stop, 1) != 0)
         {
             return;
+        }
+
+        foreach (var shard in shards)
+        {
+            shard.Wake();
         }
 
         foreach (var shard in shards)
@@ -117,17 +127,23 @@ internal sealed class H2H1InlineReactor
         private int disposed;
 
         internal Shard(H2H1InlineReactor reactor, ProxyServer server, H1InlineEndpoint endpoint,
-            byte[] originAddress, int index)
+            byte[] originAddress, int index, string? originHost, int originPort, bool originTls)
         {
             this.reactor = reactor;
             Server = server;
             Index = index;
             ops = new H2H1InlineLinuxShardOps();
+            var dialer = originTls
+                ? new ProxyServerOriginTlsDialer(server, endpoint.EndPoint,
+                    originHost ?? endpoint.EndPoint.ForwardHost ?? string.Empty, originPort)
+                : null;
             shard = new H2H1InlineShard(
                 ops,
                 originAddress,
                 connectTimeoutMilliseconds: H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(server.ConnectTimeOutSeconds),
-                onConnectionClosed: () => server.ReleaseInlineClient(endpoint.EndPoint));
+                onConnectionClosed: () => server.ReleaseInlineClient(endpoint.EndPoint),
+                originTls: originTls,
+                originTlsDialer: dialer);
         }
 
         internal ProxyServer Server { get; }
@@ -169,6 +185,8 @@ internal sealed class H2H1InlineReactor
             current.Join(H1InlineReactor.Shard.JoinTimeoutMilliseconds);
         }
 
+        internal void Wake() => shard.Wake();
+
         internal void DisposeResources()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -205,6 +223,7 @@ internal sealed class H2H1InlineReactor
                     }
 
                     shard.SweepDeadlines(Environment.TickCount64);
+                    shard.ProcessOriginTlsCompletions();
                 }
             }
             catch (Exception)

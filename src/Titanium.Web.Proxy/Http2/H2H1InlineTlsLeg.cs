@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Network;
@@ -27,6 +28,19 @@ internal interface IH2H1InlineShardOps
     int RecvFlags { get; }
 
     int SendFlags { get; }
+
+    /// <summary>Creates and registers a shard wake event descriptor, or returns -1 when unsupported.</summary>
+    int CreateWake() => -1;
+
+    /// <summary>Signals the shard wake event from any thread.</summary>
+    void Wake(int wakeDescriptor)
+    {
+    }
+
+    /// <summary>Empties the shard wake event counter on the shard thread.</summary>
+    void DrainWake(int wakeDescriptor)
+    {
+    }
 }
 
 /// <summary>
@@ -37,6 +51,7 @@ internal interface IH2H1InlineShardOps
 internal sealed class H2H1InlineLinuxShardOps : IH2H1InlineShardOps, IDisposable
 {
     private int epoll;
+    private int wake = -1;
 
     internal H2H1InlineLinuxShardOps()
     {
@@ -76,8 +91,52 @@ internal sealed class H2H1InlineLinuxShardOps : IH2H1InlineShardOps, IDisposable
     public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags) =>
         H1InlineLibcIo.Send(descriptor, buffer, flags);
 
+    public int CreateWake()
+    {
+        if (epoll < 0)
+            return -1;
+
+        var created = LinuxEpollNative.EventFd(0, LinuxEpollNative.EfdNonBlock | LinuxEpollNative.EfdCloExec);
+        if (created < 0 || !Register(created, LinuxEpollNative.EpollIn))
+        {
+            if (created >= 0)
+                LinuxEpollNative.Close(created);
+            return -1;
+        }
+
+        wake = created;
+        return created;
+    }
+
+    public void Wake(int wakeDescriptor)
+    {
+        if (wakeDescriptor < 0)
+            return;
+
+        Span<byte> value = stackalloc byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(value, 1);
+        H1InlineNative.Write(wakeDescriptor, value);
+    }
+
+    public void DrainWake(int wakeDescriptor)
+    {
+        if (wakeDescriptor < 0)
+            return;
+
+        Span<byte> sink = stackalloc byte[8];
+        while (H1InlineNative.Read(wakeDescriptor, sink) > 0)
+        {
+        }
+    }
+
     public void Dispose()
     {
+        if (wake >= 0)
+        {
+            LinuxEpollNative.Close(wake);
+            wake = -1;
+        }
+
         if (epoll >= 0)
         {
             LinuxEpollNative.Close(epoll);
