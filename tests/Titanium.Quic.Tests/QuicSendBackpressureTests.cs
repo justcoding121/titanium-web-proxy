@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -186,6 +187,51 @@ public sealed class QuicSendBackpressureTests
 
             await unread.DisposeAsync();
         }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AnEmptyFinInTheLargeSlotStillEndsTheStream()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(8, default, cancel.Token);
+        ManagedQuicStream spare = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await spare.WriteAsync(new byte[] { 2 }, cancel.Token);
+        ManagedQuicStream spareIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] opened = new byte[1];
+        Assert.AreEqual(1, await spareIn.ReadAsync(opened, cancel.Token));
+
+        ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await upload.WriteAsync(new byte[] { 3 }, cancel.Token);
+        ManagedQuicStream peer = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] first = new byte[1];
+        Assert.AreEqual(1, await peer.ReadAsync(first, cancel.Token));
+
+        // Hold the small stage busy so the empty FIN cannot stage and takes the large slot instead.
+        typeof(ManagedQuicStream)
+            .GetField("_stageGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(upload, 1);
+        ValueTask pending;
+        try
+        {
+            pending = upload.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true, cancel.Token);
+        }
+        finally
+        {
+            typeof(ManagedQuicStream)
+                .GetField("_stageGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(upload, 0);
+        }
+
+        session.Client.SessionForTest.RequestFlush();
+        await pending;
+        byte[] final = new byte[1];
+        Assert.AreEqual(0, await peer.ReadAsync(final, cancel.Token), "the empty FIN ended the stream");
+
+        await upload.DisposeAsync();
+        await peer.DisposeAsync();
+        await spare.DisposeAsync();
+        await spareIn.DisposeAsync();
     }
 
     [TestMethod]
