@@ -13,7 +13,8 @@ internal static class TcpTransportFactory
     /// Linux follows <paramref name="mode"/>. <see cref="LinuxTransportMode.Auto"/> stays on epoll
     /// (or the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>). The <c>io_uring</c> reactor is opt-in:
     /// through <see cref="LinuxTransportMode.IoUring"/> or <c>TITANIUM_IO_URING=1</c>. A failed probe
-    /// uses that same fallback. Every other operating system gets <see cref="NetworkStream"/>.
+    /// uses that same fallback. Windows gets a transport that finishes synchronous small sends on the
+    /// calling thread, and every other operating system gets <see cref="NetworkStream"/>.
     /// </summary>
     internal static Stream CreateTcpTransport(
         Socket socket,
@@ -25,7 +26,9 @@ internal static class TcpTransportFactory
         ArgumentNullException.ThrowIfNull(socket);
         if (!OperatingSystem.IsLinux())
         {
-            return new NetworkStream(socket, ownsSocket);
+            return OperatingSystem.IsWindows()
+                ? new WindowsSyncSendStream(socket, ownsSocket)
+                : new NetworkStream(socket, ownsSocket);
         }
 
         return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers);

@@ -110,7 +110,7 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
-    public void Factory_UsesNetworkStreamOffLinux()
+    public void Factory_UsesSyncSendStreamOnWindowsAndNetworkStreamElsewhere()
     {
         if (OperatingSystem.IsLinux())
         {
@@ -121,8 +121,16 @@ public sealed class LinuxEpollStreamTests
         var (client, server) = Pair();
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
-        Assert.IsInstanceOfType<NetworkStream>(stream);
-        Assert.IsFalse(stream is ISyscallTransport);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsInstanceOfType<WindowsSyncSendStream>(stream);
+            Assert.IsInstanceOfType<ISyscallTransport>(stream);
+        }
+        else
+        {
+            Assert.IsInstanceOfType<NetworkStream>(stream);
+            Assert.IsFalse(stream is ISyscallTransport);
+        }
     }
 
     [TestMethod]

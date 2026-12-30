@@ -693,6 +693,12 @@ public partial class ProxyServer
                 return;
             }
 
+            if (sink is WindowsSyncSendStream windowsSyncSend)
+            {
+                windowsSyncSend.ShutdownSend();
+                return;
+            }
+
             if (sink is LinuxEpollStream epoll)
             {
                 epoll.ShutdownSend();
