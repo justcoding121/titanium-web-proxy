@@ -91,6 +91,7 @@ public class StatusFilterTests
     {
         const string token = "2xx,304,400-499,5xx";
         StatusFilter.Matches(304, token);
+        StatusFilter.Matches(101, token);
         var before = GC.GetAllocatedBytesForCurrentThread();
         var hits = 0;
         for (var i = 0; i < 100_000; i++)
