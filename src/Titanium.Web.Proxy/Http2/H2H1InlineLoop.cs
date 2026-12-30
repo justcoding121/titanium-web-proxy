@@ -145,6 +145,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
 
         internal IH2H1InlineOriginLeg? Origin;
 
+        internal int OriginDescriptor = -1;
+
         internal H2H1InlineOriginDial? Dial;
 
         internal byte[]? OriginWrite;
@@ -203,6 +205,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
     private readonly IH2H1InlineOriginDialOps? dialOps;
     private readonly Func<int, IH2H1InlineOriginLeg>? originLegFactory;
     private readonly byte[] originAddress;
+    private readonly H2H1InlineOriginPool? originPool;
+    private readonly H2H1InlineOriginKey originKey;
     private readonly int connectTimeoutMilliseconds;
     private readonly Func<long> nowMilliseconds;
     private readonly H2H1InlineConnectionState connectionState;
@@ -235,7 +239,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             Array.Empty<byte>(),
             -1,
             ReadClock,
-            maxConcurrentStreams)
+            maxConcurrentStreams,
+            null)
     {
     }
 
@@ -246,7 +251,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         Func<int, IH2H1InlineOriginLeg> originLegFactory,
         int connectTimeoutMilliseconds,
         Func<long>? nowMilliseconds = null,
-        int maxConcurrentStreams = DefaultMaxConcurrentStreams)
+        int maxConcurrentStreams = DefaultMaxConcurrentStreams,
+        H2H1InlineOriginPool? originPool = null)
         : this(
             downstream,
             null,
@@ -255,7 +261,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             originAddress.ToArray(),
             connectTimeoutMilliseconds,
             nowMilliseconds ?? ReadClock,
-            maxConcurrentStreams)
+            maxConcurrentStreams,
+            originPool)
     {
     }
 
@@ -267,7 +274,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         byte[] originAddress,
         int connectTimeoutMilliseconds,
         Func<long> nowMilliseconds,
-        int maxConcurrentStreams)
+        int maxConcurrentStreams,
+        H2H1InlineOriginPool? originPool)
     {
         this.downstream = downstream ?? throw new ArgumentNullException(nameof(downstream));
         this.pinnedOrigin = pinnedOrigin;
@@ -275,6 +283,8 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         this.dialOps = dialOps;
         this.originLegFactory = originLegFactory;
         this.originAddress = originAddress;
+        this.originPool = originPool;
+        originKey = originPool is null ? default : H2H1InlineOriginKey.FromSockAddrIn(originAddress);
         this.connectTimeoutMilliseconds = connectTimeoutMilliseconds;
         this.nowMilliseconds = nowMilliseconds;
         connectionState = new H2H1InlineConnectionState(
@@ -519,6 +529,13 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 return false;
             }
 
+            if (originPool is not null && originPool.TryTake(originKey, out var pooled))
+            {
+                s.Origin = originLegFactory(pooled);
+                s.OriginDescriptor = pooled;
+                return true;
+            }
+
             s.Dial = new H2H1InlineOriginDial(dialOps, connectTimeoutMilliseconds);
         }
 
@@ -571,6 +588,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         s.Dial = null;
         current.Dispose();
         s.Origin = leg;
+        s.OriginDescriptor = descriptor;
     }
 
     private void FailOriginDial(StreamState s)
@@ -1539,16 +1557,32 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         s.OriginReleased = true;
         var leg = s.Origin;
         s.Origin = null;
+        var descriptor = s.OriginDescriptor;
+        s.OriginDescriptor = -1;
         if (leg is null)
             return;
 
-        if (s.CloseOriginAfterResponse || closeAlways || !s.FromPinnedOrigin)
+        if (s.FromPinnedOrigin)
         {
-            leg.Close();
+            if (s.CloseOriginAfterResponse || closeAlways)
+                leg.Close();
+            else
+                pinnedOrigin = leg;
             return;
         }
 
-        pinnedOrigin = leg;
+        if (!closeAlways
+            && !s.CloseOriginAfterResponse
+            && !connectionFailed
+            && !connectionState.IsDraining
+            && originPool is not null
+            && descriptor >= 0
+            && originPool.TryReturn(originKey, descriptor))
+        {
+            return;
+        }
+
+        leg.Close();
     }
 
     private void RemoveStream(StreamState s, H2H1InlineLoopState terminalState)

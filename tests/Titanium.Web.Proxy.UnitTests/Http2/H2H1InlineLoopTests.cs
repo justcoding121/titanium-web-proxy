@@ -278,6 +278,24 @@ public class H2H1InlineLoopTests
         return bytes.ToArray();
     }
 
+    private static byte[] RequestFrame(
+        int streamId,
+        string path = "/",
+        string authority = "origin.test",
+        string method = "GET")
+    {
+        var headers = Encode(
+            (":method", method),
+            (":scheme", "https"),
+            (":path", path),
+            (":authority", authority));
+        return Frame(
+            Http2FrameType.Headers,
+            Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
+            streamId,
+            headers);
+    }
+
     private static byte[] ClientFrames(int? initialWindowSize, params (int StreamId, string Path)[] requests)
     {
         var bytes = new List<byte>();
@@ -1141,5 +1159,196 @@ public class H2H1InlineLoopTests
         var rst = frames.Where(f => f.Type == Http2FrameType.RstStream && f.StreamId == 1).ToList();
         Assert.AreEqual(1, rst.Count, "CONNECT must produce RST_STREAM(REFUSED_STREAM).");
         Assert.AreEqual((uint)Http2ErrorCode.RefusedStream, BinaryPrimitives.ReadUInt32BigEndian(rst[0].Payload));
+    }
+
+    [TestMethod]
+    public void SequentialKeepAliveGets_ReusePooledOriginAndDoNotDialTwice()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 110, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 4);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientGet("/one", "origin.test"));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(1, factory.Origins.Count, loop.FailureReason);
+        Assert.AreEqual(1, ops.Calls.Count(c => c == "createSocket"));
+        var first = factory.Origins[0].Leg;
+        first.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.AreEqual(1, pool.Count, "A keep-alive origin must be returned to the shard-local pool.");
+        Assert.IsFalse(first.WasClosed, "A pooled origin must stay open.");
+
+        downstream.Queue(RequestFrame(3, "/two"));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(1, ops.Calls.Count(c => c == "createSocket"),
+            "The later stream must reuse the idle pooled origin instead of dialing twice.");
+        Assert.AreEqual(2, factory.Origins.Count,
+            "The pooled descriptor must be wrapped in an origin leg for the new stream.");
+        Assert.AreEqual(factory.Origins[0].Descriptor, factory.Origins[1].Descriptor,
+            "The reused origin leg must wrap the same pooled descriptor.");
+        var second = factory.Origins[1].Leg;
+        StringAssert.Contains(second.WrittenText, "GET /two HTTP/1.1\r\n");
+
+        second.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+        loop.OnOriginReadable();
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.AreEqual(1, ops.Calls.Count(c => c == "createSocket"));
+    }
+
+    [TestMethod]
+    public void ConnectionClose_ClosesOriginAndNextGetDialsAgain()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 120, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 4);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientGet("/close", "origin.test"));
+        loop.OnDownstreamReadable();
+        var first = factory.Origins[0].Leg;
+        first.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.IsTrue(first.WasClosed, "Connection: close must close the origin.");
+        Assert.AreEqual(0, pool.Count, "Connection: close must not pool the origin.");
+
+        downstream.Queue(RequestFrame(3, "/next"));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(2, ops.Calls.Count(c => c == "createSocket"),
+            "After Connection: close the next GET must dial a fresh origin.");
+        Assert.AreEqual(2, factory.Origins.Count);
+        Assert.AreNotEqual(factory.Origins[0].Descriptor, factory.Origins[1].Descriptor);
+    }
+
+    [TestMethod]
+    public void ReturningOriginWhenPoolAtCap_ClosesExcessDescriptor()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 130, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 1);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientFrames(null, (1, "/a"), (3, "/b")));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(2, factory.Origins.Count);
+        var first = factory.Origins[0].Leg;
+        var second = factory.Origins[1].Leg;
+        first.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na");
+        second.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.AreEqual(1, pool.Count, "The cap must bound idle descriptors.");
+        Assert.IsTrue(first.WasClosed ^ second.WasClosed,
+            "Returning an origin at cap must close the excess descriptor.");
+    }
+
+    [TestMethod]
+    public void RstStream_DoesNotReturnDirtyOriginToPool()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 140, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 4);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientGet("/reset", "origin.test"));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(1, factory.Origins.Count);
+        var resetOrigin = factory.Origins[0].Leg;
+        Assert.AreEqual(H2H1InlineLoopState.ResponseHead, loop.State, loop.FailureReason);
+
+        var resetPayload = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(resetPayload, (uint)Http2ErrorCode.Cancel);
+        downstream.Queue(Frame(Http2FrameType.RstStream, (Http2FrameFlag)0, 1, resetPayload));
+        loop.OnDownstreamReadable();
+
+        Assert.IsTrue(resetOrigin.WasClosed, "RST_STREAM must close the stream's origin.");
+        Assert.AreEqual(0, pool.Count, "RST_STREAM must not return a dirty origin to the pool.");
+
+        downstream.Queue(RequestFrame(3, "/after-reset"));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(2, ops.Calls.Count(c => c == "createSocket"),
+            "A stream after RST_STREAM must dial a fresh origin.");
+        Assert.AreEqual(2, factory.Origins.Count);
+    }
+
+    [TestMethod]
+    public void GoAway_ClosesOriginInsteadOfPooling()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 150, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 4);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientGet("/drain", "origin.test"));
+        loop.OnDownstreamReadable();
+        var origin = factory.Origins[0].Leg;
+        Assert.AreEqual(H2H1InlineLoopState.ResponseHead, loop.State, loop.FailureReason);
+
+        var goAway = new byte[8];
+        BinaryPrimitives.WriteUInt32BigEndian(goAway.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(goAway.AsSpan(4, 4), (uint)Http2ErrorCode.NoError);
+        downstream.Queue(Frame(Http2FrameType.GoAway, (Http2FrameFlag)0, 0, goAway));
+        loop.OnDownstreamReadable();
+
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.IsTrue(origin.WasClosed,
+            "GOAWAY must close the origin instead of pooling a dirty descriptor.");
+        Assert.AreEqual(0, pool.Count);
     }
 }

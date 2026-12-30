@@ -43,6 +43,7 @@ internal sealed class H2H1InlineShard : IDisposable
     private readonly int maxConnections;
     private readonly Func<long> nowMilliseconds;
     private readonly H2H1InlineDialSweep sweep = new();
+    private readonly H2H1InlineOriginPool originPool;
     private readonly List<Slot> slots = new();
     private readonly Dictionary<int, Slot> byDescriptor = new();
     private bool disposed;
@@ -55,7 +56,8 @@ internal sealed class H2H1InlineShard : IDisposable
         IH2H1InlineOriginDialOps? dialOps = null,
         int connectTimeoutMilliseconds = 10_000,
         int maxConnections = 1024,
-        Func<long>? nowMilliseconds = null)
+        Func<long>? nowMilliseconds = null,
+        int originPoolCapacity = H2H1InlineOriginPool.DefaultCapacity)
     {
         this.ops = ops ?? throw new ArgumentNullException(nameof(ops));
         this.originAddress = originAddress ?? throw new ArgumentNullException(nameof(originAddress));
@@ -65,6 +67,17 @@ internal sealed class H2H1InlineShard : IDisposable
         this.connectTimeoutMilliseconds = connectTimeoutMilliseconds;
         this.maxConnections = maxConnections;
         this.nowMilliseconds = nowMilliseconds ?? ReadClock;
+        originPool = new H2H1InlineOriginPool(originPoolCapacity, descriptor =>
+        {
+            byDescriptor.Remove(descriptor);
+            this.ops.Close(descriptor);
+        });
+        originPool.DescriptorReturned = descriptor =>
+        {
+            if (byDescriptor.TryGetValue(descriptor, out var mapped) && mapped.Origin == descriptor)
+                mapped.Origin = -1;
+            byDescriptor.Remove(descriptor);
+        };
     }
 
     private static long ReadClock() => Environment.TickCount64;
@@ -143,7 +156,8 @@ internal sealed class H2H1InlineShard : IDisposable
                 originAddress,
                 CreateOrigin,
                 connectTimeoutMilliseconds,
-                nowMilliseconds);
+                nowMilliseconds,
+                originPool: originPool);
             slot.Loop = loop;
             slots.Add(slot);
             byDescriptor[clientDescriptor] = slot;
@@ -340,5 +354,6 @@ internal sealed class H2H1InlineShard : IDisposable
         for (var i = slots.Count - 1; i >= 0; i--)
             RemoveSlot(slots[i]);
         byDescriptor.Clear();
+        originPool.Dispose();
     }
 }
