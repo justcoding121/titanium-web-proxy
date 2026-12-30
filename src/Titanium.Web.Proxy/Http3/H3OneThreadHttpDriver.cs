@@ -46,7 +46,7 @@ internal sealed class H3OneThreadHttpDriver
     internal static int FirstBodyWriteForTest;
     internal static readonly ConcurrentDictionary<string, long> HandoffReasons = new(StringComparer.Ordinal);
     internal static ManagedQuicListener.OneThreadLoop? LoopForTest;
-    private static Timer? _countTimer;
+    private static readonly Timer? CountTimer = CreateCountTimer();
 
     internal const int PoolCapacity = 128;
 
@@ -77,17 +77,24 @@ internal sealed class H3OneThreadHttpDriver
 
     internal static void ResetLoopSendCountForTest() => LinuxUdp.SendCount = 0;
 
-    static H3OneThreadHttpDriver()
+    private static Timer? CreateCountTimer()
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) => DumpHttpCounts();
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS")))
         {
-            _countTimer = new Timer(_ => DumpHttpCounts(), null, 200, 200);
+            return null;
         }
+
+        return new Timer(_ => DumpHttpCounts(), null, 200, 200);
     }
 
     internal static void DumpHttpCounts()
     {
+        if (CountTimer is null)
+        {
+            return;
+        }
+
         string? path = Environment.GetEnvironmentVariable("TITANIUM_H3_LOOP_COUNTS");
         if (string.IsNullOrEmpty(path))
         {
@@ -1518,7 +1525,7 @@ internal sealed class H3OneThreadHttpDriver
             return true;
         }
 
-        PauseForWrite(write, flush: false);
+        PauseForWrite(write);
         return false;
     }
 
@@ -1605,7 +1612,7 @@ internal sealed class H3OneThreadHttpDriver
         }
     }
 
-    private void PauseForWrite(ValueTask write, bool flush)
+    private void PauseForWrite(ValueTask write)
     {
         _writePending = true;
         _pendingClientWrite = write;
@@ -1917,7 +1924,7 @@ internal sealed class H3OneThreadHttpDriver
             return;
         }
 
-        _connection.HandoffOriginRelay(_stream, origin, _method, _authority, _path, _isHttps, headers, _token);
+        _connection.HandoffOriginRelay(new Http3Connection.RelayHandoff(_stream, origin, _method, _authority, _path, _isHttps, headers, _token));
         ReturnToPool();
     }
 
@@ -1958,7 +1965,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
-            // Best-effort notification during cleanup; the stream is already being torn down.
+            // The stream is already completing; a write completion error must not block cleanup.
         }
 
         _stream.Dispose();
@@ -2001,7 +2008,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
-            // Best-effort notification during cleanup; the stream is already being torn down.
+            // Aborting a failing stream is best effort; cleanup must still run.
         }
 
         _stream.Dispose();
@@ -2349,7 +2356,7 @@ internal static class H3OneThreadOriginPool
             return false;
         }
 
-        return idle.TryTakeIdle(target, out connection, out tls);
+        return idle.TryRentIdle(target, out connection, out tls);
     }
 
     internal static void Return(
@@ -2376,7 +2383,7 @@ internal static class H3OneThreadOriginPool
 
         internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
 
-        internal bool TryTakeIdle(
+        internal bool TryRentIdle(
             Http3OriginBridge.FlatOriginTarget target,
             out TcpServerConnection? connection,
             out H3OneThreadOriginTls? tls)

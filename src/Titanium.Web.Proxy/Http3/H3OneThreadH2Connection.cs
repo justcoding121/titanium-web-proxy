@@ -752,7 +752,7 @@ internal sealed class H3OneThreadH2Connection : IDisposable
             }
             catch (Exception)
             {
-                // Best-effort sink notification during stream teardown; failure must not block cleanup.
+                // A reset callback failure must not stop the connection from notifying the other streams.
             }
         }
     }

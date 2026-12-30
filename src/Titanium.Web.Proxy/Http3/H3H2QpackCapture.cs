@@ -91,23 +91,7 @@ internal sealed class H3H2QpackCapture : IHeaderListener
     {
         if (IsInterim || IsTrailer || !_sawStatus)
         {
-            if (IsTrailer || !_sawStatus)
-            {
-                Block = _loose is { Count: > 0 } ? QpackEncoder.Encode(_loose) : null;
-            }
-            else
-            {
-                var interim = new List<(string, string)>((_loose?.Count ?? 0) + 1)
-                {
-                    (":status", StatusCode.ToString(CultureInfo.InvariantCulture)),
-                };
-                if (_loose != null)
-                    interim.AddRange(_loose);
-                Block = QpackEncoder.Encode(interim);
-                Interims ??= new List<byte[]>(1);
-                Interims.Add(Block);
-            }
-
+            FinishLoose();
             return;
         }
 
@@ -116,6 +100,25 @@ internal sealed class H3H2QpackCapture : IHeaderListener
         Block = builder.Finish();
         builder.Dispose();
         _builder = null;
+    }
+
+    private void FinishLoose()
+    {
+        if (IsTrailer || !_sawStatus)
+        {
+            Block = _loose is { Count: > 0 } ? QpackEncoder.Encode(_loose) : null;
+            return;
+        }
+
+        var interim = new List<(string, string)>((_loose?.Count ?? 0) + 1)
+        {
+            (":status", StatusCode.ToString(CultureInfo.InvariantCulture)),
+        };
+        if (_loose != null)
+            interim.AddRange(_loose);
+        Block = QpackEncoder.Encode(interim);
+        Interims ??= new List<byte[]>(1);
+        Interims.Add(Block);
     }
 
     public void Abandon()
