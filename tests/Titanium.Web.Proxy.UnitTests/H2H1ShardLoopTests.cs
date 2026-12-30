@@ -462,6 +462,80 @@ public sealed class H2H1ShardLoopTests
 
     [TestMethod]
     [Timeout(10000)]
+    public async Task Loop_ParsedFrameDispatchContinuationRunsInlineOnShardTurn()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        byte[] frame = HeadersFrame(1, new byte[] { 0x82, 0x86 });
+        sink.EnqueueRead(frame);
+        byte[] buffer = new byte[frame.Length];
+
+        var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted, "the read parks until the shard turn");
+
+        int turnThread = Environment.CurrentManagedThreadId;
+        int dispatchThread = -1;
+        bool ranBeforeTurnReturned = false;
+        async Task DispatchAsync()
+        {
+            int got = await read.ConfigureAwait(false);
+            dispatchThread = Environment.CurrentManagedThreadId;
+            ranBeforeTurnReturned = true;
+            Assert.AreEqual(frame.Length, got);
+        }
+
+        var dispatch = DispatchAsync();
+        Assert.IsFalse(dispatch.IsCompleted, "dispatch waits for the shard turn");
+        Assert.AreEqual(-1, dispatchThread);
+
+        sink.RunNextPosted();
+
+        Assert.IsTrue(ranBeforeTurnReturned, "dispatch ran before the shard turn returned");
+        Assert.IsTrue(dispatch.IsCompleted, "the dispatch continuation ran inside the shard turn");
+        Assert.AreEqual(turnThread, dispatchThread,
+            "dispatch ran on the shard turn thread, not a thread-pool hop");
+        await dispatch;
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_MultipleParsedFramesDispatchInOrderWithinOneShardTurn()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        byte[] first = HeadersFrame(1, new byte[] { 0x82, 0x86 });
+        byte[] second = HeadersFrame(3, new byte[] { 0x82, 0x86 });
+        byte[] stream = new byte[first.Length + second.Length];
+        first.CopyTo(stream, 0);
+        second.CopyTo(stream, first.Length);
+        sink.EnqueueRead(stream);
+        byte[] buffer = new byte[first.Length];
+
+        int dispatched = 0;
+        async Task ReadBothAsync()
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                int got = await loop.ReadClientAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(first.Length, got);
+                dispatched++;
+            }
+        }
+
+        var task = ReadBothAsync();
+        Assert.IsFalse(task.IsCompleted, "nothing is dispatched before the shard turn");
+
+        sink.RunNextPosted();
+
+        Assert.IsTrue(task.IsCompleted, "both frames dispatched inside the single shard turn");
+        Assert.AreEqual(2, dispatched);
+        Assert.AreEqual(2, loop.ParsedHeadersFrames);
+        Assert.AreEqual(1, sink.ReadAttempts);
+        await task;
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
     public async Task Loop_ParsesControlAndDataFramesOnShardTurnIntoDeferredReadyList()
     {
         var sink = new ScriptedSink { CanPost = true };
