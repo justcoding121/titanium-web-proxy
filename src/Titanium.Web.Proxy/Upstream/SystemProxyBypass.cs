@@ -65,50 +65,57 @@ internal sealed class SystemProxyBypass
         foreach (var rawEntry in text.Split([';', ','], StringSplitOptions.RemoveEmptyEntries))
         {
             var entry = rawEntry.Trim();
-            if (entry.Length == 0) continue;
-
-            if (entry.Equals("<-loopback>", StringComparison.OrdinalIgnoreCase))
-            {
-                bypassLoopback = true;
-                continue;
-            }
-
-            if (entry.Equals("<local>", StringComparison.OrdinalIgnoreCase))
-            {
-                bypassLocal = true;
-                continue;
-            }
-
-            if (entry == "*")
-            {
-                entries.Add(new Entry(EntryKind.Everything, string.Empty, null, 0));
-                continue;
-            }
-
-            if (CidrPrefix.TryParse(entry, out var prefix) && entry.IndexOf('/') >= 0)
-            {
-                entries.Add(new Entry(EntryKind.Cidr, string.Empty, prefix, 0));
-                continue;
-            }
-
-            if (TrySplitHostPort(entry, out var host, out var port))
-            {
-                var normalized = NormalizeHostPattern(host);
-                if (normalized.Length == 0) continue;
-
-                if (IPAddress.TryParse(normalized, out var literal))
-                {
-                    entries.Add(new Entry(EntryKind.Address, normalized, new FixedAddress(literal), port));
-                    continue;
-                }
-
-                entries.Add(new Entry(EntryKind.Suffix, normalized, null, port));
-            }
+            if (entry.Length > 0) CollectEntry(entry, entries, ref bypassLoopback, ref bypassLocal);
         }
 
         return entries.Count == 0 && !bypassLoopback && !bypassLocal
             ? Empty
             : new SystemProxyBypass(entries, bypassLoopback, bypassLocal);
+    }
+
+    private static void CollectEntry(string entry, List<Entry> entries, ref bool bypassLoopback, ref bool bypassLocal)
+    {
+        if (entry.Equals("<-loopback>", StringComparison.OrdinalIgnoreCase))
+        {
+            bypassLoopback = true;
+            return;
+        }
+
+        if (entry.Equals("<local>", StringComparison.OrdinalIgnoreCase))
+        {
+            bypassLocal = true;
+            return;
+        }
+
+        if (entry == "*")
+        {
+            entries.Add(new Entry(EntryKind.Everything, string.Empty, null, 0));
+            return;
+        }
+
+        if (CidrPrefix.TryParse(entry, out var prefix) && entry.Contains('/'))
+        {
+            entries.Add(new Entry(EntryKind.Cidr, string.Empty, prefix, 0));
+            return;
+        }
+
+        AddHostEntry(entry, entries);
+    }
+
+    private static void AddHostEntry(string entry, List<Entry> entries)
+    {
+        if (!TrySplitHostPort(entry, out var host, out var port)) return;
+
+        var normalized = NormalizeHostPattern(host);
+        if (normalized.Length == 0) return;
+
+        if (IPAddress.TryParse(normalized, out var literal))
+        {
+            entries.Add(new Entry(EntryKind.Address, normalized, new FixedAddress(literal), port));
+            return;
+        }
+
+        entries.Add(new Entry(EntryKind.Suffix, normalized, null, port));
     }
 
     /// <summary>
@@ -131,26 +138,29 @@ internal sealed class SystemProxyBypass
         foreach (var entry in entries)
         {
             if (entry.Port != 0 && port != 0 && entry.Port != port) continue;
-
-            switch (entry.Kind)
-            {
-                case EntryKind.Everything:
-                    return true;
-                case EntryKind.Address when literal is not null:
-                    if (entry.Address!.Value.Equals(literal)) return true;
-                    break;
-                case EntryKind.Cidr:
-                    if (literal is not null && entry.Prefix!.Contains(literal)) return true;
-                    break;
-                case EntryKind.Suffix:
-                    if (MatchesSuffix(name, entry.Host)) return true;
-                    break;
-            }
+            if (MatchesEntry(entry, name, literal)) return true;
         }
 
-        if (BypassLocalNames && name.IndexOf('.') < 0) return true;
+        if (BypassLocalNames && !name.Contains('.')) return true;
 
         return false;
+    }
+
+    private static bool MatchesEntry(Entry entry, string name, IPAddress? literal)
+    {
+        switch (entry.Kind)
+        {
+            case EntryKind.Everything:
+                return true;
+            case EntryKind.Address:
+                return literal is not null && entry.Address!.Value.Equals(literal);
+            case EntryKind.Cidr:
+                return literal is not null && entry.Prefix!.Contains(literal);
+            case EntryKind.Suffix:
+                return MatchesSuffix(name, entry.Host);
+            default:
+                return false;
+        }
     }
 
     private static bool MatchesSuffix(string name, string pattern)

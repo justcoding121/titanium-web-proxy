@@ -104,34 +104,40 @@ internal sealed class PacLexer
     private Token ReadNumber(int start)
     {
         if (source[position] == '0' && position + 1 < source.Length && source[position + 1] is 'x' or 'X')
-        {
-            position += 2;
-            while (position < source.Length && Uri.IsHexDigit(source[position])) position++;
-            var hex = source[(start + 2)..position];
-            var value = long.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed)
-                ? parsed
-                : 0;
-            return new Token(TokKind.Number, source[start..position], value, start);
-        }
+            return ReadHexNumber(start);
 
         while (position < source.Length && (char.IsDigit(source[position]) || source[position] == '.')) position++;
-        if (position < source.Length && source[position] is 'e' or 'E')
-        {
-            var save = position;
-            position++;
-            if (position < source.Length && source[position] is '+' or '-') position++;
-            if (position < source.Length && char.IsDigit(source[position]))
-            {
-                while (position < source.Length && char.IsDigit(source[position])) position++;
-            }
-            else
-            {
-                position = save;
-            }
-        }
+        SkipExponent();
 
         return new Token(TokKind.Number, source[start..position],
             double.Parse(source.AsSpan(start, position - start), CultureInfo.InvariantCulture), start);
+    }
+
+    private Token ReadHexNumber(int start)
+    {
+        position += 2;
+        while (position < source.Length && Uri.IsHexDigit(source[position])) position++;
+        var hex = source[(start + 2)..position];
+        var value = long.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : 0;
+        return new Token(TokKind.Number, source[start..position], value, start);
+    }
+
+    private void SkipExponent()
+    {
+        if (position >= source.Length || source[position] is not ('e' or 'E')) return;
+
+        var save = position;
+        position++;
+        if (position < source.Length && source[position] is '+' or '-') position++;
+        if (position < source.Length && char.IsDigit(source[position]))
+        {
+            while (position < source.Length && char.IsDigit(source[position])) position++;
+            return;
+        }
+
+        position = save;
     }
 
     private Token ReadString(int start, char quote)
@@ -214,25 +220,26 @@ internal sealed class PacLexer
                 continue;
             }
 
-            if (c == '/' && position + 1 < source.Length)
-            {
-                if (source[position + 1] == '/')
-                {
-                    while (position < source.Length && source[position] != '\n') position++;
-                    continue;
-                }
-
-                if (source[position + 1] == '*')
-                {
-                    var end = source.IndexOf("*/", position + 2, StringComparison.Ordinal);
-                    if (end < 0)
-                        throw new PacScriptException($"Unterminated block comment at offset {position}.");
-                    position = end + 2;
-                    continue;
-                }
-            }
-
-            break;
+            if (c != '/' || position + 1 >= source.Length) break;
+            if (!SkipComment()) break;
         }
+    }
+
+    private bool SkipComment()
+    {
+        var next = source[position + 1];
+        if (next == '/')
+        {
+            while (position < source.Length && source[position] != '\n') position++;
+            return true;
+        }
+
+        if (next != '*') return false;
+
+        var end = source.IndexOf("*/", position + 2, StringComparison.Ordinal);
+        if (end < 0)
+            throw new PacScriptException($"Unterminated block comment at offset {position}.");
+        position = end + 2;
+        return true;
     }
 }

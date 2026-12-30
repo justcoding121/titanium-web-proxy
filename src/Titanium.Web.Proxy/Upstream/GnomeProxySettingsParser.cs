@@ -130,27 +130,20 @@ internal static class GnomeProxySettingsParser
 
         var current = new StringBuilder();
         var quote = '\0';
-        for (var i = 0; i < inner.Length; i++)
+        var i = 0;
+        while (i < inner.Length)
         {
-            var c = inner[i];
             if (quote != '\0')
             {
-                if (c == '\\' && i + 1 < inner.Length)
-                {
-                    current.Append(c).Append(inner[i + 1]);
-                    i++;
-                    continue;
-                }
-
-                current.Append(c);
-                if (c == quote) quote = '\0';
+                i = ConsumeQuoted(inner, i, quote, current, out quote);
                 continue;
             }
 
-            if (c is '\'' or '"')
+            var c = inner[i];
+            if (ReadQuote(c, ref quote))
             {
-                quote = c;
                 current.Append(c);
+                i++;
                 continue;
             }
 
@@ -158,14 +151,39 @@ internal static class GnomeProxySettingsParser
             {
                 entries.Add(current.ToString());
                 current.Clear();
-                continue;
+            }
+            else
+            {
+                current.Append(c);
             }
 
-            current.Append(c);
+            i++;
         }
 
         if (current.Length > 0) entries.Add(current.ToString());
         return entries;
+    }
+
+    private static int ConsumeQuoted(string inner, int index, char quote, StringBuilder current, out char nextQuote)
+    {
+        var c = inner[index];
+        if (c == '\\' && index + 1 < inner.Length)
+        {
+            current.Append(c).Append(inner[index + 1]);
+            nextQuote = quote;
+            return index + 2;
+        }
+
+        current.Append(c);
+        nextQuote = c == quote ? '\0' : quote;
+        return index + 1;
+    }
+
+    private static bool ReadQuote(char c, ref char quote)
+    {
+        if (c is not ('\'' or '"')) return false;
+        quote = c;
+        return true;
     }
 
     private static void AddStatic(SystemProxyConfiguration settings, Func<string, string, string?> lookup,

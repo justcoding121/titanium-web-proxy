@@ -75,13 +75,13 @@ public sealed class PacServerOptions
 
         if (!ServePacPath && !ServeWpadPath)
             throw new ArgumentException(
-                "The local PAC server must serve at least one of the PAC or WPAD paths.", nameof(PacServerOptions));
+                "The local PAC server must serve at least one of the PAC or WPAD paths.");
 
         if (AdvertisingHost is { Length: > 0 } host && IPAddress.TryParse(host, out var address) &&
             (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)))
         {
             throw new ArgumentException(
-                "AdvertisingHost cannot be a wildcard address; clients cannot connect to it.", nameof(PacServerOptions));
+                "AdvertisingHost cannot be a wildcard address; clients cannot connect to it.");
         }
     }
 }

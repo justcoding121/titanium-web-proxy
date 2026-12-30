@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace Titanium.Web.Proxy.Pac.Scripting;
 
-internal abstract class Node
+internal interface Node
 {
 }
 
@@ -695,38 +695,58 @@ internal sealed class PacParser
         {
             if (Match("."))
             {
-                var name = Expect(TokKind.Identifier).Text;
-                target = new MemberNode(target, new LiteralNode(JsValue.FromString(name)));
+                target = ParseMember(target);
                 continue;
             }
 
             if (Match("["))
             {
-                var name = ParseExpression();
-                Expect("]");
-                target = new MemberNode(target, name);
+                target = ParseIndexedMember(target);
                 continue;
             }
 
             if (Match("("))
             {
-                var arguments = new List<Node>();
-                if (!Match(")"))
-                {
-                    while (true)
-                    {
-                        arguments.Add(ParseAssignment());
-                        if (Match(")")) break;
-                        Expect(",");
-                    }
-                }
-
-                target = new CallNode(target, arguments);
+                target = ParseCall(target);
                 continue;
             }
 
             return target;
         }
+    }
+
+    private Node ParseMember(Node target)
+    {
+        var name = Expect(TokKind.Identifier).Text;
+        return new MemberNode(target, new LiteralNode(JsValue.FromString(name)));
+    }
+
+    private Node ParseIndexedMember(Node target)
+    {
+        var name = ParseExpression();
+        Expect("]");
+        return new MemberNode(target, name);
+    }
+
+    private Node ParseCall(Node target)
+    {
+        var arguments = ParseArgumentList();
+        return new CallNode(target, arguments);
+    }
+
+    private List<Node> ParseArgumentList()
+    {
+        var arguments = new List<Node>();
+        if (Match(")")) return arguments;
+
+        while (true)
+        {
+            arguments.Add(ParseAssignment());
+            if (Match(")")) break;
+            Expect(",");
+        }
+
+        return arguments;
     }
 
     private Node ParsePrimary()
@@ -735,95 +755,104 @@ internal sealed class PacParser
         switch (token.Kind)
         {
             case TokKind.Number:
-                index++;
-                return new LiteralNode(JsValue.FromNumber(token.Number));
             case TokKind.String:
-                index++;
-                return new LiteralNode(JsValue.FromString(token.Text));
             case TokKind.Identifier:
-                index++;
-                return new IdentifierNode(token.Text);
+                return ParseSimplePrimary(token);
             case TokKind.Keyword:
-                switch (token.Text)
-                {
-                    case "true":
-                        index++;
-                        return new LiteralNode(JsValue.True);
-                    case "false":
-                        index++;
-                        return new LiteralNode(JsValue.False);
-                    case "null":
-                        index++;
-                        return new LiteralNode(JsValue.Null);
-                    case "undefined":
-                        index++;
-                        return new LiteralNode(JsValue.Undefined);
-                    case "new":
-                        index++;
-                        return ParseNew();
-                    case "function":
-                        throw new PacScriptException(
-                            $"Function expressions are not supported (offset {token.Position}).");
-                }
-
-                throw new PacScriptException($"Unexpected keyword '{token.Text}' at offset {token.Position}.");
+                return ParseKeywordPrimary(token);
             case TokKind.Punctuator when token.Text == "(":
                 index++;
                 var inner = ParseExpression();
                 Expect(")");
                 return inner;
             case TokKind.Punctuator when token.Text == "[":
-            {
                 index++;
-                var items = new List<Node>();
-                if (!Match("]"))
-                {
-                    while (true)
-                    {
-                        items.Add(ParseAssignment());
-                        if (Match("]")) break;
-                        Expect(",");
-                    }
-                }
-
-                return new ArrayLiteralNode(items);
-            }
-
+                return ParseArrayLiteral();
             case TokKind.Punctuator when token.Text == "{":
-            {
                 index++;
-                var members = new List<KeyValuePair<string, Node>>();
-                if (!Match("}"))
-                {
-                    while (true)
-                    {
-                        // A member name may be a bare identifier, a keyword used as a name, or a string.
-                        var nameToken = Current;
-                        string memberName;
-                        if (nameToken.Kind is TokKind.Identifier or TokKind.Keyword or TokKind.String)
-                        {
-                            index++;
-                            memberName = nameToken.Text;
-                        }
-                        else
-                        {
-                            throw new PacScriptException(
-                                $"Expected an object member name but found '{nameToken}' at offset {nameToken.Position}.");
-                        }
-
-                        Expect(":");
-                        members.Add(new KeyValuePair<string, Node>(memberName, ParseAssignment()));
-                        if (Match("}")) break;
-                        Expect(",");
-                    }
-                }
-
-                return new ObjectLiteralNode(members);
-            }
-
+                return ParseObjectLiteral();
             default:
                 throw new PacScriptException($"Unexpected token '{token}' at offset {token.Position}.");
         }
+    }
+
+    private Node ParseSimplePrimary(Token token)
+    {
+        index++;
+        return token.Kind switch
+        {
+            TokKind.Number => new LiteralNode(JsValue.FromNumber(token.Number)),
+            TokKind.String => new LiteralNode(JsValue.FromString(token.Text)),
+            _ => new IdentifierNode(token.Text),
+        };
+    }
+
+    private Node ParseKeywordPrimary(Token token)
+    {
+        switch (token.Text)
+        {
+            case "true":
+                index++;
+                return new LiteralNode(JsValue.True);
+            case "false":
+                index++;
+                return new LiteralNode(JsValue.False);
+            case "null":
+                index++;
+                return new LiteralNode(JsValue.Null);
+            case "undefined":
+                index++;
+                return new LiteralNode(JsValue.Undefined);
+            case "new":
+                index++;
+                return ParseNew();
+            case "function":
+                throw new PacScriptException(
+                    $"Function expressions are not supported (offset {token.Position}).");
+            default:
+                throw new PacScriptException($"Unexpected keyword '{token.Text}' at offset {token.Position}.");
+        }
+    }
+
+    private Node ParseArrayLiteral()
+    {
+        var items = new List<Node>();
+        if (!Match("]"))
+        {
+            while (true)
+            {
+                items.Add(ParseAssignment());
+                if (Match("]")) break;
+                Expect(",");
+            }
+        }
+
+        return new ArrayLiteralNode(items);
+    }
+
+    private Node ParseObjectLiteral()
+    {
+        var members = new List<KeyValuePair<string, Node>>();
+        if (!Match("}"))
+        {
+            while (true)
+            {
+                // A member name may be a bare identifier, a keyword used as a name, or a string.
+                var nameToken = Current;
+                if (nameToken.Kind is not (TokKind.Identifier or TokKind.Keyword or TokKind.String))
+                    throw new PacScriptException(
+                        $"Expected an object member name but found '{nameToken}' at offset {nameToken.Position}.");
+
+                index++;
+                var memberName = nameToken.Text;
+                Expect(":");
+                members.Add(new KeyValuePair<string, Node>(memberName, ParseAssignment()));
+                if (Match("}")) break;
+                Expect(",");
+            }
+        }
+
+        return new ObjectLiteralNode(members);
     }
 
     private NewNode ParseNew()

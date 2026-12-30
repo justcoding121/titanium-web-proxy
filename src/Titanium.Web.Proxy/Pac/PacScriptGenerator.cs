@@ -183,7 +183,7 @@ public static class PacScriptGenerator
 
         if (entry == "*") return; // "bypass everything" is not expressible as a PAC rule list here.
 
-        if (entry.IndexOf('/') >= 0)
+        if (entry.Contains('/'))
         {
             cidrs.Add(entry);
             return;

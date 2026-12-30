@@ -225,7 +225,9 @@ internal sealed class EnvironmentUpstreamProxyResolver : SystemUpstreamProxyReso
         // no_proxy is matched by NoProxyMatcher rather than by SystemProxyBypass: the two conventions
         // differ on ports and on leading-dot suffix semantics, and NO_PROXY is the stricter one.
         var isHttps = destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var port = destination.IsDefaultPort ? (isHttps ? 443 : 80) : destination.Port;
+        int port;
+        if (destination.IsDefaultPort) port = isHttps ? 443 : 80;
+        else port = destination.Port;
 
         if (NoProxyMatcher.IsMatch(snapshot.RawBypass, destination.Host, port))
             return [SystemProxyCandidate.Direct];

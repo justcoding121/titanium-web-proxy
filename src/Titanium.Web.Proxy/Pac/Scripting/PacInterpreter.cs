@@ -91,7 +91,7 @@ internal sealed class PacInterpreter
         {
             foreach (var statement in program.Body) Execute(statement);
         }
-        catch (FlowSignal)
+        catch (FlowSignalException)
         {
             // A top-level return/break/continue simply ends the script.
         }
@@ -103,86 +103,103 @@ internal sealed class PacInterpreter
         switch (node)
         {
             case BlockNode block:
-                foreach (var statement in block.Body) Execute(statement);
+                ExecuteStatements(block.Body);
                 return JsValue.Undefined;
 
             case ExprStatementNode expression:
                 return Evaluate(expression.Expression);
 
             case VarDeclNode declaration:
-            {
-                var value = declaration.Initializer is null
-                    ? JsValue.Undefined
-                    : Evaluate(declaration.Initializer);
-                Declare(declaration.Name, value);
+                ExecuteDeclaration(declaration);
                 return JsValue.Undefined;
-            }
 
             case FunctionDeclNode function:
-            {
-                var declared = JsValue.FromFunction(new JsScriptFunction(function, this));
-                globals[function.Name] = declared;
+                ExecuteFunctionDeclaration(function);
                 return JsValue.Undefined;
-            }
 
             case ReturnNode returnNode:
-                throw new FlowSignal(FlowKind.Return,
+                throw new FlowSignalException(FlowKind.Return,
                     returnNode.Value is null ? JsValue.Undefined : Evaluate(returnNode.Value));
 
             case IfNode branch:
-                if (Evaluate(branch.Condition).IsTruthy()) Execute(branch.Then);
-                else if (branch.Otherwise is not null) Execute(branch.Otherwise);
+                ExecuteIf(branch);
                 return JsValue.Undefined;
 
             case WhileNode loop:
-                while (Evaluate(loop.Condition).IsTruthy())
-                {
-                    try
-                    {
-                        Execute(loop.Body);
-                    }
-                    catch (FlowSignal signal) when (signal.Kind == FlowKind.Break)
-                    {
-                        break;
-                    }
-                    catch (FlowSignal signal) when (signal.Kind == FlowKind.Continue)
-                    {
-                        // continue
-                    }
-                }
-
+                ExecuteWhile(loop);
                 return JsValue.Undefined;
 
             case ForNode forLoop:
-                if (forLoop.Initializer is not null) Execute(forLoop.Initializer);
-                while (forLoop.Condition is null || Evaluate(forLoop.Condition).IsTruthy())
-                {
-                    try
-                    {
-                        Execute(forLoop.Body);
-                    }
-                    catch (FlowSignal signal) when (signal.Kind == FlowKind.Break)
-                    {
-                        break;
-                    }
-                    catch (FlowSignal signal) when (signal.Kind == FlowKind.Continue)
-                    {
-                        // continue
-                    }
-
-                    if (forLoop.Increment is not null) Evaluate(forLoop.Increment);
-                }
-
+                ExecuteFor(forLoop);
                 return JsValue.Undefined;
 
             case BreakNode:
-                throw new FlowSignal(FlowKind.Break, JsValue.Undefined);
+                throw new FlowSignalException(FlowKind.Break, JsValue.Undefined);
 
             case ContinueNode:
-                throw new FlowSignal(FlowKind.Continue, JsValue.Undefined);
+                throw new FlowSignalException(FlowKind.Continue, JsValue.Undefined);
 
             default:
                 return Evaluate(node);
+        }
+    }
+
+    private void ExecuteStatements(List<Node> statements)
+    {
+        foreach (var statement in statements) Execute(statement);
+    }
+
+    private void ExecuteDeclaration(VarDeclNode declaration)
+    {
+        var value = declaration.Initializer is null
+            ? JsValue.Undefined
+            : Evaluate(declaration.Initializer);
+        Declare(declaration.Name, value);
+    }
+
+    private void ExecuteFunctionDeclaration(FunctionDeclNode function)
+    {
+        globals[function.Name] = JsValue.FromFunction(new JsScriptFunction(function, this));
+    }
+
+    private void ExecuteIf(IfNode branch)
+    {
+        if (Evaluate(branch.Condition).IsTruthy()) Execute(branch.Then);
+        else if (branch.Otherwise is not null) Execute(branch.Otherwise);
+    }
+
+    private void ExecuteWhile(WhileNode loop)
+    {
+        while (Evaluate(loop.Condition).IsTruthy())
+        {
+            if (!ExecuteLoopBody(loop.Body)) break;
+        }
+    }
+
+    private void ExecuteFor(ForNode forLoop)
+    {
+        if (forLoop.Initializer is not null) Execute(forLoop.Initializer);
+        while (forLoop.Condition is null || Evaluate(forLoop.Condition).IsTruthy())
+        {
+            if (!ExecuteLoopBody(forLoop.Body)) break;
+            if (forLoop.Increment is not null) Evaluate(forLoop.Increment);
+        }
+    }
+
+    private bool ExecuteLoopBody(Node body)
+    {
+        try
+        {
+            Execute(body);
+            return true;
+        }
+        catch (FlowSignalException signal) when (signal.Kind == FlowKind.Break)
+        {
+            return false;
+        }
+        catch (FlowSignalException signal) when (signal.Kind == FlowKind.Continue)
+        {
+            return true;
         }
     }
 
@@ -221,25 +238,30 @@ internal sealed class PacInterpreter
             case NewNode newNode:
                 return EvaluateNew(newNode);
             case ArrayLiteralNode array:
-            {
-                var items = new List<JsValue>(array.Items.Count);
-                foreach (var item in array.Items) items.Add(Evaluate(item));
-                return JsValue.NewArray(items);
-            }
-
+                return EvaluateArrayLiteral(array);
             case ObjectLiteralNode objectLiteral:
-            {
-                var created = JsValue.NewObject();
-                foreach (var member in objectLiteral.Members)
-                    created.Properties![member.Key] = Evaluate(member.Value);
-                return created;
-            }
+                return EvaluateObjectLiteral(objectLiteral);
 
             case BlockNode or VarDeclNode or FunctionDeclNode or IfNode or ForNode or WhileNode or ReturnNode:
                 return Execute(node);
             default:
                 throw new PacScriptException($"Unsupported construct '{node.GetType().Name}'.");
         }
+    }
+
+    private JsValue EvaluateArrayLiteral(ArrayLiteralNode array)
+    {
+        var items = new List<JsValue>(array.Items.Count);
+        foreach (var item in array.Items) items.Add(Evaluate(item));
+        return JsValue.NewArray(items);
+    }
+
+    private JsValue EvaluateObjectLiteral(ObjectLiteralNode objectLiteral)
+    {
+        var created = JsValue.NewObject();
+        foreach (var member in objectLiteral.Members)
+            created.Properties![member.Key] = Evaluate(member.Value);
+        return created;
     }
 
     private JsValue EvaluateUnary(UnaryNode node)
@@ -313,11 +335,16 @@ internal sealed class PacInterpreter
         if (node.Op != "=")
         {
             var existing = ReadTarget(node.Target);
-            incoming = node.Op == "+="
-                ? existing.Kind == JsKind.String || incoming.Kind == JsKind.String
+            if (node.Op == "+=")
+            {
+                incoming = existing.Kind == JsKind.String || incoming.Kind == JsKind.String
                     ? JsValue.FromString(existing.ToText() + incoming.ToText())
-                    : JsValue.FromNumber(existing.ToNumber() + incoming.ToNumber())
-                : JsValue.FromNumber(existing.ToNumber() - incoming.ToNumber());
+                    : JsValue.FromNumber(existing.ToNumber() + incoming.ToNumber());
+            }
+            else
+            {
+                incoming = JsValue.FromNumber(existing.ToNumber() - incoming.ToNumber());
+            }
         }
 
         WriteTarget(node.Target, incoming);
@@ -406,7 +433,7 @@ internal sealed class PacInterpreter
                 foreach (var statement in script.Declaration.Body.Body) Execute(statement);
                 return JsValue.Undefined;
             }
-            catch (FlowSignal signal) when (signal.Kind == FlowKind.Return)
+            catch (FlowSignalException signal) when (signal.Kind == FlowKind.Return)
             {
                 return signal.Value;
             }
@@ -457,34 +484,13 @@ internal sealed class PacInterpreter
     {
         var key = name.ToText();
 
-        if (target.Kind == JsKind.Array && target.Items is not null)
-        {
-            if (key == "length") return JsValue.FromNumber(target.Items.Count);
-            if (int.TryParse(key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index))
-                return index >= 0 && index < target.Items.Count ? target.Items[index] : JsValue.Undefined;
-            return JsValue.Undefined;
-        }
+        if (target.Kind == JsKind.Array) return GetArrayMember(target, key);
 
         if (target.Kind == JsKind.String && key == "length")
             return JsValue.FromNumber(target.Text.Length);
 
         if (target.Kind == JsKind.Date && target.Date is not null)
-        {
-            var date = target.Date;
-            return key switch
-            {
-                "getDay" or "getUTCDay" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Weekday))),
-                "getMonth" or "getUTCMonth" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Month))),
-                "getDate" or "getUTCDate" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Day))),
-                "getFullYear" or "getUTCFullYear" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.FullYear))),
-                "getHours" or "getUTCHours" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Hour))),
-                "getMinutes" or "getUTCMinutes" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Minute))),
-                "getSeconds" or "getUTCSeconds" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Second))),
-                "getTime" => JsValue.FromFunction(new JsNativeFunction(key, 0,
-                    _ => JsValue.FromNumber(date.Instant.ToUnixTimeMilliseconds()))),
-                _ => JsValue.Undefined,
-            };
-        }
+            return GetDateMember(target.Date, key);
 
         if (target.Kind == JsKind.Object && target.Properties is not null &&
             target.Properties.TryGetValue(key, out var property))
@@ -495,46 +501,76 @@ internal sealed class PacInterpreter
         return JsValue.Undefined;
     }
 
-    private static JsFunction? BindMethod(JsValue owner, string name)
+    private static JsValue GetArrayMember(JsValue target, string key)
+    {
+        var items = target.Items;
+        if (items is null) return JsValue.Undefined;
+        if (key == "length") return JsValue.FromNumber(items.Count);
+        if (int.TryParse(key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index))
+            return index >= 0 && index < items.Count ? items[index] : JsValue.Undefined;
+        return JsValue.Undefined;
+    }
+
+    private static JsValue GetDateMember(JsDate date, string key) => key switch
+    {
+        "getDay" or "getUTCDay" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Weekday))),
+        "getMonth" or "getUTCMonth" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Month))),
+        "getDate" or "getUTCDate" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Day))),
+        "getFullYear" or "getUTCFullYear" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.FullYear))),
+        "getHours" or "getUTCHours" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Hour))),
+        "getMinutes" or "getUTCMinutes" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Minute))),
+        "getSeconds" or "getUTCSeconds" => JsValue.FromFunction(new JsNativeFunction(key, 0, _ => JsValue.FromNumber(date.Instant.Second))),
+        "getTime" => JsValue.FromFunction(new JsNativeFunction(key, 0,
+            _ => JsValue.FromNumber(date.Instant.ToUnixTimeMilliseconds()))),
+        _ => JsValue.Undefined,
+    };
+
+    private static JsNativeFunction? BindMethod(JsValue owner, string name)
     {
         if (owner.Kind == JsKind.Array && name == "toString")
             return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.ToText()));
 
-        if (owner.Kind == JsKind.String)
-        {
-            switch (name)
-            {
-                case "indexOf":
-                    return new JsNativeFunction(name, 1, arguments =>
-                    {
-                        var needle = arguments.Length > 0 ? arguments[0].ToText() : string.Empty;
-                        return JsValue.FromNumber(owner.Text.IndexOf(needle, StringComparison.Ordinal));
-                    });
-                case "toLowerCase":
-                    return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text.ToLowerInvariant()));
-                case "toUpperCase":
-                    return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text.ToUpperInvariant()));
-                case "substring":
-                    return new JsNativeFunction(name, 2, arguments =>
-                    {
-                        var start = arguments.Length > 0 ? (int)arguments[0].ToNumber() : 0;
-                        var end = arguments.Length > 1 && !double.IsNaN(arguments[1].ToNumber())
-                            ? (int)arguments[1].ToNumber()
-                            : owner.Text.Length;
-                        start = Math.Clamp(start, 0, owner.Text.Length);
-                        end = Math.Clamp(end, 0, owner.Text.Length);
-                        if (start > end) (start, end) = (end, start);
-                        return JsValue.FromString(owner.Text[start..end]);
-                    });
-                case "toString":
-                    return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text));
-            }
-        }
+        if (owner.Kind == JsKind.String) return BindStringMethod(owner, name);
 
         if (owner.Kind == JsKind.Number && name == "toString")
             return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.ToText()));
 
         return null;
+    }
+
+    private static JsNativeFunction? BindStringMethod(JsValue owner, string name)
+    {
+        switch (name)
+        {
+            case "indexOf":
+                return new JsNativeFunction(name, 1, arguments =>
+                {
+                    var needle = arguments.Length > 0 ? arguments[0].ToText() : string.Empty;
+                    return JsValue.FromNumber(owner.Text.IndexOf(needle, StringComparison.Ordinal));
+                });
+            case "toLowerCase":
+                return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text.ToLowerInvariant()));
+            case "toUpperCase":
+                return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text.ToUpperInvariant()));
+            case "substring":
+                return new JsNativeFunction(name, 2, arguments => Substring(owner.Text, arguments));
+            case "toString":
+                return new JsNativeFunction(name, 0, _ => JsValue.FromString(owner.Text));
+            default:
+                return null;
+        }
+    }
+
+    private static JsValue Substring(string text, JsValue[] arguments)
+    {
+        var start = arguments.Length > 0 ? (int)arguments[0].ToNumber() : 0;
+        var end = arguments.Length > 1 && !double.IsNaN(arguments[1].ToNumber())
+            ? (int)arguments[1].ToNumber()
+            : text.Length;
+        start = Math.Clamp(start, 0, text.Length);
+        end = Math.Clamp(end, 0, text.Length);
+        if (start > end) (start, end) = (end, start);
+        return JsValue.FromString(text[start..end]);
     }
 
     private static void SetMember(JsValue target, string name, JsValue value)
@@ -622,143 +658,186 @@ internal sealed class PacInterpreter
 
     private void RegisterHelpers()
     {
-        AddNative("isPlainHostName", 1, arguments =>
-        {
-            var host = Arg(arguments, 0).ToText();
-            return JsValue.FromBoolean(host.IndexOf('.') < 0);
-        });
+        RegisterDomainHelpers();
+        RegisterAddressHelpers();
+        RegisterResolverHelpers();
+        RegisterRangeHelpers();
 
-        AddNative("dnsDomainIs", 2, arguments =>
-        {
-            var host = Arg(arguments, 0).ToText();
-            var domain = Arg(arguments, 1).ToText();
-            return JsValue.FromBoolean(domain.Length > 0 &&
-                                       host.EndsWith(domain, StringComparison.OrdinalIgnoreCase));
-        });
-
-        AddNative("localHostOrDomainIs", 2, arguments =>
-        {
-            var host = Arg(arguments, 0).ToText();
-            var hostDom = Arg(arguments, 1).ToText();
-            if (host.Equals(hostDom, StringComparison.OrdinalIgnoreCase)) return JsValue.True;
-            return JsValue.FromBoolean(hostDom.StartsWith(host + ".", StringComparison.OrdinalIgnoreCase));
-        });
-
-        AddNative("isResolvable", 1, arguments =>
-            JsValue.FromBoolean(Resolve(Arg(arguments, 0).ToText()).Count > 0));
-
-        AddNative("isResolvableEx", 1, arguments =>
-            JsValue.FromBoolean(Resolve(Arg(arguments, 0).ToText()).Count > 0));
-
-        AddNative("isInNet", 3, arguments =>
-        {
-            if (!TryAddress(Arg(arguments, 0).ToText(), out var address) ||
-                !TryAddress(Arg(arguments, 1).ToText(), out var network) ||
-                !TryAddress(Arg(arguments, 2).ToText(), out var mask))
-            {
-                return JsValue.False;
-            }
-
-            var candidate = Normalize(address);
-            var expected = Normalize(network);
-            var bits = Normalize(mask);
-            var left = candidate.GetAddressBytes();
-            var right = expected.GetAddressBytes();
-            var other = bits.GetAddressBytes();
-
-            if (left.Length != right.Length || left.Length != other.Length) return JsValue.False;
-
-            for (var i = 0; i < left.Length; i++)
-            {
-                if ((left[i] & other[i]) != (right[i] & other[i])) return JsValue.False;
-            }
-
-            return JsValue.True;
-        });
-
-        AddNative("isInNetEx", 2, arguments =>
-        {
-            var address = Arg(arguments, 0).ToText().Trim();
-            if (!TryAddress(address, out var candidate)) return JsValue.False;
-
-            var prefixes = Arg(arguments, 1).ToText();
-            foreach (var raw in prefixes.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (TryMatchPrefix(Normalize(candidate), raw.Trim())) return JsValue.True;
-            }
-
-            return JsValue.False;
-        });
-
-        AddNative("dnsResolve", 1, arguments =>
-        {
-            var addresses = Resolve(Arg(arguments, 0).ToText());
-            return addresses.Count == 0 ? JsValue.False : JsValue.FromString(addresses[0].ToString());
-        });
-
-        AddNative("dnsResolveEx", 1, arguments =>
-        {
-            var addresses = Resolve(Arg(arguments, 0).ToText());
-            return JsValue.FromString(JoinAddresses(addresses));
-        });
-
-        AddNative("myIpAddress", 0, _ =>
-        {
-            var local = environment.LocalAddresses;
-            for (var i = 0; i < local.Count; i++)
-            {
-                if (local[i].AddressFamily == AddressFamily.InterNetwork)
-                    return JsValue.FromString(local[i].ToString());
-            }
-
-            return JsValue.FromString(local.Count > 0 ? local[0].ToString() : "127.0.0.1");
-        });
-
-        AddNative("myIpAddressEx", 0, arguments =>
-        {
-            _ = arguments;
-            return JsValue.FromString(JoinAddresses(environment.LocalAddresses));
-        });
-
-        AddNative("dnsDomainLevels", 1, arguments =>
-        {
-            var host = Arg(arguments, 0).ToText();
-            var levels = 0;
-            foreach (var c in host)
-            {
-                if (c == '.') levels++;
-            }
-
-            return JsValue.FromNumber(levels);
-        });
-
-        AddNative("shExpMatch", 2, arguments =>
-            JsValue.FromBoolean(GlobMatch(Arg(arguments, 0).ToText(), Arg(arguments, 1).ToText())));
-
-        AddNative("weekdayRange", 3, arguments => JsValue.FromBoolean(IsWeekdayInRange(arguments)));
-        AddNative("dateRange", 6, arguments => JsValue.FromBoolean(IsDateInRange(arguments)));
-        AddNative("timeRange", 6, arguments => JsValue.FromBoolean(IsTimeInRange(arguments)));
-
-        AddNative("sortIpAddressList", 1, arguments =>
-            JsValue.FromString(PacAddress.SortList(Arg(arguments, 0).ToText())));
-
-        AddNative("alert", 1, _ => JsValue.Undefined);
-        AddNative("convert_addr", 1, arguments =>
-        {
-            if (!TryAddress(Arg(arguments, 0).ToText(), out var address)) return JsValue.FromNumber(0);
-            var bytes = Normalize(address).GetAddressBytes();
-            var value = 0d;
-            foreach (var b in bytes) value = (value * 256) + b;
-            return JsValue.FromNumber(value);
-        });
-
-        AddNative("eval", 1, _ => throw new PacScriptException(
-            "eval is not available in the proxy auto-configuration sandbox."));
+        AddNative("sortIpAddressList", 1, SortIpAddressList);
+        AddNative("alert", 1, IgnoreAlert);
+        AddNative("eval", 1, ForbidEval);
 
         // Numeric constants a script compares against, so `1 / 0 == Infinity` works rather than throwing
         // an undeclared-name fault.
         globals["Infinity"] = JsValue.FromNumber(double.PositiveInfinity);
         globals["NaN"] = JsValue.FromNumber(double.NaN);
+    }
+
+    private void RegisterDomainHelpers()
+    {
+        AddNative("isPlainHostName", 1, IsPlainHostName);
+        AddNative("dnsDomainIs", 2, DnsDomainIs);
+        AddNative("localHostOrDomainIs", 2, LocalHostOrDomainIs);
+        AddNative("dnsDomainLevels", 1, DnsDomainLevels);
+        AddNative("shExpMatch", 2, ShExpMatch);
+    }
+
+    private void RegisterAddressHelpers()
+    {
+        AddNative("isInNet", 3, IsInNet);
+        AddNative("isInNetEx", 2, IsInNetEx);
+        AddNative("convert_addr", 1, ConvertAddress);
+    }
+
+    private void RegisterResolverHelpers()
+    {
+        AddNative("isResolvable", 1, IsResolvable);
+        AddNative("isResolvableEx", 1, IsResolvable);
+        AddNative("dnsResolve", 1, DnsResolve);
+        AddNative("dnsResolveEx", 1, DnsResolveEx);
+        AddNative("myIpAddress", 0, MyIpAddress);
+        AddNative("myIpAddressEx", 0, MyIpAddressEx);
+    }
+
+    private void RegisterRangeHelpers()
+    {
+        AddNative("weekdayRange", 3, WeekdayRange);
+        AddNative("dateRange", 6, DateRange);
+        AddNative("timeRange", 6, TimeRange);
+    }
+
+    private static JsValue IsPlainHostName(JsValue[] arguments) =>
+        JsValue.FromBoolean(Arg(arguments, 0).ToText().IndexOf('.') < 0);
+
+    private static JsValue DnsDomainIs(JsValue[] arguments)
+    {
+        var host = Arg(arguments, 0).ToText();
+        var domain = Arg(arguments, 1).ToText();
+        return JsValue.FromBoolean(domain.Length > 0 &&
+                                   host.EndsWith(domain, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static JsValue LocalHostOrDomainIs(JsValue[] arguments)
+    {
+        var host = Arg(arguments, 0).ToText();
+        var hostDom = Arg(arguments, 1).ToText();
+        if (host.Equals(hostDom, StringComparison.OrdinalIgnoreCase)) return JsValue.True;
+        return JsValue.FromBoolean(hostDom.StartsWith(host + ".", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static JsValue DnsDomainLevels(JsValue[] arguments)
+    {
+        var host = Arg(arguments, 0).ToText();
+        var levels = 0;
+        foreach (var c in host)
+        {
+            if (c == '.') levels++;
+        }
+
+        return JsValue.FromNumber(levels);
+    }
+
+    private static JsValue ShExpMatch(JsValue[] arguments) =>
+        JsValue.FromBoolean(GlobMatch(Arg(arguments, 0).ToText(), Arg(arguments, 1).ToText()));
+
+    private static JsValue IsInNet(JsValue[] arguments)
+    {
+        if (!TryAddress(Arg(arguments, 0).ToText(), out var address) ||
+            !TryAddress(Arg(arguments, 1).ToText(), out var network) ||
+            !TryAddress(Arg(arguments, 2).ToText(), out var mask))
+        {
+            return JsValue.False;
+        }
+
+        var left = address.GetAddressBytes();
+        var right = network.GetAddressBytes();
+        var other = mask.GetAddressBytes();
+
+        if (left.Length != right.Length || left.Length != other.Length) return JsValue.False;
+
+        for (var i = 0; i < left.Length; i++)
+        {
+            if ((left[i] & other[i]) != (right[i] & other[i])) return JsValue.False;
+        }
+
+        return JsValue.True;
+    }
+
+    private static JsValue IsInNetEx(JsValue[] arguments)
+    {
+        var address = Arg(arguments, 0).ToText().Trim();
+        if (!TryAddress(address, out var candidate)) return JsValue.False;
+
+        var normalized = Normalize(candidate);
+        var prefixes = Arg(arguments, 1).ToText();
+        foreach (var raw in prefixes.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (TryMatchPrefix(normalized, raw.Trim())) return JsValue.True;
+        }
+
+        return JsValue.False;
+    }
+
+    private static JsValue ConvertAddress(JsValue[] arguments)
+    {
+        if (!TryAddress(Arg(arguments, 0).ToText(), out var address)) return JsValue.FromNumber(0);
+        var bytes = Normalize(address).GetAddressBytes();
+        var value = 0d;
+        foreach (var b in bytes) value = (value * 256) + b;
+        return JsValue.FromNumber(value);
+    }
+
+    private JsValue IsResolvable(JsValue[] arguments) =>
+        JsValue.FromBoolean(Resolve(Arg(arguments, 0).ToText()).Count > 0);
+
+    private JsValue DnsResolve(JsValue[] arguments)
+    {
+        var addresses = Resolve(Arg(arguments, 0).ToText());
+        return addresses.Count == 0 ? JsValue.False : JsValue.FromString(addresses[0].ToString());
+    }
+
+    private JsValue DnsResolveEx(JsValue[] arguments) =>
+        JsValue.FromString(JoinAddresses(Resolve(Arg(arguments, 0).ToText())));
+
+    private JsValue MyIpAddress(JsValue[] arguments)
+    {
+        _ = arguments;
+        var local = environment.LocalAddresses;
+        for (var i = 0; i < local.Count; i++)
+        {
+            if (local[i].AddressFamily == AddressFamily.InterNetwork)
+                return JsValue.FromString(local[i].ToString());
+        }
+
+        return JsValue.FromString(local.Count > 0 ? local[0].ToString() : "127.0.0.1");
+    }
+
+    private JsValue MyIpAddressEx(JsValue[] arguments)
+    {
+        _ = arguments;
+        return JsValue.FromString(JoinAddresses(environment.LocalAddresses));
+    }
+
+    private JsValue WeekdayRange(JsValue[] arguments) => JsValue.FromBoolean(IsWeekdayInRange(arguments));
+
+    private JsValue DateRange(JsValue[] arguments) => JsValue.FromBoolean(IsDateInRange(arguments));
+
+    private JsValue TimeRange(JsValue[] arguments) => JsValue.FromBoolean(IsTimeInRange(arguments));
+
+    private static JsValue SortIpAddressList(JsValue[] arguments) =>
+        JsValue.FromString(PacAddress.SortList(Arg(arguments, 0).ToText()));
+
+    private static JsValue IgnoreAlert(JsValue[] arguments)
+    {
+        _ = arguments;
+        return JsValue.Undefined;
+    }
+
+    private static JsValue ForbidEval(JsValue[] arguments)
+    {
+        _ = arguments;
+        throw new PacScriptException(
+            "eval is not available in the proxy auto-configuration sandbox.");
     }
 
     private void AddNative(string name, int arity, Func<JsValue[], JsValue> body) =>
@@ -888,30 +967,7 @@ internal sealed class PacInterpreter
         // selects which of the documented forms was used.
         var kinds = new char[count];
         var values = new int[count];
-        for (var i = 0; i < count; i++)
-        {
-            var argument = Arg(arguments, i);
-            if (argument.Kind == JsKind.String)
-            {
-                var monthNumber = MonthIndex(argument.ToText());
-                if (monthNumber < 0) return false;
-                kinds[i] = 'M';
-                values[i] = monthNumber;
-                continue;
-            }
-
-            var number = (int)argument.ToNumber();
-            if (number is > 31 and <= 9999)
-            {
-                kinds[i] = 'Y';
-                values[i] = number;
-            }
-            else
-            {
-                kinds[i] = 'D';
-                values[i] = number;
-            }
-        }
+        if (!TryClassifyDateArguments(arguments, count, kinds, values)) return false;
 
         var signature = new string(kinds);
         var day = instant.Day;
@@ -947,6 +1003,36 @@ internal sealed class PacInterpreter
             default:
                 return false;
         }
+    }
+
+    private static bool TryClassifyDateArguments(JsValue[] arguments, int count, char[] kinds, int[] values)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var argument = Arg(arguments, i);
+            if (argument.Kind == JsKind.String)
+            {
+                var monthNumber = MonthIndex(argument.ToText());
+                if (monthNumber < 0) return false;
+                kinds[i] = 'M';
+                values[i] = monthNumber;
+                continue;
+            }
+
+            var number = (int)argument.ToNumber();
+            if (number is > 31 and <= 9999)
+            {
+                kinds[i] = 'Y';
+                values[i] = number;
+            }
+            else
+            {
+                kinds[i] = 'D';
+                values[i] = number;
+            }
+        }
+
+        return true;
     }
 
     private bool IsTimeInRange(JsValue[] arguments)
@@ -1028,16 +1114,16 @@ internal sealed class PacInterpreter
         return -1;
     }
 
-    private enum FlowKind
+    public enum FlowKind
     {
         Return,
         Break,
         Continue,
     }
 
-    private sealed class FlowSignal : Exception
+    public sealed class FlowSignalException : Exception
     {
-        public FlowSignal(FlowKind kind, JsValue value)
+        public FlowSignalException(FlowKind kind, JsValue value)
         {
             Kind = kind;
             Value = value;
@@ -1072,8 +1158,8 @@ internal sealed class PacInterpreter
 
         public FunctionDeclNode Declaration { get; }
 
-        public override int ParameterCount => Declaration.Parameters.Count;
+        public int ParameterCount => Declaration.Parameters.Count;
 
-        public override string Name => Declaration.Name;
+        public string Name => Declaration.Name;
     }
 }
