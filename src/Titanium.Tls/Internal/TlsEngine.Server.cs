@@ -56,8 +56,8 @@ internal sealed partial class TlsEngine
     internal TlsResumptionOutcome ResumptionOutcome => _resumptionOutcome;
 
     /// <summary>
-    ///     How many <c>NewSessionTicket</c> messages this server sent. A test reads it to prove that a resumed handshake
-    ///     with a long-lived ticket does not re-issue one, and that a full handshake or a nearly-expired ticket does.
+    ///     How many <c>NewSessionTicket</c> messages this server sent. A test reads it to prove that both a full and a
+    ///     resumed handshake issue a fresh ticket when ticket issuance is enabled.
     /// </summary>
     internal int IssuedTicketCount => _issuedTicketCount;
 
@@ -650,35 +650,13 @@ internal sealed partial class TlsEngine
         _resumptionMaster = new SecretBuffer(hashLength);
         _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
         InstallApplicationKeys();
-        if (_selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket())
+        if (_selection?.Tickets is not null && _clientOffersPskDheKe)
         {
             SendTicket(hash, output);
         }
         State = TlsEngineState.Connected;
         _endOfRecord = true;
         output.AddEvent(TlsEventKind.HandshakeCompleted);
-    }
-
-    /// <summary>
-    /// Whether this handshake must carry a fresh <c>NewSessionTicket</c>.
-    /// <para>
-    ///     A resumed handshake already holds a ticket the client can present again. Issuing another one costs a
-    ///     resumption-PSK derivation, a ticket encryption and a post-handshake record, and it replaces on the client a
-    ///     ticket that was still good for more than half its lifetime. Skipping it keeps the shorter resume path short
-    ///     without ever leaving a client with a nearly-expired ticket: once the presented ticket is inside its last half
-    ///     lifetime the re-issue always runs, which is also what re-anchors the client's ticket.
-    /// </para>
-    /// </summary>
-    /// <returns>False only for a resume whose presented ticket still has more than half its lifetime left.</returns>
-    private bool ShouldIssueTicket()
-    {
-        if (!_resumed)
-        {
-            return true;
-        }
-
-        long remaining = _ticketExpires - Now();
-        return remaining <= _presentedTicketLifetime / 2;
     }
 
     private void InstallServerHandshakeKeys(HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, int hashLength, ReadOnlySpan<byte> transcriptHash)
@@ -985,7 +963,6 @@ internal sealed partial class TlsEngine
             _resumptionOutcome = TlsResumptionOutcome.Resumed;
             _ticketMaxEarlyData = ticket.MaxEarlyData;
             _ticketExpires = ticket.Issued + ticket.Lifetime;
-            _presentedTicketLifetime = ticket.Lifetime;
             _resumedIdentity = identity.ToArray();
             return true;
         }

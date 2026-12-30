@@ -14,7 +14,7 @@ namespace Titanium.Tls.Tests;
 /// <summary>
 ///     The cost fixes behind the Windows <c>h1tls-h1c-nc-tiny</c> and <c>h1tls-h1c-nc-resume</c> gaps: a saturated signer
 ///     pool waits for a slot instead of importing a fresh CNG key, a per-slot ticket lock lets a protect and an unprotect
-///     run at once, a resume with more than half its ticket lifetime left skips the redundant re-issue, and a binder hash
+///     run at once, a resumed handshake re-issues a ticket so a single-use client keeps resuming, and a binder hash
 ///     never leaves the stack.
 /// </summary>
 [TestClass]
@@ -346,15 +346,15 @@ public sealed class HandshakeCostTests
     }
 
     [TestMethod]
-    [DataRow(0, false, "a ticket that was just issued")]
-    [DataRow((TicketLifetime / 2) - 1, false, "one second before the half-life mark")]
-    [DataRow(TicketLifetime / 2, true, "exactly at the half-life mark")]
-    [DataRow((TicketLifetime / 2) + 1, true, "one second past the half-life mark")]
-    public void AResumeReissuesATicketOnlyOnceInsideItsLastHalfLifetime(int elapsed, bool expectNewTicket, string why)
+    [DataRow(0, "a ticket that was just issued")]
+    [DataRow((TicketLifetime / 2) - 1, "one second before the half-life mark")]
+    [DataRow(TicketLifetime / 2, "exactly at the half-life mark")]
+    [DataRow((TicketLifetime / 2) + 1, "one second past the half-life mark")]
+    public void AResumeAlwaysReissuesATicket(int elapsed, string why)
     {
-        // Bug class: every resumed handshake minted and encrypted a brand-new NewSessionTicket, replacing on the client a
-        // ticket that still had most of its lifetime left. The re-issue now runs only once the presented ticket is inside
-        // its last half lifetime, which is what keeps a client's ticket re-anchored while the resume path stays short.
+        // Bug class: skipping the re-issue while the presented ticket still had more than half its lifetime left
+        // left a single-use client holding a consumed ticket and no fresh one, so its next connection fell back
+        // to a full handshake. Every resumed handshake now hands the client a new ticket.
         using var leaf = EcdsaCertificate();
         using var tickets = new MemoryTicketProtector { UnixTimeSeconds = 1_000 };
         var cache = new MemoryTlsSessionCache();
@@ -367,7 +367,33 @@ public sealed class HandshakeCostTests
 
         using Resumed resume = Run(leaf, tickets, cache, clientClock: 1_000, serverClock: 1_000 + elapsed);
         Assert.IsTrue(resume.Server.IsResumption, why + ": the handshake must resume");
-        Assert.AreEqual(expectNewTicket ? 1 : 0, resume.Server.IssuedTicketCount, why + ": the ticket re-issue decision");
+        Assert.AreEqual(1, resume.Server.IssuedTicketCount, why + ": a resumed handshake must re-issue a ticket");
+    }
+
+    [TestMethod]
+    public void AResumedHandshakeReissuesATicketSoAThirdConnectionResumesUnderSingleUse()
+    {
+        // Bug class: a client that consumes its ticket on use had nothing to present on the third connection
+        // when the resumed second handshake skipped the re-issue. Re-issuing on every resume keeps the chain going.
+        using var leaf = EcdsaCertificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = 1_000 };
+        var cache = new SingleUseSessionCache();
+
+        using (Resumed primed = Run(leaf, tickets, cache, 1_000, 1_000))
+        {
+            Assert.IsFalse(primed.Server.IsResumption, "connection 1 must be a full handshake");
+            Assert.AreEqual(1, primed.Server.IssuedTicketCount, "connection 1 must hand the client a ticket");
+        }
+
+        using (Resumed second = Run(leaf, tickets, cache, 1_000, 1_002))
+        {
+            Assert.IsTrue(second.Server.IsResumption, "connection 2 must resume");
+            Assert.AreEqual(1, second.Server.IssuedTicketCount, "the resumed connection must re-issue a ticket");
+        }
+
+        using Resumed third = Run(leaf, tickets, cache, 1_000, 1_004);
+        Assert.IsTrue(third.Server.IsResumption, "connection 3 must resume with the freshly issued ticket");
+        Assert.AreEqual(1, third.Server.IssuedTicketCount, "connection 3 must also re-issue a ticket");
     }
 
     [TestMethod]
@@ -648,7 +674,7 @@ public sealed class HandshakeCostTests
     }
 
     /// <summary>Runs one handshake to completion, sharing the client's ticket cache across runs.</summary>
-    private static Resumed Run(X509Certificate2 leaf, MemoryTicketProtector tickets, MemoryTlsSessionCache cache, long clientClock, long serverClock)
+    private static Resumed Run(X509Certificate2 leaf, MemoryTicketProtector tickets, ITlsSessionCache cache, long clientClock, long serverClock)
     {
         var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = clientClock };
         var server = new TlsEngine(TlsRole.Server) { UnixTimeSeconds = serverClock };
@@ -670,6 +696,49 @@ public sealed class HandshakeCostTests
         }
 
         return new Resumed(client, server);
+    }
+
+    /// <summary>A client cache that consumes its ticket on the read that builds the ClientHello.</summary>
+    private sealed class SingleUseSessionCache : ITlsSessionCache
+    {
+        private readonly Dictionary<string, TlsResumptionTicket> _items = new(StringComparer.Ordinal);
+        private readonly Lock _gate = new();
+
+        public bool TryGet(string serverName, string profileName, long nowUnixSeconds, out TlsResumptionTicket ticket)
+        {
+            string key = Key(serverName, profileName);
+            lock (_gate)
+            {
+                if (!_items.Remove(key, out TlsResumptionTicket? found)
+                    || found.LifetimeSeconds == 0
+                    || nowUnixSeconds > found.IssuedUnixSeconds + found.LifetimeSeconds)
+                {
+                    ticket = null!;
+                    return false;
+                }
+
+                ticket = found;
+                return true;
+            }
+        }
+
+        public void Store(string serverName, string profileName, TlsResumptionTicket ticket)
+        {
+            lock (_gate)
+            {
+                _items[Key(serverName, profileName)] = ticket;
+            }
+        }
+
+        public void Forget(string serverName, string profileName)
+        {
+            lock (_gate)
+            {
+                _items.Remove(Key(serverName, profileName));
+            }
+        }
+
+        private static string Key(string serverName, string profileName) => serverName + "\n" + profileName;
     }
 
     private sealed class Resumed : IDisposable

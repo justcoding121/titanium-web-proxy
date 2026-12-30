@@ -234,7 +234,6 @@ internal sealed partial class TlsEngine : IDisposable
     private uint _ticketMaxEarlyData;
     private byte[]? _resumedIdentity;
     private long _ticketExpires;
-    private uint _presentedTicketLifetime;
 
     internal bool EnableEarlyData { get; set; }
 
