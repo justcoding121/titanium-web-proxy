@@ -2255,6 +2255,15 @@ namespace Titanium.Web.Proxy.Http2
                                 // after it was disposed (ObjectDisposedException). Disposal happens in
                                 // RemoveAndFinalizeStream once the stream leaves the dictionary.
                                 await kvp.Value.Cancellation.CancelAsync();
+                                if (!isClient)
+                                {
+                                    // An origin GOAWAY means the origin will never answer this stream;
+                                    // refuse it locally toward the client (REFUSED_STREAM) and remove
+                                    // the stream so the client is not left waiting forever.
+                                    removeAndFinalizeStream(kvp.Key);
+                                    await lockedOutputWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
+                                        new byte[9], kvp.Key, Http2ErrorCode.RefusedStream, output));
+                                }
                             }
                         }
                         }
