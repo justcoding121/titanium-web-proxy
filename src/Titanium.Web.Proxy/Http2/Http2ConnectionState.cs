@@ -362,7 +362,7 @@ internal sealed class Http2ConnectionState
             finally
             {
                 writeLock.Release();
-                ArrayPool<byte>.Shared.Return(rented);
+                Http2WireBufferPool.Shared.Return(rented);
             }
         };
 
@@ -384,7 +384,7 @@ internal sealed class Http2ConnectionState
     public void EnqueueServerWriteCopy(SemaphoreSlim writeLock, Stream output, ReadOnlySpan<byte> frameBytes)
     {
         var length = frameBytes.Length;
-        var rented = ArrayPool<byte>.Shared.Rent(length);
+        var rented = Http2WireBufferPool.Shared.Rent(length);
         frameBytes.CopyTo(rented);
         EnqueueServerWriteRented(writeLock, output, rented, length);
     }

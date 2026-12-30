@@ -33,56 +33,86 @@ internal static class MacOsProxyConfigurationParser
         var exceptions = new List<string>();
 
         var lines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        ParseLines(lines, values, exceptions);
+        ApplyStaticProxies(settings, values);
+        ApplyAutoConfig(settings, values);
+
+        // macOS keeps "*.corp.example" and "10.0.0.0/8" entries in both arrays; join them into the one
+        // bypass list the rest of the pipeline understands.
+        settings.WithBypass(exceptions.Count == 0 ? null : string.Join(';', exceptions));
+        return settings;
+    }
+
+    private static void ParseLines(string[] lines, Dictionary<string, string> values, List<string> exceptions)
+    {
         var inExceptions = false;
         foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
             if (line.Length == 0) continue;
+            ParseLine(line, values, exceptions, ref inExceptions);
+        }
+    }
 
-            // Array contents are printed as "0 : value" lines inside the exceptions block.
-            if (inExceptions && line.IndexOf(':') is var arraySeparator and > 0)
-            {
-                var arrayKey = line[..arraySeparator].Trim();
-                if (int.TryParse(arrayKey, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-                {
-                    var item = Unquote(line[(arraySeparator + 1)..].Trim());
-                    if (item.Length > 0) exceptions.Add(item);
-                    continue;
-                }
-
-                inExceptions = false;
-            }
-
-            var separator = line.IndexOf(':');
-            if (separator <= 0) continue;
-
-            var key = line[..separator].Trim();
-            var value = Unquote(line[(separator + 1)..].Trim());
-
-            if (key.Equals("ExceptionsList", StringComparison.OrdinalIgnoreCase))
-            {
-                inExceptions = true;
-                continue;
-            }
-
-            values[key] = value;
+    private static void ParseLine(string line, Dictionary<string, string> values, List<string> exceptions,
+        ref bool inExceptions)
+    {
+        if (inExceptions)
+        {
+            if (TryReadExceptionItem(line, exceptions, out var stillInExceptions)) return;
+            inExceptions = stillInExceptions;
         }
 
-        var httpEnabled = IsEnabled(values, "HTTPEnable");
-        var httpsEnabled = IsEnabled(values, "HTTPSEnable");
-        var socksEnabled = IsEnabled(values, "SOCKSEnable");
+        var separator = line.IndexOf(':');
+        if (separator <= 0) return;
 
-        if (httpEnabled) AddStatic(settings, ExternalProxyProtocol.Http, values, "HTTPProxy", "HTTPPort",
-            ExternalProxyType.Http, 80);
-        if (httpsEnabled) AddStatic(settings, ExternalProxyProtocol.Https, values, "HTTPSProxy", "HTTPSPort",
-            ExternalProxyType.Http, 443);
-        if (socksEnabled && TryRead(values, "SOCKSProxy", "SOCKSPort", out var socksHost, out var socksPort))
+        var key = line[..separator].Trim();
+        var value = Unquote(line[(separator + 1)..].Trim());
+
+        if (key.Equals("ExceptionsList", StringComparison.OrdinalIgnoreCase))
+        {
+            inExceptions = true;
+            return;
+        }
+
+        values[key] = value;
+    }
+
+    private static bool TryReadExceptionItem(string line, List<string> exceptions, out bool stillInExceptions)
+    {
+        stillInExceptions = true;
+        var separator = line.IndexOf(':');
+        if (separator <= 0) return false;
+
+        var arrayKey = line[..separator].Trim();
+        if (!int.TryParse(arrayKey, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+        {
+            stillInExceptions = false;
+            return false;
+        }
+
+        var item = Unquote(line[(separator + 1)..].Trim());
+        if (item.Length > 0) exceptions.Add(item);
+        return true;
+    }
+
+    private static void ApplyStaticProxies(SystemProxyConfiguration settings, Dictionary<string, string> values)
+    {
+        if (IsEnabled(values, "HTTPEnable"))
+            AddStatic(settings, ExternalProxyProtocol.Http, values, "HTTPProxy", "HTTPPort", ExternalProxyType.Http);
+        if (IsEnabled(values, "HTTPSEnable"))
+            AddStatic(settings, ExternalProxyProtocol.Https, values, "HTTPSProxy", "HTTPSPort", ExternalProxyType.Http);
+        if (IsEnabled(values, "SOCKSEnable") &&
+            TryRead(values, "SOCKSProxy", "SOCKSPort", out var socksHost, out var socksPort))
         {
             var socks = SystemProxyCandidate.Create(socksHost, socksPort, ExternalProxyType.Socks5);
             settings.WithProxy(ExternalProxyProtocol.Http, socks);
             settings.WithProxy(ExternalProxyProtocol.Https, socks);
         }
+    }
 
+    private static void ApplyAutoConfig(SystemProxyConfiguration settings, Dictionary<string, string> values)
+    {
         if (IsEnabled(values, "ProxyAutoConfigEnable") &&
             values.TryGetValue("ProxyAutoConfigURLString", out var pacUrl) &&
             Uri.TryCreate(pacUrl, UriKind.Absolute, out var pacUri))
@@ -91,16 +121,10 @@ internal static class MacOsProxyConfigurationParser
         }
 
         if (IsEnabled(values, "ProxyAutoDiscoveryEnable")) settings.AutoDetect = true;
-
-        // macOS keeps "*.corp.example" and "10.0.0.0/8" entries in both arrays; join them into the one
-        // bypass list the rest of the pipeline understands.
-        settings.WithBypass(exceptions.Count == 0 ? null : string.Join(';', exceptions));
-        return settings;
     }
 
     private static void AddStatic(SystemProxyConfiguration settings, ExternalProxyProtocol protocol,
-        Dictionary<string, string> values, string hostKey, string portKey, ExternalProxyType proxyType,
-        int defaultPort)
+        Dictionary<string, string> values, string hostKey, string portKey, ExternalProxyType proxyType)
     {
         if (!TryRead(values, hostKey, portKey, out var host, out var port)) return;
         settings.WithProxy(protocol, SystemProxyCandidate.Create(host, port, proxyType));

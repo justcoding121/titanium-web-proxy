@@ -103,24 +103,35 @@ internal static class KdeProxyConfigurationParser
 
             if (line[0] == '[')
             {
-                var close = line.IndexOf(']');
-                var name = close > 1 ? line[1..close].Trim() : string.Empty;
+                var name = ParseSectionName(line);
                 inSection = name.Equals("Proxy Settings", StringComparison.OrdinalIgnoreCase);
                 if (inSection && result.Count > 0) break; // a second section is a later duplicate
                 continue;
             }
 
-            if (!inSection) continue;
-
-            var equals = line.IndexOf('=');
-            if (equals <= 0) continue;
-
-            var key = line[..equals].Trim();
-            var value = line[(equals + 1)..].Trim();
-            if (key.Length > 0) result[key] = value;
+            if (!inSection || !TryReadKeyValue(line, out var key, out var value)) continue;
+            result[key] = value;
         }
 
         return result;
+    }
+
+    private static string ParseSectionName(string line)
+    {
+        var close = line.IndexOf(']');
+        return close > 1 ? line[1..close].Trim() : string.Empty;
+    }
+
+    private static bool TryReadKeyValue(string line, out string key, out string value)
+    {
+        key = string.Empty;
+        value = string.Empty;
+        var equals = line.IndexOf('=');
+        if (equals <= 0) return false;
+
+        key = line[..equals].Trim();
+        value = line[(equals + 1)..].Trim();
+        return key.Length > 0;
     }
 
     /// <summary>
@@ -140,19 +151,7 @@ internal static class KdeProxyConfigurationParser
         var text = value.Trim();
         if (text.Length == 0) return false;
 
-        var defaultPort = 8080;
-        var schemeSeparator = text.IndexOf("://", StringComparison.Ordinal);
-        if (schemeSeparator > 0)
-        {
-            var scheme = text[..schemeSeparator].ToLowerInvariant();
-            text = text[(schemeSeparator + 3)..];
-            defaultPort = scheme switch
-            {
-                "https" => 443,
-                "socks" or "socks5" => 1080,
-                _ => 8080,
-            };
-        }
+        var defaultPort = ResolveDefaultPort(ref text);
 
         // KDE separates the port with a space; a colon form is also accepted for hand-edited files.
         var explicitPort = false;
@@ -177,10 +176,25 @@ internal static class KdeProxyConfigurationParser
         if (host.Length == 0) return false;
 
         // A host with a space, or one that is only digits, is a malformed entry rather than a proxy.
-        if (host.IndexOf(' ') >= 0 || AllDigits(host)) return false;
+        if (host.Contains(' ') || AllDigits(host)) return false;
 
         if (!explicitPort || port is < 1 or > 65535) port = defaultPort;
         return port is >= 1 and <= 65535;
+    }
+
+    private static int ResolveDefaultPort(ref string text)
+    {
+        var schemeSeparator = text.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSeparator <= 0) return 8080;
+
+        var scheme = text[..schemeSeparator].ToLowerInvariant();
+        text = text[(schemeSeparator + 3)..];
+        return scheme switch
+        {
+            "https" => 443,
+            "socks" or "socks5" => 1080,
+            _ => 8080,
+        };
     }
 
     private static bool AllDigits(string value)

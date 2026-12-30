@@ -436,7 +436,7 @@ internal sealed class H2H1InboundRing
                 if (buffer == null)
                     continue;
                 segments[i].Buffer = null;
-                ArrayPool<byte>.Shared.Return(buffer);
+                Http2WireBufferPool.Shared.Return(buffer);
             }
 
             segments.Clear();
@@ -535,7 +535,7 @@ internal sealed class H2H1InboundRing
             return;
         }
 
-        segments.Add(new Segment(ArrayPool<byte>.Shared.Rent(SegmentBytes)));
+        segments.Add(new Segment(Http2WireBufferPool.Shared.Rent(SegmentBytes)));
         writeOffset = 0;
     }
 
@@ -552,7 +552,7 @@ internal sealed class H2H1InboundRing
         var buffer = segment.Buffer;
         segment.Buffer = null;
         if (buffer != null)
-            ArrayPool<byte>.Shared.Return(buffer);
+            Http2WireBufferPool.Shared.Return(buffer);
 
         // Drop every retired segment from the front so a long upload keeps no dead entries.
         var drop = 0;

@@ -87,7 +87,7 @@ internal sealed partial class Http2OriginConnection
                 }
                 else if (bodyLength > 0)
                 {
-                    heldBody = ArrayPool<byte>.Shared.Rent(bodyLength);
+                    heldBody = Http2WireBufferPool.Shared.Rent(bodyLength);
                     message.Span.Slice(head.HeadLength, bodyLength).CopyTo(heldBody);
                 }
             }
@@ -143,7 +143,7 @@ internal sealed partial class Http2OriginConnection
         finally
         {
             if (heldBody != null && !registeredFailed)
-                ArrayPool<byte>.Shared.Return(heldBody);
+                Http2WireBufferPool.Shared.Return(heldBody);
             if (gateHeld)
                 gate!.Release();
             if (!registeredFailed)

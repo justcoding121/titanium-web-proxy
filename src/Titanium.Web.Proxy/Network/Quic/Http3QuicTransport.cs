@@ -83,6 +83,15 @@ internal sealed class Http3QuicStream : Stream
 
     private Http3QuicStream(bool fromPool) => _fromPool = fromPool;
 
+    /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
+    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true, bool disposeSink = false)
+    {
+        _sink = sink;
+        _sinkFlush = requiresExplicitFlush;
+        _sinkAtEnd = atReadEnd;
+        _disposeSink = disposeSink;
+    }
+
     /// <summary>Rents a managed wrapper. <see cref="Dispose"/> and <see cref="DisposeAsync"/> return it at most once.</summary>
     internal static Http3QuicStream Rent(ManagedQuicStream stream)
     {
@@ -104,9 +113,16 @@ internal sealed class Http3QuicStream : Stream
         using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
         var first = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
         var wrapped = Rent(first);
-        wrapped.Dispose();
-        wrapped.Dispose();
-        wrapped.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        for (var pass = 0; pass < 3; pass++)
+        {
+            if (pass < 2)
+            {
+                wrapped.Dispose();
+                continue;
+            }
+
+            wrapped.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
         var second = new ManagedQuicStream(session, 4, QuicStreamType.Bidirectional);
         var again = Rent(second);
         if (!ReferenceEquals(wrapped, again))
@@ -131,7 +147,7 @@ internal sealed class Http3QuicStream : Stream
         wrapped.InlineReadContinuation = true;
         bool set = managed.InlineBulkReadContinuation;
         wrapped.InlineReadContinuation = false;
-        bool cleared = managed.InlineBulkReadContinuation == false;
+        bool cleared = !managed.InlineBulkReadContinuation;
         wrapped.Dispose();
         return set && cleared;
     }
@@ -179,16 +195,15 @@ internal sealed class Http3QuicStream : Stream
         Pool.Return(this);
     }
 
-    /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
-    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true, bool disposeSink = false)
+    internal long Id
     {
-        _sink = sink;
-        _sinkFlush = requiresExplicitFlush;
-        _sinkAtEnd = atReadEnd;
-        _disposeSink = disposeSink;
+        get
+        {
+            if (_platform is not null) return _platform.Id;
+            if (_managed is not null) return _managed.Id;
+            return 0;
+        }
     }
-
-    internal long Id => _platform is not null ? _platform.Id : _managed is not null ? _managed.Id : 0;
 
     /// <summary>True when the managed stream already observed end-of-stream and has no unread bytes.</summary>
     internal bool IsAtReadEnd =>
@@ -219,7 +234,15 @@ internal sealed class Http3QuicStream : Stream
     /// <summary>Platform QUIC still needs an explicit flush after a FIN write. The managed stack sends from the write.</summary>
     internal bool RequiresExplicitFlush => _sink is not null ? _sinkFlush : _platform is not null;
 
-    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed is not null ? _managed.Type : QuicStreamType.Bidirectional;
+    internal QuicStreamType Type
+    {
+        get
+        {
+            if (_platform is not null) return _platform.Type;
+            if (_managed is not null) return _managed.Type;
+            return QuicStreamType.Bidirectional;
+        }
+    }
 
     public override bool CanRead => true;
 
@@ -519,7 +542,7 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<Http3QuicStream> AcceptInboundSlowAsync(ValueTask<ManagedQuicStream> pending)
+    private static async ValueTask<Http3QuicStream> AcceptInboundSlowAsync(ValueTask<ManagedQuicStream> pending)
     {
         ManagedQuicStream stream = await pending.ConfigureAwait(!Titanium.Quic.H3OneThreadGate.IsEnabled);
         return Http3QuicStream.Rent(stream);

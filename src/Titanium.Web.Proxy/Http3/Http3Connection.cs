@@ -379,23 +379,7 @@ internal sealed class Http3Connection
             // connection's shared state (QpackContext, session state) is torn down.
             // Enter before the handler starts. A handler that finishes inside the call
             // (including its finally Exit) must not run before the counter is incremented.
-            if (stream.Type == QuicStreamType.Bidirectional)
-            {
-                if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop loop
-                    && !loop.IsCurrent)
-                {
-                    loop.Post(() => DispatchBidirectional(stream, ct));
-                }
-                else
-                {
-                    DispatchBidirectional(stream, ct);
-                }
-            }
-            else
-            {
-                _backgroundTasks.Enter();
-                _backgroundTasks.Consume(HandleUnidirectionalStreamAsync(stream, ct));
-            }
+            RouteAcceptedStream(stream, ct);
 
             // On the loop's own thread this drain ends by itself: no datagram is read while it runs, so only streams
             // that already arrived are left. Moving to the pool there would post every later stream back to the loop.
@@ -417,6 +401,27 @@ internal sealed class Http3Connection
     {
         work.Enter();
         work.Consume(start());
+    }
+
+    private void RouteAcceptedStream(Http3QuicStream stream, CancellationToken ct)
+    {
+        if (stream.Type == QuicStreamType.Bidirectional)
+        {
+            if (_connection.OneThreadLoop is Titanium.Quic.ManagedQuicListener.OneThreadLoop loop
+                && !loop.IsCurrent)
+            {
+                loop.Post(() => DispatchBidirectional(stream, ct));
+            }
+            else
+            {
+                DispatchBidirectional(stream, ct);
+            }
+
+            return;
+        }
+
+        _backgroundTasks.Enter();
+        _backgroundTasks.Consume(HandleUnidirectionalStreamAsync(stream, ct));
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -598,41 +603,36 @@ internal sealed class Http3Connection
     ///     After the origin wrote a head the loop does not finish, today's relay takes the same
     ///     origin socket and every byte already read. The request is not sent again.
     /// </summary>
-    internal void HandoffOriginRelay(
-        Http3QuicStream stream,
-        TcpServerConnection origin,
-        string method,
-        string authority,
-        string path,
-        bool isHttps,
-        List<(string Name, string Value)> headers,
-        CancellationToken ct) =>
-        _backgroundTasks.Consume(RelayHandedOffOriginAsync(
-            stream, origin, method, authority, path, isHttps, headers, ct));
+    internal readonly record struct RelayHandoff(
+        Http3QuicStream Stream,
+        TcpServerConnection Origin,
+        string Method,
+        string Authority,
+        string Path,
+        bool IsHttps,
+        List<(string Name, string Value)> Headers,
+        CancellationToken Ct);
+
+    internal void HandoffOriginRelay(RelayHandoff request) =>
+        _backgroundTasks.Consume(RelayHandedOffOriginAsync(request));
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask RelayHandedOffOriginAsync(
-        Http3QuicStream stream,
-        TcpServerConnection origin,
-        string method,
-        string authority,
-        string path,
-        bool isHttps,
-        List<(string Name, string Value)> headers,
-        CancellationToken ct)
+    private async ValueTask RelayHandedOffOriginAsync(RelayHandoff request)
     {
+        var stream = request.Stream;
+        var headers = request.Headers;
         try
         {
             await Task.Yield();
             await Http3OriginBridge.ForwardOverTcpFlatAsync(
-                _endPoint, method, authority, path, isHttps, headers, smallBody: null,
-                _server, _logger, ct, _qpackContext, _clientConnection!, _authArgs,
+                _endPoint, request.Method, request.Authority, request.Path, request.IsHttps, headers, smallBody: null,
+                _server, _logger, request.Ct, _qpackContext, _clientConnection!, _authArgs,
                 stream, onSessionCreated: null, this,
-                preconnected: origin, skipOriginWrite: true);
+                preconnected: request.Origin, skipOriginWrite: true);
         }
         catch (OperationCanceledException)
         {
-            // The client or server cancelled the relay; teardown continues below.
+            // A cancelled relay is already torn down by its stream; nothing else to clean up here.
         }
         catch (Http3ConnectionException ex)
         {
@@ -648,7 +648,7 @@ internal sealed class Http3Connection
             }
             catch (Exception)
             {
-                // Best-effort teardown of the origin relay; the connection is already closing.
+                // The stream is already failing; abort errors must not hide the origin failure.
             }
         }
         finally

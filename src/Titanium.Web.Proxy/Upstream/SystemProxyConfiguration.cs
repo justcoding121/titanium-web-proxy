@@ -97,38 +97,45 @@ internal sealed class SystemProxyConfiguration
         foreach (var rawEntry in value.Split(';'))
         {
             var entry = rawEntry.Trim();
-            if (entry.Length == 0) continue;
-
-            var equals = entry.IndexOf('=');
-            if (equals < 0)
-            {
-                if (!TryParseAuthority(entry, out var host, out var port)) continue;
-                result.Add((ExternalProxyProtocol.Http, SystemProxyCandidate.Create(host, port)));
-                result.Add((ExternalProxyProtocol.Https, SystemProxyCandidate.Create(host, port)));
-                continue;
-            }
-
-            var scheme = entry[..equals].Trim();
-            if (!TryParseAuthority(entry[(equals + 1)..].Trim(), out var proxyHost, out var proxyPort)) continue;
-
-            var (protocol, proxyType) = scheme.ToLowerInvariant() switch
-            {
-                "http" or "ws" or "ftp" => (ExternalProxyProtocol.Http, ExternalProxyType.Http),
-                "https" or "wss" => (ExternalProxyProtocol.Https, ExternalProxyType.Http),
-                "socks" or "socks5" or "socks5h" => (ExternalProxyProtocol.Http, ExternalProxyType.Socks5),
-                "socks4" => (ExternalProxyProtocol.Http, ExternalProxyType.Socks4),                _ => (ExternalProxyProtocol.None, ExternalProxyType.Http),
-            };
-
-            if (protocol == ExternalProxyProtocol.None) continue;
-            result.Add((protocol, SystemProxyCandidate.Create(proxyHost, proxyPort, proxyType)));
-
-            // A SOCKS entry serves both HTTP and HTTPS destinations: the SOCKS hop carries either.
-            if (proxyType is ExternalProxyType.Socks4 or ExternalProxyType.Socks5)
-                result.Add((ExternalProxyProtocol.Https, SystemProxyCandidate.Create(proxyHost, proxyPort, proxyType)));
+            if (entry.Length > 0) AddProxyListEntry(entry, result);
         }
 
         return result;
     }
+
+    private static void AddProxyListEntry(string entry,
+        List<(ExternalProxyProtocol, SystemProxyCandidate)> result)
+    {
+        var equals = entry.IndexOf('=');
+        if (equals < 0)
+        {
+            if (!TryParseAuthority(entry, out var host, out var port)) return;
+            result.Add((ExternalProxyProtocol.Http, SystemProxyCandidate.Create(host, port)));
+            result.Add((ExternalProxyProtocol.Https, SystemProxyCandidate.Create(host, port)));
+            return;
+        }
+
+        var scheme = entry[..equals].Trim();
+        if (!TryParseAuthority(entry[(equals + 1)..].Trim(), out var proxyHost, out var proxyPort)) return;
+
+        var (protocol, proxyType) = MapScheme(scheme.ToLowerInvariant());
+        if (protocol == ExternalProxyProtocol.None) return;
+        result.Add((protocol, SystemProxyCandidate.Create(proxyHost, proxyPort, proxyType)));
+
+        // A SOCKS entry serves both HTTP and HTTPS destinations: the SOCKS hop carries either.
+        if (proxyType is ExternalProxyType.Socks4 or ExternalProxyType.Socks5)
+            result.Add((ExternalProxyProtocol.Https, SystemProxyCandidate.Create(proxyHost, proxyPort, proxyType)));
+    }
+
+    private static (ExternalProxyProtocol Protocol, ExternalProxyType ProxyType) MapScheme(string scheme) =>
+        scheme switch
+        {
+            "http" or "ws" or "ftp" => (ExternalProxyProtocol.Http, ExternalProxyType.Http),
+            "https" or "wss" => (ExternalProxyProtocol.Https, ExternalProxyType.Http),
+            "socks" or "socks5" or "socks5h" => (ExternalProxyProtocol.Http, ExternalProxyType.Socks5),
+            "socks4" => (ExternalProxyProtocol.Http, ExternalProxyType.Socks4),
+            _ => (ExternalProxyProtocol.None, ExternalProxyType.Http),
+        };
 
     /// <summary>
     ///     Splits <c>host:port</c>, <c>[v6]:port</c>, or a bare host (using the scheme default port).

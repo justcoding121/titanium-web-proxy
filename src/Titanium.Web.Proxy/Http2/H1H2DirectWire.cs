@@ -119,7 +119,7 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
         _error = null;
         if (_fallbackBody != null)
         {
-            ArrayPool<byte>.Shared.Return(_fallbackBody);
+            Http2WireBufferPool.Shared.Return(_fallbackBody);
             _fallbackBody = null;
         }
     }
@@ -128,13 +128,13 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
     {
         if (_wire != null)
         {
-            ArrayPool<byte>.Shared.Return(_wire);
+            Http2WireBufferPool.Shared.Return(_wire);
             _wire = null;
         }
 
         if (_fallbackBody != null)
         {
-            ArrayPool<byte>.Shared.Return(_fallbackBody);
+            Http2WireBufferPool.Shared.Return(_fallbackBody);
             _fallbackBody = null;
         }
 
@@ -450,11 +450,11 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
         var need = _fallbackLength + data.Length;
         if (_fallbackBody == null || _fallbackBody.Length < need)
         {
-            var grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, 256));
+            var grown = Http2WireBufferPool.Shared.Rent(Math.Max(need, 256));
             if (_fallbackBody != null)
             {
                 _fallbackBody.AsSpan(0, _fallbackLength).CopyTo(grown);
-                ArrayPool<byte>.Shared.Return(_fallbackBody);
+                Http2WireBufferPool.Shared.Return(_fallbackBody);
             }
 
             _fallbackBody = grown;
@@ -468,11 +468,11 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
     {
         if (_wire != null && _wire.Length >= need)
             return;
-        var grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, 256));
+        var grown = Http2WireBufferPool.Shared.Rent(Math.Max(need, 256));
         if (_wire != null)
         {
             _wire.AsSpan(0, _length).CopyTo(grown);
-            ArrayPool<byte>.Shared.Return(_wire);
+            Http2WireBufferPool.Shared.Return(_wire);
         }
 
         _wire = grown;

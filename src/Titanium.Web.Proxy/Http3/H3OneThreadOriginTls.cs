@@ -97,21 +97,14 @@ internal sealed class H3OneThreadOriginTls : IDisposable
             return null;
         }
 
+        return AttachDetached(origin, detach);
+    }
+
+    private static H3OneThreadOriginTls? AttachDetached(TcpServerConnection origin, TlsStreamDetach detach)
+    {
         byte[] cipherTail = detach.CiphertextTail.IsEmpty ? [] : detach.CiphertextTail.ToArray();
         byte[] plainTail = detach.PlaintextTail.IsEmpty ? [] : detach.PlaintextTail.ToArray();
-        byte[] drained = [];
-        Stream transport = detach.Transport;
-        if (transport is LinuxIoUringStream uring)
-        {
-            uring.ReleaseRegistrationForHandoff(out drained);
-            transport = new NetworkStream(origin.TcpSocket, ownsSocket: false);
-        }
-        else if (transport is LinuxEpollStream epoll)
-        {
-            epoll.ReleaseRegistrationForHandoff();
-            transport = new NetworkStream(origin.TcpSocket, ownsSocket: false);
-        }
-
+        Stream transport = DetachTransport(origin, detach, out byte[] drained);
         int combined = cipherTail.Length + drained.Length;
         if (combined > CipherCapacity || plainTail.Length > TlsRecordProtector.MaxPlaintext)
         {
@@ -151,6 +144,25 @@ internal sealed class H3OneThreadOriginTls : IDisposable
         }
 
         return state;
+    }
+
+    private static Stream DetachTransport(TcpServerConnection origin, TlsStreamDetach detach, out byte[] drained)
+    {
+        drained = [];
+        Stream transport = detach.Transport;
+        if (transport is LinuxIoUringStream uring)
+        {
+            uring.ReleaseRegistrationForHandoff(out drained);
+            return new NetworkStream(origin.TcpSocket, ownsSocket: false);
+        }
+
+        if (transport is LinuxEpollStream epoll)
+        {
+            epoll.ReleaseRegistrationForHandoff();
+            return new NetworkStream(origin.TcpSocket, ownsSocket: false);
+        }
+
+        return transport;
     }
 
     internal bool TryProtectRequest(ReadOnlySpan<byte> plaintext)
@@ -255,12 +267,32 @@ internal sealed class H3OneThreadOriginTls : IDisposable
                 return -1;
             }
 
-            CompactCipher();
-            if (_cipher is null || _cipherLength >= _cipher.Length)
+            int filled = FillCipher(socket);
+            if (filled == 1)
             {
-                return _plainLength > _plainOffset ? DrainPlain(destination) : -1;
+                continue;
             }
 
+            if (filled == 0)
+            {
+                return 0;
+            }
+
+            return _plainLength > _plainOffset ? DrainPlain(destination) : -1;
+        }
+    }
+
+    /// <summary>Returns 1 when bytes were appended, 0 when the socket would block, 2 when the buffer is full, and -1 on close or error.</summary>
+    private int FillCipher(Socket socket)
+    {
+        CompactCipher();
+        if (_cipher is null || _cipherLength >= _cipher.Length)
+        {
+            return 2;
+        }
+
+        while (true)
+        {
             int read = socket.Receive(_cipher.AsSpan(_cipherLength), SocketFlags.None, out var error);
             if (error is SocketError.WouldBlock or SocketError.IOPending)
             {
@@ -275,10 +307,11 @@ internal sealed class H3OneThreadOriginTls : IDisposable
             if (error != SocketError.Success || read == 0)
             {
                 _closed = true;
-                return _plainLength > _plainOffset ? DrainPlain(destination) : -1;
+                return -1;
             }
 
             _cipherLength += read;
+            return 1;
         }
     }
 
@@ -310,30 +343,13 @@ internal sealed class H3OneThreadOriginTls : IDisposable
                 return false;
             }
 
-            CompactCipher();
-            if (_cipher is null || _cipherLength >= _cipher.Length)
-            {
-                return true;
-            }
-
-            int read = socket.Receive(_cipher.AsSpan(_cipherLength), SocketFlags.None, out var error);
-            if (error is SocketError.WouldBlock or SocketError.IOPending)
-            {
-                return true;
-            }
-
-            if (error == SocketError.Interrupted)
+            int filled = FillCipher(socket);
+            if (filled == 1)
             {
                 continue;
             }
 
-            if (error != SocketError.Success || read == 0)
-            {
-                _closed = true;
-                return false;
-            }
-
-            _cipherLength += read;
+            return filled != -1;
         }
     }
 

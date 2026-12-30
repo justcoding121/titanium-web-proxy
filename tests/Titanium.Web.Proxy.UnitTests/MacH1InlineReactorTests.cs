@@ -1008,8 +1008,8 @@ public class MacH1InlineReactorTests
         Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 4, out var reactor));
         try
         {
-            Assert.AreEqual(0, reactor!.AcceptShardIndex, "one shard accepts for the whole reactor");
-            Assert.AreEqual(4, reactor.ShardCount);
+            Assert.AreEqual(0, MacH1InlineReactor.AcceptShardIndex, "one shard accepts for the whole reactor");
+            Assert.AreEqual(4, reactor!.ShardCount);
         }
         finally
         {

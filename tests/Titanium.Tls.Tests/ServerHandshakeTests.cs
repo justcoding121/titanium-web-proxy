@@ -299,6 +299,80 @@ public sealed class ServerHandshakeTests
         Assert.AreEqual(TlsEngineState.Connected, server.State);
     }
 
+    [TestMethod]
+    public void PskIdentitiesMatchAcrossTicketAgeChangesOnly()
+    {
+        byte[] identity = [1, 2, 3];
+        byte[] other = [1, 2, 4];
+        Assert.IsTrue(TlsEngine.SamePskIdentities(PskIdentityList((identity, 100)), PskIdentityList((identity, 2_000))));
+        Assert.IsFalse(TlsEngine.SamePskIdentities(PskIdentityList((identity, 100)), PskIdentityList((other, 100))));
+        Assert.IsFalse(TlsEngine.SamePskIdentities(PskIdentityList((identity, 100)), PskIdentityList((identity, 100), (other, 100))));
+        Assert.IsFalse(TlsEngine.SamePskIdentities([0, 5, 1], [0, 5, 1]));
+        Assert.IsFalse(TlsEngine.SamePskIdentities([0, 3, 0, 5, 1, 2, 3], [0, 3, 0, 5, 1, 2, 3]));
+        Assert.IsFalse(TlsEngine.SamePskIdentities([0, 7, 0, 3, 1, 2, 3], [0, 7, 0, 3, 1, 2, 3]));
+    }
+
+    private static byte[] PskIdentityList(params (byte[] Identity, uint Age)[] entries)
+    {
+        var list = new System.Collections.Generic.List<byte>();
+        foreach ((byte[] identity, uint age) in entries)
+        {
+            list.Add((byte)(identity.Length >> 8));
+            list.Add((byte)identity.Length);
+            list.AddRange(identity);
+            list.Add((byte)(age >> 24));
+            list.Add((byte)(age >> 16));
+            list.Add((byte)(age >> 8));
+            list.Add((byte)age);
+        }
+
+        var body = new System.Collections.Generic.List<byte> { (byte)(list.Count >> 8), (byte)list.Count };
+        body.AddRange(list);
+        return body.ToArray();
+    }
+
+    [TestMethod]
+    public void HelloRetryAcceptsTicketAgeUpdatedInTheSecondHello()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = 1_000 };
+        var cache = new MemoryTlsSessionCache();
+        using HandshakePair seed = Complete(certificate, tickets, cache, clientClock: 1_000, serverClock: 1_000);
+        Assert.AreEqual(TlsEngineState.Connected, seed.Server.State);
+
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = 1_001 };
+        using var server = new TlsEngine(TlsRole.Server) { UnixTimeSeconds = 1_001 };
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection
+        {
+            Certificate = certificate,
+            Tickets = tickets,
+            Groups = [NamedGroup.Secp256r1],
+        }, output);
+        Assert.IsTrue(IsHelloRetryRequest(output));
+
+        // RFC 8446 section 4.1.2 allows the retry to update obfuscated_ticket_age.
+        client.UnixTimeSeconds = 1_002;
+        client.Advance(output.Bytes.ToArray(), out _, output);
+        Assert.AreNotEqual(TlsEngineState.Closed, client.State, "client: " + Convert.ToHexString(output.Bytes.ToArray()));
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        Assert.AreNotEqual(TlsEngineState.Closed, server.State, "server: " + Convert.ToHexString(output.Bytes.ToArray()));
+        Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+        Assert.IsTrue(server.IsResumption, "the server did not resume the retried handshake");
+
+        client.Advance(output.Bytes.ToArray(), out _, output);
+        if (client.State == TlsEngineState.WaitCertificateDecision)
+        {
+            client.Resume(true, output);
+        }
+
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        Assert.AreEqual(TlsEngineState.Connected, client.State);
+        Assert.AreEqual(TlsEngineState.Connected, server.State);
+    }
+
     [DataTestMethod]
     [DataRow((ushort)0x001D)]
     [DataRow((ushort)0x0017)]

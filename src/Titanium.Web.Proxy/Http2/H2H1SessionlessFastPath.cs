@@ -340,9 +340,9 @@ internal static partial class H2H1SessionlessFastPath
                     throw new IOException("HTTP/1 origin request was not encoded.");
                 if (wire.Length < wireLen + body.Length)
                 {
-                    var bigger = ArrayPool<byte>.Shared.Rent(wireLen + body.Length);
+                    var bigger = Http2WireBufferPool.Shared.Rent(wireLen + body.Length);
                     wire.AsSpan(0, wireLen).CopyTo(bigger);
-                    ArrayPool<byte>.Shared.Return(wire);
+                    Http2WireBufferPool.Shared.Return(wire);
                     wire = bigger;
                 }
 
@@ -487,7 +487,7 @@ internal static partial class H2H1SessionlessFastPath
                             throw coldChunk.Error;
                         }
 
-                        ArrayPool<byte>.Shared.Return(wire);
+                        Http2WireBufferPool.Shared.Return(wire);
                         wire = null;
                         closeOrigin = !pumpTask.IsCompletedSuccessfully
                             || !coldChunk.CanPool
@@ -572,7 +572,7 @@ internal static partial class H2H1SessionlessFastPath
                 {
                     bytesOut = sentBytes;
                     responseStarted = true;
-                    ArrayPool<byte>.Shared.Return(wire);
+                    Http2WireBufferPool.Shared.Return(wire);
                     wire = null;
                     closeOrigin = !canPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
                     _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
@@ -602,7 +602,7 @@ internal static partial class H2H1SessionlessFastPath
                     throw cold.Error;
                 }
 
-                ArrayPool<byte>.Shared.Return(wire);
+                Http2WireBufferPool.Shared.Return(wire);
                 wire = null;
                 closeOrigin = !cold.CanPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
                 break;
@@ -666,7 +666,7 @@ internal static partial class H2H1SessionlessFastPath
             state.SessionlessBody?.Return();
             state.SessionlessBody = null;
             if (wire != null)
-                ArrayPool<byte>.Shared.Return(wire);
+                Http2WireBufferPool.Shared.Return(wire);
             if (origin != null)
                 _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
             if (destId != null)
@@ -885,7 +885,7 @@ internal static partial class H2H1SessionlessFastPath
     {
         using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
             headers.IsChunked, headers.ContentLength);
-        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var buffer = Http2WireBufferPool.Shared.Rent(16 * 1024);
         try
         {
             while (true)
@@ -896,7 +896,7 @@ internal static partial class H2H1SessionlessFastPath
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            Http2WireBufferPool.Shared.Return(buffer);
         }
 
         await limited.Finish().ConfigureAwait(false);
@@ -929,7 +929,7 @@ internal static partial class H2H1SessionlessFastPath
             EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
             using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
                 headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
-            var buffer = ArrayPool<byte>.Shared.Rent(readCap);
+            var buffer = Http2WireBufferPool.Shared.Rent(readCap);
             try
             {
                 while (true)
@@ -951,7 +951,7 @@ internal static partial class H2H1SessionlessFastPath
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                Http2WireBufferPool.Shared.Return(buffer);
             }
 
             await limited.Finish().ConfigureAwait(false);
@@ -984,7 +984,7 @@ internal static partial class H2H1SessionlessFastPath
         if (firstPayload == 0)
         {
             EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
-            var plain = ArrayPool<byte>.Shared.Rent(wire);
+            var plain = Http2WireBufferPool.Shared.Rent(wire);
             try
             {
                 sent += await WriteLengthBodyAsync(origin, connectionState, streamId, state, headers.ContentLength, aligned,
@@ -993,13 +993,13 @@ internal static partial class H2H1SessionlessFastPath
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(plain);
+                Http2WireBufferPool.Shared.Return(plain);
             }
 
             return sent;
         }
 
-        var framed = ArrayPool<byte>.Shared.Rent(Math.Max(headFrames + 9 + firstPayload, wire));
+        var framed = Http2WireBufferPool.Shared.Rent(Math.Max(headFrames + 9 + firstPayload, wire));
         try
         {
             var headWritten = WriteHeaderFrames(framed, block.AsSpan(0, hpackLength), endStream: false, maxFrame, streamId);
@@ -1009,7 +1009,7 @@ internal static partial class H2H1SessionlessFastPath
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(framed);
+            Http2WireBufferPool.Shared.Return(framed);
         }
 
         return sent;
@@ -1213,7 +1213,7 @@ internal static partial class H2H1SessionlessFastPath
             Enqueued = false;
             if (Buffer == null && ownsBuffer)
             {
-                Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(rentBytes, 1));
+                Buffer = Http2WireBufferPool.Shared.Rent(Math.Max(rentBytes, 1));
                 Interlocked.Increment(ref bulkSlotRents);
             }
         }
@@ -1272,7 +1272,7 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (!ownsBuffer || Buffer == null)
                 return;
-            ArrayPool<byte>.Shared.Return(Buffer);
+            Http2WireBufferPool.Shared.Return(Buffer);
             Buffer = null;
             Interlocked.Increment(ref bulkSlotReturns);
         }
@@ -1554,7 +1554,7 @@ internal static partial class H2H1SessionlessFastPath
         var path = decoded.PathSpan;
         var authority = decoded.AuthoritySpan;
         var cap = method.Length + path.Length + authority.Length + decoded.LineLength + body.Length + reserveTail + 96;
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(cap, 128));
+        var buffer = Http2WireBufferPool.Shared.Rent(Math.Max(cap, 128));
         var written = 0;
         written += Encoding.ASCII.GetBytes(method, buffer.AsSpan(written));
         buffer[written++] = (byte)' ';
@@ -1620,15 +1620,15 @@ internal static partial class H2H1SessionlessFastPath
                 clientIp, trusted, decoded.Authority, authority.Length > 0);
             if (!requestPatch.IsEmpty)
             {
-                var dest = ArrayPool<byte>.Shared.Rent(headLength + requestPatch.EstimateExtra() + body.Length + 32);
+                var dest = Http2WireBufferPool.Shared.Rent(headLength + requestPatch.EstimateExtra() + body.Length + 32);
                 var spliced = requestPatch.Write(dest, buffer.AsSpan(0, headLength), headLength, body, body.Length, 0);
                 if (spliced >= 0)
                 {
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    Http2WireBufferPool.Shared.Return(buffer);
                     return new Wired { Buffer = dest, Length = spliced, ResponsePatch = responsePatch };
                 }
 
-                ArrayPool<byte>.Shared.Return(dest);
+                Http2WireBufferPool.Shared.Return(dest);
             }
         }
 
@@ -1636,9 +1636,9 @@ internal static partial class H2H1SessionlessFastPath
         {
             if (buffer.Length < written + body.Length)
             {
-                var bigger = ArrayPool<byte>.Shared.Rent(written + body.Length);
+                var bigger = Http2WireBufferPool.Shared.Rent(written + body.Length);
                 buffer.AsSpan(0, written).CopyTo(bigger);
-                ArrayPool<byte>.Shared.Return(buffer);
+                Http2WireBufferPool.Shared.Return(buffer);
                 buffer = bigger;
             }
 
@@ -1677,7 +1677,7 @@ internal static partial class H2H1SessionlessFastPath
             return block;
 
         var start = length;
-        grown = ArrayPool<byte>.Shared.Rent(length + 96);
+        grown = Http2WireBufferPool.Shared.Rent(length + 96);
         if (length > 0)
             block.AsSpan(0, length).CopyTo(grown);
         if (!TryAppendClientAltSvc(connectionState, grown, ref length))
@@ -1688,7 +1688,7 @@ internal static partial class H2H1SessionlessFastPath
     private static void ReturnAltSvc(byte[]? grown)
     {
         if (grown != null)
-            ArrayPool<byte>.Shared.Return(grown);
+            Http2WireBufferPool.Shared.Return(grown);
     }
 
     private static bool TryAppendClientAltSvc(Http2ConnectionState connectionState, Span<byte> hpackRoom, ref int length)
@@ -1748,11 +1748,11 @@ internal static partial class H2H1SessionlessFastPath
         // response. Sizing one buffer for head + body up front would either over-rent (and leave the shared
         // pool's 64 KiB bucket) or have to guess the HPACK length before parsing.
         var hpackCap = Math.Min(unread + 64, 16 * 1024);
-        var buf = ArrayPool<byte>.Shared.Rent(9 + hpackCap);
+        var buf = Http2WireBufferPool.Shared.Rent(9 + hpackCap);
         var head = H2H1HpackResponseReader.TryParseInline(origin.Stream.UnreadSpan, responsePatch, buf, 9, hpackCap);
         if (head.Kind != H2H1HpackResponseReader.InlineKind.Ok)
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
@@ -1761,7 +1761,7 @@ internal static partial class H2H1SessionlessFastPath
             || (method == "HEAD" && head.ContentLength > 0)
             || (headOnly && head.ContentLength > 0 && method != "HEAD"))
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
@@ -1769,14 +1769,14 @@ internal static partial class H2H1SessionlessFastPath
         if (!TryAppendClientAltSvc(connectionState, buf.AsSpan(9, hpackCap), ref hpackLen)
             || hpackLen > maxFrame)
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
         var bodyLen = headOnly ? 0 : (int)head.ContentLength;
         if (bodyLen > CoalescedResponseBytes || unread - head.Consumed < bodyLen)
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
@@ -1786,22 +1786,22 @@ internal static partial class H2H1SessionlessFastPath
         {
             // A header block big enough to push the framed response past one pooled bucket: stream the body
             // instead, so this path never rents from the large-object heap.
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
         if (total > buf.Length)
         {
             // Re-rent once for the exact framed size rather than sizing every call for the worst case.
-            var exact = ArrayPool<byte>.Shared.Rent(total);
+            var exact = Http2WireBufferPool.Shared.Rent(total);
             buf.AsSpan(0, 9 + hpackLen).CopyTo(exact);
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             buf = exact;
         }
 
         if (bodyLen > 0 && !TryReserveResponse(connectionState, state, bodyLen))
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            Http2WireBufferPool.Shared.Return(buf);
             return false;
         }
 
@@ -1914,7 +1914,7 @@ internal static partial class H2H1SessionlessFastPath
         if (total > MaxCoalescedFrameBytes)
             return null;
 
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(total, 9));
+        var buffer = Http2WireBufferPool.Shared.Rent(Math.Max(total, 9));
 
         var offset = 0;
         var cursor = 0;
@@ -2055,7 +2055,7 @@ internal static partial class H2H1SessionlessFastPath
         if (maxFrame < 16384)
             maxFrame = 16384;
         var frames = Math.Max(1, (block.Length + maxFrame - 1) / maxFrame);
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(block.Length + (9 * frames), 9));
+        var buffer = Http2WireBufferPool.Shared.Rent(Math.Max(block.Length + (9 * frames), 9));
         length = WriteHeaderFrames(buffer, block, endStream, maxFrame, streamId);
         return buffer;
     }
@@ -2295,7 +2295,7 @@ internal sealed class H2H1InboundBody
         }
 
         _declared = declared < 0 ? 0 : declared;
-        _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(_declared, 1));
+        _buffer = Http2WireBufferPool.Shared.Rent(Math.Max(_declared, 1));
     }
 
     internal static H2H1InboundBody OpenStream() => new(0, streaming: true, chunked: true);
@@ -2377,7 +2377,7 @@ internal sealed class H2H1InboundBody
         }
 
         if (_buffer.Length > 0 && Interlocked.Exchange(ref _declaredReturned, 1) == 0)
-            ArrayPool<byte>.Shared.Return(_buffer);
+            Http2WireBufferPool.Shared.Return(_buffer);
     }
 
     /// <summary>Writes batches already queued. Does not wait for the HTTP/2 stream to end.</summary>
@@ -2550,8 +2550,8 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
 {
     /// <inheritdoc />
     public bool RetainsHeaderBuffers => false;
-    private byte[] _lines = ArrayPool<byte>.Shared.Rent(256);
-    private byte[] _pseudo = ArrayPool<byte>.Shared.Rent(128);
+    private byte[] _lines = Http2WireBufferPool.Shared.Rent(256);
+    private byte[] _pseudo = Http2WireBufferPool.Shared.Rent(128);
     private int _pseudoLength;
     public string Method { get; private set; } = string.Empty;
     public string Path => PathLength == 0 ? string.Empty : Encoding.UTF8.GetString(_pseudo, PathOffset, PathLength);
@@ -2715,9 +2715,9 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
     {
         if (_pseudo.Length - _pseudoLength < value.Length)
         {
-            var next = ArrayPool<byte>.Shared.Rent(Math.Max(_pseudo.Length * 2, _pseudoLength + value.Length));
+            var next = Http2WireBufferPool.Shared.Rent(Math.Max(_pseudo.Length * 2, _pseudoLength + value.Length));
             _pseudo.AsSpan(0, _pseudoLength).CopyTo(next);
-            ArrayPool<byte>.Shared.Return(_pseudo);
+            Http2WireBufferPool.Shared.Return(_pseudo);
             _pseudo = next;
         }
 
@@ -2745,9 +2745,9 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
         var need = name.Length + value.Length + 4;
         if (_lines.Length - LineLength < need)
         {
-            var next = ArrayPool<byte>.Shared.Rent(Math.Max(_lines.Length * 2, LineLength + need));
+            var next = Http2WireBufferPool.Shared.Rent(Math.Max(_lines.Length * 2, LineLength + need));
             _lines.AsSpan(0, LineLength).CopyTo(next);
-            ArrayPool<byte>.Shared.Return(_lines);
+            Http2WireBufferPool.Shared.Return(_lines);
             _lines = next;
         }
 

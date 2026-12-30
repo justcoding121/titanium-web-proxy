@@ -282,7 +282,7 @@ public sealed class WpadDiscoveryClient
                 var read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
                 if (read == 0) break;
                 if (buffer.Length + read > maxBytes) return null;
-                buffer.Write(chunk, 0, read);
+                await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
             }
 
             return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);

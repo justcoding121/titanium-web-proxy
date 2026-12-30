@@ -45,19 +45,27 @@ internal static class DecryptFailureLearning
     /// </summary>
     internal static DecryptFailureBypassReason? ClassifyOriginTlsFailure(Exception? error)
     {
-        if (error == null || AlpnNegotiation.IsAlpnNegotiationFailure(error))
+        if (error == null || AlpnNegotiation.IsAlpnNegotiationFailure(error)
+            || HasSocketFailure(error) || HasLocalNonCertificateAlert(error))
             return null;
 
-        // Prefer not to learn pure connectivity failures.
+        return ClassifyTlsFailure(error);
+    }
+
+    // Prefer not to learn pure connectivity failures.
+    private static bool HasSocketFailure(Exception error)
+    {
         for (Exception? e = error; e != null; e = e.InnerException)
         {
             if (e is SocketException)
-                return null;
+                return true;
         }
 
-        if (HasLocalNonCertificateAlert(error))
-            return null;
+        return false;
+    }
 
+    private static DecryptFailureBypassReason? ClassifyTlsFailure(Exception error)
+    {
         var sawAuthenticationFailure = false;
         for (Exception? e = error; e != null; e = e.InnerException)
         {

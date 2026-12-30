@@ -283,11 +283,11 @@ internal sealed class Http2DeferredOutboundData
                     && last.PayloadLength + payloadLength <= CoalesceTarget)
                 {
                     var combined = last.PayloadLength + payloadLength;
-                    var merged = ArrayPool<byte>.Shared.Rent(combined);
+                    var merged = Http2WireBufferPool.Shared.Rent(combined);
                     last.Rented.AsSpan(last.Offset, last.PayloadLength).CopyTo(merged);
                     rented.AsSpan(offset, payloadLength).CopyTo(merged.AsSpan(last.PayloadLength));
-                    ArrayPool<byte>.Shared.Return(last.Rented);
-                    ArrayPool<byte>.Shared.Return(rented);
+                    Http2WireBufferPool.Shared.Return(last.Rented);
+                    Http2WireBufferPool.Shared.Return(rented);
                     lastNode.Value = new PendingFrame(merged, 0, combined, endStream: false);
                     NoteQueuedBytes(streamId, payloadLength, streamQueuedBytes);
                     return true;
@@ -352,7 +352,7 @@ internal sealed class Http2DeferredOutboundData
         {
             var frame = q.First!.Value;
             q.RemoveFirst();
-            ArrayPool<byte>.Shared.Return(frame.Rented);
+            Http2WireBufferPool.Shared.Return(frame.Rented);
         }
     }
 
@@ -411,7 +411,7 @@ internal sealed class Http2DeferredOutboundData
                     q.RemoveFirst();
                     EnqueueDataFrame(writer, streamId, ReadOnlySpan<byte>.Empty, pending.EndStream);
                     wrote = true;
-                    ArrayPool<byte>.Shared.Return(pending.Rented);
+                    Http2WireBufferPool.Shared.Return(pending.Rented);
                     if (pending.EndStream)
                     {
                         // Sender is finished. Do not refill its stream window.
@@ -484,7 +484,7 @@ internal sealed class Http2DeferredOutboundData
                 else
                 {
                     if (!handedOff)
-                        ArrayPool<byte>.Shared.Return(pending.Rented);
+                        Http2WireBufferPool.Shared.Return(pending.Rented);
                     if (endStreamNow)
                         NoteEndStream(streamId, onEndStreamQueued, ref endedStreams);
                     else if (q.Count == 0)
@@ -581,7 +581,7 @@ internal sealed class Http2DeferredOutboundData
         bool endStream)
     {
         var total = 9 + payload.Length;
-        var rented = ArrayPool<byte>.Shared.Rent(total);
+        var rented = Http2WireBufferPool.Shared.Rent(total);
         Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
             endStream ? Http2FrameFlag.EndStream : 0, streamId);
         payload.CopyTo(rented.AsSpan(9));

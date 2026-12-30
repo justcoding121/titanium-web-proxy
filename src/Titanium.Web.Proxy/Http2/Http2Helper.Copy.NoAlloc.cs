@@ -162,7 +162,7 @@ internal partial class Http2Helper
         Stream output)
     {
         var wireLen = 9 + payload.Length;
-        var rentedFrame = ArrayPool<byte>.Shared.Rent(wireLen);
+        var rentedFrame = Http2WireBufferPool.Shared.Rent(wireLen);
         Http2FrameHeader.Write(rentedFrame, payload.Length, Http2FrameType.Data,
             endStreamFlag ? Http2FrameFlag.EndStream : 0, wireStreamId);
         payload.CopyTo(rentedFrame.AsSpan(9));
@@ -226,7 +226,7 @@ internal partial class Http2Helper
         CopyDrainHooks hooks,
         bool towardServer)
     {
-        if (originReceiveLeg != null || dedicatedWriter == null || wireStreamId != streamId
+        if (dedicatedWriter == null || wireStreamId != streamId
             || sendDeferred.PendingCount(wireStreamId) == 0)
             return;
 

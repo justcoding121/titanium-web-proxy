@@ -19,14 +19,14 @@ namespace Titanium.Web.Proxy.Http2
         {
             if (relay.IsCompleted)
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                Http2WireBufferPool.Shared.Return(rented);
                 return relay;
             }
 
             return relay.ContinueWith(
                 static (completed, state) =>
                 {
-                    ArrayPool<byte>.Shared.Return((byte[])state!);
+                    Http2WireBufferPool.Shared.Return((byte[])state!);
                     return completed;
                 },
                 rented,
@@ -62,7 +62,8 @@ namespace Titanium.Web.Proxy.Http2
 
         // Lost-wakeup guard: the peer's WINDOW_UPDATE is handled by the other frame loop and
         // may drain this queue between TryReservePartial and TryEnqueue. Re-drain once queued.
-        // Known gap (pre-existing, opt-in pool): a non-null origin leg skips redrain.
+        // Origin responses (originReceiveLeg != null) use the client stream id as the queue key
+        // (wireStreamId == dataStreamId), so they must redrain too; only a remapped wire id skips.
         private static void RedrainIfParked(
             Http2OriginRelayPool.OriginLeg? originReceiveLeg,
             Http2FrameWriter? dedicatedWriter,
@@ -75,7 +76,7 @@ namespace Titanium.Web.Proxy.Http2
             Func<SessionEventArgs, Task> onAfterResponse,
             ILogger logger)
         {
-            if (originReceiveLeg != null || dedicatedWriter == null || wireStreamId != dataStreamId
+            if (dedicatedWriter == null || wireStreamId != dataStreamId
                 || sendDeferred.PendingCount(wireStreamId) == 0)
                 return;
 
@@ -187,7 +188,7 @@ namespace Titanium.Web.Proxy.Http2
             Stream output)
         {
             var wireLen = 9 + payload.Length;
-            var rented = ArrayPool<byte>.Shared.Rent(wireLen);
+            var rented = Http2WireBufferPool.Shared.Rent(wireLen);
             Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
                 endStream ? Http2FrameFlag.EndStream : 0, wireStreamId);
             payload.CopyTo(rented.AsSpan(9));

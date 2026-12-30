@@ -2540,11 +2540,19 @@ internal partial class TcpConnectionFactory : IDisposable
             }
 
             var cached = connection.PoolBucket;
-            var result = cached != null && !cached.IsRemoved
-                ? PushAndConfirm(cached, connection)
-                : cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved
-                    ? PushAndConfirm(RememberBucket(connection, hot), connection)
-                    : PushCold(connection);
+            PoolPut result;
+            if (cached != null && !cached.IsRemoved)
+            {
+                result = PushAndConfirm(cached, connection);
+            }
+            else if (cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved)
+            {
+                result = PushAndConfirm(RememberBucket(connection, hot), connection);
+            }
+            else
+            {
+                result = PushCold(connection);
+            }
             if (result == PoolPut.Retry)
             {
                 continue;

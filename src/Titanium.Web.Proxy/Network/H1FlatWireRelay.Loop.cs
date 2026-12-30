@@ -117,7 +117,7 @@ internal static partial class H1FlatWireRelay
                         transparent.ForwardHost, port))
                     return false;
 
-                return ForwardTargetIsStable(server, endPoint, transparent) ||
+                return ForwardTargetIsStable(server, transparent) ||
                        Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy);
             }
 
@@ -593,11 +593,21 @@ internal static partial class H1FlatWireRelay
         ref TransparentLane lane)
     {
         var https = dest.UseHttps && !endPoint.ForwardCleartext;
-        var port = dest.Port == 0 ? (https ? 443 : 80) : dest.Port;
+        var port = dest.Port;
+        if (port == 0)
+        {
+            port = https ? 443 : 80;
+        }
         var prior = lane.Destination;
-        var upstream = lane.ClusterSuppliesHost
-            ? (https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy)
-            : prior.Upstream;
+        IExternalProxy? upstream;
+        if (lane.ClusterSuppliesHost)
+        {
+            upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+        }
+        else
+        {
+            upstream = prior.Upstream;
+        }
         var destination = new FlatDestination
         {
             Host = dest.Address,
@@ -653,7 +663,11 @@ internal static partial class H1FlatWireRelay
         var https = picked.UseHttps;
         if (endPoint is TransparentBaseProxyEndPoint { ForwardCleartext: true })
             https = false;
-        var port = picked.Port == 0 ? (https ? 443 : 80) : picked.Port;
+        var port = picked.Port;
+        if (port == 0)
+        {
+            port = https ? 443 : 80;
+        }
         var rewrite = BaseRewrite(server, head, mode);
         var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
 
@@ -1024,7 +1038,6 @@ internal static partial class H1FlatWireRelay
                         }
 
                         origin = recovery.Origin;
-                        ready = origin != null;
                     }
 
                     if (origin == null)
@@ -1193,8 +1206,13 @@ internal static partial class H1FlatWireRelay
 
         internal void Remember(TcpServerConnection? connection)
         {
-            var bucket = connection?.PoolBucket;
-            if (bucket == null || bucket.IsRemoved || connection == null)
+            if (connection == null)
+            {
+                return;
+            }
+
+            var bucket = connection.PoolBucket;
+            if (bucket == null || bucket.IsRemoved)
             {
                 return;
             }
@@ -1380,11 +1398,12 @@ internal static partial class H1FlatWireRelay
         FlatDestination destination,
         CancellationToken cancellationToken)
     {
-        if (origin != null && !origin.Stream.IsClosed && origin.Stream.UnreadCount > 0 && !HeadBoundary(origin.Stream.UnreadSpan))
+        if (origin != null && !origin.Stream.IsClosed && origin.Stream.UnreadCount > 0
+            && !HeadBoundary(origin.Stream.UnreadSpan)
+            && await FillUntilHeadAsync(origin.Stream, cancellationToken).ConfigureAwait(false)
+            && TryScanResponseHead(origin.Stream.UnreadSpan).Kind == H1FlatHeadKind.Ready)
         {
-            if (await FillUntilHeadAsync(origin.Stream, cancellationToken).ConfigureAwait(false)
-                && TryScanResponseHead(origin.Stream.UnreadSpan).Kind == H1FlatHeadKind.Ready)
-                return new OriginRecovery { Origin = origin };
+            return new OriginRecovery { Origin = origin };
         }
 
         var stale = origin == null || origin.Stream.IsClosed || origin.Stream.UnreadCount == 0;
@@ -2200,6 +2219,7 @@ internal static partial class H1FlatWireRelay
         }
         catch (ObjectDisposedException)
         {
+            // Disposed concurrently; cancellation is already complete.
         }
     }
 
@@ -2870,13 +2890,16 @@ internal static partial class H1FlatWireRelay
         if (mode == PolicyMode.Disabled || (uint)count <= (uint)limit)
             return false;
 
+        var status = isRequest ? "431" : "502";
+        if (mode == PolicyMode.Observe)
+            status = "passed";
         ProxyLog.LimitExceeded(
             server.Logger,
             LimitId.HeaderCount,
             mode,
             count,
             limit,
-            mode == PolicyMode.Observe ? "passed" : isRequest ? "431" : "502");
+            status);
         return mode == PolicyMode.Enforce;
     }
 
@@ -3084,7 +3107,9 @@ internal static partial class H1FlatWireRelay
             return false;
 
         var https = picked.UseHttps && !endPoint.ForwardCleartext;
-        var port = picked.Port == 0 ? (https ? 443 : 80) : picked.Port;
+        var port = picked.Port;
+        if (port == 0)
+            port = https ? 443 : 80;
         if (origin != null && (!string.Equals(hop.Host, picked.Address, StringComparison.OrdinalIgnoreCase) ||
                                 hop.Port != port || hop.OriginHttps != https))
         {
@@ -3093,9 +3118,15 @@ internal static partial class H1FlatWireRelay
             poolKey = null;
         }
 
-        var upstream = lane.ClusterSuppliesHost
-            ? (https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy)
-            : hop.Upstream;
+        IExternalProxy? upstream;
+        if (lane.ClusterSuppliesHost)
+        {
+            upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+        }
+        else
+        {
+            upstream = hop.Upstream;
+        }
         hop = new FlatDestination
         {
             Host = picked.Address,
@@ -3293,7 +3324,7 @@ internal static partial class H1FlatWireRelay
         return destinations.Count > 0;
     }
 
-    private static bool ForwardTargetIsStable(ProxyServer server, ProxyEndPoint endPoint, TransparentBaseProxyEndPoint transparent)
+    private static bool ForwardTargetIsStable(ProxyServer server, TransparentBaseProxyEndPoint transparent)
     {
         if (server.ReverseProxy?.Routes is not { Count: > 0 })
             return true;
@@ -3416,15 +3447,12 @@ internal static partial class H1FlatWireRelay
     internal static H1FlatRewrite BaseRewrite(ProxyServer server, H1FlatRequestHead head, H1FlatModeKind mode)
     {
         var rewrite = new H1FlatRewrite();
-        if (mode == H1FlatModeKind.Transparent)
+        if (mode == H1FlatModeKind.Transparent && !head.IsWebSocketUpgrade)
         {
             // A WebSocket upgrade must reach the origin with its own handshake fields intact: stripping
             // `Connection` or the hop-by-hop `Upgrade` token would turn it into an ordinary GET.
-            if (!head.IsWebSocketUpgrade)
-            {
-                rewrite.StripConnection = head.HasConnection && !(head.IsHttp10 && head.ConnectionKeepAlive);
-                rewrite.StripHopByHop = rewrite.StripConnection;
-            }
+            rewrite.StripConnection = head.HasConnection && !(head.IsHttp10 && head.ConnectionKeepAlive);
+            rewrite.StripHopByHop = rewrite.StripConnection;
         }
 
         // An HTTP/1.0 client must not force a fresh origin connection per request when the policy says

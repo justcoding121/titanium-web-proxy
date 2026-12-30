@@ -685,11 +685,11 @@ namespace Titanium.Web.Proxy.Http2
                         // hands this exact buffer to the frame writer (no second payload copy).
                         const int framePrefix = Http2FrameIntake.FrameHeaderPrefix;
                         var payloadRented = length > 0
-                            ? ArrayPool<byte>.Shared.Rent(framePrefix + length)
+                            ? Http2WireBufferPool.Shared.Rent(framePrefix + length)
                             : Array.Empty<byte>();
                         if (length > 0 && !await intake.ReadFramedPayloadAsync(payloadRented, length, cancellationToken))
                         {
-                            ArrayPool<byte>.Shared.Return(payloadRented);
+                            Http2WireBufferPool.Shared.Return(payloadRented);
                             await TrySendGracefulGoAwayAsync();
                             return;
                         }
@@ -706,7 +706,7 @@ namespace Titanium.Web.Proxy.Http2
                             // RFC 9113 §6.1: a padded frame needs the pad-length octet and padding no longer
                             // than the rest of the payload; anything else is a connection error.
                             if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: DATA frame padding exceeds the frame payload.", null, null));
                             await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input);
@@ -721,7 +721,7 @@ namespace Titanium.Web.Proxy.Http2
                         if (isClient && RequestHalfIsDead(compressedDataState))
                         {
                             if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             if (!dataEndStream && length > 0)
                                 await GrantStreamCreditAsync(creditStreamId, length);
                             if (dataEndStream && CloseOnClientEndStream(compressedDataState))
@@ -758,12 +758,12 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 var toEnqueue = forwardLength > 0
                                     ? payloadRented
-                                    : ArrayPool<byte>.Shared.Rent(1);
+                                    : Http2WireBufferPool.Shared.Rent(1);
                                 var ownedPayload = forwardLength > 0;
                                 if (!sendDeferred.TryEnqueue(wireStreamId, toEnqueue,
                                         forwardLength > 0 ? framePrefix : 0, forwardLength, dataEndStream))
                                 {
-                                    ArrayPool<byte>.Shared.Return(toEnqueue);
+                                    Http2WireBufferPool.Shared.Return(toEnqueue);
                                     if (ownedPayload)
                                         payloadRented = Array.Empty<byte>(); // already returned
                                     ReportException(logger, new ProxyHttpException(
@@ -780,7 +780,7 @@ namespace Titanium.Web.Proxy.Http2
                             }
 
                             if (length > 0 && payloadRented.Length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             var immediateCredit = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
                             if (immediateCredit > 0)
                                 await GrantStreamCreditAsync(creditStreamId, immediateCredit);
@@ -816,7 +816,7 @@ namespace Titanium.Web.Proxy.Http2
                             }
 
                             if (length > 0 && payloadRented.Length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
                             var fullImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, forwardLength);
                             if (fullImmediate > 0)
@@ -833,13 +833,14 @@ namespace Titanium.Web.Proxy.Http2
                             // copying the head, so the head is framed in place in the buffer that already holds
                             // it and the parked remainder drains with its own header stamped in place too.
                             var rem = forwardLength - reserved;
-                            var remainder = ArrayPool<byte>.Shared.Rent(framePrefix + rem);
+                            var remainder = Http2WireBufferPool.Shared.Rent(framePrefix + rem);
                             payloadRented.AsSpan(framePrefix + reserved, rem).CopyTo(remainder.AsSpan(framePrefix));
                             var parked = false;
                             if (!sendDeferred.TryEnqueue(wireStreamId, remainder, framePrefix, rem, dataEndStream))
                             {
-                                ArrayPool<byte>.Shared.Return(remainder);
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(remainder);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
+                                payloadRented = Array.Empty<byte>();
                                 ReportException(logger, new ProxyHttpException(
                                     DeferredDataQueueCapExceededMessage, null, null));
                                 await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
@@ -871,14 +872,14 @@ namespace Titanium.Web.Proxy.Http2
                             EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, true, wireStreamId,
                                 dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
                         }
                         else if (forwardLength == 0)
                         {
                             // Empty (or all-padding) non-END_STREAM DATA — nothing to forward.
                             if (length > 0)
-                                ArrayPool<byte>.Shared.Return(payloadRented);
+                                Http2WireBufferPool.Shared.Return(payloadRented);
                             var emptyImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
                             if (emptyImmediate > 0)
                                 await GrantStreamCreditAsync(creditStreamId, emptyImmediate);
@@ -889,7 +890,7 @@ namespace Titanium.Web.Proxy.Http2
                         }
                         else if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, framePrefix, forwardLength, dataEndStream))
                         {
-                            ArrayPool<byte>.Shared.Return(payloadRented);
+                            Http2WireBufferPool.Shared.Return(payloadRented);
                             ReportException(logger, new ProxyHttpException(
                                 DeferredDataQueueCapExceededMessage, null, null));
                             await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
@@ -929,10 +930,10 @@ namespace Titanium.Web.Proxy.Http2
                         compressedRelaySchemeOverride.Length > 0, pendingHeaderBlock != null);
                 if (unchangedHeaders)
                 {
-                    var rented = ArrayPool<byte>.Shared.Rent(Http2FrameIntake.FrameHeaderPrefix + length);
+                    var rented = Http2WireBufferPool.Shared.Rent(Http2FrameIntake.FrameHeaderPrefix + length);
                     if (!await intake.ReadFramedPayloadAsync(rented, length, cancellationToken))
                     {
-                        ArrayPool<byte>.Shared.Return(rented);
+                        Http2WireBufferPool.Shared.Return(rented);
                         await TrySendGracefulGoAwayAsync();
                         return;
                     }
@@ -1028,6 +1029,16 @@ namespace Titanium.Web.Proxy.Http2
                     await pendingOrigin;
                 }
 
+                // Revalidate after the dispatch/assignment awaits: the other frame loop may have removed
+                // the stream (END_STREAM or RST_STREAM) while this loop was suspended. A stale state must
+                // not fall through to raw forwarding as an open stream.
+                if (type == Http2FrameType.Data
+                    && !connectionState.Streams.TryGetValue(streamId, out existingStreamState))
+                {
+                    existingStreamState = null;
+                    args = null;
+                }
+
                 if (type == Http2FrameType.Data && existingStreamState == null)
                 {
                     // DATA is flow-controlled at the connection level even when it arrives
@@ -1083,7 +1094,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         if (length > 0)
                             Buffer.BlockCopy(directHeader, Http2FrameIntake.FrameHeaderPrefix, buffer, 0, length);
-                        ArrayPool<byte>.Shared.Return(directHeader);
+                        Http2WireBufferPool.Shared.Return(directHeader);
                         directHeader = null;
                     }
 
@@ -1190,12 +1201,12 @@ namespace Titanium.Web.Proxy.Http2
                                     fragment = new byte[fragmentLength];
                                     if (fragmentLength > 0)
                                         directHeader.AsSpan(Http2FrameIntake.FrameHeaderPrefix, fragmentLength).CopyTo(fragment);
-                                    ArrayPool<byte>.Shared.Return(directHeader);
+                                    Http2WireBufferPool.Shared.Return(directHeader);
                                     directHeader = null;
                                 }
                                 else
                                 {
-                                    fragment = ArrayPool<byte>.Shared.Rent(fragmentLength == 0 ? 1 : fragmentLength);
+                                    fragment = Http2WireBufferPool.Shared.Rent(fragmentLength == 0 ? 1 : fragmentLength);
                                     if (fragmentLength > 0)
                                         Buffer.BlockCopy(buffer, offset, fragment, 0, fragmentLength);
                                     pooledFragment = true;
@@ -1213,7 +1224,7 @@ namespace Titanium.Web.Proxy.Http2
                                 catch
                                 {
                                     if (pooledFragment)
-                                        ArrayPool<byte>.Shared.Return(fragment);
+                                        Http2WireBufferPool.Shared.Return(fragment);
                                     throw;
                                 }
 
@@ -1667,13 +1678,13 @@ namespace Titanium.Web.Proxy.Http2
                                 out int dataOff, out int dataLen);
                             if (dataLen > 0)
                             {
-                                var rented = ArrayPool<byte>.Shared.Rent(dataLen);
+                                var rented = Http2WireBufferPool.Shared.Rent(dataLen);
                                 Buffer.BlockCopy(buffer, dataOff, rented, 0, dataLen);
                                 // TryWrite only — never await on the frame loop (HOL for every stream
                                 // on this connection). Bound is large; full means the origin pump stalled.
                                 if (!synthState.InboundRequestBodyChannel.Writer.TryWrite((rented, dataLen)))
                                 {
-                                    ArrayPool<byte>.Shared.Return(rented);
+                                    Http2WireBufferPool.Shared.Return(rented);
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 bridge stream exceeded its bounded request-body buffer.",
                                         null, args));
@@ -2684,9 +2695,17 @@ namespace Titanium.Web.Proxy.Http2
                         && (errorCode == (int)Http2ErrorCode.NoError
                             || errorCode == (int)Http2ErrorCode.Cancel
                             || errorCode == (int)Http2ErrorCode.StreamClosed);
-                    if (benignOriginRst
-                        && connectionState.Streams.TryGetValue(streamId, out var absorbState))
+                    if (benignOriginRst)
                     {
+                        if (!connectionState.Streams.TryGetValue(streamId, out var absorbState))
+                        {
+                            // The response already closed and the other loop removed the stream; a late
+                            // benign cleanup RST must not be forwarded as an unexpected client reset.
+                            connectionState.ServerOutboundDeferred.CancelStream(streamId);
+                            connectionState.OriginRelayPool?.ReleaseStream(streamId);
+                            sendPacket = false;
+                            continue;
+                        }
                         // Absorb only when END_STREAM is already queued or handed to the writer.
                         // Headers alone are not a terminal frame; dropping the RST then leaves the client hanging.
                         var responseStillInFlight = AbsorbOriginResetAfterResponse(
@@ -3176,13 +3195,13 @@ namespace Titanium.Web.Proxy.Http2
                             var parked = false;
                             if (!(frameLength == 0 && !dataEndStream))
                             {
-                                var payloadRented = ArrayPool<byte>.Shared.Rent(Math.Max(1, frameLength));
+                                var payloadRented = Http2WireBufferPool.Shared.Rent(Math.Max(1, frameLength));
                                 if (frameLength > 0)
                                     buffer.AsSpan(0, frameLength).CopyTo(payloadRented);
                                 if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, 0, frameLength,
                                         dataEndStream))
                                 {
-                                    ArrayPool<byte>.Shared.Return(payloadRented);
+                                    Http2WireBufferPool.Shared.Return(payloadRented);
                                     await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
@@ -3207,7 +3226,7 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 frameHeader.CopyToBuffer(frameHeaderBuffer);
                                 var wireLen = 9 + frameLength;
-                                var rented = ArrayPool<byte>.Shared.Rent(wireLen);
+                                var rented = Http2WireBufferPool.Shared.Rent(wireLen);
                                 frameHeaderBuffer.AsSpan(0, 9).CopyTo(rented);
                                 if (frameLength > 0)
                                     buffer.AsSpan(0, frameLength).CopyTo(rented.AsSpan(9));
@@ -3223,12 +3242,12 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 EnqueueNonRelayDataWire(buffer.AsSpan(0, reserved), endStreamFlag: false, wireStreamId, dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                                 var rem = frameLength - reserved;
-                                var payloadRented = ArrayPool<byte>.Shared.Rent(rem);
+                                var payloadRented = Http2WireBufferPool.Shared.Rent(rem);
                                 buffer.AsSpan(reserved, rem).CopyTo(payloadRented);
                                 var parked = false;
                                 if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, 0, rem, dataEndStream))
                                 {
-                                    ArrayPool<byte>.Shared.Return(payloadRented);
+                                    Http2WireBufferPool.Shared.Return(payloadRented);
                                     await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
@@ -3242,7 +3261,7 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 frameHeader.CopyToBuffer(frameHeaderBuffer);
                                 var wireLen = 9;
-                                var rented = ArrayPool<byte>.Shared.Rent(wireLen);
+                                var rented = Http2WireBufferPool.Shared.Rent(wireLen);
                                 frameHeaderBuffer.AsSpan(0, 9).CopyTo(rented);
                                 if (dedicatedWriter != null)
                                     dedicatedWriter.EnqueueRented(rented, wireLen);
@@ -3253,12 +3272,12 @@ namespace Titanium.Web.Proxy.Http2
                             }
                             else
                             {
-                                var payloadRented = ArrayPool<byte>.Shared.Rent(frameLength);
+                                var payloadRented = Http2WireBufferPool.Shared.Rent(frameLength);
                                 buffer.AsSpan(0, frameLength).CopyTo(payloadRented);
                                 var parked = false;
                                 if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, 0, frameLength, dataEndStream))
                                 {
-                                    ArrayPool<byte>.Shared.Return(payloadRented);
+                                    Http2WireBufferPool.Shared.Return(payloadRented);
                                     await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
@@ -3284,7 +3303,7 @@ namespace Titanium.Web.Proxy.Http2
                                 frameHeader.StreamId = ctrlAssignment.OriginStreamId;
                                 frameHeader.CopyToBuffer(frameHeaderBuffer);
                                 var wireLen = 9 + frameLength;
-                                var rented = ArrayPool<byte>.Shared.Rent(wireLen);
+                                var rented = Http2WireBufferPool.Shared.Rent(wireLen);
                                 frameHeaderBuffer.AsSpan(0, 9).CopyTo(rented);
                                 if (frameLength > 0)
                                     buffer.AsSpan(0, frameLength).CopyTo(rented.AsSpan(9));
@@ -3303,7 +3322,7 @@ namespace Titanium.Web.Proxy.Http2
                                         : connectionState.ClientFrameWriter;
                                 if (dedicatedWriter != null)
                                 {
-                                    var rented = ArrayPool<byte>.Shared.Rent(wireLen);
+                                    var rented = Http2WireBufferPool.Shared.Rent(wireLen);
                                     frameHeaderBuffer.AsSpan(0, 9).CopyTo(rented);
                                     if (frameLength > 0)
                                         buffer.AsSpan(0, frameLength).CopyTo(rented.AsSpan(9));
@@ -3359,7 +3378,7 @@ namespace Titanium.Web.Proxy.Http2
                 finally
                 {
                     if (directHeader != null)
-                        ArrayPool<byte>.Shared.Return(directHeader);
+                        Http2WireBufferPool.Shared.Return(directHeader);
                 }
 
             }

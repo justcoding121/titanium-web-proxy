@@ -1637,19 +1637,42 @@ internal sealed partial class TlsEngine
         return KeptExtension.Compare;
     }
 
-    private static bool SamePskIdentities(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    internal static bool SamePskIdentities(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
     {
-        if (left.Length < 2 || right.Length < 2)
+        // RFC 8446 section 4.1.2 lets the retry update obfuscated_ticket_age, so only the
+        // identity list is compared; a valid second ClientHello may carry a newer age.
+        TlsReader leftReader = new(left);
+        TlsReader rightReader = new(right);
+        if (!leftReader.TryReadVector16(out ReadOnlySpan<byte> leftIdentities)
+            || !rightReader.TryReadVector16(out ReadOnlySpan<byte> rightIdentities))
         {
             return false;
         }
 
-        int leftLength = (left[0] << 8) | left[1];
-        int rightLength = (right[0] << 8) | right[1];
-        return leftLength == rightLength &&
-            left.Length >= 2 + leftLength &&
-            right.Length >= 2 + rightLength &&
-            left[..(2 + leftLength)].SequenceEqual(right[..(2 + rightLength)]);
+        TlsReader leftEntries = new(leftIdentities);
+        TlsReader rightEntries = new(rightIdentities);
+        while (leftEntries.Remaining > 0 || rightEntries.Remaining > 0)
+        {
+            if (!TryReadPskIdentity(ref leftEntries, out ReadOnlySpan<byte> leftIdentity)
+                || !TryReadPskIdentity(ref rightEntries, out ReadOnlySpan<byte> rightIdentity)
+                || !leftIdentity.SequenceEqual(rightIdentity))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryReadPskIdentity(ref TlsReader reader, out ReadOnlySpan<byte> identity)
+    {
+        if (!reader.TryReadVector16(out identity) || !reader.TryReadUInt32(out _))
+        {
+            identity = default;
+            return false;
+        }
+
+        return true;
     }
 
     private static bool TryReadAlpn(ReadOnlySpan<byte> body, out string[] protocols)
