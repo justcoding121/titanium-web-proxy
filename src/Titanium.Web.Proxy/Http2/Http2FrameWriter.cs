@@ -151,10 +151,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             return;
         }
 
-        // A complete batch on an idle writer skips the channel and the drain thread: the caller writes it
-        // straight to the socket under socket ownership, preserving enqueue order against any later frame
+        // A complete batch, or a frame that must flush at once (a chunked or slow-body DATA chunk),
+        // on an idle writer skips the channel and the drain thread: the caller writes it straight to
+        // the socket under socket ownership, preserving enqueue order against any later frame
         // (the drain cannot write until ownership is released, and TryOwnSocket refuses while frames queue).
-        if (completeBatch && TryOwnSocket())
+        // Without this, every chunk wakes a thread-pool worker to run the channel drain.
+        if ((completeBatch || flushImmediately) && TryOwnSocket())
         {
             var item = new FrameItem(rented, offset, length, flushImmediately, completeBatch, completion);
             _ = WriteInlineAsync(item);

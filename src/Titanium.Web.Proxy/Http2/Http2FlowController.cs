@@ -112,11 +112,13 @@ internal sealed class Http2FlowController
     /// </summary>
     public bool OnInitialWindowSizeChanged(int newValue)
     {
+        bool overflow;
+        CreditWaiter[]? wake;
         lock (gate)
         {
             var delta = (long)newValue - initialStreamWindow;
             initialStreamWindow = newValue;
-            var overflow = false;
+            overflow = false;
             if (delta != 0)
             {
                 var streamIds = new List<int>(streamWindows.Keys);
@@ -129,9 +131,11 @@ internal sealed class Http2FlowController
                 }
             }
 
-            WakeWaitersNoLock();
-            return overflow;
+            wake = TakeWaitersNoLock();
         }
+
+        SignalWaiters(wake);
+        return overflow;
     }
 
     /// <summary>
@@ -146,9 +150,10 @@ internal sealed class Http2FlowController
     /// </summary>
     public bool OnWindowUpdate(int streamId, int increment)
     {
+        bool overflow;
+        CreditWaiter[]? wake;
         lock (gate)
         {
-            bool overflow;
             if (streamId == 0)
             {
                 connectionWindow += increment;
@@ -165,9 +170,11 @@ internal sealed class Http2FlowController
                 overflow = false;
             }
 
-            WakeWaitersNoLock();
-            return overflow;
+            wake = TakeWaitersNoLock();
         }
+
+        SignalWaiters(wake);
+        return overflow;
     }
 
     /// <summary>
@@ -368,10 +375,19 @@ internal sealed class Http2FlowController
                     recyclable = false;
                 }
 
+                using var timeout = new CancellationTokenSource(reservationTimeout);
+                waiter.SetToken(cancellationToken);
+                using var cancelRegistration = cancellationToken.UnsafeRegister(
+                    static state => ((CreditWaiter)state!).FailCancellation(),
+                    waiter);
+                using var timeoutRegistration = timeout.Token.UnsafeRegister(
+                    static state => ((CreditWaiter)state!).Fail(new TimeoutException()),
+                    waiter);
                 try
                 {
-                    await new ValueTask<bool>(waiter, version).AsTask()
-                        .WaitAsync(reservationTimeout, cancellationToken).ConfigureAwait(false);
+                    // Await the source itself: its completion resumes this reservation inline on the
+                    // frame-processing thread instead of waking a thread-pool worker per WINDOW_UPDATE.
+                    await new ValueTask<bool>(waiter, version).ConfigureAwait(false);
                     // The waker dropped this node from the pending list before signalling it.
                     recyclable = true;
                 }
@@ -423,16 +439,26 @@ internal sealed class Http2FlowController
         return new CreditWaiter();
     }
 
-    private void WakeWaitersNoLock()
+    private CreditWaiter[]? TakeWaitersNoLock()
     {
         if (pendingWaiters.Count == 0)
-            return;
+            return null;
 
         // Signal every registered waiter and clear the list; each waiter that still cannot reserve
-        // re-registers from its own loop. No TaskCompletionSource is allocated per credit event.
-        for (var i = 0; i < pendingWaiters.Count; i++)
-            pendingWaiters[i].Signal();
+        // re-registers from its own loop. Signalling runs outside the gate so an inline continuation
+        // cannot re-enter the flow controller while its lock is held.
+        var wake = pendingWaiters.ToArray();
         pendingWaiters.Clear();
+        return wake;
+    }
+
+    private static void SignalWaiters(CreditWaiter[]? waiters)
+    {
+        if (waiters == null)
+            return;
+
+        for (var i = 0; i < waiters.Length; i++)
+            waiters[i].Signal();
     }
 
     /// <summary>
@@ -443,14 +469,39 @@ internal sealed class Http2FlowController
     private sealed class CreditWaiter : IValueTaskSource<bool>
     {
         private ManualResetValueTaskSourceCore<bool> core;
+        private int completed;
+        private CancellationToken token;
 
-        public CreditWaiter() => core.RunContinuationsAsynchronously = true;
+        public CreditWaiter() => core.RunContinuationsAsynchronously = false;
 
         public short Version => core.Version;
 
-        public void Reset() => core.Reset();
+        public void Reset()
+        {
+            core.Reset();
+            Interlocked.Exchange(ref completed, 0);
+            token = default;
+        }
 
-        public void Signal() => core.SetResult(true);
+        public void SetToken(CancellationToken value) => token = value;
+
+        public void Signal()
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+                core.SetResult(true);
+        }
+
+        public void FailCancellation()
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+                core.SetException(new TaskCanceledException("The operation was canceled.", null, token));
+        }
+
+        public void Fail(Exception error)
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+                core.SetException(error);
+        }
 
         public bool GetResult(short token) => core.GetResult(token);
 

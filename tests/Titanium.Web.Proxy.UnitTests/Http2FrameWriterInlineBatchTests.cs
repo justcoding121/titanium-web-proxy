@@ -41,6 +41,49 @@ public class Http2FrameWriterInlineBatchTests
     }
 
     [TestMethod]
+    public async Task FlushImmediateFrame_OnIdleWriter_WritesInlineAndFlushes()
+    {
+        using var output = new RecordingStream();
+        await using var writer = new Http2FrameWriter(output);
+
+        var chunk = ArrayPool<byte>.Shared.Rent(16);
+        chunk[0] = 0x5A;
+        writer.EnqueueRentedSlice(chunk, 0, 16, flushImmediately: true);
+
+        Assert.AreEqual(1, output.WriteCount, "idle writer must write a flushImmediately chunk straight to the socket");
+        Assert.AreEqual(1, output.FlushCount, "flushImmediately must flush the inline write");
+        Assert.AreEqual(16, output.WrittenLength);
+        Assert.AreEqual(0x5A, output.Written[0]);
+        Assert.AreEqual(0, writer.PendingFrameCount, "inline chunk never enters the channel");
+        Assert.AreEqual(1, writer.RentReturns, "inline chunk returns its rent after the write");
+    }
+
+    [TestMethod]
+    public async Task FlushImmediateFrame_WhileSocketBusy_QueuesBehindInlineWrite()
+    {
+        await using var output = new HoldingStream();
+        await using var writer = new Http2FrameWriter(output);
+
+        var first = ArrayPool<byte>.Shared.Rent(16);
+        Array.Fill(first, (byte)0x61);
+        writer.EnqueueRentedSlice(first, 0, 16, flushImmediately: true);
+        await output.WaitForWriteStartedAsync();
+
+        var second = ArrayPool<byte>.Shared.Rent(16);
+        Array.Fill(second, (byte)0x62);
+        writer.EnqueueRentedSlice(second, 0, 16, flushImmediately: true);
+        Assert.AreEqual(1, writer.PendingFrameCount, "busy socket queues the next flushImmediate chunk");
+
+        output.Release();
+        await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        CollectionAssert.AreEqual(new[] { 16, 16 }, output.WriteLengths.ToArray());
+        Assert.AreEqual((byte)0x61, output.Written[0]);
+        Assert.AreEqual((byte)0x62, output.Written[16]);
+        Assert.AreEqual(2, writer.RentReturns);
+    }
+
+    [TestMethod]
     public async Task CompleteBatch_InlineWrite_FlushesOnEndsMessage()
     {
         using var output = new RecordingStream();

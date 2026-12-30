@@ -1171,6 +1171,11 @@ internal static partial class H2H1SessionlessFastPath
         private Http2FrameWriter? writer;
         // A class-held core: ValueTask<bool> takes the slot itself as the source, so no boxing per wait.
         private ManualResetValueTaskSourceCore<bool> written;
+        private int completed;
+        private int writeDone;
+        private CancellationToken waitToken;
+        private CancellationTokenRegistration waitRegistration;
+        private TaskCompletionSource<bool>? drainWaiter;
 
         public BulkBatchSlot()
             : this(null, ownsBuffer: true)
@@ -1195,7 +1200,11 @@ internal static partial class H2H1SessionlessFastPath
         /// <summary>Prepares the slot for a new batch, renting <paramref name="rentBytes" /> when it has no buffer.</summary>
         public void Reset(int rentBytes)
         {
+            ReleaseWaitToken();
             written.Reset();
+            Interlocked.Exchange(ref completed, 0);
+            Interlocked.Exchange(ref writeDone, 0);
+            drainWaiter = null;
             Enqueued = false;
             if (Buffer == null && ownsBuffer)
             {
@@ -1214,8 +1223,37 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         /// <summary>Waits for the in-flight batch before this slot is refilled.</summary>
-        public Task WaitAsync(CancellationToken cancellationToken) =>
-            new ValueTask<bool>(this, written.Version).AsTask().WaitAsync(cancellationToken);
+        public ValueTask<bool> WaitAsync(CancellationToken cancellationToken)
+        {
+            var wait = new ValueTask<bool>(this, written.Version);
+            if (wait.IsCompleted)
+                return wait;
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                waitToken = cancellationToken;
+                waitRegistration = cancellationToken.UnsafeRegister(
+                    static state => ((BulkBatchSlot)state!).CancelWait(), this);
+                if (Volatile.Read(ref completed) != 0)
+                    ReleaseWaitToken();
+            }
+
+            return wait;
+        }
+
+        private void CancelWait()
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+                written.SetException(new OperationCanceledException(waitToken));
+        }
+
+        private void ReleaseWaitToken()
+        {
+            CancellationTokenRegistration registration = waitRegistration;
+            waitRegistration = default;
+            registration.Unregister();
+            waitToken = default;
+        }
 
         /// <summary>
         ///     Waits for the in-flight batch with a bounded wait, for the cleanup path. Returns
@@ -1229,8 +1267,15 @@ internal static partial class H2H1SessionlessFastPath
 
             try
             {
-                await new ValueTask<bool>(this, written.Version).AsTask()
-                    .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                if (Volatile.Read(ref writeDone) == 0)
+                {
+                    var waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drainWaiter = waiter;
+                    if (Volatile.Read(ref writeDone) != 0)
+                        waiter.TrySetResult(true);
+                    await waiter.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+
                 Enqueued = false;
                 return true;
             }
@@ -1247,7 +1292,22 @@ internal static partial class H2H1SessionlessFastPath
 
         public void OnBatchWritten()
         {
-            if (writer?.WriterFault is { } fault)
+            Exception? fault = writer?.WriterFault;
+            Volatile.Write(ref writeDone, 1);
+            var drain = drainWaiter;
+            if (drain != null)
+            {
+                if (fault != null)
+                    drain.TrySetException(fault);
+                else
+                    drain.TrySetResult(true);
+            }
+
+            if (Interlocked.Exchange(ref completed, 1) != 0)
+                return;
+
+            ReleaseWaitToken();
+            if (fault != null)
                 written.SetException(fault);
             else
                 written.SetResult(true);
