@@ -91,6 +91,8 @@ internal sealed class H2H1LoopWriterQueue
     private readonly byte[]?[] _buffers = new byte[]?[MaxQueuedBuffers];
     private readonly int[] _lengths = new int[MaxQueuedBuffers];
     private readonly int[] _offsets = new int[MaxQueuedBuffers];
+    private readonly Http2FrameWriter.IBatchWriteCompletion?[] _completions =
+        new Http2FrameWriter.IBatchWriteCompletion?[MaxQueuedBuffers];
     private List<DeferredFrame>? _deferred;
     private int _deferredStart;
     private int _head;
@@ -104,6 +106,7 @@ internal sealed class H2H1LoopWriterQueue
         internal byte[] Buffer;
         internal int Offset;
         internal int Length;
+        internal Http2FrameWriter.IBatchWriteCompletion? Completion;
     }
 
     internal H2H1LoopWriterQueue(Http2WireBufferPool pool)
@@ -121,15 +124,20 @@ internal sealed class H2H1LoopWriterQueue
     internal long PendingBytes { get { lock (_gate) return _pendingBytes; } }
 
     /// <summary>Appends one already-framed write. Returns false without renting when the ring is full.</summary>
-    internal bool TryEnqueue(ReadOnlySpan<byte> frame) => TryEnqueueCore(frame, allowDeferred: false);
+    internal bool TryEnqueue(ReadOnlySpan<byte> frame) => TryEnqueueCore(frame, allowDeferred: false, null);
 
     /// <summary>
     ///     Appends one already-framed write, using the bounded overflow tail when the primary ring is full.
     ///     Returns false without renting only when the total pending cap is reached.
     /// </summary>
-    internal bool TryEnqueueOrDefer(ReadOnlySpan<byte> frame) => TryEnqueueCore(frame, allowDeferred: true);
+    internal bool TryEnqueueOrDefer(ReadOnlySpan<byte> frame) =>
+        TryEnqueueCore(frame, allowDeferred: true, null);
 
-    private bool TryEnqueueCore(ReadOnlySpan<byte> frame, bool allowDeferred)
+    internal bool TryEnqueueOrDefer(ReadOnlySpan<byte> frame, Http2FrameWriter.IBatchWriteCompletion? completion) =>
+        TryEnqueueCore(frame, allowDeferred: true, completion);
+
+    private bool TryEnqueueCore(ReadOnlySpan<byte> frame, bool allowDeferred,
+        Http2FrameWriter.IBatchWriteCompletion? completion)
     {
         if (frame.IsEmpty)
             return false;
@@ -144,6 +152,7 @@ internal sealed class H2H1LoopWriterQueue
                 _buffers[tail] = buffer;
                 _lengths[tail] = frame.Length;
                 _offsets[tail] = 0;
+                _completions[tail] = completion;
                 _count++;
                 _rents++;
                 _pendingBytes += frame.Length;
@@ -156,7 +165,10 @@ internal sealed class H2H1LoopWriterQueue
             byte[] deferredBuffer = _pool.Rent(frame.Length);
             frame.CopyTo(deferredBuffer);
             _deferred ??= new List<DeferredFrame>();
-            _deferred.Add(new DeferredFrame { Buffer = deferredBuffer, Offset = 0, Length = frame.Length });
+            _deferred.Add(new DeferredFrame
+            {
+                Buffer = deferredBuffer, Offset = 0, Length = frame.Length, Completion = completion
+            });
             _rents++;
             _pendingBytes += frame.Length;
             return true;
@@ -203,69 +215,96 @@ internal sealed class H2H1LoopWriterQueue
     /// <summary>Consumes bytes reported as sent by the flush and returns fully consumed buffers to the pool.</summary>
     internal void Consume(int bytes)
     {
+        List<Http2FrameWriter.IBatchWriteCompletion>? completed = null;
         lock (_gate)
         {
-            if (bytes < 0 || bytes > _pendingBytes)
-                throw new ArgumentOutOfRangeException(nameof(bytes));
+            ConsumeLocked(bytes, ref completed);
+        }
 
-            while (bytes > 0)
+        InvokeCompletions(completed);
+    }
+
+    /// <summary>
+    ///     Consumes plaintext sealed into the loop's cipher buffer and collects the completions of frames
+    ///     whose last byte just sealed, so the caller can signal them only after the ciphertext is sent.
+    /// </summary>
+    internal void Consume(int bytes, List<Http2FrameWriter.IBatchWriteCompletion> collected)
+    {
+        List<Http2FrameWriter.IBatchWriteCompletion>? completed = null;
+        lock (_gate)
+        {
+            ConsumeLocked(bytes, ref completed);
+        }
+
+        if (completed != null)
+            collected.AddRange(completed);
+    }
+
+    private void ConsumeLocked(int bytes, ref List<Http2FrameWriter.IBatchWriteCompletion>? completed)
+    {
+        if (bytes < 0 || bytes > _pendingBytes)
+            throw new ArgumentOutOfRangeException(nameof(bytes));
+
+        while (bytes > 0)
+        {
+            if (_count > 0)
             {
-                if (_count > 0)
-                {
-                    int available = _lengths[_head] - _offsets[_head];
-                    int take = Math.Min(available, bytes);
-                    _offsets[_head] += take;
-                    bytes -= take;
-                    _pendingBytes -= take;
-                    if (_offsets[_head] == _lengths[_head])
-                        ReturnHead();
-                    continue;
-                }
-
-                if (_deferred != null && _deferredStart < _deferred.Count)
-                {
-                    DeferredFrame item = _deferred[_deferredStart];
-                    int available = item.Length - item.Offset;
-                    int take = Math.Min(available, bytes);
-                    item.Offset += take;
-                    bytes -= take;
-                    _pendingBytes -= take;
-                    if (item.Offset == item.Length)
-                    {
-                        _deferredStart++;
-                        _pool.Return(item.Buffer);
-                        _returns++;
-                        if (_deferredStart == _deferred.Count)
-                        {
-                            _deferred.Clear();
-                            _deferredStart = 0;
-                        }
-                        else if (_deferredStart >= 64 && _deferredStart * 2 >= _deferred.Count)
-                        {
-                            _deferred.RemoveRange(0, _deferredStart);
-                            _deferredStart = 0;
-                        }
-                    }
-                    else
-                    {
-                        _deferred[_deferredStart] = item;
-                    }
-
-                    continue;
-                }
-
-                break;
+                int available = _lengths[_head] - _offsets[_head];
+                int take = Math.Min(available, bytes);
+                _offsets[_head] += take;
+                bytes -= take;
+                _pendingBytes -= take;
+                if (_offsets[_head] == _lengths[_head])
+                    ReturnHead(ref completed);
+                continue;
             }
+
+            if (_deferred != null && _deferredStart < _deferred.Count)
+            {
+                DeferredFrame item = _deferred[_deferredStart];
+                int available = item.Length - item.Offset;
+                int take = Math.Min(available, bytes);
+                item.Offset += take;
+                bytes -= take;
+                _pendingBytes -= take;
+                if (item.Offset == item.Length)
+                {
+                    _deferredStart++;
+                    _pool.Return(item.Buffer);
+                    _returns++;
+                    if (item.Completion != null)
+                        (completed ??= new()).Add(item.Completion);
+                    if (_deferredStart == _deferred.Count)
+                    {
+                        _deferred.Clear();
+                        _deferredStart = 0;
+                    }
+                    else if (_deferredStart >= 64 && _deferredStart * 2 >= _deferred.Count)
+                    {
+                        _deferred.RemoveRange(0, _deferredStart);
+                        _deferredStart = 0;
+                    }
+                }
+                else
+                {
+                    _deferred[_deferredStart] = item;
+                }
+
+                continue;
+            }
+
+            break;
         }
     }
 
-    /// <summary>Teardown path: drops every queued buffer back to the pool.</summary>
+    /// <summary>Teardown path: drops every queued buffer back to the pool and abandons its completion.</summary>
     internal void ReturnAll()
     {
+        List<Http2FrameWriter.IBatchWriteCompletion>? completed = null;
         lock (_gate)
         {
             while (_count > 0)
-                ReturnHead();
+                ReturnHead(ref completed);
             if (_deferred != null && _deferredStart < _deferred.Count)
             {
                 for (int i = _deferredStart; i < _deferred.Count; i++)
@@ -274,21 +313,27 @@ internal sealed class H2H1LoopWriterQueue
                     _pendingBytes -= item.Length - item.Offset;
                     _pool.Return(item.Buffer);
                     _returns++;
+                    if (item.Completion != null)
+                        (completed ??= new()).Add(item.Completion);
                 }
 
                 _deferred.Clear();
                 _deferredStart = 0;
             }
         }
+
+        InvokeCompletions(completed);
     }
 
-    private void ReturnHead()
+    private void ReturnHead(ref List<Http2FrameWriter.IBatchWriteCompletion>? completed)
     {
         byte[]? buffer = _buffers[_head];
         int remaining = _lengths[_head] - _offsets[_head];
+        var completion = _completions[_head];
         _buffers[_head] = null;
         _lengths[_head] = 0;
         _offsets[_head] = 0;
+        _completions[_head] = null;
         _pendingBytes -= remaining;
         _head = (_head + 1) % MaxQueuedBuffers;
         _count--;
@@ -296,6 +341,27 @@ internal sealed class H2H1LoopWriterQueue
         {
             _pool.Return(buffer);
             _returns++;
+        }
+
+        if (completion != null)
+            (completed ??= new()).Add(completion);
+    }
+
+    internal static void InvokeCompletions(List<Http2FrameWriter.IBatchWriteCompletion>? completed)
+    {
+        if (completed == null)
+            return;
+
+        foreach (var completion in completed)
+        {
+            try
+            {
+                completion.OnBatchWritten();
+            }
+            catch (Exception)
+            {
+                // A failed completion must not block draining the remaining queued slots.
+            }
         }
     }
 }
@@ -424,6 +490,8 @@ internal sealed class H2H1ShardLoop : IDisposable
     private const int InboundBufferBytes = 32 * 1024;
 
     private readonly H2H1LoopWriterQueue _frames;
+    private readonly List<Http2FrameWriter.IBatchWriteCompletion> _cipherCompletions = new();
+    private readonly System.Threading.Lock _cipherCompletionGate = new();
     private readonly IH2H1LoopClientSink _sink;
     private readonly IH2H1LoopTlsCodec? _tls;
     private readonly IH2H1LoopTlsInbound? _tlsInbound;
@@ -893,11 +961,20 @@ internal sealed class H2H1ShardLoop : IDisposable
     }
 
     /// <summary>Queues a client-bound H2 wire frame and schedules a flush turn on the shard thread.</summary>
-    internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame)
+    internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame) =>
+        TryEnqueueClientFrame(frame, null);
+
+    /// <summary>
+    ///     Queues a client-bound H2 wire frame and schedules a flush turn on the shard thread. When
+    ///     <paramref name="completion" /> is non-null it is signalled only after the queued frame's bytes
+    ///     reach the socket, or when the queue is abandoned on teardown.
+    /// </summary>
+    internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame,
+        Http2FrameWriter.IBatchWriteCompletion? completion)
     {
         if (Volatile.Read(ref _disposed) != 0)
             return false;
-        if (!_frames.TryEnqueueOrDefer(frame))
+        if (!_frames.TryEnqueueOrDefer(frame, completion))
             return false;
 
         ScheduleFlush();
@@ -1030,13 +1107,17 @@ internal sealed class H2H1ShardLoop : IDisposable
                             _cipher.AsMemory(_cipherSent, _cipherLength - _cipherSent), CancellationToken.None)
                             .ConfigureAwait(false);
                         if (n <= 0)
+                        {
+                            AbandonPending();
                             return;
+                        }
                         _cipherSent += n;
                         Interlocked.Add(ref _bytesSent, n);
                         if (_cipherSent < _cipherLength)
                             continue;
                         _cipherSent = 0;
                         _cipherLength = 0;
+                        CompleteCipherWrites();
                     }
 
                     if (_tlsControl is { HasPendingControl: true } control)
@@ -1057,7 +1138,8 @@ internal sealed class H2H1ShardLoop : IDisposable
                         return;
 
                     int cipherLength = _tls.Encrypt(_scratch.AsSpan(0, plainLength), _cipher);
-                    _frames.Consume(plainLength);
+                    lock (_cipherCompletionGate)
+                        _frames.Consume(plainLength, _cipherCompletions);
                     _cipherSent = 0;
                     _cipherLength = cipherLength;
                     continue;
@@ -1073,7 +1155,10 @@ internal sealed class H2H1ShardLoop : IDisposable
                 int sent = await _sink.WriteAsync(_scratch.AsMemory(0, copied), CancellationToken.None)
                     .ConfigureAwait(false);
                 if (sent <= 0)
+                {
+                    AbandonPending();
                     return;
+                }
                 _frames.Consume(sent);
                 Interlocked.Add(ref _bytesSent, sent);
             }
@@ -1081,7 +1166,28 @@ internal sealed class H2H1ShardLoop : IDisposable
         catch (Exception)
         {
             // The writer fault path tears the connection down; keep the loop quiet.
+            AbandonPending();
         }
+    }
+
+    private void CompleteCipherWrites()
+    {
+        List<Http2FrameWriter.IBatchWriteCompletion>? completed = null;
+        lock (_cipherCompletionGate)
+        {
+            if (_cipherCompletions.Count == 0)
+                return;
+            completed = new List<Http2FrameWriter.IBatchWriteCompletion>(_cipherCompletions);
+            _cipherCompletions.Clear();
+        }
+
+        H2H1LoopWriterQueue.InvokeCompletions(completed);
+    }
+
+    private void AbandonPending()
+    {
+        _frames.ReturnAll();
+        CompleteCipherWrites();
     }
 
     public void Dispose()
@@ -1107,6 +1213,7 @@ internal sealed class H2H1ShardLoop : IDisposable
         _inboundEnd = 0;
         _rawFrameRemaining = 0;
         _frames.ReturnAll();
+        CompleteCipherWrites();
         (_tls as IDisposable)?.Dispose();
     }
 

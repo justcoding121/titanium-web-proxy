@@ -143,9 +143,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     ///         batch on its own instead of copying it into a third buffer to append a small sibling.
     ///     </para>
     ///     <para>
-    ///         <paramref name="completion" /> is signalled after the write and after the buffer returns to
-    ///         the pool. A batch with a completion is never coalesced, because appending it into another
-    ///         rent would leave its owner waiting for a write it does not own.
+    ///         <paramref name="completion" /> is signalled after the write (or once the shard loop flushes
+    ///         the enqueued frame, or on abandonment). A batch with a completion keeps its rented buffer out
+    ///         of the pool; its owner releases it. The batch is never coalesced, because appending it into
+    ///         another rent would leave its owner waiting for a write it does not own.
     ///     </para>
     /// </summary>
     public void EnqueueRentedSlice(byte[] rented, int offset, int length, bool flushImmediately = false,
@@ -159,10 +160,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         if (LoopSink is { } loop)
         {
-            if (loop.TryEnqueueClientFrame(rented.AsSpan(offset, length)))
+            if (loop.TryEnqueueClientFrame(rented.AsSpan(offset, length), completion))
             {
-                Http2WireBufferPool.Shared.Return(rented);
-                completion?.OnBatchWritten();
+                // The loop copied the wire bytes into its own queue buffer. A batch with a completion
+                // keeps this rent: the slot still owns it and releases it after the deferred callback.
+                if (completion == null)
+                    ReturnRent(rented);
                 return;
             }
 

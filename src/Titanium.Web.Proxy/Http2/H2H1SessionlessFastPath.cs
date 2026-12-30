@@ -1033,6 +1033,12 @@ internal static partial class H2H1SessionlessFastPath
     /// </summary>
     private const int BulkSlotFrames = 4;
     private const int DataFrameHeaderBytes = 9;
+    private const int BulkSlotHeaderBytes = DataFrameHeaderBytes * BulkSlotFrames;
+
+    /// <summary>Largest bulk slot rent, payload plus frame headers, that stays on the small-object heap.</summary>
+    internal const int BulkSlotMaxWireBytes = 64 * 1024;
+
+    private const int BulkSlotMaxPayloadBytes = BulkSlotMaxWireBytes - BulkSlotHeaderBytes;
 
     /// <summary>Bulk ping-pong slot buffers rented from the pool (tests assert rents balance returns).</summary>
     private static long bulkSlotRents;
@@ -1073,8 +1079,9 @@ internal static partial class H2H1SessionlessFastPath
         var flow = connectionState.ClientSendFlow;
         var writer = Writer(connectionState);
         ThrowIfWriterFaulted(connectionState, writer);
-        // A slot is a whole TLS record group, so the batch payload per slot stops at four frames.
-        var slotPayload = Math.Min(batchPayload, BulkSlotFrames * framePayload);
+        // A slot is a whole TLS record group, so the batch payload per slot stops at four frames and
+        // at the payload budget that keeps the payload plus frame headers inside the 64 KiB SOH bucket.
+        var slotPayload = Math.Min(Math.Min(batchPayload, BulkSlotFrames * framePayload), BulkSlotMaxPayloadBytes);
 
         var first = new BulkBatchSlot();
         var second = new BulkBatchSlot();
@@ -1125,7 +1132,7 @@ internal static partial class H2H1SessionlessFastPath
 
                 // Reset after the wait, never before: Reset clears the slot's completion, and a slot whose
                 // previous write is still in flight must keep it until that write signals.
-                slot.Reset(slotPayload + (DataFrameHeaderBytes * BulkSlotFrames));
+                slot.Reset(slotPayload + BulkSlotHeaderBytes);
 
                 var buffer = slot.Buffer!;
                 var cursor = prefix;
@@ -1182,7 +1189,7 @@ internal static partial class H2H1SessionlessFastPath
     ///     One buffer of the bulk ping-pong pair: the framed DATA batch it holds, plus the completion the
     ///     frame writer signals once the socket write of that batch finished.
     /// </summary>
-    private sealed class BulkBatchSlot : Http2FrameWriter.IBatchWriteCompletion, IValueTaskSource<bool>
+    internal sealed class BulkBatchSlot : Http2FrameWriter.IBatchWriteCompletion, IValueTaskSource<bool>
     {
         private readonly bool ownsBuffer;
         private Http2FrameWriter? writer;
@@ -1216,7 +1223,8 @@ internal static partial class H2H1SessionlessFastPath
             Enqueued = false;
             if (Buffer == null && ownsBuffer)
             {
-                Buffer = Http2WireBufferPool.Shared.Rent(Math.Max(rentBytes, 1));
+                int cappedRentBytes = Math.Min(Math.Max(rentBytes, 1), BulkSlotMaxWireBytes);
+                Buffer = Http2WireBufferPool.Shared.Rent(cappedRentBytes);
                 Interlocked.Increment(ref bulkSlotRents);
             }
         }

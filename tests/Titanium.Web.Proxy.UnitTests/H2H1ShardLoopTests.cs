@@ -382,6 +382,136 @@ public sealed class H2H1ShardLoopTests
     }
 
     [TestMethod]
+    public async Task Loop_CompletionSlot_OwnsBuffersUntilReleaseAfterDeferredFlush()
+    {
+        var sink = new ScriptedSink { CanPost = false, MaxPerWrite = 8 };
+        using var loop = new H2H1ShardLoop(sink);
+        await using var writer = new Http2FrameWriter(new TrapWriteStream()) { LoopSink = loop };
+
+        long rentsBefore = H2H1SessionlessFastPath.BulkSlotRents;
+        long returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+        var first = new H2H1SessionlessFastPath.BulkBatchSlot();
+        var second = new H2H1SessionlessFastPath.BulkBatchSlot();
+        try
+        {
+            first.Reset(64);
+            second.Reset(64);
+            var firstBuffer = first.Buffer!;
+            var secondBuffer = second.Buffer!;
+            Array.Fill(firstBuffer, (byte)0x3C);
+            Array.Fill(secondBuffer, (byte)0xA5);
+
+            first.Enqueue(writer, 64);
+            second.Enqueue(writer, 64);
+
+            var firstDone = first.WaitAsync(CancellationToken.None);
+            var secondDone = second.WaitAsync(CancellationToken.None);
+            Assert.IsFalse(firstDone.IsCompleted, "completion must not fire before the loop flushes the frame");
+            Assert.IsFalse(secondDone.IsCompleted, "completion must not fire before the loop flushes the frame");
+            Assert.AreEqual(0L, writer.RentReturns, "a completion batch keeps its rent out of the pool");
+            Assert.AreEqual(0L, H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore,
+                "slot buffers stay owned until Release");
+
+            await loop.FlushAsync();
+            await firstDone.WaitAsync(TimeSpan.FromSeconds(5));
+            await secondDone.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(128, sink.Written.Count);
+            Assert.IsTrue(firstBuffer.AsSpan(0, 64).ToArray().All(b => b == 0x3C),
+                "the first slot buffer must not be returned or overwritten before release");
+            Assert.IsTrue(secondBuffer.AsSpan(0, 64).ToArray().All(b => b == 0xA5),
+                "the second slot buffer must not be returned or overwritten before release");
+            Assert.AreSame(firstBuffer, first.Buffer);
+            Assert.AreSame(secondBuffer, second.Buffer);
+            Assert.AreEqual(2L, H2H1SessionlessFastPath.BulkSlotRents - rentsBefore);
+            Assert.AreEqual(0L, H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore,
+                "flush completion never returns the slot's rent");
+            Assert.AreEqual(0L, writer.RentReturns, "the writer never returns a completion-owned rent");
+        }
+        finally
+        {
+            first.Release();
+            second.Release();
+        }
+
+        Assert.IsNull(first.Buffer);
+        Assert.IsNull(second.Buffer);
+        Assert.AreEqual(2L, H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore);
+    }
+
+    [TestMethod]
+    public async Task Loop_Close_AbandonsQueuedCompletionSoSlotDrainUnblocks()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        var loop = new H2H1ShardLoop(sink);
+        await using var writer = new Http2FrameWriter(new TrapWriteStream()) { LoopSink = loop };
+        long returnsBefore = H2H1SessionlessFastPath.BulkSlotReturns;
+        var slot = new H2H1SessionlessFastPath.BulkBatchSlot();
+        slot.Reset(32);
+        slot.Enqueue(writer, 32);
+        var wait = slot.WaitAsync(CancellationToken.None);
+        Assert.IsFalse(wait.IsCompleted);
+
+        loop.Dispose();
+
+        await wait.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(await slot.TryDrainAsync(), "abandoned completion releases the slot drain");
+        Assert.AreEqual(0, loop.PendingFrames);
+        Assert.IsTrue(loop.RentsBalanced);
+        Assert.AreEqual(0L, H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore,
+            "abandon keeps ownership with the slot until it releases");
+
+        slot.Release();
+        Assert.IsNull(slot.Buffer);
+        Assert.AreEqual(1L, H2H1SessionlessFastPath.BulkSlotReturns - returnsBefore);
+    }
+
+    [TestMethod]
+    public async Task Loop_TlsCompletionWaitsForCiphertextSocketWrite()
+    {
+        var sink = new GatedWriteSink();
+        var tls = new ScriptedCodec(new List<string>());
+        using var loop = new H2H1ShardLoop(sink, tls);
+        await using var writer = new Http2FrameWriter(new TrapWriteStream()) { LoopSink = loop };
+        var completion = new CountingCompletion();
+        var rented = Http2WireBufferPool.Shared.Rent(16);
+        Array.Fill(rented, (byte)0x77);
+
+        writer.EnqueueRentedSlice(rented, 0, 16, completeBatch: true, completion: completion);
+        var flush = loop.FlushAsync();
+        await sink.WriteStarted.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, completion.Written, "encrypting the frame must not signal its completion");
+
+        sink.ReleaseWrite();
+        await flush.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, completion.Written, "completion signals after the ciphertext write");
+
+        Http2WireBufferPool.Shared.Return(rented);
+        Assert.AreEqual(0L, writer.RentReturns);
+    }
+
+    [TestMethod]
+    public void BulkBatchSlot_ResetCapsRentAtSoHSize()
+    {
+        foreach (int requested in new[] { 65_572, int.MaxValue })
+        {
+            var slot = new H2H1SessionlessFastPath.BulkBatchSlot();
+            try
+            {
+                slot.Reset(requested);
+                Assert.IsNotNull(slot.Buffer);
+                Assert.IsTrue(slot.Buffer!.Length <= H2H1SessionlessFastPath.BulkSlotMaxWireBytes,
+                    $"rented {slot.Buffer.Length} bytes, expected at most 65,536");
+                Assert.IsTrue(slot.Buffer.Length <= 65_536);
+            }
+            finally
+            {
+                slot.Release();
+            }
+        }
+    }
+
+    [TestMethod]
     public void Loop_DisposeReturnsQueuedFramesToPool()
     {
         var sink = new ScriptedSink { CanPost = false };
@@ -1168,6 +1298,47 @@ public sealed class H2H1ShardLoopTests
             internal bool WouldBlock { get; init; }
             internal bool Eof { get; init; }
             internal Exception? Error { get; init; }
+        }
+    }
+
+    private sealed class CountingCompletion : Http2FrameWriter.IBatchWriteCompletion
+    {
+        public int Written { get; private set; }
+
+        public void OnBatchWritten() => Written++;
+    }
+
+    private sealed class GatedWriteSink : IH2H1LoopClientSink
+    {
+        private readonly TaskCompletionSource _writeStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _releaseWrite =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task WriteStarted => _writeStarted.Task;
+        internal void ReleaseWrite() => _releaseWrite.TrySetResult();
+
+        public bool TryPost(Action work) => false;
+
+        public async ValueTask<int> WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        {
+            _writeStarted.TrySetResult();
+            await _releaseWrite.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return buffer.Length;
+        }
+
+        public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+            out Exception? error)
+        {
+            count = 0;
+            wouldBlock = true;
+            eof = false;
+            error = null;
+            return true;
+        }
+
+        public void SetReadReadyCallback(Action? callback)
+        {
         }
     }
 
